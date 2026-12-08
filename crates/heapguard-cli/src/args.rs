@@ -72,6 +72,11 @@ pub(crate) struct CommonArgs {
     #[arg(long)]
     pub(crate) max_depth: Option<usize>,
 
+    /// The number of functions that one value may point to (defaults to 64 or
+    /// `heapguard.toml`): a call through a function pointer of a larger table stays unknown.
+    #[arg(long)]
+    pub(crate) max_fn_targets: Option<usize>,
+
     /// Additional custom allocator function path(s) to treat as Layer 1 terminals.
     #[arg(long = "custom-allocator")]
     pub(crate) custom_allocators: Vec<String>,
@@ -128,6 +133,9 @@ impl CommonArgs {
         }
         if self.max_depth.is_none() {
             self.max_depth = cfg.max_depth;
+        }
+        if self.max_fn_targets.is_none() {
+            self.max_fn_targets = cfg.max_fn_targets;
         }
         self.closed_world |= cfg.closed_world;
         self.include_derives |= cfg.include_derives;

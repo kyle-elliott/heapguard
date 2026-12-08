@@ -362,3 +362,77 @@ pub fn checked(input: &[u8]) -> Result<u8, Vec<u8>> {
         "a rule of the `String` instance must not trust the `Vec<u8>` instance"
     );
 }
+
+/// napbat/heapguard#7: a call through a function pointer of a `static` table of another crate
+/// resolves to the functions of its initializer, and to none past `--max-fn-targets`.
+#[test]
+fn cli_static_fn_table_of_a_dependency_resolves_within_the_bound() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"plans\", \"decoder\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (name, deps, lib) in [
+        (
+            "plans",
+            "",
+            r"pub struct Plan {
+    pub readers: &'static [fn(&[u8]) -> u64],
+}
+
+pub static PLAN: Plan = Plan { readers: &[read_a, read_b] };
+
+fn read_a(bytes: &[u8]) -> u64 { u64::from(bytes[0]) }
+
+fn read_b(bytes: &[u8]) -> u64 { bytes.len() as u64 }
+
+pub fn walk(plan: &Plan, bytes: &[u8], at: usize) -> u64 { (plan.readers[at])(bytes) }
+",
+        ),
+        (
+            "decoder",
+            "plans = { path = \"../plans\" }\n",
+            r"pub fn head(bytes: &[u8], at: usize) -> u64 { plans::walk(&plans::PLAN, bytes, at) }
+",
+        ),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join(name).join("src/lib.rs"), lib).unwrap();
+    }
+    let manifest = root.join("Cargo.toml");
+    let head = |extra: &[&str]| {
+        Command::new(cli_bin())
+            .args(["check", "--mode", "deep", "--workspace", "--manifest-path"])
+            .arg(&manifest)
+            .args(["--format", "json", "--assert-alloc-free", "head"])
+            .args(extra)
+            .output()
+            .expect("run cargo-heapguard check")
+    };
+
+    let resolved = head(&[]);
+    assert!(
+        resolved.status.success(),
+        "`head` reads `read_a` or `read_b` from `PLAN`, which allocate nothing:\n{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let bounded = head(&["--max-fn-targets", "1"]);
+    assert!(
+        !bounded.status.success(),
+        "a table of two functions past a bound of one must stay unknown"
+    );
+    let bounded_stderr = String::from_utf8_lossy(&bounded.stderr);
+    assert!(
+        bounded_stderr.contains("unresolved function pointer"),
+        "expected the unresolved call in the witness, got:\n{bounded_stderr}"
+    );
+}

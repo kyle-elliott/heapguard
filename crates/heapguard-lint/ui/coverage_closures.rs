@@ -103,7 +103,7 @@ fn main() {
     let _ = vt1.invoke(1);
     let _ = vt2.invoke(2);
 
-    let pv = PoisonedVTable::from_user(simd_fast);
+    let pv = PoisonedVTable::from_user(std::hint::black_box(simd_fast));
     let _ = pv.invoke(3);
 
     let _ = preallocated_hashmap();

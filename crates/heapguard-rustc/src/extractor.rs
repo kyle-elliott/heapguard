@@ -14,7 +14,9 @@ mod resolve;
 
 use crate::assume::{AssumeRules, CalleeNames};
 use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_methods};
-use crate::indirect::{CrateIndirectIndex, ParamSpec, SpecContext, format_spec_suffix};
+use crate::indirect::{
+    CrateIndirectIndex, DEFAULT_MAX_FN_TARGETS, ParamSpec, SpecContext, format_spec_suffix,
+};
 use crate::span::to_source_span;
 use facts::{build_call_type_context, has_alloc_free_marker, is_known_pure_stdlib};
 use heapguard_analysis::{
@@ -41,6 +43,9 @@ use std::collections::{BTreeMap, VecDeque};
 pub struct ExtractorConfig {
     /// The deepest call chain that the walk enters.
     pub max_call_depth: usize,
+    /// The number of functions that one value may point to: a call through a function pointer
+    /// that may reach more stays unresolved.
+    pub max_fn_targets: usize,
     /// Count the calls that run only while unwinding.
     pub include_unwind_paths: bool,
     /// Count heap-owning drop glue.
@@ -60,6 +65,7 @@ impl Default for ExtractorConfig {
     fn default() -> Self {
         Self {
             max_call_depth: 32,
+            max_fn_targets: DEFAULT_MAX_FN_TARGETS,
             include_unwind_paths: false,
             include_drops: true,
             custom_allocators: Vec::new(),
@@ -203,7 +209,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             unresolved_virtual_methods: FxHashSet::default(),
             derive_owners: FxHashSet::default(),
             alloc_free_owners: FxHashSet::default(),
-            indirect_index: CrateIndirectIndex::build(tcx),
+            indirect_index: CrateIndirectIndex::build(tcx, config.max_fn_targets),
         }
     }
 

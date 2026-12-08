@@ -23,6 +23,9 @@ pub struct HeapGuardFileConfig {
     pub include_unwind: bool,
     /// Maximum interprocedural call depth.
     pub max_depth: Option<usize>,
+    /// The number of functions that one value may point to: a call through a function pointer
+    /// that may reach more stays unknown.
+    pub max_fn_targets: Option<usize>,
     /// Default Cargo features to activate.
     pub features: Vec<String>,
     /// Activate all Cargo features by default.

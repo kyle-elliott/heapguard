@@ -124,6 +124,8 @@ pub fn register_lints(sess: &Session, lint_store: &mut LintStore) {
 struct HeapGuardConfig {
     /// The deepest call chain that the walk enters (`HEAPGUARD_MAX_DEPTH`).
     max_call_depth: usize,
+    /// The number of functions that one value may point to (`HEAPGUARD_MAX_FN_TARGETS`).
+    max_fn_targets: usize,
     /// Count the calls that run only while unwinding (`HEAPGUARD_INCLUDE_UNWIND`).
     include_unwind_paths: bool,
     /// Count heap-owning drop glue.
@@ -152,6 +154,7 @@ impl Default for HeapGuardConfig {
     fn default() -> Self {
         Self {
             max_call_depth: 32,
+            max_fn_targets: ExtractorConfig::default().max_fn_targets,
             include_unwind_paths: false,
             include_drops: true,
             skip_derive_macros: true,
@@ -207,6 +210,11 @@ impl HeapGuardPass {
             && let Ok(n) = v.parse::<usize>()
         {
             config.max_call_depth = n;
+        }
+        if let Ok(v) = std::env::var("HEAPGUARD_MAX_FN_TARGETS")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            config.max_fn_targets = n;
         }
         if std::env::var_os("HEAPGUARD_INCLUDE_UNWIND").is_some_and(|v| v == "1") {
             config.include_unwind_paths = true;
@@ -281,6 +289,7 @@ impl HeapGuardPass {
             .and_then(|p| WorkspaceChaIndex::load_json(p).ok());
         ExtractorConfig {
             max_call_depth: self.config.max_call_depth,
+            max_fn_targets: self.config.max_fn_targets,
             include_unwind_paths: self.config.include_unwind_paths,
             include_drops: self.config.include_drops,
             custom_allocators: self.config.custom_allocators.clone(),

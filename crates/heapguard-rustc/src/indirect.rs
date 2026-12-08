@@ -1,6 +1,11 @@
 //! Sound static resolution of indirect function pointers (`const`/`static` tables,
 //! `std::thread::LocalKey`, `ReifyFnPointer`) and 1-CFA call-site argument specialization
 //! for `&dyn Trait` / `&mut dyn FnMut` / `fn(...)` parameters.
+//!
+//! The functions that a value may point to are the functions of the immutable memory that it
+//! reaches: a table in an immutable `static` or a `const` resolves to the functions of its
+//! initializer, and memory that a program can write (`static mut`, interior mutability) to
+//! none.
 
 mod index;
 mod local;
@@ -20,16 +25,17 @@ use rustc_middle::ty::{
 };
 use rustc_span::Span;
 
-/// Maximum number of concrete function targets extracted from a single `const`/`static` allocation.
-const MAX_CONST_FN_TARGETS: usize = 64;
+/// The number of functions that one value may point to, unless the configuration sets another:
+/// a table of more functions resolves to none.
+pub const DEFAULT_MAX_FN_TARGETS: usize = 64;
 /// Maximum number of concrete unsized types tracked for a single private struct field or local.
 const MAX_UNSIZE_TARGETS: usize = 16;
-/// Maximum pointer-chasing depth when walking `GlobalAlloc::Memory` / `Static` provenances.
-const MAX_ALLOC_WALK_DEPTH: usize = 4;
 /// Maximum 1-CFA specialization nesting depth.
-pub const MAX_SPEC_DEPTH: usize = 4;
+pub const MAX_SPEC_DEPTH: usize = 16;
 /// Maximum number of specialized variants per base call-graph node key.
 pub const MAX_SPECS_PER_NODE: usize = 32;
+/// The deepest chain of calls whose returned function pointers a body reads.
+const MAX_RETURN_DEPTH: usize = 8;
 
 /// Parameter specialization passed from a callsite into a callee (1-CFA).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -52,13 +58,21 @@ pub enum FnPtrLattice<'tcx> {
 }
 
 impl<'tcx> FnPtrLattice<'tcx> {
-    fn join_known(&mut self, incoming: &[Instance<'tcx>]) {
+    /// The functions, when they are known and there are any.
+    fn known(&self) -> Option<&[Instance<'tcx>]> {
+        match self {
+            Self::Known(fns) if !fns.is_empty() => Some(fns.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn join_known(&mut self, incoming: &[Instance<'tcx>], max_fns: usize) {
         match self {
             Self::Unknown => {}
             Self::Known(existing) => {
                 for &inst in incoming {
                     if !existing.contains(&inst) {
-                        if existing.len() >= MAX_CONST_FN_TARGETS {
+                        if existing.len() >= max_fns {
                             *self = Self::Unknown;
                             return;
                         }
@@ -69,10 +83,10 @@ impl<'tcx> FnPtrLattice<'tcx> {
         }
     }
 
-    fn join_lattice(&mut self, other: &Self) {
+    fn join_lattice(&mut self, other: &Self, max_fns: usize) {
         match other {
             Self::Unknown => *self = Self::Unknown,
-            Self::Known(fns) => self.join_known(fns),
+            Self::Known(fns) => self.join_known(fns, max_fns),
         }
     }
 }
@@ -115,14 +129,50 @@ impl<'tcx> UnsizeLattice<'tcx> {
 }
 
 /// Constant provenance facts extracted from evaluating a `mir::Const`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ConstProvenanceFacts<'tcx> {
     pub fn_targets: Vec<Instance<'tcx>>,
     pub vtable_tys: Vec<Ty<'tcx>>,
+    /// The walk read all of the memory that the value reaches, and all of it is immutable: no
+    /// other function or type can take the place of those it found.
+    pub complete: bool,
+}
+
+impl<'tcx> ConstProvenanceFacts<'tcx> {
+    /// The facts of a value that reaches no memory.
+    fn new() -> Self {
+        Self {
+            fn_targets: Vec::new(),
+            vtable_tys: Vec::new(),
+            complete: true,
+        }
+    }
+
+    /// The functions of a complete walk that found any.
+    pub(crate) fn known_fns(&self) -> Option<&[Instance<'tcx>]> {
+        (self.complete && !self.fn_targets.is_empty()).then_some(self.fn_targets.as_slice())
+    }
+
+    /// The one type of a complete walk that found one vtable.
+    fn known_vtable(&self) -> Option<Ty<'tcx>> {
+        match self.vtable_tys.as_slice() {
+            [ty] if self.complete => Some(*ty),
+            _ => None,
+        }
+    }
+
+    /// The functions that the value may point to.
+    fn lattice(&self) -> FnPtrLattice<'tcx> {
+        if self.complete {
+            FnPtrLattice::Known(self.fn_targets.clone())
+        } else {
+            FnPtrLattice::Unknown
+        }
+    }
 }
 
 /// Extract `GlobalAlloc::Function` instances and `GlobalAlloc::VTable` concrete types
-/// reachable from a `mir::Const`.
+/// reachable from a `mir::Const`, up to `max_fns` functions.
 #[must_use]
 pub fn extract_const_provenance_facts<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -130,8 +180,9 @@ pub fn extract_const_provenance_facts<'tcx>(
     typing_env: TypingEnv<'tcx>,
     raw_const: mir::Const<'tcx>,
     span: Span,
+    max_fns: usize,
 ) -> ConstProvenanceFacts<'tcx> {
-    let mut facts = ConstProvenanceFacts::default();
+    let mut facts = ConstProvenanceFacts::new();
     let instantiated = caller_instance
         .try_instantiate_mir_and_normalize_erasing_regions(
             tcx,
@@ -145,20 +196,21 @@ pub fn extract_const_provenance_facts<'tcx>(
         || instantiated.has_placeholders()
         || instantiated.references_error()
     {
+        facts.complete = false;
         return facts;
     }
 
     let Ok(val) = instantiated.eval(tcx, typing_env, span) else {
+        facts.complete = false;
         return facts;
     };
 
-    let mut visited = FxHashSet::default();
     match val {
         ConstValue::Scalar(Scalar::Ptr(ptr, _)) => {
-            walk_alloc(tcx, ptr.provenance.alloc_id(), 0, &mut visited, &mut facts);
+            walk_allocs(tcx, vec![ptr.provenance.alloc_id()], max_fns, &mut facts);
         }
         ConstValue::Slice { alloc_id, .. } | ConstValue::Indirect { alloc_id, .. } => {
-            walk_alloc(tcx, alloc_id, 0, &mut visited, &mut facts);
+            walk_allocs(tcx, vec![alloc_id], max_fns, &mut facts);
         }
         ConstValue::Scalar(Scalar::Int(_)) | ConstValue::ZeroSized => {}
     }
@@ -166,47 +218,70 @@ pub fn extract_const_provenance_facts<'tcx>(
     facts
 }
 
-fn walk_alloc<'tcx>(
+/// Adds to `facts` the functions and vtables of the memory that `pending` reaches. The walk
+/// stops incomplete at memory that the program can write (a `static mut`, a `static` with
+/// interior mutability, a thread-local or foreign `static`), at a static that does not
+/// evaluate, and past `max_fns` functions or [`MAX_UNSIZE_TARGETS`] vtables.
+fn walk_allocs<'tcx>(
     tcx: TyCtxt<'tcx>,
-    alloc_id: AllocId,
-    depth: usize,
-    visited: &mut FxHashSet<AllocId>,
+    mut pending: Vec<AllocId>,
+    max_fns: usize,
     facts: &mut ConstProvenanceFacts<'tcx>,
 ) {
-    if depth > MAX_ALLOC_WALK_DEPTH
-        || !visited.insert(alloc_id)
-        || facts.fn_targets.len() >= MAX_CONST_FN_TARGETS
-    {
-        return;
-    }
-
-    match tcx.global_alloc(alloc_id) {
-        GlobalAlloc::Function { instance } => {
-            if !facts.fn_targets.contains(&instance) {
-                facts.fn_targets.push(instance);
-            }
+    let mut visited = FxHashSet::default();
+    while let Some(alloc_id) = pending.pop() {
+        if !visited.insert(alloc_id) {
+            continue;
         }
-        GlobalAlloc::VTable(ty, _) => {
-            if facts.vtable_tys.len() < 8 && !facts.vtable_tys.contains(&ty) {
-                facts.vtable_tys.push(ty);
-            }
-        }
-        GlobalAlloc::Memory(mem) => {
-            for (_, prov) in mem.inner().provenance().ptrs().iter() {
-                walk_alloc(tcx, prov.alloc_id(), depth + 1, visited, facts);
-            }
-        }
-        GlobalAlloc::Static(def_id) => {
-            if !tcx.is_foreign_item(def_id)
-                && !tcx.is_thread_local_static(def_id)
-                && let Ok(mem) = tcx.eval_static_initializer(def_id)
-            {
-                for (_, prov) in mem.inner().provenance().ptrs().iter() {
-                    walk_alloc(tcx, prov.alloc_id(), depth + 1, visited, facts);
+        let memory = match tcx.global_alloc(alloc_id) {
+            GlobalAlloc::Function { instance } => {
+                if !facts.fn_targets.contains(&instance) {
+                    if facts.fn_targets.len() >= max_fns {
+                        facts.complete = false;
+                        return;
+                    }
+                    facts.fn_targets.push(instance);
                 }
+                continue;
             }
+            GlobalAlloc::VTable(ty, _) => {
+                if !facts.vtable_tys.contains(&ty) {
+                    if facts.vtable_tys.len() >= MAX_UNSIZE_TARGETS {
+                        facts.complete = false;
+                        return;
+                    }
+                    facts.vtable_tys.push(ty);
+                }
+                continue;
+            }
+            GlobalAlloc::TypeId { .. } => continue,
+            GlobalAlloc::Memory(mem) => mem,
+            GlobalAlloc::Static(def_id) => {
+                if tcx.is_foreign_item(def_id) || tcx.is_thread_local_static(def_id) {
+                    facts.complete = false;
+                    return;
+                }
+                let Ok(mem) = tcx.eval_static_initializer(def_id) else {
+                    facts.complete = false;
+                    return;
+                };
+                mem
+            }
+        };
+        // The interning of a `static mut` or of a `static` that is not `Freeze` leaves its
+        // memory mutable.
+        if memory.inner().mutability.is_mut() {
+            facts.complete = false;
+            return;
         }
-        GlobalAlloc::TypeId { .. } => {}
+        pending.extend(
+            memory
+                .inner()
+                .provenance()
+                .ptrs()
+                .iter()
+                .map(|(_, prov)| prov.alloc_id()),
+        );
     }
 }
 
@@ -326,41 +401,44 @@ fn operand_unsize_ty<'tcx>(
 ) -> Option<Ty<'tcx>> {
     match op {
         Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => facts.get_unsize(p.local),
-        Operand::Constant(c) => {
-            let f =
-                extract_const_provenance_facts(tcx, caller_instance, caller_env, c.const_, span);
-            if f.vtable_tys.len() == 1 {
-                Some(f.vtable_tys[0])
-            } else {
-                None
-            }
-        }
+        Operand::Constant(c) => extract_const_provenance_facts(
+            tcx,
+            caller_instance,
+            caller_env,
+            c.const_,
+            span,
+            facts.max_fn_targets,
+        )
+        .known_vtable(),
         _ => None,
     }
 }
 
+/// The functions that `op` may point to, when they are known and there are any.
 fn operand_const_fns<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller_instance: Instance<'tcx>,
     caller_env: TypingEnv<'tcx>,
     op: &Operand<'tcx>,
-    fn_targets: &FxHashMap<mir::Local, FnPtrLattice<'tcx>>,
+    facts: &LocalIndirectFacts<'tcx>,
     span: Span,
 ) -> Option<Vec<Instance<'tcx>>> {
     match op {
-        Operand::Copy(p) | Operand::Move(p) => match fn_targets.get(&p.local) {
-            Some(FnPtrLattice::Known(fns)) if !fns.is_empty() => Some(fns.clone()),
-            _ => None,
-        },
-        Operand::Constant(c) => {
-            let f =
-                extract_const_provenance_facts(tcx, caller_instance, caller_env, c.const_, span);
-            if f.fn_targets.is_empty() {
-                None
-            } else {
-                Some(f.fn_targets)
-            }
-        }
+        Operand::Copy(p) | Operand::Move(p) => facts
+            .fn_targets
+            .get(&p.local)
+            .and_then(FnPtrLattice::known)
+            .map(<[_]>::to_vec),
+        Operand::Constant(c) => extract_const_provenance_facts(
+            tcx,
+            caller_instance,
+            caller_env,
+            c.const_,
+            span,
+            facts.max_fn_targets,
+        )
+        .known_fns()
+        .map(<[_]>::to_vec),
         Operand::RuntimeChecks(_) => None,
     }
 }
@@ -434,20 +512,22 @@ fn join_fn_known<'tcx, K: Eq + std::hash::Hash>(
     map: &mut FxHashMap<K, FnPtrLattice<'tcx>>,
     key: K,
     fns: &[Instance<'tcx>],
+    max_fns: usize,
 ) {
     map.entry(key)
-        .and_modify(|e| e.join_known(fns))
-        .or_insert_with(|| FnPtrLattice::Known(fns.to_vec()));
+        .or_insert_with(|| FnPtrLattice::Known(Vec::new()))
+        .join_known(fns, max_fns);
 }
 
 fn join_fn_lattice<'tcx, K: Eq + std::hash::Hash>(
     map: &mut FxHashMap<K, FnPtrLattice<'tcx>>,
     key: K,
     other: &FnPtrLattice<'tcx>,
+    max_fns: usize,
 ) {
     map.entry(key)
-        .and_modify(|e| e.join_lattice(other))
-        .or_insert_with(|| other.clone());
+        .or_insert_with(|| FnPtrLattice::Known(Vec::new()))
+        .join_lattice(other, max_fns);
 }
 
 fn join_unsize_known<'tcx, K: Eq + std::hash::Hash>(

@@ -352,6 +352,11 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         )
         .env("HEAPGUARD_QUIET", if quiet_compiler { "1" } else { "0" });
 
+    // Unset, the lint keeps its own default.
+    match common.max_fn_targets {
+        Some(max) => cmd.env("HEAPGUARD_MAX_FN_TARGETS", max.to_string()),
+        None => cmd.env_remove("HEAPGUARD_MAX_FN_TARGETS"),
+    };
     if !rustflags.trim().is_empty() {
         cmd.env("RUSTFLAGS", rustflags.trim());
     }

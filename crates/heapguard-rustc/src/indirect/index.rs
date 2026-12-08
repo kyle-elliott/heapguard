@@ -1,14 +1,15 @@
 //! The crate-wide index of the function pointers and `dyn` values that closed statics and
-//! struct fields hold.
+//! struct fields hold, and the memos of the walk: the functions that calls return and the
+//! types that may hold a function pointer.
 
 use super::{
-    ConstProvenanceFacts, FnPtrLattice, LocalIndirectFacts, UnsizeLattice, call_func_def_path,
-    extract_const_provenance_facts, instantiate_ty_local, is_direct_fn_ptr_ty, is_dyn_value_ty,
-    is_null_or_none_constant, join_fn_known, join_unsize_known, join_unsize_known_slice,
-    operand_const_fns, operand_static_def_id, place_field_target, resolve_fn_def_instance,
-    walk_alloc,
+    ConstProvenanceFacts, FnPtrLattice, LocalIndirectFacts, ParamSpec, SpecContext, UnsizeLattice,
+    call_func_def_path, extract_const_provenance_facts, instantiate_ty_local, is_direct_fn_ptr_ty,
+    is_dyn_value_ty, is_null_or_none_constant, join_fn_known, join_unsize_known,
+    join_unsize_known_slice, operand_const_fns, operand_static_def_id, place_field_target,
+    resolve_fn_def_instance, spec, walk_allocs,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::privacy::EffectiveVisibilities;
@@ -20,6 +21,7 @@ use rustc_middle::ty::{
     self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
 };
 use rustc_span::Span;
+use std::cell::RefCell;
 
 /// Whole-crate sound flow index for:
 /// 1. Crate-local non-exported `static AtomicPtr` / `OnceLock` / `OnceCell` storing `fn(...)`
@@ -28,11 +30,17 @@ use rustc_span::Span;
 /// 3. Crate-local non-exported struct fields storing `&dyn Trait` / `Box<dyn Trait>`.
 ///
 /// Any unknown write or publicly writable field poisons the entry so resolution stays sound.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct CrateIndirectIndex<'tcx> {
     static_fns: FxHashMap<DefId, FnPtrLattice<'tcx>>,
     field_fns: FxHashMap<(DefId, usize), FnPtrLattice<'tcx>>,
     field_unsize: FxHashMap<(DefId, usize), UnsizeLattice<'tcx>>,
+    /// The number of functions that one value may point to.
+    max_fn_targets: usize,
+    /// The functions that each instance returns under each specialization of its parameters.
+    returns: RefCell<FxHashMap<(Instance<'tcx>, SpecContext<'tcx>), FnPtrLattice<'tcx>>>,
+    /// Whether a value of each type may hold a function pointer.
+    fn_holding: RefCell<FxHashMap<(TypingEnv<'tcx>, Ty<'tcx>), bool>>,
 }
 
 /// The state of [`CrateIndirectIndex::build`].
@@ -55,14 +63,27 @@ struct ScannedBody<'a, 'tcx> {
 }
 
 impl<'tcx> CrateIndirectIndex<'tcx> {
-    /// Scan all local statics and MIR bodies once per crate to build sound closed sets.
-    pub(crate) fn build(tcx: TyCtxt<'tcx>) -> Self {
+    /// The index without facts, where one value may point to `max_fn_targets` functions.
+    fn new(max_fn_targets: usize) -> Self {
+        Self {
+            static_fns: FxHashMap::default(),
+            field_fns: FxHashMap::default(),
+            field_unsize: FxHashMap::default(),
+            max_fn_targets,
+            returns: RefCell::default(),
+            fn_holding: RefCell::default(),
+        }
+    }
+
+    /// Scan all local statics and MIR bodies once per crate to build sound closed sets, where
+    /// one value may point to `max_fn_targets` functions.
+    pub(crate) fn build(tcx: TyCtxt<'tcx>, max_fn_targets: usize) -> Self {
         let mut builder = IndexBuilder {
             tcx,
             is_bin: tcx.entry_fn(()).is_some(),
             vis: tcx.effective_visibilities(()),
-            empty: Self::default(),
-            index: Self::default(),
+            empty: Self::new(max_fn_targets),
+            index: Self::new(max_fn_targets),
         };
         builder.seed_statics();
         for local_def_id in tcx.hir_body_owners() {
@@ -71,12 +92,48 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
         builder.index
     }
 
+    /// The number of functions that one value may point to.
+    pub(crate) fn max_fn_targets(&self) -> usize {
+        self.max_fn_targets
+    }
+
+    /// Whether a value of `ty` may hold a function pointer.
+    pub(crate) fn may_hold_fn_ptr(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        typing_env: TypingEnv<'tcx>,
+        ty: Ty<'tcx>,
+    ) -> bool {
+        if let Some(&holds) = self.fn_holding.borrow().get(&(typing_env, ty)) {
+            return holds;
+        }
+        let holds = spec::may_hold_fn_ptr(tcx, typing_env, ty);
+        self.fn_holding.borrow_mut().insert((typing_env, ty), holds);
+        holds
+    }
+
+    /// The functions that `callee` returns under `spec`, which `compute` finds the first time.
+    pub(super) fn returned_fns(
+        &self,
+        callee: Instance<'tcx>,
+        spec: SpecContext<'tcx>,
+        compute: impl FnOnce(&[(usize, ParamSpec<'tcx>)]) -> FnPtrLattice<'tcx>,
+    ) -> FnPtrLattice<'tcx> {
+        let key = (callee, spec);
+        if let Some(returned) = self.returns.borrow().get(&key) {
+            return returned.clone();
+        }
+        // A recursive call computes its own entry: the borrow ends before `compute` runs.
+        let returned = compute(&key.1);
+        self.returns.borrow_mut().insert(key, returned.clone());
+        returned
+    }
+
     /// The functions that a closed static holds.
     pub(crate) fn get_static_fns(&self, static_did: DefId) -> Option<&[Instance<'tcx>]> {
-        match self.static_fns.get(&static_did) {
-            Some(FnPtrLattice::Known(fns)) if !fns.is_empty() => Some(fns.as_slice()),
-            _ => None,
-        }
+        self.static_fns
+            .get(&static_did)
+            .and_then(FnPtrLattice::known)
     }
 
     /// The functions that a closed struct field holds.
@@ -85,10 +142,9 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
         adt_did: DefId,
         field_idx: usize,
     ) -> Option<&[Instance<'tcx>]> {
-        match self.field_fns.get(&(adt_did, field_idx)) {
-            Some(FnPtrLattice::Known(fns)) if !fns.is_empty() => Some(fns.as_slice()),
-            _ => None,
-        }
+        self.field_fns
+            .get(&(adt_did, field_idx))
+            .and_then(FnPtrLattice::known)
     }
 
     /// The concrete types behind the `dyn` value of a closed struct field.
@@ -141,13 +197,25 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             let Ok(alloc) = tcx.eval_static_initializer(def_id) else {
                 continue;
             };
-            let mut facts = ConstProvenanceFacts::default();
-            let mut seen = FxHashSet::default();
-            for (_, prov) in alloc.inner().provenance().ptrs().iter() {
-                walk_alloc(tcx, prov.alloc_id(), 0, &mut seen, &mut facts);
-            }
-            if !facts.fn_targets.is_empty() {
-                join_fn_known(&mut self.index.static_fns, def_id, &facts.fn_targets);
+            let mut facts = ConstProvenanceFacts::new();
+            let provenances = alloc.inner().provenance().ptrs().iter();
+            walk_allocs(
+                tcx,
+                provenances.map(|(_, prov)| prov.alloc_id()).collect(),
+                self.index.max_fn_targets,
+                &mut facts,
+            );
+            match facts.known_fns() {
+                Some(fns) => join_fn_known(
+                    &mut self.index.static_fns,
+                    def_id,
+                    fns,
+                    self.index.max_fn_targets,
+                ),
+                None if !facts.complete => {
+                    self.index.static_fns.insert(def_id, FnPtrLattice::Unknown);
+                }
+                None => {}
             }
         }
     }
@@ -252,7 +320,12 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             ) => {
                 if let Some(inst) = resolve_fn_def_instance(tcx, scanned.typing_env, source_ty(op))
                 {
-                    join_fn_known(&mut self.index.field_fns, field, &[inst]);
+                    join_fn_known(
+                        &mut self.index.field_fns,
+                        field,
+                        &[inst],
+                        self.index.max_fn_targets,
+                    );
                 } else {
                     self.index.field_fns.insert(field, FnPtrLattice::Unknown);
                 }
@@ -300,12 +373,15 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                 scanned.instance,
                 scanned.typing_env,
                 op,
-                &scanned.facts.fn_targets,
+                &scanned.facts,
                 span,
             ) {
-                if !fns.is_empty() {
-                    join_fn_known(&mut self.index.field_fns, field, &fns);
-                }
+                join_fn_known(
+                    &mut self.index.field_fns,
+                    field,
+                    &fns,
+                    self.index.max_fn_targets,
+                );
             } else if !is_null_or_none_constant(op) {
                 self.index.field_fns.insert(field, FnPtrLattice::Unknown);
             }
@@ -326,8 +402,9 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                         scanned.typing_env,
                         c.const_,
                         span,
+                        self.index.max_fn_targets,
                     );
-                    if !f.vtable_tys.is_empty() {
+                    if f.complete && !f.vtable_tys.is_empty() {
                         join_unsize_known_slice(&mut self.index.field_unsize, field, &f.vtable_tys);
                         resolved = true;
                     }
@@ -393,12 +470,15 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                     scanned.instance,
                     scanned.typing_env,
                     &val_arg.node,
-                    &scanned.facts.fn_targets,
+                    &scanned.facts,
                     span,
                 ) {
-                    if !fns.is_empty() {
-                        join_fn_known(&mut self.index.static_fns, static_did, &fns);
-                    }
+                    join_fn_known(
+                        &mut self.index.static_fns,
+                        static_did,
+                        &fns,
+                        self.index.max_fn_targets,
+                    );
                 } else if !is_null_or_none_constant(&val_arg.node) {
                     self.index
                         .static_fns
@@ -416,7 +496,12 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             let ret_fns = resolve_fn_def_instance(tcx, scanned.typing_env, init_ty)
                 .and_then(|init_inst| self.return_fn_targets(init_inst));
             if let Some(ret_fns) = ret_fns {
-                join_fn_known(&mut self.index.static_fns, static_did, &ret_fns);
+                join_fn_known(
+                    &mut self.index.static_fns,
+                    static_did,
+                    &ret_fns,
+                    self.index.max_fn_targets,
+                );
             } else {
                 self.index
                     .static_fns
@@ -439,9 +524,10 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             TypingEnv::fully_monomorphized()
         };
         let facts = LocalIndirectFacts::compute(body, tcx, inst, env, &[], &self.empty);
-        match facts.fn_targets.get(&mir::RETURN_PLACE) {
-            Some(FnPtrLattice::Known(fns)) if !fns.is_empty() => Some(fns.clone()),
-            _ => None,
-        }
+        facts
+            .fn_targets
+            .get(&mir::RETURN_PLACE)
+            .and_then(FnPtrLattice::known)
+            .map(<[_]>::to_vec)
     }
 }

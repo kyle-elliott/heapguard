@@ -1,23 +1,32 @@
 //! The indirect-call facts of one body: the function pointers and the concrete types behind
 //! `dyn` values that each local holds.
+//!
+//! The functions of a local are those of every value that it holds and of the memory that
+//! those values reach. They stay known while nothing else can write that memory: a mutable
+//! borrow of a local, or a shared borrow of interior mutability, forgets the functions of the
+//! local, and so does a cast that makes a function pointer of a value that holds none.
 
 use super::{
-    CrateIndirectIndex, FnPtrLattice, ParamSpec, UnsizeLattice, call_func_def_path,
-    extract_const_provenance_facts, extract_static_def_id, instantiate_ty_local,
-    is_const_table_forwarding_call, is_dyn_value_ty, join_fn_known, join_fn_lattice,
-    join_unsize_known, join_unsize_known_slice, join_unsize_lattice, operand_const_fns,
-    operand_static_def_id, place_field_target, resolve_fn_def_instance,
+    CrateIndirectIndex, FnPtrLattice, MAX_RETURN_DEPTH, ParamSpec, SpecCall, UnsizeLattice,
+    build_call_spec_context, call_func_def_path, extract_const_provenance_facts,
+    extract_static_def_id, instantiate_ty_local, is_const_table_forwarding_call, join_fn_known,
+    join_fn_lattice, join_unsize_known, join_unsize_known_slice, join_unsize_lattice,
+    operand_const_fns, operand_static_def_id, place_field_target, resolve_fn_def_instance,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
+use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::{
-    self, AggregateKind, Body, Operand, Place, Rvalue, StatementKind, TerminatorKind,
+    self, AggregateKind, Body, Location, Mutability, Operand, Place, Rvalue, StatementKind,
+    TerminatorKind,
 };
-use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{
+    self, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
+};
 use rustc_span::{Span, Spanned};
 
 /// Per-body local dataflow facts for indirect `fn_ptr` resolution and `&dyn Trait` devirtualization.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct LocalIndirectFacts<'tcx> {
     /// The functions that each local may point to.
     pub(crate) fn_targets: FxHashMap<mir::Local, FnPtrLattice<'tcx>>,
@@ -27,6 +36,8 @@ pub(crate) struct LocalIndirectFacts<'tcx> {
     pub(crate) static_refs: FxHashMap<mir::Local, DefId>,
     /// The operands of each tuple local, for closure calls.
     pub(crate) tuple_args: FxHashMap<mir::Local, Vec<Operand<'tcx>>>,
+    /// The number of functions that one local may point to.
+    pub(crate) max_fn_targets: usize,
 }
 
 /// The state of [`LocalIndirectFacts::compute`].
@@ -36,6 +47,10 @@ struct FactsBuilder<'a, 'tcx> {
     caller_instance: Instance<'tcx>,
     typing_env: TypingEnv<'tcx>,
     crate_index: &'a CrateIndirectIndex<'tcx>,
+    /// How many calls returned into this body: [`MAX_RETURN_DEPTH`] reads no more returns.
+    depth: usize,
+    /// The mutable borrows that only a call that cannot change their functions receives.
+    receivers: FxHashSet<mir::Local>,
     facts: LocalIndirectFacts<'tcx>,
 }
 
@@ -50,14 +65,40 @@ impl<'tcx> LocalIndirectFacts<'tcx> {
         spec_ctx: &[(usize, ParamSpec<'tcx>)],
         crate_index: &CrateIndirectIndex<'tcx>,
     ) -> Self {
+        Self::compute_at(
+            body,
+            (tcx, caller_instance, typing_env),
+            spec_ctx,
+            crate_index,
+            0,
+        )
+    }
+
+    /// [`Self::compute`] for a body that `depth` calls return into.
+    fn compute_at(
+        body: &Body<'tcx>,
+        (tcx, caller_instance, typing_env): (TyCtxt<'tcx>, Instance<'tcx>, TypingEnv<'tcx>),
+        spec_ctx: &[(usize, ParamSpec<'tcx>)],
+        crate_index: &CrateIndirectIndex<'tcx>,
+        depth: usize,
+    ) -> Self {
         let mut builder = FactsBuilder {
             body,
             tcx,
             caller_instance,
             typing_env,
             crate_index,
-            facts: Self::default(),
+            depth,
+            receivers: FxHashSet::default(),
+            facts: Self {
+                fn_targets: FxHashMap::default(),
+                unsize_types: FxHashMap::default(),
+                static_refs: FxHashMap::default(),
+                tuple_args: FxHashMap::default(),
+                max_fn_targets: crate_index.max_fn_targets(),
+            },
         };
+        builder.receivers = builder.receiver_borrows();
         builder.seed_params(spec_ctx);
 
         // Two passes in reverse-postorder propagate through loop-carried iterators
@@ -106,14 +147,135 @@ impl<'tcx> LocalIndirectFacts<'tcx> {
 
     /// Look up known closed set of concrete callable instances for a place (local or projected field).
     pub(crate) fn get_fn_targets(&self, place: &Place<'tcx>) -> Option<&[Instance<'tcx>]> {
-        match self.fn_targets.get(&place.local) {
-            Some(FnPtrLattice::Known(fns)) if !fns.is_empty() => Some(fns.as_slice()),
-            _ => None,
+        self.fn_targets
+            .get(&place.local)
+            .and_then(FnPtrLattice::known)
+    }
+}
+
+/// The number of uses of each local, its assignments included.
+struct UseCounts(Vec<u32>);
+
+impl Visitor<'_> for UseCounts {
+    fn visit_local(&mut self, local: mir::Local, context: PlaceContext, _location: Location) {
+        if context.is_use() {
+            self.0[local.as_usize()] += 1;
         }
     }
 }
 
 impl<'tcx> FactsBuilder<'_, 'tcx> {
+    /// The locals that hold a mutable borrow whose one use is an argument of a call that writes
+    /// no other function behind it: the receiver of a standard accessor (`Iterator::next` of a
+    /// slice iterator), which moves within the memory that it reads, or a closure, whose
+    /// captures only its own body writes, while no other argument holds a closure of its type
+    /// to put in its place (`mem::swap`).
+    fn receiver_borrows(&self) -> FxHashSet<mir::Local> {
+        let mut uses = UseCounts(vec![0; self.body.local_decls.len()]);
+        uses.visit_body(self.body);
+        let mut receivers = FxHashSet::default();
+        for bb_data in self.body.basic_blocks.iter() {
+            let TerminatorKind::Call { func, args, .. } = &bb_data.terminator.kind else {
+                continue;
+            };
+            for (index, arg) in args.iter().enumerate() {
+                let (Operand::Copy(borrow) | Operand::Move(borrow)) = &arg.node else {
+                    continue;
+                };
+                // Its one assignment and this use.
+                if borrow.projection.is_empty()
+                    && uses.0[borrow.local.as_usize()] == 2
+                    && self.keeps_argument_fns(func, args, index)
+                {
+                    receivers.insert(borrow.local);
+                }
+            }
+        }
+        // `_11 = &mut _6; _10 = &mut (*_11); next(move _10)`: the reborrow of a borrow whose
+        // one use it is keeps what that borrow keeps.
+        loop {
+            let before = receivers.len();
+            for bb_data in self.body.basic_blocks.iter() {
+                for stmt in &bb_data.statements {
+                    if let StatementKind::Assign(assign) = &stmt.kind
+                        && let (reborrow, Rvalue::Ref(_, _, src)) = &**assign
+                        && reborrow.projection.is_empty()
+                        && receivers.contains(&reborrow.local)
+                        && matches!(src.projection.as_slice(), [mir::ProjectionElem::Deref])
+                        && uses.0[src.local.as_usize()] == 2
+                    {
+                        receivers.insert(src.local);
+                    }
+                }
+            }
+            if receivers.len() == before {
+                return receivers;
+            }
+        }
+    }
+
+    /// Whether the call of `func` writes no function behind its argument `index`, a borrow.
+    fn keeps_argument_fns(
+        &self,
+        func: &Operand<'tcx>,
+        args: &[Spanned<Operand<'tcx>>],
+        index: usize,
+    ) -> bool {
+        let tcx = self.tcx;
+        let borrowed = self.operand_ty(&args[index].node).peel_refs();
+        if matches!(borrowed.kind(), TyKind::Closure(..)) {
+            return args.iter().enumerate().all(|(other, arg)| {
+                other == index
+                    || !self
+                        .operand_ty(&arg.node)
+                        .walk()
+                        .any(|t| t == borrowed.into())
+            });
+        }
+        if index > 0 {
+            return false;
+        }
+        let Some((def_id, fn_args)) = self.fn_def(func) else {
+            return false;
+        };
+        let Some(callee) = self.resolve(def_id, fn_args) else {
+            return false;
+        };
+        let callee_def = callee.def_id();
+        matches!(
+            tcx.crate_name(callee_def.krate).as_str(),
+            "core" | "alloc" | "std"
+        ) && is_const_table_forwarding_call(&tcx.def_path_str(callee_def))
+    }
+
+    /// The function item that `func` names, instantiated for the caller.
+    fn fn_def(&self, func: &Operand<'tcx>) -> Option<(DefId, GenericArgs<'tcx>)> {
+        let Operand::Constant(c) = func else {
+            return None;
+        };
+        match *self.instantiate(c.const_.ty()).kind() {
+            TyKind::FnDef(def_id, args) => Some((def_id, args.skip_binder())),
+            _ => None,
+        }
+    }
+
+    /// The instance that a call of `def_id` with `args` runs.
+    fn resolve(&self, def_id: DefId, args: GenericArgs<'tcx>) -> Option<Instance<'tcx>> {
+        let env = if args.has_param() {
+            self.typing_env
+        } else {
+            TypingEnv::fully_monomorphized()
+        };
+        Instance::try_resolve(self.tcx, env, def_id, args)
+            .ok()
+            .flatten()
+    }
+
+    /// `ty`, instantiated for the caller.
+    fn instantiate(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
+        instantiate_ty_local(self.tcx, self.caller_instance, self.typing_env, ty).unwrap_or(ty)
+    }
+
     /// Specialized parameters take their specialization; the other parameters are unknown.
     fn seed_params(&mut self, spec_ctx: &[(usize, ParamSpec<'tcx>)]) {
         for param_idx in 1..=self.body.arg_count {
@@ -150,39 +312,70 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
 
     /// The type of `op`, instantiated for the caller.
     fn operand_ty(&self, op: &Operand<'tcx>) -> Ty<'tcx> {
-        let raw_ty = op.ty(self.body, self.tcx);
-        instantiate_ty_local(self.tcx, self.caller_instance, self.typing_env, raw_ty)
-            .unwrap_or(raw_ty)
+        self.instantiate(op.ty(self.body, self.tcx))
     }
 
-    /// `local` takes the function pointers of the constant `c`.
-    fn fns_of_const(
-        &mut self,
-        local: mir::Local,
-        c: mir::Const<'tcx>,
-        span: Span,
-    ) -> Vec<Ty<'tcx>> {
-        let facts = extract_const_provenance_facts(
+    /// Whether a value of `ty` may hold a function pointer.
+    fn may_hold_fn_ptr(&self, ty: Ty<'tcx>) -> bool {
+        self.crate_index
+            .may_hold_fn_ptr(self.tcx, self.typing_env, ty)
+    }
+
+    /// The facts of the constant `c`.
+    fn const_facts(&self, c: mir::Const<'tcx>, span: Span) -> super::ConstProvenanceFacts<'tcx> {
+        extract_const_provenance_facts(
             self.tcx,
             self.caller_instance,
             self.typing_env,
             c,
             span,
+            self.facts.max_fn_targets,
+        )
+    }
+
+    /// `local` takes the function pointers of the constant `c` (none for `None` or a null
+    /// pointer); the one type of its vtables, when it has one.
+    fn fns_of_const(
+        &mut self,
+        local: mir::Local,
+        c: mir::Const<'tcx>,
+        span: Span,
+    ) -> Option<Ty<'tcx>> {
+        let facts = self.const_facts(c, span);
+        join_fn_lattice(
+            &mut self.facts.fn_targets,
+            local,
+            &facts.lattice(),
+            self.facts.max_fn_targets,
         );
-        if facts.fn_targets.is_empty() {
-            self.forget_fns(local);
-        } else {
-            join_fn_known(&mut self.facts.fn_targets, local, &facts.fn_targets);
-        }
-        facts.vtable_tys
+        facts.known_vtable()
     }
 
     /// `local` takes the function pointers of `src`.
     fn fns_of_local(&mut self, local: mir::Local, src: mir::Local) {
         if let Some(src_lat) = self.facts.fn_targets.get(&src).cloned() {
-            join_fn_lattice(&mut self.facts.fn_targets, local, &src_lat);
+            join_fn_lattice(
+                &mut self.facts.fn_targets,
+                local,
+                &src_lat,
+                self.facts.max_fn_targets,
+            );
         } else {
             self.forget_fns(local);
+        }
+    }
+
+    /// The functions that the value of `op` may point to.
+    fn operand_fns(&self, op: &Operand<'tcx>, span: Span) -> FnPtrLattice<'tcx> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self
+                .facts
+                .fn_targets
+                .get(&p.local)
+                .cloned()
+                .unwrap_or(FnPtrLattice::Unknown),
+            Operand::Constant(c) => self.const_facts(c.const_, span).lattice(),
+            Operand::RuntimeChecks(_) => FnPtrLattice::Unknown,
         }
     }
 
@@ -206,7 +399,12 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             ) => {
                 let inst_ty = self.operand_ty(op);
                 if let Some(inst) = resolve_fn_def_instance(self.tcx, self.typing_env, inst_ty) {
-                    join_fn_known(&mut self.facts.fn_targets, local, &[inst]);
+                    join_fn_known(
+                        &mut self.facts.fn_targets,
+                        local,
+                        &[inst],
+                        self.facts.max_fn_targets,
+                    );
                 } else {
                     self.forget_fns(local);
                 }
@@ -218,11 +416,22 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 mir::CastKind::FnPtrToPtr
                 | mir::CastKind::PtrToPtr
                 | mir::CastKind::Transmute
-                | mir::CastKind::PointerExposeProvenance
-                | mir::CastKind::PointerWithExposedProvenance,
+                | mir::CastKind::PointerExposeProvenance,
                 op,
-                _,
-            ) => self.pointer_cast(local, op, span),
+                target_ty,
+            ) => {
+                // A function pointer made of a value whose type holds none (an integer, a
+                // `*mut ()`) may be any function, unless the value is one of known functions
+                // (`f as *mut ()` stored in an `AtomicPtr`).
+                if self.may_hold_fn_ptr(self.instantiate(*target_ty))
+                    && !self.may_hold_fn_ptr(self.operand_ty(op))
+                    && self.operand_fns(op, span).known().is_none()
+                {
+                    self.forget(local);
+                } else {
+                    self.pointer_cast(local, op, span);
+                }
+            }
             Rvalue::Cast(
                 mir::CastKind::PointerCoercion(ty::adjustment::PointerCoercion::Unsize, _),
                 op,
@@ -238,33 +447,98 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 ) {
                     self.facts.static_refs.insert(local, sdid);
                 }
-                match self.fns_of_const(local, c.const_, span).as_slice() {
-                    [vtable_ty] => {
-                        join_unsize_known(&mut self.facts.unsize_types, local, *vtable_ty);
+                match self.fns_of_const(local, c.const_, span) {
+                    Some(vtable_ty) => {
+                        join_unsize_known(&mut self.facts.unsize_types, local, vtable_ty);
                     }
-                    _ => {
+                    None => {
                         self.facts
                             .unsize_types
                             .insert(local, UnsizeLattice::Unknown);
                     }
                 }
             }
-            Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
-            | Rvalue::Ref(_, _, src)
-            | Rvalue::CopyForDeref(src)
-            | Rvalue::RawPtr(_, src) => self.copy(local, src),
-            Rvalue::Aggregate(kind, fields) => match **kind {
-                AggregateKind::Tuple => {
-                    self.facts
-                        .tuple_args
-                        .insert(local, fields.iter().cloned().collect());
-                    self.forget(local);
-                }
-                AggregateKind::Adt(adt_did, _, _, _, _) => self.adt(local, adt_did, &fields.raw),
-                _ => self.forget(local),
-            },
+            Rvalue::Ref(_, kind, src) => self.borrow(local, kind.mutability(), src),
+            Rvalue::RawPtr(kind, src) => self.borrow(local, kind.to_mutbl_lossy(), src),
+            Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) | Rvalue::CopyForDeref(src) => {
+                self.copy(local, src);
+            }
+            Rvalue::Repeat(op, _) => {
+                self.aggregate_fns(local, std::slice::from_ref(op), span);
+                self.facts
+                    .unsize_types
+                    .insert(local, UnsizeLattice::Unknown);
+            }
+            Rvalue::Aggregate(kind, fields) => self.aggregate(local, kind, &fields.raw, span),
             _ => self.forget(local),
         }
+    }
+
+    /// `local = &src`, `&mut src` or `&raw src`. A write through a mutable borrow, or into the
+    /// interior mutability of a shared one, can change the functions of `src`, unless the
+    /// borrowed place holds none.
+    fn borrow(&mut self, local: mir::Local, mutability: Mutability, src: &Place<'tcx>) {
+        if !self.receivers.contains(&local) {
+            let borrowed = self.instantiate(src.ty(self.body, self.tcx).ty);
+            if (mutability.is_mut() || !borrowed.is_freeze(self.tcx, self.typing_env))
+                && self.may_hold_fn_ptr(borrowed)
+            {
+                self.forget_fns(src.local);
+            }
+        }
+        self.copy(local, src);
+    }
+
+    /// `local = kind { fields }`: the functions of its fields; the `dyn` types of the fields of
+    /// `Option::Some(x)` and `core::fmt::Formatter`.
+    fn aggregate(
+        &mut self,
+        local: mir::Local,
+        kind: &AggregateKind<'tcx>,
+        fields: &[Operand<'tcx>],
+        span: Span,
+    ) {
+        match *kind {
+            AggregateKind::Tuple => {
+                self.facts.tuple_args.insert(local, fields.to_vec());
+                self.facts
+                    .unsize_types
+                    .insert(local, UnsizeLattice::Unknown);
+            }
+            AggregateKind::Adt(adt_did, _, _, _, _) => self.adt_unsize(local, adt_did, fields),
+            _ => {
+                self.facts
+                    .unsize_types
+                    .insert(local, UnsizeLattice::Unknown);
+            }
+        }
+        let holds_fields = match *kind {
+            // A union reads one field as another: a function pointer from an integer.
+            AggregateKind::Adt(adt_did, _, _, _, _) => !self.tcx.adt_def(adt_did).is_union(),
+            AggregateKind::Tuple | AggregateKind::Array(_) | AggregateKind::Closure(..) => true,
+            _ => false,
+        };
+        if holds_fields {
+            self.aggregate_fns(local, fields, span);
+        } else {
+            self.forget_fns(local);
+        }
+    }
+
+    /// `local` takes the functions of each of `fields` that may hold one.
+    fn aggregate_fns(&mut self, local: mir::Local, fields: &[Operand<'tcx>], span: Span) {
+        let max_fns = self.facts.max_fn_targets;
+        let mut lattice = FnPtrLattice::Known(Vec::new());
+        for field in fields {
+            if !self.may_hold_fn_ptr(self.operand_ty(field)) {
+                continue;
+            }
+            lattice.join_lattice(&self.operand_fns(field, span), max_fns);
+            if matches!(lattice, FnPtrLattice::Unknown) {
+                break;
+            }
+        }
+        join_fn_lattice(&mut self.facts.fn_targets, local, &lattice, max_fns);
     }
 
     /// `local = op as *const _` and the other casts that keep the pointer.
@@ -317,6 +591,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             self.facts.static_refs.insert(local, sdid);
         }
 
+        let max_fns = self.facts.max_fn_targets;
         let mut resolved_fn_from_field = false;
         let mut resolved_unsize_from_field = false;
         if let Some((adt_did, fidx, fty)) = place_field_target(
@@ -327,7 +602,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             src,
         ) {
             if let Some(field_fns) = self.crate_index.get_field_fns(adt_did, fidx) {
-                join_fn_known(&mut self.facts.fn_targets, local, field_fns);
+                join_fn_known(&mut self.facts.fn_targets, local, field_fns, max_fns);
                 resolved_fn_from_field = true;
             }
             if let Some(field_tys) = self.crate_index.get_field_unsize(adt_did, fidx) {
@@ -337,7 +612,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             // Propagate specialized `Formatter` (or wrapper struct) `unsize_types`
             // into its `&mut dyn fmt::Write` / `&dyn Trait` field!
             if !resolved_unsize_from_field
-                && is_dyn_value_ty(self.tcx, fty)
+                && super::is_dyn_value_ty(self.tcx, fty)
                 && let Some(src_unsize) = self.facts.unsize_types.get(&src.local).cloned()
             {
                 join_unsize_lattice(&mut self.facts.unsize_types, local, &src_unsize);
@@ -348,7 +623,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         if !resolved_fn_from_field
             && let Some(src_lat) = self.facts.fn_targets.get(&src.local).cloned()
         {
-            join_fn_lattice(&mut self.facts.fn_targets, local, &src_lat);
+            join_fn_lattice(&mut self.facts.fn_targets, local, &src_lat, max_fns);
         }
 
         if !resolved_unsize_from_field {
@@ -365,11 +640,10 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
     }
 
     /// `local = Adt { fields }`: `Option::Some(x)` and `core::fmt::Formatter` forward the known
-    /// facts of their fields.
-    fn adt(&mut self, local: mir::Local, adt_did: DefId, fields: &[Operand<'tcx>]) {
+    /// `dyn` types of their fields.
+    fn adt_unsize(&mut self, local: mir::Local, adt_did: DefId, fields: &[Operand<'tcx>]) {
         let adt_path = self.tcx.def_path_str(adt_did);
         let mut got_unsize = false;
-        let mut got_fn = false;
         if adt_path.ends_with("::Option") || adt_path.ends_with("::Formatter") {
             for field_op in fields {
                 let (Operand::Copy(p) | Operand::Move(p)) = field_op else {
@@ -381,16 +655,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                     join_unsize_lattice(&mut self.facts.unsize_types, local, &u);
                     got_unsize = true;
                 }
-                if let Some(f) = self.facts.fn_targets.get(&p.local).cloned()
-                    && matches!(f, FnPtrLattice::Known(_))
-                {
-                    join_fn_lattice(&mut self.facts.fn_targets, local, &f);
-                    got_fn = true;
-                }
             }
-        }
-        if !got_fn {
-            self.forget_fns(local);
         }
         if !got_unsize {
             self.facts
@@ -400,7 +665,8 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
     }
 
     /// The facts of the destination of a call: `const` table fn-ptr provenances,
-    /// `AtomicPtr`/`OnceLock` static loads, and `Formatter::new` unsized writers.
+    /// `AtomicPtr`/`OnceLock` static loads, `Formatter::new` unsized writers, and the functions
+    /// that the callee returns.
     fn call(
         &mut self,
         func: &Operand<'tcx>,
@@ -409,6 +675,8 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         call_span: Span,
     ) {
         if !destination.projection.is_empty() {
+            // The call writes into the memory of the local.
+            self.forget_fns(destination.local);
             return;
         }
         let dest = destination.local;
@@ -417,11 +685,76 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             None => (false, false),
         };
         if !propagated_fn {
-            self.forget_fns(dest);
+            match self.returned_fns(func, args, dest, call_span) {
+                Some(returned) => join_fn_lattice(
+                    &mut self.facts.fn_targets,
+                    dest,
+                    &returned,
+                    self.facts.max_fn_targets,
+                ),
+                None => self.forget_fns(dest),
+            }
         }
         if !propagated_unsize {
             self.facts.unsize_types.insert(dest, UnsizeLattice::Unknown);
         }
+    }
+
+    /// The functions of the value that the call of `func` returns into `dest`: those of the
+    /// return place of the callee's body, specialized for the known functions of `args`.
+    fn returned_fns(
+        &self,
+        func: &Operand<'tcx>,
+        args: &[Spanned<Operand<'tcx>>],
+        dest: mir::Local,
+        call_span: Span,
+    ) -> Option<FnPtrLattice<'tcx>> {
+        let tcx = self.tcx;
+        if self.depth >= MAX_RETURN_DEPTH
+            || !self.may_hold_fn_ptr(self.instantiate(self.body.local_decls[dest].ty))
+        {
+            return None;
+        }
+        let (def_id, fn_args) = self.fn_def(func)?;
+        let callee = self.resolve(def_id, fn_args)?;
+        let InstanceKind::Item(callee_def) = callee.def else {
+            return None;
+        };
+        if !tcx.is_mir_available(callee_def) || tcx.is_foreign_item(callee_def) {
+            return None;
+        }
+        let callee_env = if callee.args.has_param() {
+            self.typing_env
+        } else {
+            TypingEnv::fully_monomorphized()
+        };
+        let callee_body = tcx.optimized_mir(callee_def);
+        let spec = build_call_spec_context(
+            tcx,
+            &SpecCall {
+                caller_instance: self.caller_instance,
+                caller_env: self.typing_env,
+                callee_inst: callee,
+                callee_env,
+                callee_body,
+                args,
+                facts: &self.facts,
+                index: self.crate_index,
+                call_span,
+            },
+        );
+        Some(self.crate_index.returned_fns(callee, spec, |spec| {
+            LocalIndirectFacts::compute_at(
+                callee_body,
+                (tcx, callee, callee_env),
+                spec,
+                self.crate_index,
+                self.depth + 1,
+            )
+            .fn_targets
+            .remove(&mir::RETURN_PLACE)
+            .unwrap_or(FnPtrLattice::Unknown)
+        }))
     }
 
     /// Forwards the facts of the first argument of `callee_path` to `dest`; whether the call
@@ -436,6 +769,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         let Some(receiver) = args.first().map(|arg| &arg.node) else {
             return (false, false);
         };
+        let max_fns = self.facts.max_fn_targets;
         let mut propagated_fn = false;
         let mut propagated_unsize = false;
         let arg0_unsize = match receiver {
@@ -465,7 +799,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             )
             && let Some(sfns) = self.crate_index.get_static_fns(sdid)
         {
-            join_fn_known(&mut self.facts.fn_targets, dest, sfns);
+            join_fn_known(&mut self.facts.fn_targets, dest, sfns, max_fns);
             propagated_fn = true;
         }
         // 2. `core::fmt::Formatter::new` (forwards concrete `&mut dyn fmt::Write`)
@@ -484,11 +818,11 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 self.caller_instance,
                 self.typing_env,
                 receiver,
-                &self.facts.fn_targets,
+                &self.facts,
                 call_span,
             )
         {
-            join_fn_known(&mut self.facts.fn_targets, dest, &fns);
+            join_fn_known(&mut self.facts.fn_targets, dest, &fns, max_fns);
             propagated_fn = true;
         }
         // 4. `Option::unwrap` / `as_ref` / `as_mut` / `deref` forwarding unsize

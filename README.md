@@ -163,6 +163,7 @@ cargo-heapguard summary --mode cached --workspace
   - Proves `let mut v = Vec::with_capacity(128); for i in 0..128 { v.push(i); }` allocation-free while flagging a subsequent `v.push(128)` as `Conditional allocation · capacity exhausted (128/128)`.
   - Proves `let mut s = String::with_capacity(16); s.push_str("hello"); s.push_str(" world");` allocation-free while flagging `s.push_str("overflow!")` as `Conditional allocation · capacity exhausted (20 > 16)`.
 - **Local devirtualization & constant function-pointer resolution**: Resolves `let f: fn() = helper; f();` and local `&Concrete as &dyn Trait` coercions statically before falling back to `heap_unknown_effect`.
+- **Function-pointer tables in immutable statics**: A call through a function pointer read from a `static` or `const` table (arrays, slices, structs, `Option<fn>`, also of another crate and through the references, structs and closures that carry the table into other functions) resolves to the functions of its evaluated initializer. A `static mut`, a `static` with interior mutability, or a local table that a mutable borrow may rewrite stays `heap_unknown_effect`, and so does a table of more than `--max-fn-targets` functions (64 by default; `max_fn_targets` in `heapguard.toml`).
 - **Cross-crate summary caching**: Serializes per-crate summaries keyed by compiler-canonical `DefPath` (invariant across `pub use` re-exports) so `--mode cached` resolves cross-crate calls without requiring `-Zalways-encode-mir`.
 - **HIR presentation / MIR analysis**: Macro calls like `format!()` and `vec![]` project to a single diagnostic at the macro invocation span, and `#[derive(...)]` boilerplate is suppressed by default (opt-in via `--include-derives`).
 
@@ -171,6 +172,7 @@ cargo-heapguard summary --mode cached --workspace
 ```toml
 [heapguard_lint]
 max_call_depth = 32
+max_fn_targets = 64
 include_unwind_paths = false
 include_drops = true
 skip_derive_macros = true

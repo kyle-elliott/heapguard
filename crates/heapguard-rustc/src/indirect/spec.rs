@@ -2,11 +2,12 @@
 //! its arguments, and their keys.
 
 use super::{
-    LocalIndirectFacts, ParamSpec, SpecContext, instantiate_ty_local, operand_const_fns,
-    operand_unsize_ty,
+    CrateIndirectIndex, LocalIndirectFacts, ParamSpec, SpecContext, instantiate_ty_local,
+    operand_const_fns, operand_unsize_ty,
 };
+use rustc_hash::FxHashSet;
 use rustc_middle::mir::{self, Body, Operand};
-use rustc_middle::ty::{Instance, Ty, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{Instance, Ty, TyCtxt, TyKind, TypingEnv, Unnormalized};
 use rustc_span::{Span, Spanned};
 
 /// One call whose callee the walk may specialize.
@@ -26,6 +27,8 @@ pub(crate) struct SpecCall<'a, 'tcx> {
     pub(crate) args: &'a [Spanned<Operand<'tcx>>],
     /// The indirect-call facts of the caller's body.
     pub(crate) facts: &'a LocalIndirectFacts<'tcx>,
+    /// The crate-wide index of the walk.
+    pub(crate) index: &'a CrateIndirectIndex<'tcx>,
     /// The span of the call.
     pub(crate) call_span: Span,
 }
@@ -52,7 +55,9 @@ pub(crate) fn build_call_spec_context<'tcx>(
     );
 
     if is_closure_call && args.len() == 2 {
-        // Closure invocation via `Fn::call(&c, (a, b, ...))`: unpack tuple elements onto params 2..=N.
+        // Closure invocation via `Fn::call(&c, (a, b, ...))`: the closure's captures on param 1,
+        // the tuple elements unpacked onto params 2..=N.
+        maybe_push_param_spec(tcx, call, 1, &args[0].node, &mut specs);
         if let Operand::Copy(p) | Operand::Move(p) = &args[1].node
             && p.projection.is_empty()
             && let Some(tuple_elems) = facts.tuple_args.get(&p.local)
@@ -110,16 +115,9 @@ fn maybe_push_param_spec<'tcx>(
     }
 
     // 2. Check for `fn(...)` pointer or `&'static LocalKey<T>` / const-table argument specialization
-    if ty_may_hold_fn_ptr(tcx, param_ty)
-        && let Some(fns) = operand_const_fns(
-            tcx,
-            caller_instance,
-            caller_env,
-            arg_op,
-            &facts.fn_targets,
-            call_span,
-        )
-        && !fns.is_empty()
+    if call.index.may_hold_fn_ptr(tcx, callee_typing_env, param_ty)
+        && let Some(fns) =
+            operand_const_fns(tcx, caller_instance, caller_env, arg_op, facts, call_span)
     {
         specs.push((param_idx, ParamSpec::ConstFns(fns)));
     }
@@ -145,18 +143,14 @@ pub(crate) fn format_spec_suffix<'tcx>(
                 let _ = write!(out, "p{idx}=dyn:{ty}");
             }
             ParamSpec::ConstFns(fns) => {
-                let _ = write!(out, "p{idx}=fn:[");
-                for (fn_idx, inst) in fns.iter().take(4).enumerate() {
-                    if fn_idx > 0 {
-                        out.push(',');
-                    }
-                    let _ = write!(
-                        out,
-                        "{}",
-                        tcx.def_path_str_with_args(inst.def_id(), inst.args)
-                    );
-                }
-                let _ = write!(out, ";{}]", fns.len());
+                // Every function, in one order: two sets that print alike share one node, and
+                // one set reached in two orders keeps one.
+                let mut names: Vec<String> = fns
+                    .iter()
+                    .map(|inst| tcx.def_path_str_with_args(inst.def_id(), inst.args))
+                    .collect();
+                names.sort_unstable();
+                let _ = write!(out, "p{idx}=fn:[{}]", names.join(","));
             }
         }
     }
@@ -188,37 +182,54 @@ fn is_dyn_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     false
 }
 
-fn ty_may_hold_fn_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    ty_may_hold_fn_ptr_depth(tcx, ty, 0)
-}
-
-fn ty_may_hold_fn_ptr_depth<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> bool {
-    if depth > 2 {
-        return false;
-    }
-    let inner = ty.peel_refs();
-    match inner.kind() {
-        TyKind::FnPtr(..) | TyKind::Slice(_) | TyKind::Array(..) => true,
-        TyKind::Adt(adt, args) => {
-            let path = tcx.def_path_str(adt.did());
-            if path.ends_with("::LocalKey") {
-                return true;
-            }
-            if path.ends_with("::Option")
-                && let Some(t) = args.types().next()
-            {
-                return ty_may_hold_fn_ptr_depth(tcx, t, depth + 1);
-            }
-            if adt.is_struct() {
+/// Whether a value of `ty`, or the memory that it points to, may hold a function pointer: a
+/// type that this cannot tell (a type parameter, an opaque type) may.
+pub(super) fn may_hold_fn_ptr<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    let mut seen = FxHashSet::default();
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match ty.kind() {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::FnDef(..)
+            // A `dyn` value reaches its functions through its vtable (`UnsizeLattice`).
+            | TyKind::Dynamic(..) => {}
+            TyKind::Ref(_, inner, _)
+            | TyKind::RawPtr(inner, _)
+            | TyKind::Slice(inner)
+            | TyKind::Array(inner, _)
+            | TyKind::Pat(inner, _) => pending.push(*inner),
+            TyKind::Tuple(tys) => pending.extend(tys.iter()),
+            TyKind::Closure(_, args) => pending.push(args.as_closure().tupled_upvars_ty()),
+            TyKind::Adt(adt, args) => {
+                // `PhantomData<T>` stands for the `T`s that an untyped pointer reaches (`Vec`).
+                pending.extend(args.types());
                 for field in adt.all_fields() {
-                    let fty = tcx.type_of(field.did).skip_binder();
-                    if ty_may_hold_fn_ptr_depth(tcx, fty, depth + 1) {
-                        return true;
+                    let field_ty = field.ty(tcx, *args);
+                    match tcx.try_normalize_erasing_regions(typing_env, field_ty) {
+                        Ok(normalized) => pending.push(normalized),
+                        Err(_) => return true,
                     }
                 }
             }
-            false
+            TyKind::Alias(..) => match tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new(ty)) {
+                Ok(normalized) if normalized != ty => pending.push(normalized),
+                _ => return true,
+            },
+            _ => return true,
         }
-        _ => false,
     }
+    false
 }

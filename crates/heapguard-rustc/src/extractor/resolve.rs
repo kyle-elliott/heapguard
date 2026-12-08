@@ -138,31 +138,32 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         func_ty: Ty<'tcx>,
     ) -> Resolved {
         let call_sig = func_ty.fn_sig(self.tcx);
-        let candidates: Option<Vec<Instance<'tcx>>> = match func {
-            Operand::Copy(p) | Operand::Move(p) => site
-                .facts
-                .get_fn_targets(p)
-                .map(|fns| filter_compatible_fn_targets(self.tcx, fns, call_sig)),
+        let const_facts;
+        let known = match func {
+            Operand::Copy(p) | Operand::Move(p) => site.facts.get_fn_targets(p),
             Operand::Constant(c) => {
-                let f = extract_const_provenance_facts(
+                const_facts = extract_const_provenance_facts(
                     self.tcx,
                     site.caller,
                     site.typing_env,
                     c.const_,
                     site.span,
+                    site.facts.max_fn_targets,
                 );
-                if f.fn_targets.is_empty() {
-                    None
-                } else {
-                    Some(filter_compatible_fn_targets(
-                        self.tcx,
-                        &f.fn_targets,
-                        call_sig,
-                    ))
-                }
+                const_facts.known_fns()
             }
             Operand::RuntimeChecks(_) => None,
         };
+        // The functions of the signature of the call; all of them when none has it, as a call
+        // through an ABI-compatible signature may reach any.
+        let candidates = known.map(|fns| {
+            let matched = filter_compatible_fn_targets(self.tcx, fns, call_sig);
+            if matched.is_empty() {
+                fns.to_vec()
+            } else {
+                matched
+            }
+        });
 
         match candidates.as_deref() {
             Some([inst]) => {
@@ -214,6 +215,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         match Instance::try_resolve(self.tcx, resolve_env, callee_def_id, callee_args) {
             Ok(Some(callee_inst)) if matches!(callee_inst.def, InstanceKind::Virtual(..)) => {
                 self.resolve_virtual(site, callee_def_id, callee_args)
+            }
+            // `<fn(..) as FnOnce>::call_once(f, args)`: a call through the pointer `f`.
+            Ok(Some(callee_inst))
+                if let InstanceKind::Shim(ty::ShimKind::FnPtr(_, self_ty)) = callee_inst.def
+                    && self_ty.is_fn_ptr()
+                    && let Some(receiver) = site.args.first() =>
+            {
+                self.resolve_fn_pointer(site, &receiver.node, self_ty)
             }
             Ok(Some(callee_inst)) => self.finalize_resolved_instance(
                 site,
@@ -602,6 +611,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 callee_body: self.tcx.optimized_mir(did),
                 args: site.args,
                 facts: site.facts,
+                index: &self.indirect_index,
                 call_span: site.span,
             },
         );
