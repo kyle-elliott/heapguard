@@ -81,7 +81,9 @@ pub fn to_sarif(report: &WorkspaceReport) -> Value {
                 "properties": {
                     "crate": crate_rep.crate_name,
                     "callEdges": diag.call_edges,
-                    "witness": diag.witness
+                    "witness": diag.witness,
+                    "witnessLocations": diag.witness_locations,
+                    "cold": diag.cold
                 }
             }));
         }

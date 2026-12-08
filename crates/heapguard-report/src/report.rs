@@ -1,5 +1,5 @@
 use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
-use heapguard_analysis::{AnalysisResult, CallGraph, SourceSpan};
+use heapguard_analysis::{AnalysisResult, CallGraph, SourceSpan, Witness};
 use heapguard_models::{EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,18 @@ pub struct ExprReportEntry {
     pub category: LintCategory,
     pub headline: String,
     pub witness: Vec<String>,
+    /// The source location (`file:line:col`) of each frame of `witness`: where it calls the next
+    /// frame. `None` for frames without one (allocator models, opaque callees).
+    #[serde(default)]
+    pub witness_locations: Vec<Option<String>>,
     pub witness_tree: String,
     pub condition: Option<String>,
     pub size: Option<String>,
     pub call_edges: usize,
+    /// True if the site is cold: it runs only on the way to a panic or an `Err` return, or calls
+    /// a `#[cold]` function (`--ignore-cold` leaves it out).
+    #[serde(default)]
+    pub cold: bool,
 }
 
 /// Structured per-function effect summary entry.
@@ -31,9 +39,16 @@ pub struct FunctionReportEntry {
     #[serde(default)]
     pub extended_effects: ExtendedEffects,
     pub allocation_free: bool,
+    /// True if the function allocates nothing outside cold paths (`--ignore-cold` gates on it).
+    #[serde(default)]
+    pub hot_allocation_free: bool,
     #[serde(default)]
     pub asserted_alloc_free: bool,
     pub primary_witness: Option<Vec<String>>,
+    /// The source location of each frame of `primary_witness` (see
+    /// `ExprReportEntry::witness_locations`).
+    #[serde(default)]
+    pub primary_witness_locations: Option<Vec<Option<String>>>,
 }
 
 /// Complete structured crate analysis report serialized as JSON.
@@ -81,15 +96,11 @@ impl CrateReport {
                 continue;
             }
             if let Some(summary) = result.summaries.get(&node.id) {
-                let primary_witness = summary.primary_site.as_ref().map(|site| {
-                    result
-                        .witnesses
-                        .get(site.witness)
-                        .frames
-                        .iter()
-                        .map(|f| f.function_name.clone())
-                        .collect()
-                });
+                let primary = summary
+                    .primary_site
+                    .as_ref()
+                    .map(|site| witness_entries(result.witnesses.get(site.witness)));
+                let (primary_witness, primary_witness_locations) = primary.unzip();
                 functions.push(FunctionReportEntry {
                     key: summary.key.clone(),
                     display_name: summary.display_name.clone(),
@@ -97,8 +108,10 @@ impl CrateReport {
                     effects: summary.effects,
                     extended_effects: summary.extended_effects,
                     allocation_free: summary.effects.is_allocation_free(),
+                    hot_allocation_free: summary.hot_effects.is_allocation_free(),
                     asserted_alloc_free: asserted_alloc_free_nodes.contains(&node.id),
                     primary_witness,
+                    primary_witness_locations,
                 });
             }
         }
@@ -122,23 +135,20 @@ impl CrateReport {
                     continue;
                 }
                 let proj: ProjectedDiagnostic = project_site(site, &result.witnesses);
-                let witness = result
-                    .witnesses
-                    .get(site.witness)
-                    .frames
-                    .iter()
-                    .map(|f| f.function_name.clone())
-                    .collect();
+                let (witness, witness_locations) =
+                    witness_entries(result.witnesses.get(site.witness));
                 diagnostics.push(ExprReportEntry {
                     function: caller.display_name.clone(),
                     span: site.span.clone(),
                     category: proj.category,
                     headline: proj.headline,
                     witness,
+                    witness_locations,
                     witness_tree: proj.witness_tree,
                     condition: proj.condition_note,
                     size: proj.size_note,
                     call_edges: proj.call_edges,
+                    cold: site.cold,
                 });
             }
         }
@@ -169,6 +179,99 @@ impl CrateReport {
     }
 }
 
+/// The frame names of a witness and the location of each, `file:line:col`.
+fn witness_entries(witness: &Witness) -> (Vec<String>, Vec<Option<String>>) {
+    witness
+        .frames
+        .iter()
+        .map(|frame| {
+            let location = frame
+                .span
+                .as_ref()
+                .filter(|span| !span.is_dummy())
+                .map(|span| format!("{}:{}:{}", span.file, span.line, span.col));
+            (frame.function_name.clone(), location)
+        })
+        .unzip()
+}
+
+/// How a query names functions: `--assert-alloc-free` (`Exact`), `--assert-alloc-free-prefix`
+/// (`Prefix`), `inspect` (`Substring`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionMatch {
+    /// The whole path of the function: its display name (`parser::Frame::decode`,
+    /// `<Heap as Source>::size`), optionally after its crate name, with or without its generic
+    /// arguments (`Disassembler::decode_at` names `Disassembler::<A, D>::decode_at::<S>`).
+    Exact,
+    /// The path and every path below it (`dataflow::worklist` names
+    /// `dataflow::worklist::Worklist::insert`, not `dataflow::worklists::run`).
+    Prefix,
+    /// Every function whose display name contains the query.
+    Substring,
+}
+
+impl FunctionMatch {
+    fn matches(
+        self,
+        crate_name: &str,
+        func: &FunctionReportEntry,
+        query: &str,
+        query_path: &str,
+    ) -> bool {
+        if self == Self::Substring {
+            return func.display_name.contains(query) || func.key == query;
+        }
+        let path = strip_generic_args(&func.display_name);
+        let candidates = [
+            format!("{crate_name}::{}", func.display_name),
+            format!("{crate_name}::{path}"),
+            path,
+        ];
+        let mut candidates = candidates
+            .iter()
+            .map(String::as_str)
+            .chain([func.display_name.as_str(), func.key.as_str()]);
+        let names = |name: &str, q: &str| match self {
+            Self::Prefix => name
+                .strip_prefix(q)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::")),
+            _ => name == q,
+        };
+        candidates.any(|name| names(name, query) || names(name, query_path))
+    }
+}
+
+/// `path` without its generic arguments `::<..>` (`Vec::<u8>::push` is `Vec::push`).
+fn strip_generic_args(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(start) = rest.find("::<") {
+        out.push_str(&rest[..start]);
+        let mut depth = 0usize;
+        let mut end = rest.len();
+        let bytes = rest.as_bytes();
+        let mut i = start + 2;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'<' => depth += 1,
+                // `->` of a function type is not a closing bracket.
+                b'>' if bytes[i - 1] != b'-' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Aggregated multi-crate workspace analysis report.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceReport {
@@ -185,13 +288,18 @@ impl WorkspaceReport {
         }
     }
 
-    /// Find all function entries matching a substring or exact name across the workspace.
+    /// The functions across the workspace that `query` names, as `mode` matches it.
     #[must_use]
-    pub fn find_functions(&self, query: &str) -> Vec<(&str, &FunctionReportEntry)> {
+    pub fn find_functions(
+        &self,
+        query: &str,
+        mode: FunctionMatch,
+    ) -> Vec<(&str, &FunctionReportEntry)> {
+        let query_path = strip_generic_args(query);
         let mut out = Vec::new();
         for c in &self.crates {
             for f in &c.functions {
-                if f.display_name == query || f.key == query || f.display_name.contains(query) {
+                if mode.matches(&c.crate_name, f, query, &query_path) {
                     out.push((c.crate_name.as_str(), f));
                 }
             }
@@ -374,6 +482,9 @@ pub struct CachedFunctionSummary {
     #[serde(default)]
     pub def_path: String,
     pub effects: EffectSummary,
+    /// `effects` outside cold paths (`None` in caches that predate it: all hot).
+    #[serde(default)]
+    pub hot_effects: Option<EffectSummary>,
     #[serde(default)]
     pub extended_effects: ExtendedEffects,
     pub witness_frames: Vec<String>,
@@ -408,6 +519,7 @@ impl CrateSummaryCache {
                     display_name: sum.display_name.clone(),
                     def_path: node.def_path.clone(),
                     effects: sum.effects,
+                    hot_effects: Some(sum.hot_effects),
                     extended_effects: sum.extended_effects,
                     witness_frames,
                     call_edges,

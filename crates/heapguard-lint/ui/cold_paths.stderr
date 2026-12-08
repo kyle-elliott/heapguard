@@ -1,0 +1,151 @@
+warning: Potential allocation · input-dependent
+  --> $DIR/cold_paths.rs:10:13
+   |
+LL |         Err(format!("not a digit: {b}"))
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           parse_digit()
+             └─ std::fmt::format()
+                  └─ alloc::fmt::format()
+                       └─ String::push_str()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cold_paths.rs:16:8
+   |
+LL |     Ok(parse_digit(a)? * 10 + parse_digit(b)?)
+   |        ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           parse_pair()
+             └─ parse_digit()
+                  └─ std::fmt::format()
+                       └─ alloc::fmt::format()
+                            └─ String::push_str()
+                                 └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cold_paths.rs:16:31
+   |
+LL |     Ok(parse_digit(a)? * 10 + parse_digit(b)?)
+   |                               ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           parse_pair()
+             └─ parse_digit()
+                  └─ std::fmt::format()
+                       └─ alloc::fmt::format()
+                            └─ String::push_str()
+                                 └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/cold_paths.rs:21:5
+   |
+LL |     x.ok_or_else(|| String::from("missing"))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           present()
+             └─ std::option::Option::<u8>::ok_or_else::<std::string::String, {closure@$DIR/cold_paths.rs:21:18: 21:20}>()
+                  └─ present::{closure#0}()
+                       └─ <std::string::String as std::convert::From<&str>>::from()
+                            └─ Vec::clone()
+                                 └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Potential allocation · input-dependent
+  --> $DIR/cold_paths.rs:27:23
+   |
+LL |         let message = format!("index {i} out of range");
+   |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           checked_index()
+             └─ std::fmt::format()
+                  └─ alloc::fmt::format()
+                       └─ String::push_str()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Heap allocation · 1 byte
+  --> $DIR/cold_paths.rs:36:5
+   |
+LL |     Box::new(x)
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           slow_fallback()
+             └─ std::boxed::Box::<u8>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 1 byte
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cold_paths.rs:41:19
+   |
+LL |     if x > 200 { *slow_fallback(x) } else { x }
+   |                   ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           with_fallback()
+             └─ slow_fallback()
+                  └─ std::boxed::Box::<u8>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 1 byte
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Potential allocation · input-dependent
+  --> $DIR/cold_paths.rs:47:20
+   |
+LL |         return Err(String::from("zero"));
+   |                    ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           hot()
+             └─ <std::string::String as std::convert::From<&str>>::from()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Heap allocation · 1 byte
+  --> $DIR/cold_paths.rs:49:8
+   |
+LL |     Ok(Box::new(x))
+   |        ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           hot()
+             └─ std::boxed::Box::<u8>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 1 byte
+
+warning: Potential allocation · input-dependent
+  --> $DIR/cold_paths.rs:21:21
+   |
+LL |     x.ok_or_else(|| String::from("missing"))
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           present::{closure#0}()
+             └─ <std::string::String as std::convert::From<&str>>::from()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: 10 warnings emitted
+

@@ -37,6 +37,10 @@ pub struct ProjectedDiagnostic {
     pub condition_note: Option<String>,
     pub size_note: Option<String>,
     pub call_edges: usize,
+    /// True if the site runs only on the way to a panic or an `Err` return, or calls a `#[cold]`
+    /// function.
+    #[serde(default)]
+    pub cold: bool,
 }
 
 /// Format a witness as an indented Unicode tree matching Section 1:
@@ -160,5 +164,6 @@ pub fn project_site(site: &AllocationSite, witnesses: &WitnessStore) -> Projecte
         condition_note,
         size_note,
         call_edges: site.call_edges,
+        cold: site.cold,
     }
 }

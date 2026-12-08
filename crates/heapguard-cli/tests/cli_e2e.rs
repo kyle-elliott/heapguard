@@ -795,3 +795,115 @@ fn cli_warm_runs_keep_dependency_members_and_stay_quiet() {
     let (_, again_path) = run("b", "json");
     assert_eq!(crates(&again_path), ["a", "b"]);
 }
+
+/// napbat/heapguard#5: `--ignore-cold` gates leave out error-path allocations,
+/// `--assert-alloc-free` names whole paths (`--assert-alloc-free-prefix` a module), and witness
+/// frames carry their source locations.
+#[test]
+fn cli_hot_path_gates_ignore_cold_paths_and_match_whole_paths() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"cold_repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"pub mod digits {
+    pub fn parse_digit(b: u8) -> Result<u8, String> {
+        if b.is_ascii_digit() { Ok(b - b'0') } else { Err(format!("not a digit: {b}")) }
+    }
+
+    pub fn parse_pair(a: u8, b: u8) -> Result<u8, String> {
+        Ok(parse_digit(a)? * 10 + parse_digit(b)?)
+    }
+}
+
+pub fn parse_pair_boxed(a: u8, b: u8) -> Result<Box<u8>, String> {
+    Ok(Box::new(digits::parse_pair(a, b)?))
+}
+"#,
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let report_path = root.join("report.json");
+    let check = |args: &[&str]| {
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", "fast", "--manifest-path"])
+            .arg(&manifest)
+            .args(["--format", "json", "-o"])
+            .arg(&report_path)
+            .args(args)
+            .output()
+            .expect("run cargo-heapguard check");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+
+    // The only allocation of `parse_pair` is the `format!` of the error of `parse_digit`.
+    let (ok, stderr) = check(&["--assert-alloc-free", "digits::parse_pair"]);
+    assert!(!ok, "parse_pair allocates on its error path:\n{stderr}");
+    let (ok, stderr) = check(&["--ignore-cold", "--assert-alloc-free", "digits::parse_pair"]);
+    assert!(ok, "--ignore-cold leaves out the error path of parse_pair:\n{stderr}");
+    // The crate name and the whole module both name it.
+    let (ok, stderr) = check(&[
+        "--ignore-cold",
+        "--assert-alloc-free",
+        "cold_repro::digits::parse_pair",
+        "--assert-alloc-free-prefix",
+        "digits",
+    ]);
+    assert!(ok, "both functions of `digits` allocate only on cold paths:\n{stderr}");
+    // A path is not a substring: `dig` names no function.
+    let (ok, stderr) = check(&["--ignore-cold", "--assert-alloc-free-prefix", "dig"]);
+    assert!(!ok && stderr.contains("matched no functions"), "{stderr}");
+    // The `Box` of `parse_pair_boxed` is on the path that succeeds.
+    let (ok, stderr) = check(&["--ignore-cold", "--assert-alloc-free", "parse_pair_boxed"]);
+    assert!(!ok, "parse_pair_boxed allocates on its hot path:\n{stderr}");
+    assert!(
+        stderr.contains("std::boxed::Box::<u8>::new()") && stderr.contains("  at src"),
+        "expected the hot witness with source locations, got:\n{stderr}"
+    );
+
+    // The JSON report: cold diagnostics are flagged (and left out with `--ignore-cold`), and
+    // each witness frame of a function body has its location.
+    let (ok, _) = check(&[]);
+    assert!(ok);
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let krate = &report["crates"][0];
+    let function = |name: &str| {
+        krate["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {krate}"))
+            .clone()
+    };
+    let pair = function("digits::parse_pair");
+    assert_eq!(pair["allocation_free"], false);
+    assert_eq!(pair["hot_allocation_free"], true);
+    assert_eq!(function("parse_pair_boxed")["hot_allocation_free"], false);
+    let locations = pair["primary_witness_locations"].as_array().unwrap();
+    assert!(
+        locations[1].as_str().is_some_and(|l| l.starts_with("src") && l.contains("lib.rs:3:")),
+        "the frame of parse_digit is at its `format!`: {pair}"
+    );
+    let diagnostics = krate["diagnostics"].as_array().unwrap();
+    assert!(diagnostics.iter().any(|d| d["cold"] == true));
+    assert!(diagnostics.iter().any(|d| d["cold"] == false));
+    let (ok, _) = check(&["--ignore-cold"]);
+    assert!(ok);
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert!(
+        report["crates"][0]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["cold"] == false),
+        "--ignore-cold leaves cold diagnostics out of the report"
+    );
+}

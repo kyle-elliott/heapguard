@@ -23,6 +23,7 @@ use heapguard_models::{
 use heapguard_report::{CrateSummaryCache, TraitImplSummary, WorkspaceChaIndex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::{self, BasicBlock, Body, Operand, TerminatorKind};
 use rustc_middle::ty::{
     self, EarlyBinder, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind, TypingEnv,
@@ -328,12 +329,16 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         self.graph.node_mut(node_id).local_extended =
             classify_extended_effects(&def_path, is_foreign_ffi);
 
+        // Calls into a `#[cold]` function are cold. Not those of the standard library: its cold
+        // functions are the amortized growth of collections (`finish_grow`), which a hot path
+        // pays; its panics are cold anyway, as diverging calls.
+        let fn_attrs = self.tcx.codegen_fn_attrs(def_id);
+        let in_std = matches!(self.tcx.crate_name(def_id.krate).as_str(), "core" | "alloc" | "std");
+        self.graph.node_mut(node_id).is_cold =
+            !in_std && fn_attrs.flags.contains(CodegenFnAttrFlags::COLD);
+
         // 1. Check Layer 1 allocator terminals & Layer 2 stdlib semantic models
-        let link_sym = self
-            .tcx
-            .codegen_fn_attrs(def_id)
-            .symbol_name
-            .map(|s| s.as_str().to_owned());
+        let link_sym = fn_attrs.symbol_name.map(|s| s.as_str().to_owned());
         let type_ctx = build_call_type_context(self.tcx, typing_env, instance);
 
         if let Some(lookup) = self.models.lookup(&def_path, link_sym.as_deref(), &type_ctx) {
@@ -388,6 +393,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 node.is_model_derived = true;
                 node.local_effects = cached.effects;
                 node.local_extended |= cached.extended_effects;
+                // Calls into a function that allocates only on cold paths are cold.
+                node.is_cold |= !cached.effects.is_allocation_free()
+                    && cached.hot_effects.is_some_and(|hot| hot.is_allocation_free());
                 if !cached.effects.is_allocation_free() {
                     node.local_fact = Some(LocalEffectFact {
                         kind: if cached.call_edges > 0 {
@@ -490,6 +498,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         );
         // Compute normal-path post-dominators of `START_BLOCK` for sound `must`-effect analysis!
         let must_exec_blocks = compute_must_execute_blocks(body);
+        // Calls that run only on the way to a panic or an `Err` return.
+        let cold_calls = crate::cold::cold_call_blocks(self.tcx, body);
 
         let mut block_calls: FxHashMap<BasicBlock, MirCollectionCallInfo> = FxHashMap::default();
 
@@ -524,6 +534,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                         continue;
                     }
 
+                    let is_cold = cold_calls[bb.as_usize()]
+                        || match &target {
+                            CallTarget::Direct(node) => self.graph.node(*node).is_cold,
+                            CallTarget::Indirect(nodes) => {
+                                nodes.iter().all(|node| self.graph.node(*node).is_cold)
+                            }
+                            CallTarget::Unresolved(_) => false,
+                        };
                     let edge_id = self.graph.add_edge(
                         item.node_id,
                         target,
@@ -536,6 +554,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                         let e = self.graph.edge_mut(edge_id);
                         e.always_executed = always_exec;
                         e.extended_effects |= call_ext;
+                        e.is_cold = is_cold;
                     }
                     if let Some(owner) = local_owner {
                         self.edge_spans.insert(edge_id, proj_span);

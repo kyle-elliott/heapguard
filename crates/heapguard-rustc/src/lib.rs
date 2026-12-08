@@ -16,6 +16,7 @@ extern crate rustc_middle;
 extern crate rustc_span;
 
 pub mod cha;
+pub mod cold;
 pub mod extractor;
 pub mod indirect;
 pub mod mir_lower;

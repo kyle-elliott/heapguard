@@ -29,12 +29,17 @@ pub struct HeapGuardFileConfig {
     pub assume_alloc_free: Vec<String>,
     /// Trait path prefixes to keep open under `--closed-world`.
     pub open_traits: Vec<String>,
-    /// Function queries enforced as allocation-free on every `check`.
+    /// Function paths enforced as allocation-free on every `check` (`--assert-alloc-free`).
     pub assert_alloc_free: Vec<String>,
+    /// Path prefixes whose functions are enforced as allocation-free
+    /// (`--assert-alloc-free-prefix`).
+    pub assert_alloc_free_prefix: Vec<String>,
     /// Fail `check` if any allocation diagnostic is emitted.
     pub deny_alloc: bool,
     /// Exclude `heap_unknown_effect` diagnostics from reports and `--deny-alloc` gates.
     pub no_unknown: bool,
+    /// Leave cold effects out of reports and gates (`--ignore-cold`).
+    pub ignore_cold: bool,
 }
 
 impl HeapGuardFileConfig {

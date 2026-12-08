@@ -21,6 +21,11 @@ pub struct AllocationSite {
     pub call_edges: usize,
     pub is_unwind_path: bool,
     pub detail: Option<String>,
+    /// The effects of the site on paths that are not cold: none when the call runs only on the
+    /// way to a panic or an `Err` return, or reaches allocations only through such paths.
+    pub hot_effects: EffectSummary,
+    /// True if the site has effects but no hot ones (`hot_effects` is allocation-free).
+    pub cold: bool,
 }
 
 /// Per-function interprocedural allocation effect summary.
@@ -30,6 +35,8 @@ pub struct FunctionSummary {
     pub key: String,
     pub display_name: String,
     pub effects: EffectSummary,
+    /// `effects` without those of cold call sites (see `AllocationSite::hot_effects`).
+    pub hot_effects: EffectSummary,
     /// Full extended effect profile (heap + atomics, locks, blocking, panics, I/O, FFI).
     pub extended_effects: ExtendedEffects,
     /// Representative primary allocation site (shortest witness) for transitive callers.
@@ -109,6 +116,8 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     call_edges: 0,
                     is_unwind_path: false,
                     detail: None,
+                    hot_effects: node.local_effects,
+                    cold: false,
                 };
                 primary_site = Some(site.clone());
                 allocations.push(site);
@@ -132,6 +141,8 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 call_edges: 0,
                 is_unwind_path: false,
                 detail: None,
+                hot_effects: node.local_effects,
+                cold: false,
             };
             primary_site = Some(site.clone());
             allocations.push(site);
@@ -144,6 +155,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 key: node.key.clone(),
                 display_name: node.display_name.clone(),
                 effects: node.local_effects,
+                hot_effects: node.local_effects,
                 extended_effects: node.local_extended | ExtendedEffects::from(node.local_effects.may),
                 primary_site,
                 allocations,
@@ -168,6 +180,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 }
 
                 let mut new_effects = node.local_effects;
+                let mut new_hot = node.local_effects;
                 let mut new_extended =
                     node.local_extended | ExtendedEffects::from(node.local_effects.may);
                 let mut best_site: Option<AllocationSite> = summaries[&node_id].primary_site.clone();
@@ -217,10 +230,13 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                         if edge.always_executed {
                             // Sequential accumulation on guaranteed-executed normal-path edges
                             new_effects = new_effects.seq(site.effects);
+                            new_hot = new_hot.seq(site.hot_effects);
                         } else {
                             // Conditional/branch edge: `may` unions, `must` does NOT accumulate
                             new_effects.may |= site.effects.may;
                             new_effects.incomplete |= site.effects.incomplete;
+                            new_hot.may |= site.hot_effects.may;
+                            new_hot.incomplete |= site.hot_effects.incomplete;
                         }
                         new_extended |= ExtendedEffects::from(site.effects.may);
                         edge_sites.insert(edge_id, site.clone());
@@ -229,8 +245,9 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 }
 
                 let cur = summaries.get_mut(&node_id).unwrap();
-                if cur.effects != new_effects {
+                if cur.effects != new_effects || cur.hot_effects != new_hot {
                     cur.effects = new_effects;
+                    cur.hot_effects = new_hot;
                     changed = true;
                 }
                 if cur.extended_effects != new_extended {
@@ -279,7 +296,23 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
     }
 }
 
+/// The allocation site of a call edge, with its hot effects: none on a cold edge.
 fn evaluate_edge(
+    edge: &CallEdge,
+    caller_name: &str,
+    summaries: &FxHashMap<NodeId, FunctionSummary>,
+    witnesses: &mut WitnessStore,
+    config: &SolverConfig,
+) -> Option<AllocationSite> {
+    let mut site = evaluate_callee(edge, caller_name, summaries, witnesses, config)?;
+    if edge.is_cold {
+        site.hot_effects = EffectSummary::bottom();
+    }
+    site.cold = site.hot_effects.is_allocation_free();
+    Some(site)
+}
+
+fn evaluate_callee(
     edge: &CallEdge,
     caller_name: &str,
     summaries: &FxHashMap<NodeId, FunctionSummary>,
@@ -307,6 +340,8 @@ fn evaluate_edge(
                 call_edges: 1,
                 is_unwind_path: edge.is_unwind_path,
                 detail: Some(reason.label().to_owned()),
+                hot_effects: EffectSummary::unknown(),
+                cold: false,
             })
         }
         CallTarget::Direct(callee_id) => {
@@ -340,6 +375,7 @@ fn evaluate_edge(
             };
 
             let mut effects = callee_sum.effects;
+            let mut hot_effects = callee_sum.hot_effects;
             let mut size = callee_primary
                 .map_or(AbstractSize::Unknown, |p| p.size.clone());
             let mut condition = callee_primary
@@ -354,6 +390,7 @@ fn evaluate_edge(
                     predicate: r_pred,
                 }) => {
                     effects = EffectSummary::definite(HeapEffects::ALLOCATE);
+                    hot_effects = effects;
                     size = r_size.clone();
                     condition = r_pred.clone();
                     refined_kind_override = Some(AllocationKind::Direct);
@@ -411,13 +448,15 @@ fn evaluate_edge(
                 call_edges: total_edges,
                 is_unwind_path: edge.is_unwind_path,
                 detail,
+                hot_effects,
+                cold: false,
             })
         }
         CallTarget::Indirect(targets) => {
             if targets.is_empty() {
                 return None;
             }
-            let mut combined: Option<EffectSummary> = None;
+            let mut combined: Option<(EffectSummary, EffectSummary)> = None;
             let mut chosen: Option<AllocationSite> = None;
             for target_id in targets {
                 let synthetic = CallEdge {
@@ -431,25 +470,30 @@ fn evaluate_edge(
                     always_executed: edge.always_executed,
                     extended_effects: edge.extended_effects,
                     refined_effect: edge.refined_effect.clone(),
+                    is_cold: edge.is_cold,
                 };
                 if let Some(site) =
                     evaluate_edge(&synthetic, caller_name, summaries, witnesses, config)
                 {
                     combined = Some(match combined {
-                        Some(prev) => prev.join(site.effects),
-                        None => site.effects,
+                        Some((effects, hot)) => {
+                            (effects.join(site.effects), hot.join(site.hot_effects))
+                        }
+                        None => (site.effects, site.hot_effects),
                     });
                     chosen = pick_better_site(chosen, site);
                 } else {
+                    let bottom = EffectSummary::bottom();
                     combined = Some(match combined {
-                        Some(prev) => prev.join(EffectSummary::bottom()),
-                        None => EffectSummary::bottom(),
+                        Some((effects, hot)) => (effects.join(bottom), hot.join(bottom)),
+                        None => (bottom, bottom),
                     });
                 }
             }
             chosen.map(|mut s| {
-                if let Some(eff) = combined {
-                    s.effects = eff;
+                if let Some((effects, hot)) = combined {
+                    s.effects = effects;
+                    s.hot_effects = hot;
                 }
                 s
             })
@@ -457,8 +501,9 @@ fn evaluate_edge(
     }
 }
 
-fn site_priority(site: &AllocationSite) -> (u8, usize) {
-    // Prefer concrete allocations over unknown effects, and shorter call chains over longer ones.
+fn site_priority(site: &AllocationSite) -> (bool, u8, usize) {
+    // Prefer hot sites over cold ones (the witness of a hot-path gate), concrete allocations over
+    // unknown effects, and shorter call chains over longer ones.
     let rank = match site.kind {
         AllocationKind::Direct => 0,
         AllocationKind::Conditional => 1,
@@ -467,7 +512,7 @@ fn site_priority(site: &AllocationSite) -> (u8, usize) {
         AllocationKind::Unknown => 4,
         AllocationKind::Deallocation => 5,
     };
-    (rank, site.call_edges)
+    (site.cold, rank, site.call_edges)
 }
 
 fn pick_better_site(

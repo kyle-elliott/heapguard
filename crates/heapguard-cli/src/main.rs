@@ -5,8 +5,9 @@ use cargo_metadata::{MetadataCommand, PackageId};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use config::HeapGuardFileConfig;
 use heapguard_report::{
-    CrateReport, CrateSummaryCache, LintCategory, WorkspaceChaIndex, WorkspaceReport, diff_reports,
-    render_diff, render_effect_card, render_hotspots, render_workspace_summary, to_sarif,
+    CrateReport, CrateSummaryCache, FunctionMatch, FunctionReportEntry, LintCategory,
+    WorkspaceChaIndex, WorkspaceReport, diff_reports, render_diff, render_effect_card,
+    render_hotspots, render_workspace_summary, to_sarif,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
@@ -225,9 +226,17 @@ struct CheckArgs {
     #[arg(short = 'o', long)]
     output: Option<PathBuf>,
 
-    /// Fail with a non-zero exit code if any listed function allocates or has unknown effects.
-    #[arg(long = "assert-alloc-free")]
+    /// Fail with a non-zero exit code if the named function allocates or has unknown effects. The
+    /// name is the whole path of the function as the report shows it (`parser::Frame::decode`,
+    /// `<Heap as Source>::size`), optionally after its crate name, with or without its generic
+    /// arguments.
+    #[arg(long = "assert-alloc-free", value_name = "PATH")]
     assert_alloc_free: Vec<String>,
+
+    /// Like `--assert-alloc-free`, for every function whose path is PREFIX or starts with
+    /// `PREFIX::` (all the functions of a module or a type).
+    #[arg(long = "assert-alloc-free-prefix", value_name = "PREFIX")]
+    assert_alloc_free_prefix: Vec<String>,
 
     /// Fail with a non-zero exit code if any allocation diagnostic is emitted.
     #[arg(long)]
@@ -236,6 +245,13 @@ struct CheckArgs {
     /// Exclude `heap_unknown_effect` diagnostics from reports and `--deny-alloc` gates.
     #[arg(long)]
     no_unknown: bool,
+
+    /// Leave out cold effects: those that run only on the way to a panic or an `Err` return
+    /// (`return Err(..)`, `?`, `map_err`/`ok_or_else` closures), or in a `#[cold]` function of a
+    /// non-standard crate. They drop out of the report, `--deny-alloc` and the allocation-free
+    /// assertions.
+    #[arg(long)]
+    ignore_cold: bool,
 }
 
 #[derive(Args, Debug)]
@@ -336,20 +352,31 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     if let Some(cfg) = load_and_merge_config(&mut args.common)? {
         args.deny_alloc |= cfg.deny_alloc;
         args.no_unknown |= cfg.no_unknown;
+        args.ignore_cold |= cfg.ignore_cold;
         for f in cfg.assert_alloc_free {
             if !args.assert_alloc_free.contains(&f) {
                 args.assert_alloc_free.push(f);
             }
         }
+        for f in cfg.assert_alloc_free_prefix {
+            if !args.assert_alloc_free_prefix.contains(&f) {
+                args.assert_alloc_free_prefix.push(f);
+            }
+        }
     }
     let quiet = matches!(args.format, OutputFormat::Json | OutputFormat::Sarif);
     let mut report = execute_analysis(&args.common, quiet)?;
-    if args.no_unknown {
-        for c in &mut report.crates {
-            c.diagnostics
-                .retain(|d| d.category != LintCategory::HeapUnknownEffect);
-        }
+    for c in &mut report.crates {
+        c.diagnostics.retain(|d| {
+            let unknown = d.category == LintCategory::HeapUnknownEffect;
+            !((args.no_unknown && unknown) || (args.ignore_cold && d.cold))
+        });
     }
+    // The allocation-free status the gates check.
+    let ignore_cold = args.ignore_cold;
+    let allocation_free = |func: &FunctionReportEntry| {
+        func.allocation_free || (ignore_cold && func.hot_allocation_free)
+    };
 
     match args.format {
         OutputFormat::Terminal => {}
@@ -378,7 +405,7 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     // Enforce in-source `#[doc(alias = "heapguard::alloc_free")]` / `/// @heapguard:alloc_free` markers
     for c in &report.crates {
         for func in &c.functions {
-            if func.asserted_alloc_free && !func.allocation_free {
+            if func.asserted_alloc_free && !allocation_free(func) {
                 eprintln!(
                     "heapguard: FAILED in-source alloc_free assertion for `{}::{}`:",
                     c.crate_name, func.display_name
@@ -389,16 +416,25 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
         }
     }
 
-    // Enforce `--assert-alloc-free` verification gates
-    for fn_query in &args.assert_alloc_free {
-        let matches = report.find_functions(fn_query);
+    // Enforce `--assert-alloc-free` / `--assert-alloc-free-prefix` verification gates
+    let queries = args
+        .assert_alloc_free
+        .iter()
+        .map(|q| ("--assert-alloc-free", q, FunctionMatch::Exact))
+        .chain(
+            args.assert_alloc_free_prefix
+                .iter()
+                .map(|q| ("--assert-alloc-free-prefix", q, FunctionMatch::Prefix)),
+        );
+    for (flag, fn_query, mode) in queries {
+        let matches = report.find_functions(fn_query, mode);
         if matches.is_empty() {
-            eprintln!("heapguard: --assert-alloc-free `{fn_query}` matched no functions");
+            eprintln!("heapguard: {flag} `{fn_query}` matched no functions");
             failed = true;
             continue;
         }
         for (crate_name, func) in matches {
-            if !func.allocation_free {
+            if !allocation_free(func) {
                 eprintln!(
                     "heapguard: FAILED allocation-free assertion for `{}::{}`:",
                     crate_name, func.display_name
@@ -435,7 +471,7 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
 fn cmd_inspect(mut args: InspectArgs) -> Result<ExitCode> {
     let _ = load_and_merge_config(&mut args.common)?;
     let report = execute_analysis(&args.common, true)?;
-    let matches = report.find_functions(&args.query);
+    let matches = report.find_functions(&args.query, FunctionMatch::Substring);
     if matches.is_empty() {
         eprintln!("No functions matched `{}`.", args.query);
         return Ok(ExitCode::FAILURE);

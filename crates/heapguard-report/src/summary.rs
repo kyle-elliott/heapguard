@@ -86,20 +86,35 @@ pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> Strin
         "    FFI:               {}",
         flag_label(ExtendedEffects::FFI)
     );
+    if !func.allocation_free && func.hot_allocation_free {
+        let _ = writeln!(
+            out,
+            "    Cold paths only:   its effects run only on the way to a panic, an `Err` return or a `#[cold]` function"
+        );
+    }
 
     if let Some(witness) = &func.primary_witness {
         if !witness.is_empty() {
             let _ = writeln!(out);
             let _ = writeln!(out, "Primary allocation witness:");
+            let locations = func.primary_witness_locations.as_deref().unwrap_or_default();
             for (idx, frame) in witness.iter().enumerate() {
                 if idx == 0 {
-                    let _ = writeln!(out, "    {frame}()");
+                    out.push_str("    ");
                 } else {
                     for _ in 0..(4 + 2 + (idx - 1) * 5) {
                         out.push(' ');
                     }
-                    let _ = writeln!(out, "└─ {frame}()");
+                    out.push_str("└─ ");
                 }
+                out.push_str(frame);
+                if !frame.ends_with(')') {
+                    out.push_str("()");
+                }
+                if let Some(Some(location)) = locations.get(idx) {
+                    let _ = write!(out, "  at {location}");
+                }
+                out.push('\n');
             }
         }
     }

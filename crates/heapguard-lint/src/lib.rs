@@ -382,6 +382,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                             condition_note: None,
                             size_note: None,
                             call_edges: 0,
+                            cold: false,
                         }
                     };
                     self.alloc_free_violations.push((owner, span, projected));
@@ -542,6 +543,11 @@ impl<'a> Diagnostic<'a> for HeapGuardDiag<'_> {
         }
         if let Some(size) = &self.0.size_note {
             diag.note(size.clone());
+        }
+        if self.0.cold {
+            diag.note(
+                "cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function",
+            );
         }
         diag
     }

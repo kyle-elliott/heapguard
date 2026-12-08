@@ -77,11 +77,23 @@ cargo-heapguard check --format sarif -o target/heapguard.sarif --workspace
 ### Enforce allocation-free hot paths in CI
 ```bash
 # Fail with exit code 1 + full allocation witness if any listed function allocates or is unknown
-cargo-heapguard check --assert-alloc-free parse_frame --assert-alloc-free hot_loop -p my_crate
+cargo-heapguard check --assert-alloc-free parser::parse_frame --assert-alloc-free hot_loop -p my_crate
+
+# Every function of a module or a type
+cargo-heapguard check --assert-alloc-free-prefix parser::Frame -p my_crate
+
+# Gate the path that succeeds: leave out allocations that run only on the way to an error
+cargo-heapguard check --ignore-cold --assert-alloc-free parser::parse_frame -p my_crate
 
 # Fail if any allocation diagnostic is emitted in the crate
 cargo-heapguard check --deny-alloc -p my_no_alloc_crate
 ```
+
+`--assert-alloc-free` names one function by its whole path as the report shows it (`parser::Frame::decode`, `<Heap as Source>::size`), optionally after its crate name (`my_crate::parser::Frame::decode`), with or without generic arguments (`Disassembler::decode_at` names `Disassembler::<A, D>::decode_at::<S>`); `Instruction::operand` does not name `Instruction::operands_at_length`, and a path that names no function fails the check. `--assert-alloc-free-prefix` names the functions at and below a path (whole segments). `inspect` keeps matching substrings.
+
+A **cold** effect runs only on the way to a panic or an `Err` return — `return Err(format!(..))`, the error a `?` returns, the closures of `ok_or_else`/`map_err`, the message of a `panic!` — or in a `#[cold]` function of a non-standard crate (the standard library's `#[cold]` functions are the amortized growth of collections, which stays hot). Cold diagnostics carry the note `cold path`, the JSON report marks them `"cold": true` and gives each function `hot_allocation_free`; `--ignore-cold` (`ignore_cold = true` in `heapguard.toml`) drops them from the report and from `--deny-alloc`, and the allocation-free assertions check `hot_allocation_free`.
+
+Witnesses in the JSON report (`witness_locations`, `primary_witness_locations`) and in the effect cards of failed assertions give the source location (`file:line:col`) of each frame: where it calls the next one.
 
 ### Inspect full inferred effects for any function
 ```bash

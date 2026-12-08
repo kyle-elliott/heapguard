@@ -87,6 +87,10 @@ pub struct CallEdge {
     pub extended_effects: ExtendedEffects,
     /// Optional local refinement from collection/value abstract interpretation.
     pub refined_effect: Option<RefinedCallEffect>,
+    /// True if the call runs only on the way to a panic or an `Err` return, or calls a cold
+    /// function: its effects are cold (`hot_effects` leaves them out).
+    #[serde(default)]
+    pub is_cold: bool,
 }
 
 /// Local effect fact directly associated with a node (e.g. allocator terminal or stdlib model).
@@ -113,6 +117,10 @@ pub struct FunctionNode {
     pub is_local: bool,
     pub has_body: bool,
     pub is_model_derived: bool,
+    /// True if calls into this function are cold: a `#[cold]` function, or a cached summary whose
+    /// allocations are all cold.
+    #[serde(default)]
+    pub is_cold: bool,
     pub local_effects: EffectSummary,
     pub local_extended: ExtendedEffects,
     pub local_fact: Option<LocalEffectFact>,
@@ -194,6 +202,7 @@ impl CallGraph {
             is_local,
             has_body: false,
             is_model_derived: false,
+            is_cold: false,
             local_effects: EffectSummary::bottom(),
             local_extended: ExtendedEffects::empty(),
             local_fact: None,
@@ -236,6 +245,7 @@ impl CallGraph {
             always_executed: false,
             extended_effects: ExtendedEffects::empty(),
             refined_effect: None,
+            is_cold: false,
         });
         self.outgoing[caller.0 as usize].push(id);
         id

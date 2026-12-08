@@ -10,8 +10,8 @@ pub mod summary;
 pub use diagnostic::{LintCategory, ProjectedDiagnostic, project_site, render_witness_tree};
 pub use diff::{CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, diff_reports, render_diff};
 pub use report::{
-    CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionReportEntry,
-    TraitImplSummary, WorkspaceChaIndex, WorkspaceReport,
+    CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionMatch,
+    FunctionReportEntry, TraitImplSummary, WorkspaceChaIndex, WorkspaceReport,
 };
 pub use sarif::to_sarif;
 pub use summary::{render_effect_card, render_hotspots, render_workspace_summary};
@@ -69,6 +69,8 @@ decode_instruction()
             call_edges: 0,
             is_unwind_path: false,
             detail: None,
+            hot_effects: EffectSummary::definite(HeapEffects::ALLOCATE),
+            cold: false,
         };
         let proj = project_site(&direct, &store);
         assert_eq!(proj.category, LintCategory::HeapAllocation);
@@ -105,17 +107,24 @@ decode_instruction()
                 | ExtendedEffects::HEAP_REALLOCATE
                 | ExtendedEffects::PANIC,
             allocation_free: false,
+            hot_allocation_free: false,
             asserted_alloc_free: false,
             primary_witness: Some(vec![
                 "decode_instruction".into(),
                 "decode_operands".into(),
                 "Vec<Operand>::push".into(),
             ]),
+            primary_witness_locations: Some(vec![
+                Some("src/decoder.rs:12:5".into()),
+                Some("src/operands.rs:40:9".into()),
+                None,
+            ]),
         };
         let card = render_effect_card("decoder", &func);
         assert!(card.contains("Heap allocation:   May"));
         assert!(card.contains("Heap reallocation: May"));
         assert!(card.contains("Panic:             May"));
+        assert!(card.contains("decode_operands()  at src/operands.rs:40:9"));
         assert!(card.contains("FFI:               None"));
 
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
@@ -134,10 +143,12 @@ decode_instruction()
                 category: LintCategory::HeapTransitiveAllocation,
                 headline: "Transitive allocation · 2 call edges".into(),
                 witness: vec!["decode_instruction".into(), "decode_operands".into()],
+                witness_locations: vec![Some("src/decoder.rs:12:5".into()), None],
                 witness_tree: "decode_instruction()\n  └─ decode_operands()".into(),
                 condition: Some("condition: capacity exhausted".into()),
                 size: None,
                 call_edges: 2,
+                cold: false,
             }],
         }]);
 
@@ -163,6 +174,7 @@ decode_instruction()
                     display_name: "<FastCodec as Codec>::encode".into(),
                     def_path: "plat_a::FastCodec::encode".into(),
                     effects: EffectSummary::bottom(),
+                    hot_effects: None,
                     extended_effects: ExtendedEffects::empty(),
                     witness_frames: Vec::new(),
                     call_edges: 0,
@@ -179,6 +191,7 @@ decode_instruction()
                     display_name: "blanket".into(),
                     def_path: "plat_a::blanket".into(),
                     effects: EffectSummary::unknown(),
+                    hot_effects: None,
                     extended_effects: ExtendedEffects::empty(),
                     witness_frames: Vec::new(),
                     call_edges: 0,
@@ -225,8 +238,10 @@ decode_instruction()
             },
             extended_effects: ExtendedEffects::empty(),
             allocation_free: free,
+            hot_allocation_free: free,
             asserted_alloc_free: false,
             primary_witness: if free { None } else { Some(vec![name.into(), "Box::new".into()]) },
+            primary_witness_locations: None,
         };
         let mk_diag = |func: &str| ExprReportEntry {
             function: func.into(),
@@ -234,10 +249,12 @@ decode_instruction()
             category: LintCategory::HeapAllocation,
             headline: "Heap allocation".into(),
             witness: vec![func.into(), "Box::new".into()],
+            witness_locations: Vec::new(),
             witness_tree: String::new(),
             condition: None,
             size: None,
             call_edges: 1,
+            cold: false,
         };
 
         let before = WorkspaceReport::from_crates(vec![CrateReport {
@@ -273,5 +290,73 @@ decode_instruction()
         assert!(rendered.contains("demo::hot_path"));
         assert!(rendered.contains("Improvements (1):"));
         assert!(rendered.contains("demo::old_alloc"));
+    }
+
+    #[test]
+    fn function_queries_match_whole_paths() {
+        let mk_fn = |name: &str| FunctionReportEntry {
+            key: name.into(),
+            display_name: name.into(),
+            is_local: true,
+            effects: EffectSummary::bottom(),
+            extended_effects: ExtendedEffects::empty(),
+            allocation_free: true,
+            hot_allocation_free: true,
+            asserted_alloc_free: false,
+            primary_witness: None,
+            primary_witness_locations: None,
+        };
+        let ws = WorkspaceReport::from_crates(vec![CrateReport {
+            schema_version: 1,
+            crate_name: "x86_decoder".into(),
+            functions: vec![
+                mk_fn("generated::instruction::Instruction::operand"),
+                mk_fn("generated::instruction::Instruction::operands_at_length"),
+                mk_fn("Disassembler::<A, D>::decode_at::<S>"),
+                mk_fn("<Heap as Source>::size"),
+            ],
+            diagnostics: Vec::new(),
+        }]);
+        let names = |query: &str, mode: FunctionMatch| -> Vec<&str> {
+            ws.find_functions(query, mode)
+                .into_iter()
+                .map(|(_, f)| f.display_name.as_str())
+                .collect()
+        };
+
+        // Exact: the whole path, not a function whose name starts with it.
+        assert_eq!(
+            names("generated::instruction::Instruction::operand", FunctionMatch::Exact),
+            ["generated::instruction::Instruction::operand"]
+        );
+        assert_eq!(
+            names("x86_decoder::generated::instruction::Instruction::operand", FunctionMatch::Exact),
+            ["generated::instruction::Instruction::operand"]
+        );
+        assert!(names("Instruction::operand", FunctionMatch::Exact).is_empty());
+        // Generic arguments are optional.
+        assert_eq!(
+            names("Disassembler::decode_at", FunctionMatch::Exact),
+            ["Disassembler::<A, D>::decode_at::<S>"]
+        );
+        assert_eq!(
+            names("<Heap as Source>::size", FunctionMatch::Exact),
+            ["<Heap as Source>::size"]
+        );
+
+        // Prefix: whole path segments.
+        assert_eq!(
+            names("generated::instruction", FunctionMatch::Prefix).len(),
+            2,
+            "both functions of the module"
+        );
+        assert!(names("generated::instr", FunctionMatch::Prefix).is_empty());
+        assert_eq!(
+            names("generated::instruction::Instruction::operand", FunctionMatch::Prefix),
+            ["generated::instruction::Instruction::operand"]
+        );
+
+        // Substring (`inspect`) keeps finding both.
+        assert_eq!(names("Instruction::operand", FunctionMatch::Substring).len(), 2);
     }
 }
