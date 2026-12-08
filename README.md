@@ -1,0 +1,148 @@
+# HeapGuard
+
+**Interprocedural heap-allocation effect analyzer for Rust**, built as a standalone CLI tool (`cargo-heapguard`) backed by a compiler-independent analysis engine and a thin [Dylint](https://github.com/trailofbits/dylint) compiler integration layer.
+
+HeapGuard analyzes `rustc` MIR over concrete monomorphized `Instance<'tcx>` call graphs, annotating Rust expressions with direct, conditional, transitive, deallocation, and unknown heap effects alongside exact call-stack allocation witnesses:
+
+```text
+warning: Transitive allocation · 2 call edges
+  --> decoder.rs:49:5
+   |
+49 |     decode_instruction(&mut ops);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ decode_instruction()
+                  └─ decode_operands()
+                       └─ std::vec::Vec::<Operand>::push()
+                            └─ RawVec::grow_one()
+                                 └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 8 bytes
+```
+
+## Architecture
+
+The workspace is separated into six crates so compiler-independent models, analysis, reporting, and CLI orchestration stay insulated from `rustc_private` changes:
+
+| Crate | Compiler-independent | Responsibility |
+| --- | --- | --- |
+| [`heapguard-models`](crates/heapguard-models) | Yes | `HeapEffects` / `EffectSummary` lattice, `ExtendedEffects`, Layer 1 allocator terminals, Layer 2 stdlib semantic models |
+| [`heapguard-analysis`](crates/heapguard-analysis) | Yes | Instance-sensitive call graph, Tarjan SCC fixed-point solver, shortest-path witnesses, interval/relational abstract interpreter |
+| [`heapguard-report`](crates/heapguard-report) | Yes | Witness tree rendering, diagnostic projection, terminal summary tables, effect cards, JSON & SARIF 2.1.0 reports, cross-crate summary caches |
+| [`heapguard-rustc`](crates/heapguard-rustc) | No (`rustc_private`) | Demand-driven `Instance<'tcx>` discovery, MIR extraction, layout queries, counted-loop & string-literal MIR lowering, local fn-ptr & `dyn` devirtualization, macro callsite span projection |
+| [`heapguard_lint`](crates/heapguard-lint) | No (`rustc_private`) | Thin Dylint `LateLintPass` registering 6 lints, deduplicating macro expansions, skipping noisy `#[derive]` boilerplate by default, and writing JSON reports & caches |
+| [`heapguard-cli`](crates/heapguard-cli) | Yes | `cargo-heapguard` CLI orchestrating `fast`, `cached` (topological cross-crate caching), and `deep` (`-Zalways-encode-mir`) analysis modes, CI gates, SARIF export, and function inspection |
+
+## CLI Usage (`cargo-heapguard`)
+
+### Check a crate or workspace
+```bash
+# Default cached mode: analyzes workspace crates in dependency order and shares cross-crate summaries
+cargo-heapguard check --workspace
+
+# Fast mode (single-pass local MIR + available upstream MIR + stdlib models)
+cargo-heapguard check --mode fast -p my_crate
+
+# Deep mode (passes -Zalways-encode-mir for full upstream MIR coverage)
+cargo-heapguard check --mode deep -p my_crate
+
+# Print compiler diagnostics followed by a per-crate summary table
+cargo-heapguard check --format summary --workspace
+
+# Export structured JSON or SARIF 2.1.0 for CI pipelines
+cargo-heapguard check --format json -o target/heapguard-report.json --workspace
+cargo-heapguard check --format sarif -o target/heapguard.sarif --workspace
+```
+
+### Enforce allocation-free hot paths in CI
+```bash
+# Fail with exit code 1 + full allocation witness if any listed function allocates or is unknown
+cargo-heapguard check --assert-alloc-free parse_frame --assert-alloc-free hot_loop -p my_crate
+
+# Fail if any allocation diagnostic is emitted in the crate
+cargo-heapguard check --deny-alloc -p my_no_alloc_crate
+```
+
+### Inspect full inferred effects for any function
+```bash
+cargo-heapguard inspect solver::solve -p heapguard-analysis
+```
+
+```text
+heapguard_analysis::solver::solve
+
+Effects:
+    Heap allocation:   May
+    Heap reallocation: May
+    Heap deallocation: May
+    Atomics:           None
+    Locks:             None
+    Blocking:          None
+    Panic:             May
+    I/O:               None
+    FFI:               None
+
+Primary allocation witness:
+    solver::solve()
+      └─ std::boxed::Box::<[witness::WitnessFrame; 1]>::new_uninit()
+           └─ alloc::alloc::exchange_malloc()
+                └─ allocator::allocate()
+```
+
+### Print a workspace summary table
+```bash
+cargo-heapguard summary --mode cached --workspace
+```
+
+## Registered Lints
+
+| Lint | Default Level | Purpose |
+| --- | --- | --- |
+| `heap_allocation` | `warn` | Direct heap allocation with exact byte size when statically known (e.g., `Box::new(42u64)` → `8 bytes`, `Vec::with_capacity(16)` → `128 bytes`) |
+| `heap_reallocation` | `warn` | Heap reallocation / buffer growth |
+| `heap_deallocation` | `allow` | Explicit deallocation or heap-owning drop glue (opt-in via `#[warn(heap_deallocation)]`) |
+| `heap_conditional_allocation` | `warn` | Conditional allocation (`Vec::push`, `String::push_str`, `String::clone`, `format!`, `Iterator::collect`, `Cow::to_mut`, `HashMap::insert`) |
+| `heap_transitive_allocation` | `warn` | Allocation inherited transitively across one or more callee edges |
+| `heap_unknown_effect` | `warn` | Unresolved dynamic dispatch (`&dyn Trait`), function pointers, FFI boundaries, or opaque external calls |
+
+## Key Analysis Capabilities
+
+- **Monomorphization-aware interprocedural analysis**: `fn duplicate<T: Clone>(x: &T) -> T` is proven allocation-free for `duplicate::<u64>` and `duplicate::<Arc<u64>>`, while flagging `duplicate::<String>` and `duplicate::<Box<u64>>` with full monomorphized witnesses.
+- **ZST & empty-collection awareness**: `Box::new(())`, `Vec::new()`, `Vec::with_capacity(0)`, `HashMap::default()`, and `Arc::clone(&a)` are proven allocation-free.
+- **Abstract interpretation for conditional allocations**:
+  - Tracks constant integers, `Vec` / `String` / `VecDeque` length and capacity intervals, relational `len < capacity` invariants, counted `for _ in start..end` / `start..=end` loops, string-literal byte lengths in `String::push_str`, and `Cow::Borrowed`/`Owned` discriminants.
+  - Proves `let mut v = Vec::with_capacity(128); for i in 0..128 { v.push(i); }` allocation-free while flagging a subsequent `v.push(128)` as `Conditional allocation · capacity exhausted (128/128)`.
+  - Proves `let mut s = String::with_capacity(16); s.push_str("hello"); s.push_str(" world");` allocation-free while flagging `s.push_str("overflow!")` as `Conditional allocation · capacity exhausted (20 > 16)`.
+- **Local devirtualization & constant function-pointer resolution**: Resolves `let f: fn() = helper; f();` and local `&Concrete as &dyn Trait` coercions statically before falling back to `heap_unknown_effect`.
+- **Cross-crate summary caching**: Serializes per-crate summaries keyed by compiler-canonical `DefPath` (invariant across `pub use` re-exports) so `--mode cached` resolves cross-crate calls without requiring `-Zalways-encode-mir`.
+- **HIR presentation / MIR analysis**: Macro calls like `format!()` and `vec![]` project to a single diagnostic at the macro invocation span, and `#[derive(...)]` boilerplate is suppressed by default (opt-in via `--include-derives`).
+
+## Configuration (`dylint.toml`)
+
+```toml
+[heapguard_lint]
+max_call_depth = 32
+include_unwind_paths = false
+include_drops = true
+skip_derive_macros = true
+custom_allocators = ["my_arena::alloc"]
+report_path = "target/heapguard-report.json"
+cache_out_path = "target/heapguard-cache.json"
+summary_cache_paths = []
+```
+
+## Building & Testing
+
+Requires `nightly` with `rustc-dev` and `llvm-tools-preview` (configured in `rust-toolchain.toml`) and `dylint-link`:
+
+```bash
+cargo install dylint-link --version 6.4.0 --locked
+cargo build --workspace
+cargo test --workspace -- --test-threads=1
+```
+
+## Semantics & Limitations
+
+HeapGuard reports **source/MIR-level allocation effects**, not guaranteed allocator calls in final optimized machine code. LLVM may elide heap allocations during optimization, and opaque FFI or unavailable upstream MIR can introduce effects that MIR cannot observe (marked conservatively as `heap_unknown_effect`).

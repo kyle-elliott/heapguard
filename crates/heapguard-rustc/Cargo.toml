@@ -1,0 +1,21 @@
+[package]
+name = "heapguard-rustc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Compiler integration layer: MIR extraction, Instance resolution, layout queries, and call graph construction for HeapGuard"
+
+[lib]
+doctest = false
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[dependencies]
+cfglib.workspace = true
+heapguard-analysis.workspace = true
+heapguard-models.workspace = true
+heapguard-report.workspace = true
+rustc-hash.workspace = true

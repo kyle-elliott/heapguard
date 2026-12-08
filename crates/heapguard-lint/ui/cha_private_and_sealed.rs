@@ -1,0 +1,137 @@
+#![allow(dead_code, unused_variables)]
+
+// 1. Private trait with only allocation-free impls -> Layer 3A proves `&dyn PureEngine` free!
+trait PureEngine {
+    fn step(&self, x: u64) -> u64;
+}
+
+struct EngineA;
+struct EngineB;
+
+impl PureEngine for EngineA {
+    fn step(&self, x: u64) -> u64 {
+        x.wrapping_add(1)
+    }
+}
+
+impl PureEngine for EngineB {
+    fn step(&self, x: u64) -> u64 {
+        x.wrapping_mul(2)
+    }
+}
+
+fn call_pure_engine(e: &dyn PureEngine, x: u64) -> u64 {
+    e.step(x)
+}
+
+// 2. Private trait with 1 pure + 1 allocating impl -> Layer 3A catches transitive allocation!
+trait MixedEngine {
+    fn run(&self, x: u64) -> u64;
+}
+
+struct PureImpl;
+struct AllocImpl;
+
+impl MixedEngine for PureImpl {
+    fn run(&self, x: u64) -> u64 {
+        x + 1
+    }
+}
+
+impl MixedEngine for AllocImpl {
+    fn run(&self, x: u64) -> u64 {
+        let b = Box::new(x);
+        *b
+    }
+}
+
+fn call_mixed_engine(e: &dyn MixedEngine, x: u64) -> u64 {
+    e.run(x)
+}
+
+// 3. Sealed `pub trait` with an inherited default method -> Layer 3A resolves!
+mod sealed {
+    pub trait Sealed {}
+}
+
+pub trait SealedPure: sealed::Sealed {
+    fn base(&self) -> u64;
+    fn derived(&self) -> u64 {
+        self.base().wrapping_add(10)
+    }
+}
+
+pub struct SealedStruct(u64);
+impl sealed::Sealed for SealedStruct {}
+impl SealedPure for SealedStruct {
+    fn base(&self) -> u64 {
+        self.0
+    }
+}
+
+pub fn call_sealed_default(s: &dyn SealedPure) -> u64 {
+    s.derived()
+}
+
+// 4. Trait with a non-delegating blanket impl -> Layer 3A conservatively stays Unknown!
+trait OpenBlanket {
+    fn ping(&self) -> u64;
+}
+
+impl<T> OpenBlanket for T {
+    fn ping(&self) -> u64 {
+        1
+    }
+}
+
+fn call_blanket(b: &dyn OpenBlanket) -> u64 {
+    b.ping()
+}
+
+// 5. Regression (zerocopy-0.8.66): unsized DST `Self` (`str`) on a trait with a
+// `where Self: Sized` default method referencing `MaybeUninit<Self>` must NOT ICE
+// during CHA default-method discovery!
+trait UnsizedDefault {
+    fn tag(&self) -> usize;
+    fn maybe_uninit_helper() -> usize
+    where
+        Self: Sized,
+    {
+        core::mem::size_of::<core::mem::MaybeUninit<Self>>()
+    }
+}
+
+impl UnsizedDefault for str {
+    fn tag(&self) -> usize {
+        self.len()
+    }
+}
+
+impl UnsizedDefault for u64 {
+    fn tag(&self) -> usize {
+        *self as usize
+    }
+}
+
+fn call_unsized_default(u: &dyn UnsizedDefault) -> usize {
+    u.tag()
+}
+
+fn main() {
+    let a = EngineA;
+    let b = EngineB;
+    let _ = call_pure_engine(&a, 1);
+    let _ = call_pure_engine(&b, 2);
+
+    let p = PureImpl;
+    let al = AllocImpl;
+    let _ = call_mixed_engine(&p, 3);
+    let _ = call_mixed_engine(&al, 4);
+
+    let ss = SealedStruct(5);
+    let _ = call_sealed_default(&ss);
+
+    let _ = call_blanket(&42u64);
+    let _ = call_unsized_default(&7u64);
+    let _ = "hello".tag();
+}

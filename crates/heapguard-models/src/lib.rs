@@ -1,0 +1,175 @@
+//! Compiler-independent allocation effect domain, Layer 1 allocator terminals,
+//! and Layer 2 standard library semantic models for HeapGuard.
+
+pub mod effects;
+pub mod stdlib;
+pub mod terminals;
+pub mod types;
+
+pub use effects::{EffectSummary, ExtendedEffects, HeapEffects, classify_extended_effects};
+pub use stdlib::{
+    CallTypeContext, CollectionOp, ModelGuarantee, ModelLookup, ModelRegistry, SemanticModelSummary,
+};
+pub use terminals::{
+    AllocatorTerminal, AllocatorTerminalKind, match_allocator_terminal, normalize_def_path,
+};
+pub use types::{
+    AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, UnresolvedReason,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effect_summary_lattice_laws() {
+        let alloc = EffectSummary::definite(HeapEffects::ALLOCATE);
+        let free = EffectSummary::bottom();
+        let unknown = EffectSummary::unknown();
+
+        // Join of definite allocation and allocation-free branch => may allocate, not must
+        let merged = alloc.join(free);
+        assert!(merged.may_allocate());
+        assert!(!merged.must_allocate());
+        assert!(!merged.incomplete);
+
+        // Unknown + provable allocation are NOT mutually exclusive
+        let combined = alloc.seq(unknown);
+        assert!(combined.may_allocate());
+        assert!(combined.must_allocate());
+        assert!(combined.incomplete);
+
+        let joined_unknown = alloc.join(unknown);
+        assert!(joined_unknown.may_allocate());
+        assert!(!joined_unknown.must_allocate());
+        assert!(joined_unknown.incomplete);
+    }
+
+    #[test]
+    fn normalize_def_paths() {
+        assert_eq!(
+            normalize_def_path("<alloc::vec::Vec<Operand, alloc::alloc::Global>>::push"),
+            "alloc::vec::Vec::push"
+        );
+        assert_eq!(
+            normalize_def_path("<alloc::sync::Arc<u64> as core::clone::Clone>::clone"),
+            "alloc::sync::Arc::clone"
+        );
+        assert_eq!(
+            normalize_def_path("alloc::boxed::Box::<u64>::new"),
+            "alloc::boxed::Box::new"
+        );
+        assert_eq!(
+            normalize_def_path(
+                "schemars::_private::alloc::wtf8::<impl core::wtf8::Wtf8>::to_string_lossy"
+            ),
+            "alloc::wtf8::to_string_lossy"
+        );
+        assert_eq!(
+            normalize_def_path("std::str::<impl str>::to_lowercase"),
+            "alloc::str::to_lowercase"
+        );
+    }
+
+    #[test]
+    fn layer2_extended_stdlib_models() {
+        let reg = ModelRegistry::default();
+        let ctx = CallTypeContext::default();
+        for path in [
+            "std::str::<impl str>::to_lowercase",
+            "std::string::String::from_utf8_lossy",
+            "schemars::_private::alloc::wtf8::<impl core::wtf8::Wtf8>::to_string_lossy",
+            "alloc::ffi::c_str::<impl std::ffi::CStr>::to_string_lossy",
+            "std::fs::DirEntry::path",
+            "<std::fs::ReadDir as std::iter::Iterator>::next",
+        ] {
+            let model = reg
+                .match_stdlib_model(path, &ctx)
+                .unwrap_or_else(|| panic!("expected stdlib model for {path}"));
+            assert!(model.effects.may_allocate(), "expected {path} to may-allocate");
+        }
+    }
+
+    #[test]
+    fn layer1_allocator_terminals() {
+        let reg = ModelRegistry::default();
+        let ctx = CallTypeContext::default();
+
+        let alloc = reg.lookup("alloc::alloc::alloc", None, &ctx).unwrap();
+        assert!(matches!(
+            alloc,
+            ModelLookup::Terminal(t) if t.effects.must_allocate()
+        ));
+
+        let shim = reg.lookup("some_fn", Some("__rust_realloc"), &ctx).unwrap();
+        assert!(matches!(
+            shim,
+            ModelLookup::Terminal(t) if t.effects.may_reallocate()
+        ));
+
+        let custom_reg = ModelRegistry::new("std-1.x", vec!["my_arena::arena_alloc".into()]);
+        let custom = custom_reg
+            .lookup("my_arena::arena_alloc", None, &ctx)
+            .unwrap();
+        assert!(matches!(
+            custom,
+            ModelLookup::Terminal(t) if t.kind == AllocatorTerminalKind::CustomAllocator
+        ));
+    }
+
+    #[test]
+    fn layer2_stdlib_models_respect_zst_and_sizes() {
+        let reg = ModelRegistry::default();
+
+        // Box::new(42u64) => 8 bytes direct allocation
+        let box_u64 = reg
+            .match_stdlib_model(
+                "alloc::boxed::Box::<u64>::new",
+                &CallTypeContext {
+                    elem_size: Some(8),
+                    is_elem_zst: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(box_u64.effects.must_allocate());
+        assert_eq!(box_u64.size, AbstractSize::Exact(8));
+
+        // Box::new(()) => ZST => allocation-free!
+        let box_zst = reg
+            .match_stdlib_model(
+                "alloc::boxed::Box::<()>::new",
+                &CallTypeContext {
+                    elem_size: Some(0),
+                    is_elem_zst: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(box_zst.effects.is_allocation_free());
+
+        // Arc::clone => allocation-free
+        let arc_clone = reg
+            .match_stdlib_model(
+                "<alloc::sync::Arc<String> as core::clone::Clone>::clone",
+                &CallTypeContext::default(),
+            )
+            .unwrap();
+        assert!(arc_clone.effects.is_allocation_free());
+
+        // Vec::with_capacity(128) of u64 => 1024 bytes definite
+        let vec_cap = reg
+            .match_stdlib_model(
+                "alloc::vec::Vec::<u64>::with_capacity",
+                &CallTypeContext {
+                    elem_size: Some(8),
+                    is_elem_zst: Some(false),
+                    const_capacity_arg: Some(128),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(vec_cap.effects.must_allocate());
+        assert_eq!(vec_cap.size, AbstractSize::Exact(1024));
+    }
+}

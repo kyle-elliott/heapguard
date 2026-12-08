@@ -1,0 +1,374 @@
+use crate::diagnostic::LintCategory;
+use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt::Write;
+
+/// Per-crate before/after aggregate counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrateDiff {
+    pub crate_name: String,
+    pub funcs_before: usize,
+    pub funcs_after: usize,
+    pub free_before: usize,
+    pub free_after: usize,
+    pub alloc_diags_before: usize,
+    pub alloc_diags_after: usize,
+    pub direct_cond_before: usize,
+    pub direct_cond_after: usize,
+    pub unknown_before: usize,
+    pub unknown_after: usize,
+}
+
+/// Classification of a per-function allocation change between two reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionDiffKind {
+    /// Was proven allocation-free, now allocates.
+    BecameAllocating,
+    /// Was proven allocation-free, now has unresolved/unknown effects.
+    BecameUnknown,
+    /// Still allocating, but gained allocation sites.
+    MoreAllocationSites,
+    /// Was allocating or unknown, now proven allocation-free!
+    BecameAllocationFree,
+    /// Still allocating, but reduced allocation sites!
+    FewerAllocationSites,
+}
+
+impl FunctionDiffKind {
+    #[must_use]
+    pub const fn is_regression(self) -> bool {
+        matches!(
+            self,
+            Self::BecameAllocating | Self::BecameUnknown | Self::MoreAllocationSites
+        )
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BecameAllocating => "alloc-free -> allocating",
+            Self::BecameUnknown => "alloc-free -> unknown",
+            Self::MoreAllocationSites => "more alloc sites",
+            Self::BecameAllocationFree => "now alloc-free",
+            Self::FewerAllocationSites => "fewer alloc sites",
+        }
+    }
+}
+
+/// Per-function regression or improvement entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionDiff {
+    pub crate_name: String,
+    pub function: String,
+    pub kind: FunctionDiffKind,
+    pub sites_before: usize,
+    pub sites_after: usize,
+    pub primary_witness: Option<Vec<String>>,
+}
+
+/// Complete diff between a baseline and candidate `WorkspaceReport`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportDiff {
+    pub crates: Vec<CrateDiff>,
+    pub totals: CrateDiff,
+    pub regressions: Vec<FunctionDiff>,
+    pub improvements: Vec<FunctionDiff>,
+}
+
+impl ReportDiff {
+    #[must_use]
+    pub fn has_regressions(&self) -> bool {
+        !self.regressions.is_empty()
+    }
+}
+
+fn is_alloc_diag(cat: LintCategory) -> bool {
+    matches!(
+        cat,
+        LintCategory::HeapAllocation
+            | LintCategory::HeapReallocation
+            | LintCategory::HeapConditionalAllocation
+            | LintCategory::HeapTransitiveAllocation
+            | LintCategory::HeapDeallocation
+    )
+}
+
+fn is_direct_or_cond(cat: LintCategory) -> bool {
+    matches!(
+        cat,
+        LintCategory::HeapAllocation | LintCategory::HeapConditionalAllocation
+    )
+}
+
+fn crate_counts(cr: Option<&CrateReport>) -> (usize, usize, usize, usize, usize) {
+    let Some(c) = cr else {
+        return (0, 0, 0, 0, 0);
+    };
+    let funcs = c.functions.len();
+    let free = c.functions.iter().filter(|f| f.allocation_free).count();
+    let mut alloc_diags = 0usize;
+    let mut direct_cond = 0usize;
+    let mut unknown = 0usize;
+    for d in &c.diagnostics {
+        if is_alloc_diag(d.category) {
+            alloc_diags += 1;
+        }
+        if is_direct_or_cond(d.category) {
+            direct_cond += 1;
+        }
+        if d.category == LintCategory::HeapUnknownEffect {
+            unknown += 1;
+        }
+    }
+    (funcs, free, alloc_diags, direct_cond, unknown)
+}
+
+fn diag_counts_by_fn<'a>(cr: &'a CrateReport) -> FxHashMap<&'a str, usize> {
+    let mut map: FxHashMap<&'a str, usize> = FxHashMap::default();
+    for d in &cr.diagnostics {
+        if is_alloc_diag(d.category) {
+            *map.entry(d.function.as_str()).or_insert(0) += 1;
+        }
+    }
+    map
+}
+
+/// Compare two `WorkspaceReport`s (`before` baseline vs. `after` candidate).
+#[must_use]
+pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> ReportDiff {
+    let before_map: FxHashMap<&str, &CrateReport> = before
+        .crates
+        .iter()
+        .map(|c| (c.crate_name.as_str(), c))
+        .collect();
+    let after_map: FxHashMap<&str, &CrateReport> = after
+        .crates
+        .iter()
+        .map(|c| (c.crate_name.as_str(), c))
+        .collect();
+
+    let mut all_names: BTreeSet<&str> = BTreeSet::new();
+    all_names.extend(before_map.keys().copied());
+    all_names.extend(after_map.keys().copied());
+
+    let mut crates = Vec::with_capacity(all_names.len());
+    let mut totals = CrateDiff {
+        crate_name: "TOTAL".to_owned(),
+        ..CrateDiff::default()
+    };
+    let mut regressions = Vec::new();
+    let mut improvements = Vec::new();
+
+    for name in all_names {
+        let b_cr = before_map.get(name).copied();
+        let a_cr = after_map.get(name).copied();
+        let (fb, frb, adb, dcb, ub) = crate_counts(b_cr);
+        let (fa, fra, ada, dca, ua) = crate_counts(a_cr);
+
+        let cd = CrateDiff {
+            crate_name: name.to_owned(),
+            funcs_before: fb,
+            funcs_after: fa,
+            free_before: frb,
+            free_after: fra,
+            alloc_diags_before: adb,
+            alloc_diags_after: ada,
+            direct_cond_before: dcb,
+            direct_cond_after: dca,
+            unknown_before: ub,
+            unknown_after: ua,
+        };
+        totals.funcs_before += fb;
+        totals.funcs_after += fa;
+        totals.free_before += frb;
+        totals.free_after += fra;
+        totals.alloc_diags_before += adb;
+        totals.alloc_diags_after += ada;
+        totals.direct_cond_before += dcb;
+        totals.direct_cond_after += dca;
+        totals.unknown_before += ub;
+        totals.unknown_after += ua;
+        crates.push(cd);
+
+        if let (Some(bc), Some(ac)) = (b_cr, a_cr) {
+            let b_fns: FxHashMap<&str, &FunctionReportEntry> = bc
+                .functions
+                .iter()
+                .map(|f| (f.display_name.as_str(), f))
+                .collect();
+            let b_sites = diag_counts_by_fn(bc);
+            let a_sites = diag_counts_by_fn(ac);
+
+            for af in &ac.functions {
+                let fn_name = af.display_name.as_str();
+                let Some(bf) = b_fns.get(fn_name).copied() else {
+                    continue;
+                };
+                let sb = b_sites.get(fn_name).copied().unwrap_or(0);
+                let sa = a_sites.get(fn_name).copied().unwrap_or(0);
+
+                if bf.allocation_free && !af.allocation_free {
+                    let kind = if af.effects.may_allocate() || af.effects.may_reallocate() {
+                        FunctionDiffKind::BecameAllocating
+                    } else {
+                        FunctionDiffKind::BecameUnknown
+                    };
+                    regressions.push(FunctionDiff {
+                        crate_name: name.to_owned(),
+                        function: af.display_name.clone(),
+                        kind,
+                        sites_before: sb,
+                        sites_after: sa,
+                        primary_witness: af.primary_witness.clone(),
+                    });
+                } else if !bf.allocation_free && af.allocation_free {
+                    improvements.push(FunctionDiff {
+                        crate_name: name.to_owned(),
+                        function: af.display_name.clone(),
+                        kind: FunctionDiffKind::BecameAllocationFree,
+                        sites_before: sb,
+                        sites_after: sa,
+                        primary_witness: None,
+                    });
+                } else if sa > sb {
+                    regressions.push(FunctionDiff {
+                        crate_name: name.to_owned(),
+                        function: af.display_name.clone(),
+                        kind: FunctionDiffKind::MoreAllocationSites,
+                        sites_before: sb,
+                        sites_after: sa,
+                        primary_witness: af.primary_witness.clone(),
+                    });
+                } else if sa < sb {
+                    improvements.push(FunctionDiff {
+                        crate_name: name.to_owned(),
+                        function: af.display_name.clone(),
+                        kind: FunctionDiffKind::FewerAllocationSites,
+                        sites_before: sb,
+                        sites_after: sa,
+                        primary_witness: af.primary_witness.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    regressions.sort_by(|a, b| {
+        (b.sites_after as isize - b.sites_before as isize)
+            .cmp(&(a.sites_after as isize - a.sites_before as isize))
+            .then_with(|| a.crate_name.cmp(&b.crate_name))
+            .then_with(|| a.function.cmp(&b.function))
+    });
+    improvements.sort_by(|a, b| {
+        (b.sites_before as isize - b.sites_after as isize)
+            .cmp(&(a.sites_before as isize - a.sites_after as isize))
+            .then_with(|| a.crate_name.cmp(&b.crate_name))
+            .then_with(|| a.function.cmp(&b.function))
+    });
+
+    ReportDiff {
+        crates,
+        totals,
+        regressions,
+        improvements,
+    }
+}
+
+fn fmt_delta(before: usize, after: usize) -> String {
+    let delta = after as isize - before as isize;
+    if delta == 0 {
+        format!("{before} -> {after}")
+    } else {
+        format!("{before} -> {after} ({delta:+})")
+    }
+}
+
+/// Render a human-readable terminal diff table + regressions and improvements.
+#[must_use]
+pub fn render_diff(diff: &ReportDiff) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "HeapGuard Allocation Diff");
+    let _ = writeln!(
+        out,
+        "=========================================================================================="
+    );
+    let _ = writeln!(
+        out,
+        "{:<22} {:<18} {:<20} {:<20} {:<16}",
+        "Crate", "AllocFree", "AllocDiags", "Direct+Cond", "Unknown"
+    );
+    let _ = writeln!(
+        out,
+        "------------------------------------------------------------------------------------------"
+    );
+    for c in &diff.crates {
+        let _ = writeln!(
+            out,
+            "{:<22} {:<18} {:<20} {:<20} {:<16}",
+            c.crate_name,
+            fmt_delta(c.free_before, c.free_after),
+            fmt_delta(c.alloc_diags_before, c.alloc_diags_after),
+            fmt_delta(c.direct_cond_before, c.direct_cond_after),
+            fmt_delta(c.unknown_before, c.unknown_after),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "------------------------------------------------------------------------------------------"
+    );
+    let t = &diff.totals;
+    let _ = writeln!(
+        out,
+        "{:<22} {:<18} {:<20} {:<20} {:<16}",
+        t.crate_name,
+        fmt_delta(t.free_before, t.free_after),
+        fmt_delta(t.alloc_diags_before, t.alloc_diags_after),
+        fmt_delta(t.direct_cond_before, t.direct_cond_after),
+        fmt_delta(t.unknown_before, t.unknown_after),
+    );
+
+    if !diff.regressions.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Regressions ({}):", diff.regressions.len());
+        for r in &diff.regressions {
+            let _ = writeln!(
+                out,
+                "  [-] {}::{} [{}] (sites: {} -> {})",
+                r.crate_name,
+                r.function,
+                r.kind.label(),
+                r.sites_before,
+                r.sites_after
+            );
+            if let Some(w) = &r.primary_witness {
+                if !w.is_empty() {
+                    let _ = writeln!(out, "      witness: {}", w.join(" -> "));
+                }
+            }
+        }
+    }
+
+    if !diff.improvements.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Improvements ({}):", diff.improvements.len());
+        for imp in diff.improvements.iter().take(25) {
+            let _ = writeln!(
+                out,
+                "  [+] {}::{} [{}] (sites: {} -> {})",
+                imp.crate_name,
+                imp.function,
+                imp.kind.label(),
+                imp.sites_before,
+                imp.sites_after
+            );
+        }
+        if diff.improvements.len() > 25 {
+            let _ = writeln!(out, "  ... and {} more", diff.improvements.len() - 25);
+        }
+    }
+
+    out
+}

@@ -1,0 +1,75 @@
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Optional persistent workspace/crate configuration loaded from `heapguard.toml`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HeapGuardFileConfig {
+    /// Default analysis mode: `"fast"`, `"cached"`, or `"deep"`.
+    pub mode: Option<String>,
+    /// Enable workspace `--closed-world` CHA by default.
+    pub closed_world: bool,
+    /// Include `#[derive(...)]` implementations in diagnostics.
+    pub include_derives: bool,
+    /// Include panic/unwind cleanup paths.
+    pub include_unwind: bool,
+    /// Maximum interprocedural call depth.
+    pub max_depth: Option<usize>,
+    /// Default Cargo features to activate.
+    pub features: Vec<String>,
+    /// Activate all Cargo features by default.
+    pub all_features: bool,
+    /// Disable default Cargo features.
+    pub no_default_features: bool,
+    /// Additional custom allocator function paths (Layer 1 terminals).
+    pub custom_allocators: Vec<String>,
+    /// External or FFI function paths/symbols explicitly trusted as allocation-free.
+    pub assume_alloc_free: Vec<String>,
+    /// Trait path prefixes to keep open under `--closed-world`.
+    pub open_traits: Vec<String>,
+    /// Function queries enforced as allocation-free on every `check`.
+    pub assert_alloc_free: Vec<String>,
+    /// Fail `check` if any allocation diagnostic is emitted.
+    pub deny_alloc: bool,
+    /// Exclude `heap_unknown_effect` diagnostics from reports and `--deny-alloc` gates.
+    pub no_unknown: bool,
+}
+
+impl HeapGuardFileConfig {
+    /// Load configuration from an explicit `--config` path, or auto-discover `heapguard.toml`
+    /// in the manifest directory / workspace root.
+    pub fn load(
+        explicit: Option<&Path>,
+        manifest_path: Option<&Path>,
+    ) -> Result<Option<(PathBuf, Self)>> {
+        if let Some(path) = explicit {
+            let content = fs::read_to_string(path)
+                .with_context(|| format!("failed to read config file `{}`", path.display()))?;
+            let cfg: Self = toml::from_str(&content)
+                .with_context(|| format!("failed to parse TOML config `{}`", path.display()))?;
+            return Ok(Some((path.to_path_buf(), cfg)));
+        }
+
+        let start_dir: PathBuf = match manifest_path {
+            Some(mp) => mp
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(".")),
+            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+
+        let candidate = start_dir.join("heapguard.toml");
+        if candidate.is_file() {
+            let content = fs::read_to_string(&candidate)
+                .with_context(|| format!("failed to read `{}`", candidate.display()))?;
+            let cfg: Self = toml::from_str(&content)
+                .with_context(|| format!("failed to parse `{}`", candidate.display()))?;
+            return Ok(Some((candidate, cfg)));
+        }
+
+        Ok(None)
+    }
+}

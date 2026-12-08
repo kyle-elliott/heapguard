@@ -1,0 +1,46 @@
+use heapguard_analysis::SourceSpan;
+use rustc_middle::ty::TyCtxt;
+use rustc_span::{ExpnKind, MacroKind, Span};
+
+/// Project a span out of macro expansions to its originating source callsite in user code.
+///
+/// For example, an allocation deep inside `format!("value: {}", n)` or `vec![1, 2, 3]`
+/// projects back to the `format!(...)` or `vec![...]` invocation span.
+#[must_use]
+pub fn project_to_user_span(span: Span) -> Span {
+    if span.from_expansion() {
+        span.source_callsite()
+    } else {
+        span
+    }
+}
+
+/// Returns true if `span` originates inside a `#[derive(...)]` or attribute macro expansion
+/// (as opposed to user-written code or bang macros like `format!()` / `vec![]`).
+#[must_use]
+pub fn is_from_derive_macro(span: Span) -> bool {
+    if !span.from_expansion() {
+        return false;
+    }
+    let expn = span.ctxt().outer_expn_data();
+    matches!(expn.kind, ExpnKind::Macro(MacroKind::Derive | MacroKind::Attr, _))
+}
+
+/// Convert a `rustc_span::Span` into a compiler-independent `SourceSpan`.
+#[must_use]
+pub fn to_source_span(tcx: TyCtxt<'_>, span: Span) -> SourceSpan {
+    let projected = project_to_user_span(span);
+    if projected.is_dummy() {
+        return SourceSpan::default();
+    }
+    let sm = tcx.sess.source_map();
+    let loc = sm.lookup_char_pos(projected.lo());
+    let file = sm.filename_for_diagnostics(&loc.file.name).to_string();
+    SourceSpan {
+        file,
+        line: loc.line as u32,
+        col: (loc.col_display + 1) as u32,
+        byte_start: projected.lo().0,
+        byte_end: projected.hi().0,
+    }
+}

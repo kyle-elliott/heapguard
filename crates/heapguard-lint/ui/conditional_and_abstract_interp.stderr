@@ -1,0 +1,129 @@
+warning: Heap allocation · 1024 bytes
+  --> $DIR/conditional_and_abstract_interp.rs:6:27
+   |
+LL |     let mut v: Vec<u64> = Vec::with_capacity(128);
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           bounded_vec_loop_then_overflow()
+             └─ std::vec::Vec::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 1024 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Conditional allocation · capacity exhausted (128/128)
+  --> $DIR/conditional_and_abstract_interp.rs:12:5
+   |
+LL |     v.push(128);
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           bounded_vec_loop_then_overflow()
+             └─ std::vec::Vec::<u64>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Potential allocation · input-dependent
+  --> $DIR/conditional_and_abstract_interp.rs:17:5
+   |
+LL |     s.clone()
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           string_clone_conditional()
+             └─ <std::string::String as std::clone::Clone>::clone()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Heap allocation
+  --> $DIR/conditional_and_abstract_interp.rs:27:14
+   |
+LL |     let _r = borrowed.to_mut();
+   |              ^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           cow_borrowed_allocates()
+             └─ std::borrow::Cow::<'_, str>::to_mut()
+                  └─ ToOwned::to_owned()
+                       └─ allocator::allocate()
+   = note: condition: borrowed variant
+
+warning: Potential allocation · iterator-dependent
+  --> $DIR/conditional_and_abstract_interp.rs:31:5
+   |
+LL |     slice.iter().copied().collect()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           iterator_collect_dependent()
+             └─ <std::iter::Copied<std::slice::Iter<'_, u64>> as std::iter::Iterator>::collect::<std::vec::Vec<u64>>()
+                  └─ FromIterator::from_iter()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: iterator-dependent
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/conditional_and_abstract_interp.rs:35:13
+   |
+LL |     let _ = bounded_vec_loop_then_overflow();
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ bounded_vec_loop_then_overflow()
+                  └─ std::vec::Vec::<u64>::with_capacity()
+                       └─ RawVec::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: allocation size: 1024 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/conditional_and_abstract_interp.rs:37:13
+   |
+LL |     let _ = string_clone_conditional(&s);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ string_clone_conditional()
+                  └─ <std::string::String as std::clone::Clone>::clone()
+                       └─ Vec::clone()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/conditional_and_abstract_interp.rs:39:5
+   |
+LL |     cow_borrowed_allocates();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ cow_borrowed_allocates()
+                  └─ std::borrow::Cow::<'_, str>::to_mut()
+                       └─ ToOwned::to_owned()
+                            └─ allocator::allocate()
+   = note: condition: borrowed variant
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/conditional_and_abstract_interp.rs:40:13
+   |
+LL |     let _ = iterator_collect_dependent(&[1, 2, 3]);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ iterator_collect_dependent()
+                  └─ <std::iter::Copied<std::slice::Iter<'_, u64>> as std::iter::Iterator>::collect::<std::vec::Vec<u64>>()
+                       └─ FromIterator::from_iter()
+                            └─ RawVec::grow_one()
+                                 └─ allocator::allocate()
+   = note: condition: iterator-dependent
+
+warning: 9 warnings emitted
+

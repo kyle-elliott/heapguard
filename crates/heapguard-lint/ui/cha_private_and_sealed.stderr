@@ -1,0 +1,58 @@
+warning: Heap allocation · 8 bytes
+  --> $DIR/cha_private_and_sealed.rs:43:17
+   |
+LL |         let b = Box::new(x);
+   |                 ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <AllocImpl as MixedEngine>::run()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cha_private_and_sealed.rs:49:5
+   |
+LL |     e.run(x)
+   |     ^^^^^^^^
+   |
+   = note: allocation witness:
+           call_mixed_engine()
+             └─ <AllocImpl as MixedEngine>::run()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Unknown · unresolved dynamic dispatch
+  --> $DIR/cha_private_and_sealed.rs:88:5
+   |
+LL |     b.ping()
+   |     ^^^^^^^^
+   |
+   = note: allocation witness:
+           call_blanket()
+             └─ OpenBlanket::ping (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/cha_private_and_sealed.rs:129:13
+   |
+LL |     let _ = call_mixed_engine(&al, 4);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ call_mixed_engine()
+                  └─ <AllocImpl as MixedEngine>::run()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: 4 warnings emitted
+

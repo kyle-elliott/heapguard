@@ -1,0 +1,277 @@
+//! Allocation witness rendering, diagnostic projection, structured JSON & SARIF 2.1.0
+//! reporting, terminal summary tables, and cross-crate summary caching for HeapGuard.
+
+pub mod diagnostic;
+pub mod diff;
+pub mod report;
+pub mod sarif;
+pub mod summary;
+
+pub use diagnostic::{LintCategory, ProjectedDiagnostic, project_site, render_witness_tree};
+pub use diff::{CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, diff_reports, render_diff};
+pub use report::{
+    CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionReportEntry,
+    TraitImplSummary, WorkspaceChaIndex, WorkspaceReport,
+};
+pub use sarif::to_sarif;
+pub use summary::{render_effect_card, render_hotspots, render_workspace_summary};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heapguard_analysis::{
+        AllocationSite, SourceSpan, Witness, WitnessFrame, WitnessId, WitnessStore,
+    };
+    use heapguard_models::{
+        AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, EffectSummary,
+        ExtendedEffects, HeapEffects,
+    };
+
+    #[test]
+    fn renders_witness_tree_matching_spec() {
+        let w = Witness {
+            id: WitnessId(0),
+            call_edges: 2,
+            frames: vec![
+                WitnessFrame::named("decode_instruction"),
+                WitnessFrame::named("decode_operands"),
+                WitnessFrame::named("Vec<Operand>::push"),
+                WitnessFrame::named("RawVec::grow_one"),
+                WitnessFrame::named("allocator::allocate"),
+            ],
+        };
+        let rendered = render_witness_tree(&w);
+        assert_eq!(
+            rendered,
+            "\
+decode_instruction()
+  └─ decode_operands()
+       └─ Vec<Operand>::push()
+            └─ RawVec::grow_one()
+                 └─ allocator::allocate()"
+        );
+    }
+
+    #[test]
+    fn projects_all_diagnostic_headlines() {
+        let mut store = WitnessStore::new();
+        let wid = store.insert(vec![WitnessFrame::named("Box::<u64>::new")], 0);
+
+        let direct = AllocationSite {
+            kind: AllocationKind::Direct,
+            effects: EffectSummary::definite(HeapEffects::ALLOCATE),
+            size: AbstractSize::Exact(8),
+            condition: AbstractPredicate::Always,
+            multiplicity: AbstractCount::One,
+            witness: wid,
+            span: SourceSpan::default(),
+            target_name: "Box::<u64>::new".into(),
+            call_edges: 0,
+            is_unwind_path: false,
+            detail: None,
+        };
+        let proj = project_site(&direct, &store);
+        assert_eq!(proj.category, LintCategory::HeapAllocation);
+        assert_eq!(proj.headline, "Heap allocation · 8 bytes");
+
+        let transitive = AllocationSite {
+            kind: AllocationKind::Transitive,
+            call_edges: 3,
+            ..direct.clone()
+        };
+        let proj_t = project_site(&transitive, &store);
+        assert_eq!(proj_t.category, LintCategory::HeapTransitiveAllocation);
+        assert_eq!(proj_t.headline, "Transitive allocation · 3 call edges");
+
+        let dyn_unknown = AllocationSite {
+            kind: AllocationKind::Unknown,
+            effects: EffectSummary::unknown(),
+            condition: AbstractPredicate::UnresolvedDynamicDispatch,
+            ..direct
+        };
+        let proj_u = project_site(&dyn_unknown, &store);
+        assert_eq!(proj_u.category, LintCategory::HeapUnknownEffect);
+        assert_eq!(proj_u.headline, "Unknown · unresolved dynamic dispatch");
+    }
+
+    #[test]
+    fn renders_effect_card_and_sarif() {
+        let func = FunctionReportEntry {
+            key: "decode_instruction".into(),
+            display_name: "decode_instruction".into(),
+            is_local: true,
+            effects: EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
+            extended_effects: ExtendedEffects::HEAP_ALLOCATE
+                | ExtendedEffects::HEAP_REALLOCATE
+                | ExtendedEffects::PANIC,
+            allocation_free: false,
+            asserted_alloc_free: false,
+            primary_witness: Some(vec![
+                "decode_instruction".into(),
+                "decode_operands".into(),
+                "Vec<Operand>::push".into(),
+            ]),
+        };
+        let card = render_effect_card("decoder", &func);
+        assert!(card.contains("Heap allocation:   May"));
+        assert!(card.contains("Heap reallocation: May"));
+        assert!(card.contains("Panic:             May"));
+        assert!(card.contains("FFI:               None"));
+
+        let ws = WorkspaceReport::from_crates(vec![CrateReport {
+            schema_version: 1,
+            crate_name: "decoder".into(),
+            functions: vec![func],
+            diagnostics: vec![ExprReportEntry {
+                function: "decode_instruction".into(),
+                span: SourceSpan {
+                    file: "src/decoder.rs".into(),
+                    line: 12,
+                    col: 5,
+                    byte_start: 100,
+                    byte_end: 120,
+                },
+                category: LintCategory::HeapTransitiveAllocation,
+                headline: "Transitive allocation · 2 call edges".into(),
+                witness: vec!["decode_instruction".into(), "decode_operands".into()],
+                witness_tree: "decode_instruction()\n  └─ decode_operands()".into(),
+                condition: Some("condition: capacity exhausted".into()),
+                size: None,
+                call_edges: 2,
+            }],
+        }]);
+
+        let sarif = to_sarif(&ws);
+        assert_eq!(sarif["version"], "2.1.0");
+        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "heap_transitive_allocation");
+    }
+
+    #[test]
+    fn workspace_cha_index_merge_open_and_blanket_guards() {
+        let mut c1 = CrateSummaryCache {
+            schema_version: 1,
+            crate_name: "plat_a".into(),
+            ..Default::default()
+        };
+        c1.trait_impls.insert(
+            "core_lib::Codec::encode".into(),
+            vec![TraitImplSummary {
+                impl_cache_key: "plat_a::FastCodec::encode".into(),
+                impl_display_name: "<FastCodec as Codec>::encode".into(),
+                is_non_delegating_blanket: false,
+                summary: CachedFunctionSummary {
+                    display_name: "<FastCodec as Codec>::encode".into(),
+                    def_path: "plat_a::FastCodec::encode".into(),
+                    effects: EffectSummary::bottom(),
+                    extended_effects: ExtendedEffects::empty(),
+                    witness_frames: Vec::new(),
+                    call_edges: 0,
+                },
+            }],
+        );
+        c1.trait_impls.insert(
+            "core_lib::BlanketTrait::run".into(),
+            vec![TraitImplSummary {
+                impl_cache_key: "plat_a::blanket".into(),
+                impl_display_name: "impl<T> BlanketTrait for T".into(),
+                is_non_delegating_blanket: true,
+                summary: CachedFunctionSummary {
+                    display_name: "blanket".into(),
+                    def_path: "plat_a::blanket".into(),
+                    effects: EffectSummary::unknown(),
+                    extended_effects: ExtendedEffects::empty(),
+                    witness_frames: Vec::new(),
+                    call_edges: 0,
+                },
+            }],
+        );
+
+        let idx = WorkspaceChaIndex::merge_from_caches(&[c1.clone()], vec![]);
+        assert_eq!(
+            idx.lookup("core_lib::Codec::encode", "core_lib::Codec::encode")
+                .map(<[TraitImplSummary]>::len),
+            Some(1)
+        );
+        // Non-delegating blanket impl must conservatively decline lookup
+        assert!(
+            idx.lookup("core_lib::BlanketTrait::run", "core_lib::BlanketTrait::run")
+                .is_none()
+        );
+        // Stdlib traits always remain open
+        assert!(idx.is_trait_open("core::ops::FnMut::call_mut", "std::ops::FnMut::call_mut"));
+
+        // Explicit `--open-trait` keeps a workspace trait open
+        let idx_open =
+            WorkspaceChaIndex::merge_from_caches(&[c1], vec!["core_lib::Codec".into()]);
+        assert!(
+            idx_open
+                .lookup("core_lib::Codec::encode", "core_lib::Codec::encode")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn diff_reports_detects_regressions_and_improvements() {
+        let mk_fn = |name: &str, free: bool, alloc: bool| FunctionReportEntry {
+            key: name.into(),
+            display_name: name.into(),
+            is_local: true,
+            effects: if free {
+                EffectSummary::bottom()
+            } else if alloc {
+                EffectSummary::definite(HeapEffects::ALLOCATE)
+            } else {
+                EffectSummary::unknown()
+            },
+            extended_effects: ExtendedEffects::empty(),
+            allocation_free: free,
+            asserted_alloc_free: false,
+            primary_witness: if free { None } else { Some(vec![name.into(), "Box::new".into()]) },
+        };
+        let mk_diag = |func: &str| ExprReportEntry {
+            function: func.into(),
+            span: SourceSpan::default(),
+            category: LintCategory::HeapAllocation,
+            headline: "Heap allocation".into(),
+            witness: vec![func.into(), "Box::new".into()],
+            witness_tree: String::new(),
+            condition: None,
+            size: None,
+            call_edges: 1,
+        };
+
+        let before = WorkspaceReport::from_crates(vec![CrateReport {
+            schema_version: 1,
+            crate_name: "demo".into(),
+            functions: vec![
+                mk_fn("hot_path", true, false),
+                mk_fn("old_alloc", false, true),
+            ],
+            diagnostics: vec![mk_diag("old_alloc")],
+        }]);
+        let after = WorkspaceReport::from_crates(vec![CrateReport {
+            schema_version: 1,
+            crate_name: "demo".into(),
+            functions: vec![
+                mk_fn("hot_path", false, true),
+                mk_fn("old_alloc", true, false),
+            ],
+            diagnostics: vec![mk_diag("hot_path")],
+        }]);
+
+        let d = diff_reports(&before, &after);
+        assert!(d.has_regressions());
+        assert_eq!(d.regressions.len(), 1);
+        assert_eq!(d.regressions[0].function, "hot_path");
+        assert_eq!(d.regressions[0].kind, FunctionDiffKind::BecameAllocating);
+        assert_eq!(d.improvements.len(), 1);
+        assert_eq!(d.improvements[0].function, "old_alloc");
+        assert_eq!(d.improvements[0].kind, FunctionDiffKind::BecameAllocationFree);
+
+        let rendered = render_diff(&d);
+        assert!(rendered.contains("Regressions (1):"));
+        assert!(rendered.contains("demo::hot_path"));
+        assert!(rendered.contains("Improvements (1):"));
+        assert!(rendered.contains("demo::old_alloc"));
+    }
+}

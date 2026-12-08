@@ -1,0 +1,95 @@
+warning: Heap allocation · 8 bytes
+  --> $DIR/coverage_closures.rs:38:13
+   |
+LL |     let b = Box::new(x);
+   |             ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           mixed_alloc()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/coverage_closures.rs:49:5
+   |
+LL |     f(x)
+   |     ^^^^
+   |
+   = note: allocation witness:
+           call_mixed_simd()
+             └─ mixed_alloc()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/coverage_closures.rs:83:9
+   |
+LL |         (self.cb)(x)
+   |         ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           PoisonedVTable::invoke()
+             └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Heap allocation
+  --> $DIR/coverage_closures.rs:89:19
+   |
+LL |     let mut map = HashMap::with_capacity(16);
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           preallocated_hashmap()
+             └─ std::collections::HashMap::<u64, u64>::with_capacity()
+                  └─ hashbrown::RawTable::with_capacity()
+                       └─ allocator::allocate()
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/coverage_closures.rs:99:13
+   |
+LL |     let _ = call_mixed_simd(20);
+   |             ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ call_mixed_simd()
+                  └─ mixed_alloc()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/coverage_closures.rs:107:13
+   |
+LL |     let _ = pv.invoke(3);
+   |             ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ PoisonedVTable::invoke()
+                  └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/coverage_closures.rs:109:13
+   |
+LL |     let _ = preallocated_hashmap();
+   |             ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ preallocated_hashmap()
+                  └─ std::collections::HashMap::<u64, u64>::with_capacity()
+                       └─ hashbrown::RawTable::with_capacity()
+                            └─ allocator::allocate()
+
+warning: 7 warnings emitted
+

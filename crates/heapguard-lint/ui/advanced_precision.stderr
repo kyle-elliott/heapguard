@@ -1,0 +1,157 @@
+warning: Heap allocation · 16 bytes
+  --> $DIR/advanced_precision.rs:4:17
+   |
+LL |     let mut s = String::with_capacity(16);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           string_literal_capacity_tracking()
+             └─ std::string::String::with_capacity()
+                  └─ Vec::with_capacity()
+                       └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Conditional allocation · capacity exhausted (20 > 16)
+  --> $DIR/advanced_precision.rs:10:5
+   |
+LL |     s.push_str("overflow!");
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           string_literal_capacity_tracking()
+             └─ std::string::String::push_str()
+                  └─ Vec::reserve()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 1 byte
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/advanced_precision.rs:19:5
+   |
+LL |     Box::new(7u64)
+   |     ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           make_box()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/advanced_precision.rs:29:13
+   |
+LL |     let _ = alloc_fn();
+   |             ^^^^^^^^^^
+   |
+   = note: allocation witness:
+           const_fn_ptr_resolution()
+             └─ make_box()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/advanced_precision.rs:44:17
+   |
+LL |         let _ = Box::new(1u64);
+   |                 ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <AllocTask as Task>::run()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/advanced_precision.rs:57:5
+   |
+LL |     t2.run();
+   |     ^^^^^^^^
+   |
+   = note: allocation witness:
+           local_dyn_devirtualization()
+             └─ <AllocTask as Task>::run()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Unknown · FFI boundary
+  --> $DIR/advanced_precision.rs:66:9
+   |
+LL |         external_c_hook();
+   |         ^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           calls_ffi()
+             └─ external_c_hook()
+                  └─ external_c_hook (FFI)
+   = note: condition: FFI boundary
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/advanced_precision.rs:71:13
+   |
+LL |     let _ = string_literal_capacity_tracking();
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ string_literal_capacity_tracking()
+                  └─ std::string::String::with_capacity()
+                       └─ Vec::with_capacity()
+                            └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/advanced_precision.rs:72:5
+   |
+LL |     const_fn_ptr_resolution();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ const_fn_ptr_resolution()
+                  └─ make_box()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/advanced_precision.rs:73:5
+   |
+LL |     local_dyn_devirtualization();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ local_dyn_devirtualization()
+                  └─ <AllocTask as Task>::run()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Unknown · FFI boundary
+  --> $DIR/advanced_precision.rs:74:5
+   |
+LL |     calls_ffi();
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ calls_ffi()
+                  └─ external_c_hook()
+                       └─ external_c_hook (FFI)
+   = note: condition: FFI boundary
+
+warning: 11 warnings emitted
+

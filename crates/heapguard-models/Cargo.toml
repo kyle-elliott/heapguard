@@ -1,0 +1,12 @@
+[package]
+name = "heapguard-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Allocation effect lattice, allocator terminals, and standard library semantic models for HeapGuard"
+
+[dependencies]
+bitflags.workspace = true
+serde.workspace = true

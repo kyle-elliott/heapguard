@@ -1,0 +1,29 @@
+[package]
+name = "heapguard_lint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Dylint integration and diagnostics frontend for HeapGuard"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[dependencies]
+dylint_linting.workspace = true
+heapguard-analysis.workspace = true
+heapguard-models.workspace = true
+heapguard-report.workspace = true
+heapguard-rustc.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+dylint_testing.workspace = true
+serde_json.workspace = true
+tempfile = "3"

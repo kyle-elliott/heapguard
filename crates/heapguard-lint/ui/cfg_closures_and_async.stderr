@@ -1,0 +1,204 @@
+warning: Heap allocation · 16 bytes
+  --> $DIR/cfg_closures_and_async.rs:4:27
+   |
+LL |     let mut v: Vec<u64> = Vec::with_capacity(2);
+   |                           ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           cfg_branch_join_proves_capacity()
+             └─ std::vec::Vec::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Conditional allocation · capacity exhausted (2/2)
+  --> $DIR/cfg_closures_and_async.rs:13:5
+   |
+LL |     v.push(4);
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           cfg_branch_join_proves_capacity()
+             └─ std::vec::Vec::<u64>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Heap allocation · 64 bytes
+  --> $DIR/cfg_closures_and_async.rs:19:27
+   |
+LL |     let mut v: Vec<u64> = Vec::with_capacity(cap);
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           arith_capacity_and_extend_slice()
+             └─ std::vec::Vec::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 64 bytes
+
+warning: Conditional allocation · capacity exhausted (9 > 8)
+  --> $DIR/cfg_closures_and_async.rs:23:5
+   |
+LL |     v.extend_from_slice(&[5, 6, 7, 8, 9]);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           arith_capacity_and_extend_slice()
+             └─ std::vec::Vec::<u64>::extend_from_slice()
+                  └─ RawVec::reserve()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 8 bytes
+
+warning: Conditional allocation · capacity > 0
+  --> $DIR/cfg_closures_and_async.rs:28:5
+   |
+LL |     Vec::with_capacity(count)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           symbolic_param_capacity()
+             └─ std::vec::Vec::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: condition: capacity > 0
+   = note: allocation size: symbolic (count * 8 bytes)
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/cfg_closures_and_async.rs:36:5
+   |
+LL |     x.map(|v| Box::new(v))
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           option_map_allocates()
+             └─ std::option::Option::<u64>::map::<std::boxed::Box<u64>, {closure@$DIR/cfg_closures_and_async.rs:36:11: 36:14}>()
+                  └─ option_map_allocates::{closure#0}()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/cfg_closures_and_async.rs:44:5
+   |
+LL |     x.map(Box::new)
+   |     ^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           fndef_combinator_allocates()
+             └─ std::option::Option::<u64>::map::<std::boxed::Box<u64>, fn(u64) -> std::boxed::Box<u64> {std::boxed::Box::<u64>::new}>()
+                  └─ <fn(u64) -> std::boxed::Box<u64> {std::boxed::Box::<u64>::new} as std::ops::FnOnce<(u64,)>>::call_once()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cfg_closures_and_async.rs:52:13
+   |
+LL |     let _ = cfg_branch_join_proves_capacity(true);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ cfg_branch_join_proves_capacity()
+                  └─ std::vec::Vec::<u64>::with_capacity()
+                       └─ RawVec::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cfg_closures_and_async.rs:53:13
+   |
+LL |     let _ = arith_capacity_and_extend_slice();
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ arith_capacity_and_extend_slice()
+                  └─ std::vec::Vec::<u64>::with_capacity()
+                       └─ RawVec::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: allocation size: 64 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cfg_closures_and_async.rs:54:13
+   |
+LL |     let _ = symbolic_param_capacity(10);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ symbolic_param_capacity()
+                  └─ std::vec::Vec::<u64>::with_capacity()
+                       └─ RawVec::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: condition: capacity > 0
+   = note: allocation size: symbolic (count * 8 bytes)
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/cfg_closures_and_async.rs:56:13
+   |
+LL |     let _ = option_map_allocates(Some(1));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ option_map_allocates()
+                  └─ std::option::Option::<u64>::map::<std::boxed::Box<u64>, {closure@$DIR/cfg_closures_and_async.rs:36:11: 36:14}>()
+                       └─ option_map_allocates::{closure#0}()
+                            └─ std::boxed::Box::<u64>::new()
+                                 └─ alloc::alloc::exchange_malloc()
+                                      └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/cfg_closures_and_async.rs:58:13
+   |
+LL |     let _ = fndef_combinator_allocates(Some(1));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ fndef_combinator_allocates()
+                  └─ std::option::Option::<u64>::map::<std::boxed::Box<u64>, fn(u64) -> std::boxed::Box<u64> {std::boxed::Box::<u64>::new}>()
+                       └─ <fn(u64) -> std::boxed::Box<u64> {std::boxed::Box::<u64>::new} as std::ops::FnOnce<(u64,)>>::call_once()
+                            └─ std::boxed::Box::<u64>::new()
+                                 └─ alloc::alloc::exchange_malloc()
+                                      └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/cfg_closures_and_async.rs:36:15
+   |
+LL |     x.map(|v| Box::new(v))
+   |               ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           option_map_allocates::{closure#0}()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/cfg_closures_and_async.rs:48:5
+   |
+LL |     Box::new(42u64)
+   |     ^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           async_alloc::{closure#0}()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: 14 warnings emitted
+
