@@ -691,7 +691,9 @@ fn run_cargo_check(
     deep_mir: bool,
     quiet_compiler: bool,
 ) -> Result<()> {
-    let mut cmd = Command::new("cargo");
+    // The toolchain's own cargo and rustc: a version-manager shim (mise, proxies with a pinned
+    // `RUSTUP_TOOLCHAIN`) would otherwise compile with another toolchain the lint cannot load into.
+    let mut cmd = Command::new(rt.toolchain_bin.join("cargo"));
     cmd.arg("check");
     if let Some(mp) = &common.manifest_path {
         cmd.arg("--manifest-path").arg(mp);
@@ -749,7 +751,11 @@ fn run_cargo_check(
 
     let dylint_libs = serde_json::to_string(&[rt.lint_lib_path.to_string_lossy().as_ref()])?;
 
+    // An empty `RUSTC_WRAPPER` overrides a configured `build.rustc-wrapper`: a caching wrapper
+    // (sccache) would replay cached outputs without running the lint and writing its reports.
     cmd.env("PATH", new_path)
+        .env("RUSTC", rt.toolchain_bin.join("rustc"))
+        .env("RUSTC_WRAPPER", "")
         .env("RUSTUP_TOOLCHAIN", &rt.toolchain)
         .env("DYLINT_LIBS", dylint_libs)
         .env("RUSTC_WORKSPACE_WRAPPER", &rt.driver_path)
@@ -964,13 +970,31 @@ fn topological_order(
     result
 }
 
+/// The nightly toolchain the analysis runs on: `HEAPGUARD_TOOLCHAIN`, else the toolchain the
+/// `heapguard_lint@<toolchain>` library installed next to this executable was built for (the lint
+/// only loads into that exact `rustc_driver`), else `nightly`.
+fn requested_toolchain() -> String {
+    if let Ok(tc) = env::var("HEAPGUARD_TOOLCHAIN") {
+        return tc;
+    }
+    let prefix = format!("{}heapguard_lint@", env::consts::DLL_PREFIX);
+    let installed = env::current_exe().ok().and_then(|exe| {
+        fs::read_dir(exe.parent()?).ok()?.flatten().find_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            Some(name.strip_prefix(&prefix)?.strip_suffix(env::consts::DLL_SUFFIX)?.to_owned())
+        })
+    });
+    installed.unwrap_or_else(|| "nightly".to_owned())
+}
+
 fn discover_runtime(common: &CommonArgs) -> Result<RuntimeEnv> {
+    let requested = requested_toolchain();
     let rustc_out = Command::new("rustup")
-        .args(["which", "rustc", "--toolchain", "nightly"])
+        .args(["which", "rustc", "--toolchain", &requested])
         .output()
-        .context("failed to run `rustup which rustc --toolchain nightly`")?;
+        .with_context(|| format!("failed to run `rustup which rustc --toolchain {requested}`"))?;
     if !rustc_out.status.success() {
-        bail!("nightly toolchain not found; install nightly with `rustc-dev` component");
+        bail!("toolchain `{requested}` not found; install it with the `rustc-dev` component");
     }
     let rustc_path = PathBuf::from(String::from_utf8_lossy(&rustc_out.stdout).trim());
     let toolchain_bin = rustc_path
