@@ -123,11 +123,11 @@ cargo-heapguard summary --mode cached --workspace
 | `heap_deallocation` | `allow` | Explicit deallocation or heap-owning drop glue (opt-in via `#[warn(heap_deallocation)]`) |
 | `heap_conditional_allocation` | `warn` | Conditional allocation (`Vec::push`, `String::push_str`, `String::clone`, `format!`, `Iterator::collect`, `Cow::to_mut`, `HashMap::insert`) |
 | `heap_transitive_allocation` | `warn` | Allocation inherited transitively across one or more callee edges |
-| `heap_unknown_effect` | `warn` | Unresolved dynamic dispatch (`&dyn Trait`), function pointers, FFI boundaries, or opaque external calls |
+| `heap_unknown_effect` | `warn` | Unresolved dynamic dispatch (`&dyn Trait`), trait methods of type parameters in generic bodies, function pointers, FFI boundaries, or opaque external calls |
 
 ## Key Analysis Capabilities
 
-- **Monomorphization-aware interprocedural analysis**: `fn duplicate<T: Clone>(x: &T) -> T` is proven allocation-free for `duplicate::<u64>` and `duplicate::<Arc<u64>>`, while flagging `duplicate::<String>` and `duplicate::<Box<u64>>` with full monomorphized witnesses.
+- **Monomorphization-aware interprocedural analysis**: `fn duplicate<T: Clone>(x: &T) -> T` is proven allocation-free for `duplicate::<u64>` and `duplicate::<Arc<u64>>`, while flagging `duplicate::<String>` and `duplicate::<Box<u64>>` with full monomorphized witnesses. The generic body itself (`duplicate::<T>`) is not allocation-free: its `<T as Clone>::clone` may run any implementation, so it is `heap_unknown_effect` unless closed-by-privacy or `--closed-world` CHA resolves the trait.
 - **ZST & empty-collection awareness**: `Box::new(())`, `Vec::new()`, `Vec::with_capacity(0)`, `HashMap::default()`, and `Arc::clone(&a)` are proven allocation-free.
 - **Abstract interpretation for conditional allocations**:
   - Tracks constant integers, `Vec` / `String` / `VecDeque` length and capacity intervals, relational `len < capacity` invariants, counted `for _ in start..end` / `start..=end` loops, string-literal byte lengths in `String::push_str`, and `Cow::Borrowed`/`Owned` discriminants.

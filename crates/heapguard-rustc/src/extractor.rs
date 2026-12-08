@@ -366,14 +366,23 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
 
         // 2. Check cross-crate cached summaries (only for external/upstream crates, and skip
         //    when we have a 1-CFA specialization with available MIR so we analyze the
-        //    specialized body instead of using an unspecialized summary!).
-        if !is_local && (spec_ctx.is_empty() || !self.tcx.is_mir_available(def_id)) {
-            let cached_opt = self
-                .cached_summaries
-                .get(cache_key.as_str())
-                .or_else(|| self.cached_summaries.get(key.as_str()))
-                .or_else(|| self.cached_summaries.get(def_path.as_str()))
-                .copied();
+        //    specialized body instead of using an unspecialized summary!). The summary of a
+        //    generic function under its path is the polymorphic one, where calls through its type
+        //    parameters are unknown: an instance with MIR is analyzed with its own arguments.
+        let mir_available = self.tcx.is_mir_available(def_id);
+        let generic_with_mir = mir_available
+            && (instance.args.types().next().is_some() || instance.args.consts().next().is_some());
+        if !is_local && (spec_ctx.is_empty() || !mir_available) {
+            let by_instance = self.cached_summaries.get(key.as_str());
+            let cached_opt = if generic_with_mir {
+                by_instance
+            } else {
+                self.cached_summaries
+                    .get(cache_key.as_str())
+                    .or(by_instance)
+                    .or_else(|| self.cached_summaries.get(def_path.as_str()))
+            }
+            .copied();
             if let Some(cached) = cached_opt {
                 let node = self.graph.node_mut(node_id);
                 node.is_model_derived = true;
@@ -1067,10 +1076,31 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                             );
                         }
 
+                        // A trait method of a type parameter in a polymorphic body (`source.size()`
+                        // with `S: Source`): any implementation may run, so it is unknown unless
+                        // CHA closes the trait. Monomorphized instances resolve it to the impl.
                         if ty::TypeVisitableExt::has_param(&callee_args) {
+                            let display =
+                                self.tcx.def_path_str_with_args(*callee_def_id, callee_args);
+                            if let Some(resolved_cha) = self.try_resolve_virtual_cha(
+                                caller_instance,
+                                caller_typing_env,
+                                *callee_def_id,
+                                callee_args,
+                                &def_path,
+                                args,
+                                indirect_facts,
+                                call_span,
+                                depth,
+                                spec_depth,
+                            ) {
+                                return resolved_cha;
+                            }
+                            let trait_method_key = canonical_def_key(self.tcx, *callee_def_id);
+                            self.unresolved_virtual_methods.insert(trait_method_key);
                             return (
-                                CallTarget::Unresolved(UnresolvedReason::OpaqueExternal),
-                                String::new(),
+                                CallTarget::Unresolved(UnresolvedReason::TypeParameter),
+                                display,
                                 None,
                                 AbstractSize::Unknown,
                                 ext,

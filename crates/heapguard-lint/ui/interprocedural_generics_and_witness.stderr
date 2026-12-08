@@ -1,3 +1,15 @@
+warning: Unknown · trait method of a type parameter
+  --> $DIR/interprocedural_generics_and_witness.rs:9:5
+   |
+LL |     x.clone()
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           duplicate::<T>()
+             └─ <T as std::clone::Clone>::clone (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
 warning: Transitive allocation · 1 call edge
   --> $DIR/interprocedural_generics_and_witness.rs:24:5
    |
@@ -130,5 +142,5 @@ LL |     decode_instruction(&mut ops);
    = note: condition: capacity exhausted
    = note: allocation size: 8 bytes
 
-warning: 9 warnings emitted
+warning: 10 warnings emitted
 

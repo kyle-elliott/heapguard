@@ -645,3 +645,71 @@ pub fn call_ffi(x: u64) -> u64 {
         String::from_utf8_lossy(&ffi_pass.stderr)
     );
 }
+
+/// napbat/heapguard#3: `--assert-alloc-free` must not pass a generic function whose trait-method
+/// call through a type parameter may allocate; its allocating instance must show the impl.
+#[test]
+fn cli_generic_trait_parameter_call_is_not_allocation_free() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"generic_repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"pub trait Source { fn size(&self) -> usize; }
+
+/// Any implementation may allocate, so this is not provably allocation-free.
+pub fn generic_size<S: Source>(source: &S) -> usize { source.size() }
+
+pub struct Heap;
+impl Source for Heap { fn size(&self) -> usize { vec![1u8, 2, 3].len() } }
+
+pub struct Stack;
+impl Source for Stack { fn size(&self) -> usize { 3 } }
+
+pub fn heap_size() -> usize { generic_size(&Heap) }
+
+pub fn stack_size() -> usize { generic_size(&Stack) }
+"#,
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let check = |query: &str| {
+        Command::new(cli_bin())
+            .args(["check", "--mode", "deep", "--manifest-path"])
+            .arg(&manifest)
+            .args(["--format", "json", "--assert-alloc-free", query])
+            .output()
+            .expect("run cargo-heapguard check")
+    };
+
+    let generic = check("generic_size");
+    assert!(
+        !generic.status.success(),
+        "generic_size calls `S::size`, which may allocate: it must fail --assert-alloc-free"
+    );
+    let generic_stderr = String::from_utf8_lossy(&generic.stderr);
+    assert!(
+        generic_stderr.contains("trait method of a type parameter"),
+        "expected the unresolved type-parameter call in the witness, got:\n{generic_stderr}"
+    );
+
+    let heap = check("heap_size");
+    assert!(!heap.status.success(), "heap_size reaches `<Heap as Source>::size`, which allocates");
+    let heap_stderr = String::from_utf8_lossy(&heap.stderr);
+    assert!(
+        heap_stderr.contains("<Heap as Source>::size"),
+        "expected the concrete impl in the witness of heap_size, got:\n{heap_stderr}"
+    );
+
+    let stack = check("stack_size");
+    assert!(
+        stack.status.success(),
+        "stack_size resolves to `<Stack as Source>::size`, which allocates nothing:\n{}",
+        String::from_utf8_lossy(&stack.stderr)
+    );
+}

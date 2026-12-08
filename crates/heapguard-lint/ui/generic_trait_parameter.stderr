@@ -1,0 +1,44 @@
+warning: Unknown · trait method of a type parameter
+  --> $DIR/generic_trait_parameter.rs:11:5
+   |
+LL |     source.size()
+   |     ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           generic_size::<S>()
+             └─ <S as Source>::size (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Heap allocation · 3 bytes
+  --> $DIR/generic_trait_parameter.rs:18:9
+   |
+LL |         vec![1u8, 2, 3].len()
+   |         ^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <Heap as Source>::size()
+             └─ std::boxed::Box::<[u8; 3]>::new_uninit()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 3 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/generic_trait_parameter.rs:32:5
+   |
+LL |     generic_size(&Heap)
+   |     ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           heap_size()
+             └─ generic_size::<Heap>()
+                  └─ <Heap as Source>::size()
+                       └─ std::boxed::Box::<[u8; 3]>::new_uninit()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 3 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: 3 warnings emitted
+

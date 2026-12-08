@@ -133,6 +133,9 @@ pub enum AbstractPredicate {
     InputDependent,
     /// Depends on an unresolved dynamic dispatch (`dyn Trait`).
     UnresolvedDynamicDispatch,
+    /// Depends on the implementation of a trait method for a type parameter (a call in a generic
+    /// body that only a monomorphized instance resolves).
+    UnresolvedTypeParameter,
     /// Depends on an unresolved function pointer call.
     UnresolvedFunctionPointer,
     /// Depends on an opaque external / FFI / missing-MIR function.
@@ -162,6 +165,7 @@ impl AbstractPredicate {
             Self::IteratorDependent => "iterator-dependent",
             Self::InputDependent => "input-dependent",
             Self::UnresolvedDynamicDispatch => "unresolved dynamic dispatch",
+            Self::UnresolvedTypeParameter => "trait method of a type parameter",
             Self::UnresolvedFunctionPointer => "unresolved function pointer",
             Self::OpaqueExternal => "opaque external call",
             Self::ForeignFunction => "FFI boundary",
@@ -207,6 +211,7 @@ impl fmt::Display for AbstractCount {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnresolvedReason {
     DynamicDispatch,
+    TypeParameter,
     FunctionPointer,
     ForeignFunction,
     OpaqueExternal,
@@ -220,6 +225,7 @@ impl UnresolvedReason {
     pub const fn to_predicate(self) -> AbstractPredicate {
         match self {
             Self::DynamicDispatch => AbstractPredicate::UnresolvedDynamicDispatch,
+            Self::TypeParameter => AbstractPredicate::UnresolvedTypeParameter,
             Self::FunctionPointer => AbstractPredicate::UnresolvedFunctionPointer,
             Self::ForeignFunction => AbstractPredicate::ForeignFunction,
             Self::OpaqueExternal => AbstractPredicate::OpaqueExternal,
@@ -232,6 +238,7 @@ impl UnresolvedReason {
     pub const fn label(self) -> &'static str {
         match self {
             Self::DynamicDispatch => "unresolved dynamic dispatch",
+            Self::TypeParameter => "trait method of a type parameter",
             Self::FunctionPointer => "unresolved function pointer",
             Self::ForeignFunction => "FFI boundary",
             Self::OpaqueExternal => "opaque external call",
