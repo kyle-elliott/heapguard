@@ -1,8 +1,38 @@
 //! The models of the other collections, `collect` and `to_vec`.
 
-use super::{CollectionOp, Query, SemanticModelSummary};
+use super::{CollectionOp, InPlaceCollect, Query, SemanticModelSummary};
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
+
+/// What a `collect` in place does with the buffer of its source.
+enum BufferReuse {
+    /// The destination takes the buffer as it is.
+    Whole,
+    /// The destination takes the buffer and shrinks it when the bytes of the source capacity
+    /// are not a whole number of destination elements.
+    Shrink,
+}
+
+impl InPlaceCollect {
+    /// The reuse of the source buffer, or `None` when the standard library collects into a new
+    /// buffer: `in_place_collectible` and `needs_realloc` of `alloc::vec::in_place_collect`.
+    fn reuse(&self) -> Option<BufferReuse> {
+        let (source, dest) = (self.source, self.dest);
+        if source.size == 0 || dest.size == 0 || source.align != dest.align {
+            return None;
+        }
+        let fits = u128::from(source.size) * u128::from(self.merge_by?)
+            >= u128::from(dest.size) * u128::from(self.expand_by?);
+        if !fits {
+            return None;
+        }
+        Some(if source.size % dest.size == 0 {
+            BufferReuse::Whole
+        } else {
+            BufferReuse::Shrink
+        })
+    }
+}
 
 impl Query<'_> {
     /// `VecDeque`, `BTreeMap`, `BTreeSet` and `HashSet` construction and insertion.
@@ -242,6 +272,49 @@ impl Query<'_> {
                     AbstractPredicate::Never,
                     AbstractCount::Zero,
                 ));
+            }
+            if let Some(in_place) = &self.ctx.in_place_collect {
+                match in_place.reuse() {
+                    Some(BufferReuse::Whole) => {
+                        return Some(
+                            self.model(
+                                CollectionOp::IterCollect,
+                                EffectSummary::bottom(),
+                                AllocationKind::Direct,
+                                AbstractSize::Zero,
+                                AbstractPredicate::Never,
+                                AbstractCount::Zero,
+                            )
+                            .implementation_specific(),
+                        );
+                    }
+                    // A destination item that merges several source items can leave no whole
+                    // element in the buffer: the shrink to zero bytes frees it.
+                    Some(BufferReuse::Shrink) => {
+                        let shrink = if in_place.merge_by > Some(1) {
+                            HeapEffects::REALLOCATE | HeapEffects::DEALLOCATE
+                        } else {
+                            HeapEffects::REALLOCATE
+                        };
+                        return Some(
+                            self.model(
+                                CollectionOp::IterCollect,
+                                EffectSummary::conditional(shrink),
+                                AllocationKind::Reallocation,
+                                AbstractSize::Unknown,
+                                AbstractPredicate::Custom("capacity shrink".to_owned()),
+                                AbstractCount::Bounded { min: 0, max: 1 },
+                            )
+                            .implementation_specific()
+                            .via(&[
+                                "from_iter_in_place",
+                                "Global::shrink",
+                                "allocator::reallocate",
+                            ]),
+                        );
+                    }
+                    None => {}
+                }
             }
             return Some(
                 self.model(

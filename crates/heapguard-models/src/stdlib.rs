@@ -132,6 +132,35 @@ pub struct CallTypeContext {
     pub has_custom_allocator: bool,
     /// Pretty element type name for symbolic size display (e.g. `Operand`).
     pub elem_type_name: Option<String>,
+    /// A `collect` into a `Vec` from an iterator that the in-place iteration of the standard
+    /// library takes: its facts when the call is one.
+    pub in_place_collect: Option<InPlaceCollect>,
+}
+
+/// The facts of a `collect` into a `Vec<U>` from in-place adapters (`map`, `filter`,
+/// `enumerate`, `zip`, `take`, ...) over a `vec::IntoIter<T>`: the standard library writes the
+/// items into the buffer of the source when the layouts allow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct InPlaceCollect {
+    /// The layout of the source element `T`.
+    pub source: ElementLayout,
+    /// The layout of the destination element `U`.
+    pub dest: ElementLayout,
+    /// `InPlaceIterable::MERGE_BY`: the source items that one destination item takes at most,
+    /// or `None` when the count overflowed.
+    pub merge_by: Option<u64>,
+    /// `InPlaceIterable::EXPAND_BY`: the destination items that one source item gives at most,
+    /// or `None` when the count overflowed.
+    pub expand_by: Option<u64>,
+}
+
+/// The size and the alignment of an element type, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ElementLayout {
+    /// The size.
+    pub size: u64,
+    /// The alignment.
+    pub align: u64,
 }
 
 /// Semantic summary produced by Layer 2 stdlib models.

@@ -9,6 +9,7 @@
 
 mod body;
 mod facts;
+mod in_place;
 mod names;
 mod resolve;
 
@@ -29,6 +30,7 @@ use heapguard_models::{
 use heapguard_report::{
     CachedFunctionSummary, CrateSummaryCache, TraitImplSummary, WorkspaceChaIndex,
 };
+use in_place::{InPlaceItems, is_vec_collect};
 use names::{Names, canonical_cache_key};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
@@ -36,6 +38,7 @@ use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::ty::{GenericArgs, Instance, InstanceKind, TyCtxt, TypingEnv};
 use rustc_span::Span;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
 
 /// Configuration for the rustc MIR extractor & analyzer.
@@ -174,6 +177,8 @@ struct MirExtractor<'cfg, 'tcx> {
     derive_owners: FxHashSet<LocalDefId>,
     alloc_free_owners: FxHashSet<LocalDefId>,
     indirect_index: CrateIndirectIndex<'tcx>,
+    /// The items of the in-place collect of the standard library, found at the first `collect`.
+    in_place_items: OnceCell<Option<InPlaceItems>>,
 }
 
 impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
@@ -210,6 +215,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             derive_owners: FxHashSet::default(),
             alloc_free_owners: FxHashSet::default(),
             indirect_index: CrateIndirectIndex::build(tcx, config.max_fn_targets),
+            in_place_items: OnceCell::new(),
         }
     }
 
@@ -359,7 +365,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             return node_id;
         }
 
-        let type_ctx = build_call_type_context(self.tcx, &self.names, typing_env, instance);
+        let mut type_ctx = build_call_type_context(self.tcx, &self.names, typing_env, instance);
+        if is_vec_collect(self.tcx, def_id)
+            && let Some(items) = self
+                .in_place_items
+                .get_or_init(|| InPlaceItems::find(self.tcx))
+        {
+            type_ctx.in_place_collect = items.facts(self.tcx, typing_env, instance);
+        }
 
         if let Some(lookup) = self
             .models

@@ -10,7 +10,8 @@ mod types;
 pub use effects::{EffectSummary, ExtendedEffects, HeapEffects, classify_extended_effects};
 #[doc(inline)]
 pub use stdlib::{
-    CallTypeContext, CollectionOp, ModelGuarantee, ModelLookup, ModelRegistry, SemanticModelSummary,
+    CallTypeContext, CollectionOp, ElementLayout, InPlaceCollect, ModelGuarantee, ModelLookup,
+    ModelRegistry, SemanticModelSummary,
 };
 #[doc(inline)]
 pub use terminals::{
