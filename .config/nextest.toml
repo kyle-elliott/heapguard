@@ -1,0 +1,20 @@
+nextest-version = "0.9.100"
+
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 10 }
+failure-output = "immediate-final"
+
+# The tests of the lint library and of the command line build and load the lint library of this
+# build, `target/debug/heapguard_lint@<toolchain>.dll` on Windows: Dylint's test runner links it
+# again for its fixtures, and `cargo heapguard` loads it into each `rustc` that it starts. Windows
+# refuses to replace a library that another process has loaded, so these tests run one at a time.
+[test-groups.lint-library]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = "package(heapguard_lint) | package(heapguard-cli)"
+test-group = "lint-library"
+
+# One test at a time, for a machine with little memory.
+[profile.serial]
+test-threads = 1

@@ -1,0 +1,8 @@
+too-many-lines-threshold = 200
+doc-valid-idents = ["HeapGuard", "..", "SARIF", "MIR", "HIR", "CFG", "CHA", "FFI", "SCC", "JSON", "TOML"]
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use rustc_hash::FxHashMap" },
+    { path = "std::collections::HashSet", reason = "use rustc_hash::FxHashSet" },
+    { path = "std::hash::RandomState", reason = "use rustc_hash::FxBuildHasher" },
+]
