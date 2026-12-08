@@ -1,4 +1,4 @@
-#![allow(dead_code, unused_variables)]
+//! Function pointers with a known provenance and 1-CFA specializations of their callers.
 
 use std::cell::Cell;
 

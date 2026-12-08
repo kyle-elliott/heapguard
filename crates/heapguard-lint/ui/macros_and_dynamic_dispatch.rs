@@ -1,5 +1,5 @@
-#![allow(dead_code, unused_variables)]
-
+//! Allocations in macro expansions and behind `dyn` calls.
+#![expect(dead_code, reason = "the fixture keeps items that only the analysis reads")]
 trait Worker {
     fn work(&self);
 }

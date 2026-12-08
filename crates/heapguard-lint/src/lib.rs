@@ -23,8 +23,8 @@ use heapguard_report::{
     project_site,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, project_to_user_span};
-use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{Expr, HirId, def_id::LocalDefId};
 use rustc_lint::{LateContext, LateLintPass, Lint, LintStore};
 use rustc_session::Session;
@@ -92,8 +92,18 @@ dylint_linting::impl_lint_pass!(HeapGuardPass => [
     HEAP_ALLOC_FREE_VIOLATION,
 ]);
 
+/// Registers the lints and the pass; Dylint's driver finds the library through this symbol.
+// SAFETY: the symbol is unique in the library, and Dylint's driver of the same toolchain calls it
+// with the signature that it declares.
 #[unsafe(no_mangle)]
-#[allow(clippy::no_mangle_with_rust_abi)]
+#[expect(
+    unsafe_code,
+    reason = "Dylint's driver looks the function up by its unmangled name"
+)]
+#[expect(
+    clippy::no_mangle_with_rust_abi,
+    reason = "Dylint's driver of the same toolchain calls it with the Rust ABI"
+)]
 pub fn register_lints(sess: &Session, lint_store: &mut LintStore) {
     dylint_linting::init_config(sess);
     lint_store.register_lints(&[
@@ -111,19 +121,31 @@ pub fn register_lints(sess: &Session, lint_store: &mut LintStore) {
 /// Configuration loaded from `[heapguard_lint]` in `dylint.toml` and `HEAPGUARD_*` env vars.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
-pub struct HeapGuardConfig {
-    pub max_call_depth: usize,
-    pub include_unwind_paths: bool,
-    pub include_drops: bool,
-    pub skip_derive_macros: bool,
-    pub custom_allocators: Vec<String>,
-    pub assume_alloc_free: Vec<String>,
-    pub report_path: Option<PathBuf>,
-    pub report_dir: Option<PathBuf>,
-    pub cache_out_path: Option<PathBuf>,
-    pub cache_dir: Option<PathBuf>,
-    pub summary_cache_paths: Vec<PathBuf>,
-    pub cha_index_path: Option<PathBuf>,
+struct HeapGuardConfig {
+    /// The deepest call chain that the walk enters (`HEAPGUARD_MAX_DEPTH`).
+    max_call_depth: usize,
+    /// Count the calls that run only while unwinding (`HEAPGUARD_INCLUDE_UNWIND`).
+    include_unwind_paths: bool,
+    /// Count heap-owning drop glue.
+    include_drops: bool,
+    /// Leave out the functions of `#[derive(..)]` (`HEAPGUARD_INCLUDE_DERIVES` turns it off).
+    skip_derive_macros: bool,
+    /// The user's allocator functions (`HEAPGUARD_CUSTOM_ALLOCATORS`, comma-separated).
+    custom_allocators: Vec<String>,
+    /// The rules of `--assume-alloc-free` (`HEAPGUARD_ASSUME_ALLOC_FREE`, one per line).
+    assume_alloc_free: Vec<String>,
+    /// The file of the JSON report (`HEAPGUARD_REPORT_PATH`).
+    report_path: Option<PathBuf>,
+    /// The directory of the JSON reports of every crate (`HEAPGUARD_REPORT_DIR`).
+    report_dir: Option<PathBuf>,
+    /// The file of the summary cache (`HEAPGUARD_CACHE_OUT`).
+    cache_out_path: Option<PathBuf>,
+    /// The directory of the summary caches of every crate (`HEAPGUARD_CACHE_DIR`).
+    cache_dir: Option<PathBuf>,
+    /// The summary caches of other crates to read.
+    summary_cache_paths: Vec<PathBuf>,
+    /// The workspace index of trait implementations of `--closed-world`.
+    cha_index_path: Option<PathBuf>,
 }
 
 impl Default for HeapGuardConfig {
@@ -160,7 +182,8 @@ struct PendingDiagnostic {
     emitted: bool,
 }
 
-pub struct HeapGuardPass {
+/// The late lint pass that analyzes the crate and emits the diagnostics.
+struct HeapGuardPass {
     config: HeapGuardConfig,
     quiet: bool,
     /// Deduplicated diagnostics keyed by `(enclosing_fn, projected_span)` so macro expansions
@@ -177,13 +200,13 @@ pub struct HeapGuardPass {
 }
 
 impl HeapGuardPass {
-    #[must_use]
-    pub fn new() -> Self {
+    /// The pass with the configuration of `dylint.toml` and the `HEAPGUARD_*` variables.
+    fn new() -> Self {
         let mut config: HeapGuardConfig = dylint_linting::config_or_default(env!("CARGO_PKG_NAME"));
-        if let Ok(v) = std::env::var("HEAPGUARD_MAX_DEPTH") {
-            if let Ok(n) = v.parse::<usize>() {
-                config.max_call_depth = n;
-            }
+        if let Ok(v) = std::env::var("HEAPGUARD_MAX_DEPTH")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            config.max_call_depth = n;
         }
         if std::env::var_os("HEAPGUARD_INCLUDE_UNWIND").is_some_and(|v| v == "1") {
             config.include_unwind_paths = true;
@@ -197,25 +220,25 @@ impl HeapGuardPass {
             }
         }
         if let Ok(v) = std::env::var("HEAPGUARD_ASSUME_ALLOC_FREE") {
-            for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for item in v.lines().map(str::trim).filter(|s| !s.is_empty()) {
                 config.assume_alloc_free.push(item.to_owned());
             }
         }
         if let Some(dir) = std::env::var_os("HEAPGUARD_REPORT_DIR") {
             config.report_dir = Some(PathBuf::from(dir));
         }
-        if config.report_path.is_none() {
-            if let Some(path) = std::env::var_os("HEAPGUARD_REPORT_PATH") {
-                config.report_path = Some(PathBuf::from(path));
-            }
+        if config.report_path.is_none()
+            && let Some(path) = std::env::var_os("HEAPGUARD_REPORT_PATH")
+        {
+            config.report_path = Some(PathBuf::from(path));
         }
         if let Some(dir) = std::env::var_os("HEAPGUARD_CACHE_DIR") {
             config.cache_dir = Some(PathBuf::from(dir));
         }
-        if config.cache_out_path.is_none() {
-            if let Some(path) = std::env::var_os("HEAPGUARD_CACHE_OUT") {
-                config.cache_out_path = Some(PathBuf::from(path));
-            }
+        if config.cache_out_path.is_none()
+            && let Some(path) = std::env::var_os("HEAPGUARD_CACHE_OUT")
+        {
+            config.cache_out_path = Some(PathBuf::from(path));
         }
         if let Some(path) = std::env::var_os("HEAPGUARD_CHA_INDEX") {
             config.cha_index_path = Some(PathBuf::from(path));
@@ -239,15 +262,15 @@ impl HeapGuardPass {
                 external_caches.push(cache);
             }
         }
-        if let Some(cache_dir) = &self.config.cache_dir {
-            if let Ok(entries) = std::fs::read_dir(cache_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                        if let Ok(cache) = CrateSummaryCache::load_json(&path) {
-                            external_caches.push(cache);
-                        }
-                    }
+        if let Some(cache_dir) = &self.config.cache_dir
+            && let Ok(entries) = std::fs::read_dir(cache_dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json")
+                    && let Ok(cache) = CrateSummaryCache::load_json(&path)
+                {
+                    external_caches.push(cache);
                 }
             }
         }
@@ -420,11 +443,12 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
             lo: proj.lo(),
             hi: proj.hi(),
         };
-        if let Some(entry) = self.pending.get_mut(&key) {
-            if !entry.emitted && entry.owner == expr.hir_id.owner.def_id {
-                entry.emitted = true;
-                emit_diagnostic(cx, expr.hir_id, entry.span, &entry.projected);
-            }
+        if let Some(entry) = self.pending.get_mut(&key)
+            && !entry.emitted
+            && entry.owner == expr.hir_id.owner.def_id
+        {
+            entry.emitted = true;
+            emit_diagnostic(cx, expr.hir_id, entry.span, &entry.projected);
         }
     }
 
@@ -432,10 +456,10 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         if !self.quiet {
             let mut emitted_spans: FxHashSet<(BytePos, BytePos)> = FxHashSet::default();
             for key in &self.order {
-                if let Some(entry) = self.pending.get_mut(key) {
-                    if entry.emitted {
-                        emitted_spans.insert((entry.span.lo(), entry.span.hi()));
-                    }
+                if let Some(entry) = self.pending.get_mut(key)
+                    && entry.emitted
+                {
+                    emitted_spans.insert((entry.span.lo(), entry.span.hi()));
                 }
             }
 
@@ -484,13 +508,13 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     }
                 })
             });
-            if let Some(path) = report_path {
-                if let Err(err) = report.write_json(&path) {
-                    cx.tcx.dcx().warn(format!(
-                        "heapguard: failed to write JSON report to `{}`: {err}",
-                        path.display()
-                    ));
-                }
+            if let Some(path) = report_path
+                && let Err(err) = report.write_json(&path)
+            {
+                cx.tcx.dcx().warn(format!(
+                    "heapguard: failed to write the JSON report: {}",
+                    error_chain(&err)
+                ));
             }
         }
 
@@ -507,13 +531,13 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     }
                 })
             });
-            if let Some(path) = cache_path {
-                if let Err(err) = cache.save_json(&path) {
-                    cx.tcx.dcx().warn(format!(
-                        "heapguard: failed to write summary cache to `{}`: {err}",
-                        path.display()
-                    ));
-                }
+            if let Some(path) = cache_path
+                && let Err(err) = cache.save_json(&path)
+            {
+                cx.tcx.dcx().warn(format!(
+                    "heapguard: failed to write the summary cache: {}",
+                    error_chain(&err)
+                ));
             }
         }
     }
@@ -575,6 +599,18 @@ fn kind_priority(kind: AllocationKind) -> u8 {
     }
 }
 
+/// `err` and each of its sources, joined by `: `.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use heapguard_report::{CrateReport, CrateSummaryCache};
@@ -613,8 +649,14 @@ mod tests {
             for name in ["dylint-driver", "dylint-driver.exe"] {
                 fs::copy(&built, dir.join(name)).expect("copy dylint-driver");
             }
+            #[expect(
+                unsafe_code,
+                reason = "the tests point Dylint at the driver of this build through the environment"
+            )]
             // SAFETY: set once, before any test of this binary starts Dylint, which reads it.
-            unsafe { std::env::set_var("DYLINT_HOME", &home) };
+            unsafe {
+                std::env::set_var("DYLINT_HOME", &home);
+            }
         });
     }
 
@@ -637,7 +679,7 @@ mod tests {
 
         fs::write(
             ui_dir.join("sample.rs"),
-            r#"#![allow(dead_code, unused_variables)]
+            r"//! A function that allocates and one that does not.
 
 fn alloc_u64() -> Box<u64> {
     Box::new(42u64)
@@ -651,13 +693,13 @@ fn main() {
     let _ = alloc_u64();
     let _ = free_fn(1);
 }
-"#,
+",
         )
         .expect("write sample.rs");
 
         fs::write(
             ui_dir.join("sample.stderr"),
-            r#"warning: Heap allocation · 8 bytes
+            r"warning: Heap allocation · 8 bytes
   --> $DIR/sample.rs:4:5
    |
 LL |     Box::new(42u64)
@@ -688,7 +730,7 @@ LL |     let _ = alloc_u64();
 
 warning: 2 warnings emitted
 
-"#,
+",
         )
         .expect("write sample.stderr");
 

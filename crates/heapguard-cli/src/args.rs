@@ -1,0 +1,250 @@
+//! The command-line arguments of each subcommand.
+
+use crate::config::HeapGuardFileConfig;
+use crate::{AnalysisMode, DiffFormat, OutputFormat};
+use anyhow::{Result, bail};
+use clap::Args;
+use std::path::PathBuf;
+
+#[derive(Args, Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
+pub(crate) struct CommonArgs {
+    /// Analysis mode (`fast`, `cached`, or `deep`). Defaults to `cached` (or `heapguard.toml`).
+    #[arg(long, value_enum)]
+    pub(crate) mode: Option<AnalysisMode>,
+
+    /// Path to target `Cargo.toml`.
+    #[arg(long)]
+    pub(crate) manifest_path: Option<PathBuf>,
+
+    /// Explicit path to a `heapguard.toml` configuration file (auto-discovered if omitted).
+    #[arg(long)]
+    pub(crate) config: Option<PathBuf>,
+
+    /// Analyze only specific package(s) in the workspace.
+    #[arg(short = 'p', long = "package")]
+    pub(crate) packages: Vec<String>,
+
+    /// Analyze all packages in the workspace.
+    #[arg(long)]
+    pub(crate) workspace: bool,
+
+    /// Space or comma separated list of Cargo features to activate.
+    #[arg(short = 'F', long = "features")]
+    pub(crate) features: Vec<String>,
+
+    /// Activate all available Cargo features.
+    #[arg(long)]
+    pub(crate) all_features: bool,
+
+    /// Do not activate the `default` Cargo feature.
+    #[arg(long)]
+    pub(crate) no_default_features: bool,
+
+    /// Check only the package's library target.
+    #[arg(long)]
+    pub(crate) lib: bool,
+
+    /// Check all binary targets.
+    #[arg(long)]
+    pub(crate) bins: bool,
+
+    /// Check all test targets.
+    #[arg(long)]
+    pub(crate) tests: bool,
+
+    /// Check all example targets.
+    #[arg(long)]
+    pub(crate) examples: bool,
+
+    /// Include compiler-generated `#[derive(...)]` macro implementations in diagnostics.
+    #[arg(long)]
+    pub(crate) include_derives: bool,
+
+    /// Include panic/unwind cleanup paths.
+    #[arg(long)]
+    pub(crate) include_unwind: bool,
+
+    /// Maximum interprocedural call depth (defaults to 32 or `heapguard.toml`).
+    #[arg(long)]
+    pub(crate) max_depth: Option<usize>,
+
+    /// Additional custom allocator function path(s) to treat as Layer 1 terminals.
+    #[arg(long = "custom-allocator")]
+    pub(crate) custom_allocators: Vec<String>,
+
+    /// Callees trusted as allocation-free: a function path or symbol, one generic instance as
+    /// witnesses name it, or either with `@caller::path` or `@file.rs:LINE` for one call site.
+    #[arg(long = "assume-alloc-free")]
+    pub(crate) assume_alloc_free: Vec<String>,
+
+    /// Enable opt-in workspace closed-world Class Hierarchy Analysis (CHA) to resolve
+    /// cross-crate `dyn Trait` calls across all concrete implementations in the workspace.
+    #[arg(long)]
+    pub(crate) closed_world: bool,
+
+    /// Trait path prefix(es) to keep open (unresolved) even under `--closed-world`
+    /// (e.g., dynamic plugin / SDK boundary traits).
+    #[arg(long = "open-trait")]
+    pub(crate) open_traits: Vec<String>,
+
+    /// Explicit path to the `heapguard_lint` dynamic library.
+    #[arg(long)]
+    pub(crate) lint_lib: Option<PathBuf>,
+
+    /// Explicit path to `dylint-driver`.
+    #[arg(long)]
+    pub(crate) driver: Option<PathBuf>,
+
+    /// Target directory used for isolated HeapGuard analysis builds.
+    #[arg(long)]
+    pub(crate) target_dir: Option<PathBuf>,
+}
+
+impl CommonArgs {
+    pub(crate) fn resolved_mode(&self) -> AnalysisMode {
+        self.mode.unwrap_or(AnalysisMode::Cached)
+    }
+
+    pub(crate) fn resolved_max_depth(&self) -> usize {
+        self.max_depth.unwrap_or(32)
+    }
+
+    pub(crate) fn merge_file_config(&mut self, cfg: &HeapGuardFileConfig) -> Result<()> {
+        if self.mode.is_none()
+            && let Some(mode_str) = &cfg.mode
+        {
+            self.mode = Some(match mode_str.trim().to_ascii_lowercase().as_str() {
+                "fast" => AnalysisMode::Fast,
+                "cached" => AnalysisMode::Cached,
+                "deep" => AnalysisMode::Deep,
+                other => bail!(
+                    "invalid `mode` in heapguard.toml: `{other}` (expected fast, cached, or deep)"
+                ),
+            });
+        }
+        if self.max_depth.is_none() {
+            self.max_depth = cfg.max_depth;
+        }
+        self.closed_world |= cfg.closed_world;
+        self.include_derives |= cfg.include_derives;
+        self.include_unwind |= cfg.include_unwind;
+        self.all_features |= cfg.all_features;
+        self.no_default_features |= cfg.no_default_features;
+        for f in &cfg.features {
+            if !self.features.contains(f) {
+                self.features.push(f.clone());
+            }
+        }
+        for alloc in &cfg.custom_allocators {
+            if !self.custom_allocators.contains(alloc) {
+                self.custom_allocators.push(alloc.clone());
+            }
+        }
+        for pure_fn in &cfg.assume_alloc_free {
+            if !self.assume_alloc_free.contains(pure_fn) {
+                self.assume_alloc_free.push(pure_fn.clone());
+            }
+        }
+        for tr in &cfg.open_traits {
+            if !self.open_traits.contains(tr) {
+                self.open_traits.push(tr.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct CheckArgs {
+    #[command(flatten)]
+    pub(crate) common: CommonArgs,
+
+    /// Output format (`terminal`, `summary`, `json`, or `sarif`).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Terminal)]
+    pub(crate) format: OutputFormat,
+
+    /// Write structured JSON or SARIF output to this file instead of stdout.
+    #[arg(short = 'o', long)]
+    pub(crate) output: Option<PathBuf>,
+
+    /// Fail with a non-zero exit code if the named function allocates or has unknown effects. The
+    /// name is the whole path of the function as the report shows it (`parser::Frame::decode`,
+    /// `<Heap as Source>::size`), optionally after its crate name, with or without its generic
+    /// arguments.
+    #[arg(long = "assert-alloc-free", value_name = "PATH")]
+    pub(crate) assert_alloc_free: Vec<String>,
+
+    /// Like `--assert-alloc-free`, for every function whose path is PREFIX or starts with
+    /// `PREFIX::` (all the functions of a module or a type).
+    #[arg(long = "assert-alloc-free-prefix", value_name = "PREFIX")]
+    pub(crate) assert_alloc_free_prefix: Vec<String>,
+
+    /// Fail with a non-zero exit code if any allocation diagnostic is emitted.
+    #[arg(long)]
+    pub(crate) deny_alloc: bool,
+
+    /// Exclude `heap_unknown_effect` diagnostics from reports and `--deny-alloc` gates.
+    #[arg(long)]
+    pub(crate) no_unknown: bool,
+
+    /// Leave out cold effects: those that run only on the way to a panic or an `Err` return
+    /// (`return Err(..)`, `?`, `map_err`/`ok_or_else` closures), or in a `#[cold]` function of a
+    /// non-standard crate. They drop out of the report, `--deny-alloc` and the allocation-free
+    /// assertions.
+    #[arg(long)]
+    pub(crate) ignore_cold: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct InspectArgs {
+    /// Function name or path substring to inspect (e.g., `decode_instruction`).
+    pub(crate) query: String,
+
+    #[command(flatten)]
+    pub(crate) common: CommonArgs,
+
+    /// Emit raw JSON for matching function entries instead of formatted effect cards.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct SummaryArgs {
+    #[command(flatten)]
+    pub(crate) common: CommonArgs,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct HotspotsArgs {
+    /// Maximum number of functions to display.
+    #[arg(long, default_value_t = 20)]
+    pub(crate) top: usize,
+
+    #[command(flatten)]
+    pub(crate) common: CommonArgs,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct DiffArgs {
+    /// Baseline JSON report (`cargo heapguard check --format json -o before.json`).
+    pub(crate) before: PathBuf,
+
+    /// Candidate JSON report (`cargo heapguard check --format json -o after.json`).
+    pub(crate) after: PathBuf,
+
+    /// Output format (`terminal` or `json`).
+    #[arg(long, value_enum, default_value_t = DiffFormat::Terminal)]
+    pub(crate) format: DiffFormat,
+
+    /// Write diff output to a file instead of stdout.
+    #[arg(short = 'o', long)]
+    pub(crate) output: Option<PathBuf>,
+
+    /// Exit with a non-zero exit code if any function regressed (became allocating/unknown or gained allocation sites).
+    #[arg(long)]
+    pub(crate) fail_on_regression: bool,
+}

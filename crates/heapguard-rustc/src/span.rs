@@ -1,3 +1,5 @@
+//! The projection of compiler spans to the source locations that users wrote.
+
 use heapguard_analysis::SourceSpan;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{ExpnKind, MacroKind, Span};
@@ -23,7 +25,10 @@ pub fn is_from_derive_macro(span: Span) -> bool {
         return false;
     }
     let expn = span.ctxt().outer_expn_data();
-    matches!(expn.kind, ExpnKind::Macro(MacroKind::Derive | MacroKind::Attr, _))
+    matches!(
+        expn.kind,
+        ExpnKind::Macro(MacroKind::Derive | MacroKind::Attr, _)
+    )
 }
 
 /// Convert a `rustc_span::Span` into a compiler-independent `SourceSpan`.
@@ -38,8 +43,8 @@ pub fn to_source_span(tcx: TyCtxt<'_>, span: Span) -> SourceSpan {
     let file = sm.filename_for_diagnostics(&loc.file.name).to_string();
     SourceSpan {
         file,
-        line: loc.line as u32,
-        col: (loc.col_display + 1) as u32,
+        line: u32::try_from(loc.line).unwrap_or(u32::MAX),
+        col: u32::try_from(loc.col_display + 1).unwrap_or(u32::MAX),
         byte_start: projected.lo().0,
         byte_end: projected.hi().0,
     }

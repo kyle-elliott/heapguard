@@ -1,3 +1,6 @@
+//! Layer 1: the allocator entry points (`__rust_alloc`, `GlobalAlloc`, `malloc`) and the
+//! normalization of the paths that name them.
+
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::{AbstractPredicate, AbstractSize, AllocationKind};
 use serde::{Deserialize, Serialize};
@@ -5,25 +8,40 @@ use serde::{Deserialize, Serialize};
 /// Layer 1: Low-level allocator primitive terminal classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AllocatorTerminalKind {
+    /// `alloc::alloc::alloc` and `__rust_alloc`.
     Alloc,
+    /// `alloc_zeroed` and `__rust_alloc_zeroed`.
     AllocZeroed,
+    /// `realloc` and `__rust_realloc`.
     Realloc,
+    /// `dealloc` and `__rust_dealloc`.
     Dealloc,
+    /// `exchange_malloc`, the allocation of `Box::new`.
     ExchangeMalloc,
+    /// A method of `GlobalAlloc`.
     GlobalAlloc,
+    /// A method of the `Allocator` trait.
     AllocatorTrait,
+    /// `malloc`, `calloc`, `realloc` or `free` of the C library.
     ForeignAlloc,
+    /// A function that the user named as an allocator.
     CustomAllocator,
 }
 
 /// Result of matching a function path or symbol against Layer 1 allocator terminals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocatorTerminal {
+    /// The kind of entry point.
     pub kind: AllocatorTerminalKind,
+    /// The name that witnesses show for it.
     pub canonical_name: String,
+    /// The heap effects of the call.
     pub effects: EffectSummary,
+    /// How the call allocates.
     pub allocation_kind: AllocationKind,
+    /// When the call allocates.
     pub predicate: AbstractPredicate,
+    /// The bytes that one allocation takes.
     pub size: AbstractSize,
 }
 
@@ -128,23 +146,23 @@ fn push_char_collapsed(out: &mut String, ch: char) {
 fn write_stripped_no_spaces(s: &str, out: &mut String) {
     // Special case: leading `<alloc::vec::Vec<T, A> as core::clone::Clone>::clone`
     // or `<alloc::vec::Vec<T, A>>::push`
-    if s.starts_with('<') {
-        if let Some((inside, rest)) = split_leading_angle_group(s) {
-            if let Some((ty_part, trait_part)) = inside.split_once(" as ") {
-                let trait_trimmed = trait_part.trim();
-                let use_ty = trait_ends_with_std_impl_trait(trait_trimmed);
-                if use_ty {
-                    write_stripped_no_spaces(ty_part.trim(), out);
-                } else {
-                    write_stripped_no_spaces(trait_trimmed, out);
-                }
-                write_stripped_no_spaces(rest, out);
-                return;
+    if s.starts_with('<')
+        && let Some((inside, rest)) = split_leading_angle_group(s)
+    {
+        if let Some((ty_part, trait_part)) = inside.split_once(" as ") {
+            let trait_trimmed = trait_part.trim();
+            let use_ty = trait_ends_with_std_impl_trait(trait_trimmed);
+            if use_ty {
+                write_stripped_no_spaces(ty_part.trim(), out);
+            } else {
+                write_stripped_no_spaces(trait_trimmed, out);
             }
-            write_stripped_no_spaces(inside.trim(), out);
             write_stripped_no_spaces(rest, out);
             return;
         }
+        write_stripped_no_spaces(inside.trim(), out);
+        write_stripped_no_spaces(rest, out);
+        return;
     }
 
     let mut depth = 0usize;
@@ -214,10 +232,8 @@ pub fn match_allocator_terminal(
     custom_allocators: &[String],
 ) -> Option<AllocatorTerminal> {
     // 1. Check link-level Rust allocator shims first (compiler-known ABI symbols)
-    if let Some(sym) = link_symbol {
-        if let Some(term) = match_link_symbol(sym) {
-            return Some(term);
-        }
+    if let Some(term) = link_symbol.and_then(match_link_symbol) {
+        return Some(term);
     }
     if let Some(term) = match_link_symbol(def_path) {
         return Some(term);
@@ -237,14 +253,14 @@ pub fn match_allocator_terminal(
 }
 
 fn build_custom_terminal(norm: String) -> AllocatorTerminal {
-    let is_dealloc = norm.contains("dealloc") || norm.contains("free");
-    let is_realloc = norm.contains("realloc") || norm.contains("grow") || norm.contains("shrink");
-    let (effects, kind) = if is_dealloc {
+    let frees = norm.contains("dealloc") || norm.contains("free");
+    let resizes = norm.contains("realloc") || norm.contains("grow") || norm.contains("shrink");
+    let (effects, kind) = if frees {
         (
             EffectSummary::definite(HeapEffects::DEALLOCATE),
             AllocationKind::Deallocation,
         )
-    } else if is_realloc {
+    } else if resizes {
         (
             EffectSummary::definite(HeapEffects::REALLOCATE),
             AllocationKind::Reallocation,

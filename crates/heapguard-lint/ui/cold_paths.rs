@@ -1,5 +1,5 @@
-// napbat/heapguard#5: allocations that run only on the way to a panic or an `Err` return, or in a
-// `#[cold]` function, are cold; `--ignore-cold` gates leave them out.
+//! napbat/heapguard#5: allocations that run only on the way to a panic or an `Err` return, or in a
+//! `#[cold]` function, are cold; `--ignore-cold` gates leave them out.
 #![crate_type = "lib"]
 
 /// The `format!` runs only for the `Err` return.

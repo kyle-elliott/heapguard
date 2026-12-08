@@ -1,27 +1,39 @@
+//! The JSON reports of a crate and a workspace, the summary caches of crates, and the workspace
+//! index of trait implementations.
+
 use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
+use crate::json::{self, JsonFileError};
 use heapguard_analysis::{AnalysisResult, CallGraph, SourceSpan, Witness};
 use heapguard_models::{EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 /// Structured expression-level diagnostic entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExprReportEntry {
+    /// The function that holds the expression.
     pub function: String,
+    /// The location of the expression.
     pub span: SourceSpan,
+    /// The lint of the diagnostic.
     pub category: LintCategory,
+    /// The first line of the diagnostic.
     pub headline: String,
+    /// The frames of the witness, from the function to the allocation.
     pub witness: Vec<String>,
     /// The source location (`file:line:col`) of each frame of `witness`: where it calls the next
     /// frame. `None` for frames without one (allocator models, opaque callees).
     #[serde(default)]
     pub witness_locations: Vec<Option<String>>,
+    /// The witness as an indented tree.
     pub witness_tree: String,
+    /// The condition of the allocation, when it has one.
     pub condition: Option<String>,
+    /// The size of the allocation, when it is known.
     pub size: Option<String>,
+    /// The call edges between the expression and the allocation.
     pub call_edges: usize,
     /// True if the site is cold: it runs only on the way to a panic or an `Err` return, or calls
     /// a `#[cold]` function (`--ignore-cold` leaves it out).
@@ -31,19 +43,31 @@ pub struct ExprReportEntry {
 
 /// Structured per-function effect summary entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the fields of the JSON report format, each an independent fact"
+)]
 pub struct FunctionReportEntry {
+    /// The instance key of the function.
     pub key: String,
+    /// The name of the function in diagnostics.
     pub display_name: String,
+    /// The function belongs to the analyzed crate.
     pub is_local: bool,
+    /// The heap effects of the function.
     pub effects: EffectSummary,
     #[serde(default)]
+    /// The auxiliary effects of the function.
     pub extended_effects: ExtendedEffects,
+    /// The function provably does not allocate.
     pub allocation_free: bool,
     /// True if the function allocates nothing outside cold paths (`--ignore-cold` gates on it).
     #[serde(default)]
     pub hot_allocation_free: bool,
     #[serde(default)]
+    /// A `--assert-alloc-free` query names the function.
     pub asserted_alloc_free: bool,
+    /// The frames of the primary witness, when the function may allocate.
     pub primary_witness: Option<Vec<String>>,
     /// The source location of each frame of `primary_witness` (see
     /// `ExprReportEntry::witness_locations`).
@@ -54,19 +78,29 @@ pub struct FunctionReportEntry {
 /// Complete structured crate analysis report serialized as JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrateReport {
+    /// The version of the report format.
     pub schema_version: u32,
+    /// The crate.
     pub crate_name: String,
+    /// The local functions.
     pub functions: Vec<FunctionReportEntry>,
+    /// The expression-level diagnostics.
     pub diagnostics: Vec<ExprReportEntry>,
 }
 
 impl CrateReport {
     #[must_use]
-    pub fn build(crate_name: impl Into<String>, graph: &CallGraph, result: &AnalysisResult) -> Self {
+    /// The report of every local function of `graph`.
+    pub fn build(
+        crate_name: impl Into<String>,
+        graph: &CallGraph,
+        result: &AnalysisResult,
+    ) -> Self {
         Self::build_filtered(crate_name, graph, result, &rustc_hash::FxHashSet::default())
     }
 
     #[must_use]
+    /// The report of the local functions of `graph` except `skip_nodes`.
     pub fn build_filtered(
         crate_name: impl Into<String>,
         graph: &CallGraph,
@@ -83,6 +117,8 @@ impl CrateReport {
     }
 
     #[must_use]
+    /// The report of the local functions of `graph` except `skip_nodes`, marking those of
+    /// `asserted_alloc_free_nodes`.
     pub fn build_with_options(
         crate_name: impl Into<String>,
         graph: &CallGraph,
@@ -161,21 +197,22 @@ impl CrateReport {
         }
     }
 
-    pub fn load_json(path: &Path) -> std::io::Result<Self> {
-        let content = fs::read_to_string(path)?;
-        serde_json::from_str(&content)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    /// Reads the JSON file of `path`.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read or does not hold this document.
+    pub fn load_json(path: &Path) -> Result<Self, JsonFileError> {
+        json::load(path)
     }
 
-    pub fn write_json(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(path, json)
+    /// Writes the document to `path` as JSON, creating its directory.
+    ///
+    /// # Errors
+    ///
+    /// When the directory or the file cannot be written.
+    pub fn write_json(&self, path: &Path) -> Result<(), JsonFileError> {
+        json::save(self, path)
     }
 }
 
@@ -275,12 +312,15 @@ fn strip_generic_args(path: &str) -> String {
 /// Aggregated multi-crate workspace analysis report.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceReport {
+    /// The version of the report format.
     pub schema_version: u32,
+    /// The report of each crate.
     pub crates: Vec<CrateReport>,
 }
 
 impl WorkspaceReport {
     #[must_use]
+    /// The report of `crates`.
     pub fn from_crates(crates: Vec<CrateReport>) -> Self {
         Self {
             schema_version: 1,
@@ -307,29 +347,33 @@ impl WorkspaceReport {
         out
     }
 
-    pub fn load_json(path: &Path) -> std::io::Result<Self> {
-        let content = fs::read_to_string(path)?;
-        serde_json::from_str(&content)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    /// Reads the JSON file of `path`.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read or does not hold this document.
+    pub fn load_json(path: &Path) -> Result<Self, JsonFileError> {
+        json::load(path)
     }
 
-    pub fn write_json(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(path, json)
+    /// Writes the document to `path` as JSON, creating its directory.
+    ///
+    /// # Errors
+    ///
+    /// When the directory or the file cannot be written.
+    pub fn write_json(&self, path: &Path) -> Result<(), JsonFileError> {
+        json::save(self, path)
     }
 }
 
 /// Serializable cross-crate summary cache used by `--mode cached` and `--closed-world`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrateSummaryCache {
+    /// The version of the cache format.
     pub schema_version: u32,
+    /// The crate.
     pub crate_name: String,
+    /// The summary of each function by its cache key.
     pub summaries: FxHashMap<String, CachedFunctionSummary>,
     /// Map from canonical trait-method key (`<trait_crate>::...::Trait::method`)
     /// to concrete trait-impl method summaries defined in this crate.
@@ -352,12 +396,14 @@ pub struct TraitImplSummary {
     /// which prevents sound closed-world enumeration.
     #[serde(default)]
     pub is_non_delegating_blanket: bool,
+    /// The summary of the method.
     pub summary: CachedFunctionSummary,
 }
 
 /// Merged workspace-wide Class Hierarchy Analysis (CHA) index used by `--closed-world`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceChaIndex {
+    /// The version of the index format.
     pub schema_version: u32,
     /// Map from canonical trait-method key to all concrete impls across the workspace.
     pub trait_impls: BTreeMap<String, Vec<TraitImplSummary>>,
@@ -381,12 +427,7 @@ impl WorkspaceChaIndex {
         }
         let trait_impls = merged
             .into_iter()
-            .map(|(k, map)| {
-                (
-                    k.to_owned(),
-                    map.into_values().cloned().collect(),
-                )
-            })
+            .map(|(k, map)| (k.to_owned(), map.into_values().cloned().collect()))
             .collect();
         Self {
             schema_version: 1,
@@ -458,41 +499,50 @@ impl WorkspaceChaIndex {
             .collect()
     }
 
-    pub fn load_json(path: &Path) -> std::io::Result<Self> {
-        let content = fs::read_to_string(path)?;
-        serde_json::from_str(&content)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    /// Reads the JSON file of `path`.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read or does not hold this document.
+    pub fn load_json(path: &Path) -> Result<Self, JsonFileError> {
+        json::load(path)
     }
 
-    pub fn save_json(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(path, json)
+    /// Writes the document to `path` as JSON, creating its directory.
+    ///
+    /// # Errors
+    ///
+    /// When the directory or the file cannot be written.
+    pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
+        json::save(self, path)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The summary of one function of another crate, as a cache holds it.
 pub struct CachedFunctionSummary {
+    /// The name of the function in diagnostics.
     pub display_name: String,
     #[serde(default)]
+    /// The uninstantiated path of the function.
     pub def_path: String,
+    /// The heap effects of the function.
     pub effects: EffectSummary,
     /// `effects` outside cold paths (`None` in caches that predate it: all hot).
     #[serde(default)]
     pub hot_effects: Option<EffectSummary>,
     #[serde(default)]
+    /// The auxiliary effects of the function.
     pub extended_effects: ExtendedEffects,
+    /// The frames of the primary witness.
     pub witness_frames: Vec<String>,
+    /// The call edges between the function and the allocation.
     pub call_edges: usize,
 }
 
 impl CrateSummaryCache {
     #[must_use]
+    /// The cache of the local functions of `graph`.
     pub fn from_analysis(
         crate_name: impl Into<String>,
         graph: &CallGraph,
@@ -534,15 +584,15 @@ impl CrateSummaryCache {
                 if need_cache_key {
                     summaries.insert(node.cache_key.clone(), entry.clone());
                 }
-                if !already_qualified {
+                if already_qualified {
+                    summaries.insert(sum.key.clone(), entry);
+                } else {
                     summaries.insert(sum.key.clone(), entry.clone());
                     let mut qualified = String::with_capacity(crate_name.len() + 2 + sum.key.len());
                     qualified.push_str(&crate_name);
                     qualified.push_str("::");
                     qualified.push_str(&sum.key);
                     summaries.insert(qualified, entry);
-                } else {
-                    summaries.insert(sum.key.clone(), entry);
                 }
             }
         }
@@ -555,20 +605,21 @@ impl CrateSummaryCache {
         }
     }
 
-    pub fn load_json(path: &Path) -> std::io::Result<Self> {
-        let content = fs::read_to_string(path)?;
-        serde_json::from_str(&content)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    /// Reads the JSON file of `path`.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read or does not hold this document.
+    pub fn load_json(path: &Path) -> Result<Self, JsonFileError> {
+        json::load(path)
     }
 
-    pub fn save_json(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(path, json)
+    /// Writes the document to `path` as JSON, creating its directory.
+    ///
+    /// # Errors
+    ///
+    /// When the directory or the file cannot be written.
+    pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
+        json::save(self, path)
     }
 }

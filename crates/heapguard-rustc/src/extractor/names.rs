@@ -1,0 +1,176 @@
+//! The names of functions and types in keys, witnesses and diagnostics.
+//!
+//! The compiler prints a path through the shortest visible re-export. A crate that declares
+//! `extern crate alloc;` in a module (`block`) makes the standard library visible through that
+//! module, so the compiler prints `block::alloc::vec::Vec::push`; [`Names`] prints
+//! `alloc::vec::Vec::push` (napbat/heapguard#6).
+
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
+use rustc_middle::ty::{GenericArgs, Instance, Ty, TyCtxt};
+
+/// The printer of the names of one crate.
+pub(crate) struct Names<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    /// Each `extern crate` of a module other than the crate root: the path that the compiler
+    /// prints for it with a trailing `::` (`block::alloc::`), and the name of the crate with a
+    /// trailing `::` (`alloc::`). The longest paths come first.
+    aliases: Vec<(String, String)>,
+}
+
+impl<'tcx> Names<'tcx> {
+    /// The printer of the local crate of `tcx`.
+    pub(crate) fn new(tcx: TyCtxt<'tcx>) -> Self {
+        let mut aliases: Vec<(String, String)> = tcx
+            .hir_crate_items(())
+            .definitions()
+            .filter(|&def_id| {
+                tcx.def_kind(def_id) == DefKind::ExternCrate
+                    && tcx.local_parent(def_id) != CRATE_DEF_ID
+            })
+            .filter_map(|def_id| {
+                let krate = tcx.extern_mod_stmt_cnum(def_id)?;
+                Some((
+                    format!("{}::", tcx.def_path_str(def_id.to_def_id())),
+                    format!("{}::", tcx.crate_name(krate)),
+                ))
+            })
+            .collect();
+        aliases.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        aliases.dedup();
+        Self { tcx, aliases }
+    }
+
+    /// The path of `def_id`.
+    pub(crate) fn def_path(&self, def_id: DefId) -> String {
+        self.unalias(self.tcx.def_path_str(def_id))
+    }
+
+    /// The path of `def_id` with its generic arguments.
+    pub(crate) fn with_args(&self, def_id: DefId, args: GenericArgs<'tcx>) -> String {
+        if args.is_empty() {
+            self.def_path(def_id)
+        } else {
+            self.unalias(self.tcx.def_path_str_with_args(def_id, args))
+        }
+    }
+
+    /// The key of an instance in the call graph: its path with its generic arguments.
+    pub(crate) fn instance_key(&self, instance: Instance<'tcx>) -> String {
+        self.with_args(instance.def_id(), instance.args)
+    }
+
+    /// The name of an instance in witnesses: its key without the global allocator argument.
+    pub(crate) fn display(&self, instance: Instance<'tcx>) -> String {
+        strip_global_alloc_suffix(self.instance_key(instance))
+    }
+
+    /// The name of a type in witnesses, without the global allocator argument.
+    pub(crate) fn ty(&self, ty: Ty<'tcx>) -> String {
+        strip_global_alloc_suffix(self.unalias(ty.to_string()))
+    }
+
+    /// The path of `def_id` as the models name it: a re-export of the standard library
+    /// (`schemars::_private::alloc::..`) by the crate that defines it.
+    pub(crate) fn model_path(&self, def_id: DefId) -> String {
+        canonicalize_stdlib_reexport(self.tcx, def_id, self.def_path(def_id))
+    }
+
+    /// Replaces each module path of a local `extern crate` by the name of its crate.
+    fn unalias(&self, mut name: String) -> String {
+        for (alias, krate) in &self.aliases {
+            name = replace_path_prefix(&name, alias, krate);
+        }
+        name
+    }
+}
+
+/// `text` with `prefix` replaced by `replacement` wherever `prefix` starts a path: not after an
+/// identifier character or `:`.
+fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut previous = None;
+    while let Some(at) = rest.find(prefix) {
+        let before = rest[..at].chars().next_back().or(previous);
+        out.push_str(&rest[..at]);
+        if before.is_some_and(|c: char| c.is_alphanumeric() || c == '_' || c == ':') {
+            out.push_str(prefix);
+        } else {
+            out.push_str(replacement);
+        }
+        previous = prefix.chars().next_back();
+        rest = &rest[at + prefix.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The cache key of `def_id`: its crate and its definition path, which re-exports do not change.
+pub(crate) fn canonical_cache_key(tcx: TyCtxt<'_>, def_id: DefId) -> String {
+    let krate = tcx.crate_name(def_id.krate);
+    let path = tcx.def_path(def_id).to_string_no_crate_verbose();
+    format!("{krate}{path}")
+}
+
+/// `def_path` of a standard library item by its own crate (`alloc::..`), not by a re-export.
+fn canonicalize_stdlib_reexport(tcx: TyCtxt<'_>, def_id: DefId, def_path: String) -> String {
+    let krate = tcx.crate_name(def_id.krate);
+    let k = krate.as_str();
+    let needle = match k {
+        "core" => "::core::",
+        "alloc" => "::alloc::",
+        "std" => "::std::",
+        _ => return def_path,
+    };
+    if def_path.starts_with(k) {
+        return def_path;
+    }
+    if let Some(inner) = def_path.strip_prefix('<') {
+        if let Some(pos) = inner.find(needle) {
+            return format!("<{}", &inner[pos + 2..]);
+        }
+    } else if let Some(pos) = def_path.find(needle) {
+        return def_path[pos + 2..].to_owned();
+    }
+    def_path
+}
+
+/// `s` without the `Global` allocator argument of `Vec`, `Box` and the other collections.
+fn strip_global_alloc_suffix(s: String) -> String {
+    if s.contains(", alloc::alloc::Global") || s.contains(", std::alloc::Global") {
+        s.replace(", alloc::alloc::Global", "")
+            .replace(", std::alloc::Global", "")
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_path_prefix;
+
+    #[test]
+    fn a_module_path_of_an_extern_crate_becomes_the_crate_name() {
+        assert_eq!(
+            replace_path_prefix(
+                "<block::alloc::vec::Vec<block::alloc::string::String>>::push",
+                "block::alloc::",
+                "alloc::"
+            ),
+            "<alloc::vec::Vec<alloc::string::String>>::push"
+        );
+    }
+
+    #[test]
+    fn a_longer_path_that_ends_with_the_alias_keeps_its_name() {
+        assert_eq!(
+            replace_path_prefix("superblock::alloc::f", "block::alloc::", "alloc::"),
+            "superblock::alloc::f"
+        );
+        assert_eq!(
+            replace_path_prefix("outer::block::alloc::f", "block::alloc::", "alloc::"),
+            "outer::block::alloc::f"
+        );
+    }
+}

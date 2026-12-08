@@ -1,0 +1,17 @@
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/extern_crate_in_module.rs:14:9
+   |
+LL |         names.push(name);
+   |         ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           block::push()
+             └─ alloc::vec::Vec::<alloc::string::String>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 24 bytes
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: 1 warning emitted
+

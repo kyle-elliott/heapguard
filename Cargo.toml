@@ -34,3 +34,29 @@ heapguard-rustc = { path = "crates/heapguard-rustc" }
 
 [workspace.metadata.rust-analyzer]
 rustc_private = true
+
+[workspace.lints.rust]
+warnings = { level = "deny", priority = -2 }
+unused = { level = "deny", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+future_incompatible = { level = "deny", priority = -1 }
+missing_docs = "warn"
+unsafe_code = "deny"
+# `cargo_heapguard` and `cfglib_bench_alloc`-style cfgs are not used; the lint library reads
+# `dylint_lib` from `dylint_linting`.
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(dylint_lib, values(any()))'] }
+
+[workspace.lints.clippy]
+allow_attributes = { level = "deny", priority = -1 }
+allow_attributes_without_reason = "deny"
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[workspace.lints.rustdoc]
+all = { level = "warn", priority = -1 }

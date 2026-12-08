@@ -25,6 +25,7 @@ pub const MAX_LOCAL_CHA_TARGETS: usize = 64;
 pub const MAX_WORKSPACE_CHA_TARGETS: usize = 256;
 
 /// Canonical cache key (`<crate><verbose_def_path>`) invariant across `pub use` re-exports.
+#[must_use]
 pub fn canonical_def_key(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     let krate = tcx.crate_name(def_id.krate);
     let path = tcx.def_path(def_id).to_string_no_crate_verbose();
@@ -36,6 +37,7 @@ pub fn canonical_def_key(tcx: TyCtxt<'_>, def_id: DefId) -> String {
 /// 1. Binary crate (`entry_fn().is_some()`), OR
 /// 2. The trait itself is not publicly exported (`!effective_visibilities.is_exported`), OR
 /// 3. Any supertrait is a local trait that is not publicly exported (sealed-trait pattern).
+#[must_use]
 pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
     let Some(local_trait_id) = trait_def_id.as_local() else {
         return false;
@@ -51,10 +53,10 @@ pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
     for (clause, _) in tcx.explicit_super_clauses_of(trait_def_id).skip_binder() {
         if let Some(trait_pred) = clause.as_trait_clause() {
             let super_did = trait_pred.skip_binder().def_id();
-            if let Some(super_local) = super_did.as_local() {
-                if !vis.is_exported(super_local) {
-                    return true;
-                }
+            if let Some(super_local) = super_did.as_local()
+                && !vis.is_exported(super_local)
+            {
+                return true;
             }
         }
     }
@@ -64,8 +66,9 @@ pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
 /// Returns true if `impl_def_id` is a pure delegating blanket impl such as
 /// `impl<T: Trait + ?Sized> Trait for &T | &mut T | Box<T> | Arc<T> | Rc<T>`,
 /// which only forwards to another concrete `Trait` impl and adds no new receiver types.
-pub fn is_delegating_blanket_impl<'tcx>(
-    tcx: TyCtxt<'tcx>,
+#[must_use]
+pub fn is_delegating_blanket_impl(
+    tcx: TyCtxt<'_>,
     trait_def_id: DefId,
     impl_def_id: DefId,
 ) -> bool {
@@ -79,12 +82,11 @@ pub fn is_delegating_blanket_impl<'tcx>(
     for (pred, _) in tcx.clauses_of(impl_def_id).clauses {
         if let Some(trait_pred) = pred.as_trait_clause() {
             let tpred = trait_pred.skip_binder();
-            if tpred.def_id() == trait_def_id {
-                if let TyKind::Param(p) = tpred.self_ty().kind() {
-                    if p.index == param_idx {
-                        return true;
-                    }
-                }
+            if tpred.def_id() == trait_def_id
+                && let TyKind::Param(p) = tpred.self_ty().kind()
+                && p.index == param_idx
+            {
+                return true;
             }
         }
     }
@@ -102,12 +104,11 @@ fn unwrap_delegating_wrapper_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Opt
                 let path = tcx.def_path_str(adt.did());
                 path.ends_with("::Arc") || path.ends_with("::Rc")
             };
-            if is_smart_ptr {
-                if let Some(inner) = args.types().next() {
-                    if let TyKind::Param(p) = inner.kind() {
-                        return Some(p.index);
-                    }
-                }
+            if is_smart_ptr
+                && let Some(inner) = args.types().next()
+                && let TyKind::Param(p) = inner.kind()
+            {
+                return Some(p.index);
             }
             None
         }
@@ -166,12 +167,12 @@ pub fn resolve_local_cha_targets<'tcx>(
         // Build substitution for `impl_def_id`'s generic params by matching `impl_trait_ref.args[1..]`
         // against the callsite's `callee_args[1..trait_param_count]`.
         let mut param_map: FxHashMap<u32, GenericArg<'tcx>> = FxHashMap::default();
-        for (impl_arg, call_arg) in impl_trait_ref
-            .args
-            .iter()
-            .skip(1)
-            .zip(callee_args.iter().skip(1).take(trait_param_count.saturating_sub(1)))
-        {
+        for (impl_arg, call_arg) in impl_trait_ref.args.iter().skip(1).zip(
+            callee_args
+                .iter()
+                .skip(1)
+                .take(trait_param_count.saturating_sub(1)),
+        ) {
             match (impl_arg.kind(), call_arg.kind()) {
                 (GenericArgKind::Type(it), _) => {
                     if let TyKind::Param(p) = it.kind() {
@@ -228,10 +229,18 @@ pub fn resolve_local_cha_targets<'tcx>(
             .args
             .iter()
             .skip(1)
-            .zip(callee_args.iter().skip(1).take(trait_param_count.saturating_sub(1)))
+            .zip(
+                callee_args
+                    .iter()
+                    .skip(1)
+                    .take(trait_param_count.saturating_sub(1)),
+            )
             .all(|(ia, ca)| match (ia.kind(), ca.kind()) {
                 (GenericArgKind::Type(t1), GenericArgKind::Type(t2)) => {
-                    t1.has_param() || t2.has_param() || tcx.erase_and_anonymize_regions(t1) == tcx.erase_and_anonymize_regions(t2)
+                    t1.has_param()
+                        || t2.has_param()
+                        || tcx.erase_and_anonymize_regions(t1)
+                            == tcx.erase_and_anonymize_regions(t2)
                 }
                 _ => true,
             });
@@ -240,8 +249,7 @@ pub fn resolve_local_cha_targets<'tcx>(
         }
 
         let new_args = tcx.mk_args_from_iter(
-            std::iter::once(GenericArg::from(instantiated_self))
-                .chain(callee_args.iter().skip(1)),
+            std::iter::once(GenericArg::from(instantiated_self)).chain(callee_args.iter().skip(1)),
         );
         let is_mono = !new_args.has_param() && !new_args.has_escaping_bound_vars();
         let resolve_env = if is_mono {
@@ -272,9 +280,10 @@ pub fn resolve_local_cha_targets<'tcx>(
 
 /// Discover inherited trait default methods on concrete local non-stdlib trait impls so they
 /// are analyzed and exported into `CrateSummaryCache.trait_impls` for `--closed-world`.
-pub fn discover_inherited_default_methods<'tcx>(
-    tcx: TyCtxt<'tcx>,
-) -> Vec<(String, DefId, Instance<'tcx>, TypingEnv<'tcx>)> {
+#[must_use]
+pub fn discover_inherited_default_methods(
+    tcx: TyCtxt<'_>,
+) -> Vec<(String, DefId, Instance<'_>, TypingEnv<'_>)> {
     let mut out = Vec::new();
     for (&trait_def_id, impl_ids) in tcx.all_local_trait_impls(()) {
         let trait_krate = tcx.crate_name(trait_def_id.krate);
@@ -315,7 +324,7 @@ pub fn discover_inherited_default_methods<'tcx>(
             let overridden: rustc_hash::FxHashSet<DefId> = tcx
                 .associated_items(impl_def_id)
                 .in_definition_order()
-                .filter_map(|item| item.trait_item_def_id())
+                .filter_map(rustc_middle::ty::AssocItem::trait_item_def_id)
                 .collect();
 
             let erased_args = tcx.erase_and_anonymize_regions(impl_trait_ref.args);
@@ -325,9 +334,11 @@ pub fn discover_inherited_default_methods<'tcx>(
                 }
                 // Skip methods that have their own extra generic params
                 let method_gens = tcx.generics_of(tm.def_id);
-                if !method_gens.own_params.iter().all(|p| {
-                    matches!(p.kind, ty::GenericParamDefKind::Lifetime)
-                }) {
+                if !method_gens
+                    .own_params
+                    .iter()
+                    .all(|p| matches!(p.kind, ty::GenericParamDefKind::Lifetime))
+                {
                     continue;
                 }
                 let full_args = tcx.mk_args_from_iter(
@@ -339,11 +350,11 @@ pub fn discover_inherited_default_methods<'tcx>(
                     ),
                 );
                 let env = TypingEnv::fully_monomorphized();
-                if let Ok(Some(inst)) = Instance::try_resolve(tcx, env, tm.def_id, full_args) {
-                    if !matches!(inst.def, InstanceKind::Virtual(_, _)) {
-                        let trait_method_key = canonical_def_key(tcx, tm.def_id);
-                        out.push((trait_method_key, impl_def_id, inst, env));
-                    }
+                if let Ok(Some(inst)) = Instance::try_resolve(tcx, env, tm.def_id, full_args)
+                    && !matches!(inst.def, InstanceKind::Virtual(_, _))
+                {
+                    let trait_method_key = canonical_def_key(tcx, tm.def_id);
+                    out.push((trait_method_key, impl_def_id, inst, env));
                 }
             }
         }
@@ -352,8 +363,9 @@ pub fn discover_inherited_default_methods<'tcx>(
 }
 
 /// Export all local non-stdlib trait-impl method summaries for `CrateSummaryCache.trait_impls`.
-pub fn collect_local_trait_impl_summaries<'tcx>(
-    tcx: TyCtxt<'tcx>,
+#[must_use]
+pub fn collect_local_trait_impl_summaries(
+    tcx: TyCtxt<'_>,
     local_nodes: &FxHashMap<LocalDefId, NodeId>,
     inherited_default_nodes: &[(String, DefId, NodeId)],
     graph: &CallGraph,
@@ -385,20 +397,22 @@ pub fn collect_local_trait_impl_summaries<'tcx>(
                     .filter(|i| i.is_fn())
                 {
                     let trait_method_key = canonical_def_key(tcx, tm.def_id);
-                    map.entry(trait_method_key).or_default().push(TraitImplSummary {
-                        impl_cache_key: impl_key.clone(),
-                        impl_display_name: impl_disp.clone(),
-                        is_non_delegating_blanket: true,
-                        summary: CachedFunctionSummary {
-                            display_name: impl_disp.clone(),
-                            def_path: impl_disp.clone(),
-                            effects: EffectSummary::unknown(),
-                            hot_effects: None,
-                            extended_effects: ExtendedEffects::empty(),
-                            witness_frames: Vec::new(),
-                            call_edges: 0,
-                        },
-                    });
+                    map.entry(trait_method_key)
+                        .or_default()
+                        .push(TraitImplSummary {
+                            impl_cache_key: impl_key.clone(),
+                            impl_display_name: impl_disp.clone(),
+                            is_non_delegating_blanket: true,
+                            summary: CachedFunctionSummary {
+                                display_name: impl_disp.clone(),
+                                def_path: impl_disp.clone(),
+                                effects: EffectSummary::unknown(),
+                                hot_effects: None,
+                                extended_effects: ExtendedEffects::empty(),
+                                witness_frames: Vec::new(),
+                                call_edges: 0,
+                            },
+                        });
                 }
                 continue;
             }
@@ -422,12 +436,14 @@ pub fn collect_local_trait_impl_summaries<'tcx>(
                 };
                 let trait_method_key = canonical_def_key(tcx, trait_item_did);
                 let impl_cache_key = canonical_def_key(tcx, assoc.def_id);
-                map.entry(trait_method_key).or_default().push(TraitImplSummary {
-                    impl_cache_key,
-                    impl_display_name: cached.display_name.clone(),
-                    is_non_delegating_blanket: false,
-                    summary: cached,
-                });
+                map.entry(trait_method_key)
+                    .or_default()
+                    .push(TraitImplSummary {
+                        impl_cache_key,
+                        impl_display_name: cached.display_name.clone(),
+                        is_non_delegating_blanket: false,
+                        summary: cached,
+                    });
             }
         }
     }
@@ -461,12 +477,11 @@ fn method_requires_sized_self(tcx: TyCtxt<'_>, method_def_id: DefId) -> bool {
     for (clause, _) in tcx.clauses_of(method_def_id).clauses {
         if let Some(trait_pred) = clause.as_trait_clause() {
             let tpred = trait_pred.skip_binder();
-            if tpred.def_id() == sized_did {
-                if let TyKind::Param(p) = tpred.self_ty().kind() {
-                    if p.index == 0 {
-                        return true;
-                    }
-                }
+            if tpred.def_id() == sized_did
+                && let TyKind::Param(p) = tpred.self_ty().kind()
+                && p.index == 0
+            {
+                return true;
             }
         }
     }

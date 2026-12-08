@@ -1,4 +1,4 @@
-#![allow(dead_code, unused_variables)]
+//! Precision of the capacity and length tracking: literals, loops and reserved buffers.
 
 fn string_literal_capacity_tracking() -> String {
     let mut s = String::with_capacity(16);

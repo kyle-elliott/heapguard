@@ -27,3 +27,6 @@ serde.workspace = true
 dylint_testing.workspace = true
 serde_json.workspace = true
 tempfile = "3"
+
+[lints]
+workspace = true

@@ -7,7 +7,10 @@
 #![feature(rustc_private)]
 
 #[cfg(test)]
-#[allow(unused_extern_crates)]
+#[expect(
+    unused_extern_crates,
+    reason = "links the compiler's `rustc_driver` library into the unit tests"
+)]
 extern crate rustc_driver;
 
 extern crate rustc_attr_ir;
@@ -15,12 +18,15 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 extern crate rustc_span;
 
-pub mod cha;
-pub mod cold;
-pub mod extractor;
-pub mod indirect;
-pub mod mir_lower;
-pub mod span;
+mod assume;
+mod cha;
+mod cold;
+mod extractor;
+mod indirect;
+mod mir_lower;
+mod span;
 
+#[doc(inline)]
 pub use extractor::{CrateAnalysis, ExtractorConfig};
+#[doc(inline)]
 pub use span::{is_from_derive_macro, project_to_user_span, to_source_span};

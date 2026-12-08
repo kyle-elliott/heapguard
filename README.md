@@ -93,6 +93,23 @@ cargo-heapguard check --deny-alloc -p my_no_alloc_crate
 
 A **cold** effect runs only on the way to a panic or an `Err` return — `return Err(format!(..))`, the error a `?` returns, the closures of `ok_or_else`/`map_err`, the message of a `panic!` — or in a `#[cold]` function of a non-standard crate (the standard library's `#[cold]` functions are the amortized growth of collections, which stays hot). Cold diagnostics carry the note `cold path`, the JSON report marks them `"cold": true` and gives each function `hot_allocation_free`; `--ignore-cold` (`ignore_cold = true` in `heapguard.toml`) drops them from the report and from `--deny-alloc`, and the allocation-free assertions check `hot_allocation_free`.
 
+### Trust functions, instances and call sites
+
+`--assume-alloc-free` (`assume_alloc_free` in `heapguard.toml`) treats callees as allocation-free; it overrides the models of the standard library:
+
+```bash
+# Every call of a function (a path, or the end of one after `::`), such as an FFI function
+cargo-heapguard check --assume-alloc-free fast_c_hash --assert-alloc-free call_ffi
+# One generic instance, as witnesses name it
+cargo-heapguard check --assume-alloc-free "<std::str::Chars<'_> as std::iter::Iterator>::collect::<std::string::String>"
+# The calls that one function makes itself
+cargo-heapguard check --assume-alloc-free 'Iterator::collect@decode::processor_dependent'
+# The calls whose expression spans a line of a file (the end of its path)
+cargo-heapguard check --assume-alloc-free 'collect@src/decode.rs:212'
+```
+
+A rule after `@` trusts only those calls of the callee: the callee keeps its effects everywhere else.
+
 Witnesses in the JSON report (`witness_locations`, `primary_witness_locations`) and in the effect cards of failed assertions give the source location (`file:line:col`) of each frame: where it calls the next one.
 
 ### Inspect full inferred effects for any function
@@ -170,10 +187,12 @@ Requires the nightly of `rust-toolchain.toml` with `rustc-dev` and `llvm-tools-p
 ```bash
 cargo install dylint-link --version 6.4.0 --locked
 cargo build --workspace
-cargo test --workspace -- --test-threads=1
+cargo nextest run --workspace
+mise run lint   # formatting and Clippy, as the pre-push hooks of prek.toml
+mise run ci     # every check: lint, tests, doc tests, rustdoc, `[lints]` and the 1000-line gate
 ```
 
-When `RUSTUP_TOOLCHAIN` is set (mise sets it to `stable` in projects with `rust = "stable"`), it overrides `rust-toolchain.toml`: run `cargo +nightly-2026-12-07 …` instead. The tests build the lint library and the driver of the workspace and run those, without the installed ones.
+When `RUSTUP_TOOLCHAIN` is set (mise sets it to `stable` in projects with `rust = "stable"`), it overrides `rust-toolchain.toml`: unset it, or run `cargo +nightly-2026-12-07 …` instead; the mise tasks unset it. The tests build the lint library and the driver of the workspace and run those, without the installed ones. `AGENTS.md` lists the conventions of the code.
 
 ## Semantics & Limitations
 

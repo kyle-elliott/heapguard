@@ -1,0 +1,506 @@
+//! The indirect-call facts of one body: the function pointers and the concrete types behind
+//! `dyn` values that each local holds.
+
+use super::{
+    CrateIndirectIndex, FnPtrLattice, ParamSpec, UnsizeLattice, call_func_def_path,
+    extract_const_provenance_facts, extract_static_def_id, instantiate_ty_local,
+    is_const_table_forwarding_call, is_dyn_value_ty, join_fn_known, join_fn_lattice,
+    join_unsize_known, join_unsize_known_slice, join_unsize_lattice, operand_const_fns,
+    operand_static_def_id, place_field_target, resolve_fn_def_instance,
+};
+use rustc_hash::FxHashMap;
+use rustc_hir::def_id::DefId;
+use rustc_middle::mir::{
+    self, AggregateKind, Body, Operand, Place, Rvalue, StatementKind, TerminatorKind,
+};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TyKind, TypingEnv};
+use rustc_span::{Span, Spanned};
+
+/// Per-body local dataflow facts for indirect `fn_ptr` resolution and `&dyn Trait` devirtualization.
+#[derive(Debug, Default)]
+pub(crate) struct LocalIndirectFacts<'tcx> {
+    /// The functions that each local may point to.
+    pub(crate) fn_targets: FxHashMap<mir::Local, FnPtrLattice<'tcx>>,
+    /// The concrete types behind the `dyn` value of each local.
+    pub(crate) unsize_types: FxHashMap<mir::Local, UnsizeLattice<'tcx>>,
+    /// The static that each local refers to.
+    pub(crate) static_refs: FxHashMap<mir::Local, DefId>,
+    /// The operands of each tuple local, for closure calls.
+    pub(crate) tuple_args: FxHashMap<mir::Local, Vec<Operand<'tcx>>>,
+}
+
+/// The state of [`LocalIndirectFacts::compute`].
+struct FactsBuilder<'a, 'tcx> {
+    body: &'a Body<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    caller_instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    crate_index: &'a CrateIndirectIndex<'tcx>,
+    facts: LocalIndirectFacts<'tcx>,
+}
+
+impl<'tcx> LocalIndirectFacts<'tcx> {
+    /// Run a sound 2-pass forward dataflow analysis over `body` seeded with `spec_ctx` and
+    /// crate-wide closed static/field flow facts.
+    pub(crate) fn compute(
+        body: &Body<'tcx>,
+        tcx: TyCtxt<'tcx>,
+        caller_instance: Instance<'tcx>,
+        typing_env: TypingEnv<'tcx>,
+        spec_ctx: &[(usize, ParamSpec<'tcx>)],
+        crate_index: &CrateIndirectIndex<'tcx>,
+    ) -> Self {
+        let mut builder = FactsBuilder {
+            body,
+            tcx,
+            caller_instance,
+            typing_env,
+            crate_index,
+            facts: Self::default(),
+        };
+        builder.seed_params(spec_ctx);
+
+        // Two passes in reverse-postorder propagate through loop-carried iterators
+        // (e.g., `for descriptor in &DESCRIPTORS`).
+        for _pass in 0..2 {
+            for (_, bb_data) in mir::traversal::reverse_postorder(body) {
+                if bb_data.is_cleanup {
+                    continue;
+                }
+                for stmt in &bb_data.statements {
+                    if let StatementKind::Assign(assign) = &stmt.kind {
+                        let (place, rvalue) = &**assign;
+                        builder.assign(place, rvalue, stmt.source_info.span);
+                    }
+                }
+                if let TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    ..
+                } = &bb_data.terminator.kind
+                {
+                    builder.call(func, args, destination, bb_data.terminator.source_info.span);
+                }
+            }
+        }
+        builder.facts
+    }
+
+    /// Look up known single concrete unsized type for a local (for 1-CFA specialization).
+    pub(crate) fn get_unsize(&self, local: mir::Local) -> Option<Ty<'tcx>> {
+        match self.unsize_types.get(&local) {
+            Some(UnsizeLattice::Known(tys)) if tys.len() == 1 => Some(tys[0]),
+            _ => None,
+        }
+    }
+
+    /// Look up known closed set of concrete unsized types for a local (supports both single-type
+    /// 1-CFA/local unsizing and multi-type private struct fields).
+    pub(crate) fn get_unsize_set(&self, local: mir::Local) -> Option<&[Ty<'tcx>]> {
+        match self.unsize_types.get(&local) {
+            Some(UnsizeLattice::Known(tys)) if !tys.is_empty() => Some(tys.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Look up known closed set of concrete callable instances for a place (local or projected field).
+    pub(crate) fn get_fn_targets(&self, place: &Place<'tcx>) -> Option<&[Instance<'tcx>]> {
+        match self.fn_targets.get(&place.local) {
+            Some(FnPtrLattice::Known(fns)) if !fns.is_empty() => Some(fns.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+impl<'tcx> FactsBuilder<'_, 'tcx> {
+    /// Specialized parameters take their specialization; the other parameters are unknown.
+    fn seed_params(&mut self, spec_ctx: &[(usize, ParamSpec<'tcx>)]) {
+        for param_idx in 1..=self.body.arg_count {
+            self.forget(mir::Local::from_usize(param_idx));
+        }
+        for (param_idx, spec) in spec_ctx {
+            let local = mir::Local::from_usize(*param_idx);
+            match spec {
+                ParamSpec::UnsizeConcrete(ty) => {
+                    self.facts
+                        .unsize_types
+                        .insert(local, UnsizeLattice::Known(vec![*ty]));
+                }
+                ParamSpec::ConstFns(fns) => {
+                    self.facts
+                        .fn_targets
+                        .insert(local, FnPtrLattice::Known(fns.clone()));
+                }
+            }
+        }
+    }
+
+    /// Nothing is known of the function pointers and `dyn` values of `local`.
+    fn forget(&mut self, local: mir::Local) {
+        self.forget_fns(local);
+        self.facts
+            .unsize_types
+            .insert(local, UnsizeLattice::Unknown);
+    }
+
+    fn forget_fns(&mut self, local: mir::Local) {
+        self.facts.fn_targets.insert(local, FnPtrLattice::Unknown);
+    }
+
+    /// The type of `op`, instantiated for the caller.
+    fn operand_ty(&self, op: &Operand<'tcx>) -> Ty<'tcx> {
+        let raw_ty = op.ty(self.body, self.tcx);
+        instantiate_ty_local(self.tcx, self.caller_instance, self.typing_env, raw_ty)
+            .unwrap_or(raw_ty)
+    }
+
+    /// `local` takes the function pointers of the constant `c`.
+    fn fns_of_const(
+        &mut self,
+        local: mir::Local,
+        c: mir::Const<'tcx>,
+        span: Span,
+    ) -> Vec<Ty<'tcx>> {
+        let facts = extract_const_provenance_facts(
+            self.tcx,
+            self.caller_instance,
+            self.typing_env,
+            c,
+            span,
+        );
+        if facts.fn_targets.is_empty() {
+            self.forget_fns(local);
+        } else {
+            join_fn_known(&mut self.facts.fn_targets, local, &facts.fn_targets);
+        }
+        facts.vtable_tys
+    }
+
+    /// `local` takes the function pointers of `src`.
+    fn fns_of_local(&mut self, local: mir::Local, src: mir::Local) {
+        if let Some(src_lat) = self.facts.fn_targets.get(&src).cloned() {
+            join_fn_lattice(&mut self.facts.fn_targets, local, &src_lat);
+        } else {
+            self.forget_fns(local);
+        }
+    }
+
+    /// The facts after `place = rvalue`.
+    fn assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, span: Span) {
+        if !place.projection.is_empty() {
+            // Mutating a field of a local invalidates any immutable-const-table assumption.
+            self.forget_fns(place.local);
+            return;
+        }
+        let local = place.local;
+        match rvalue {
+            Rvalue::Cast(
+                mir::CastKind::PointerCoercion(
+                    ty::adjustment::PointerCoercion::ReifyFnPointer(_)
+                    | ty::adjustment::PointerCoercion::ClosureFnPointer(_),
+                    _,
+                ),
+                op,
+                _,
+            ) => {
+                let inst_ty = self.operand_ty(op);
+                if let Some(inst) = resolve_fn_def_instance(self.tcx, self.typing_env, inst_ty) {
+                    join_fn_known(&mut self.facts.fn_targets, local, &[inst]);
+                } else {
+                    self.forget_fns(local);
+                }
+                self.facts
+                    .unsize_types
+                    .insert(local, UnsizeLattice::Unknown);
+            }
+            Rvalue::Cast(
+                mir::CastKind::FnPtrToPtr
+                | mir::CastKind::PtrToPtr
+                | mir::CastKind::Transmute
+                | mir::CastKind::PointerExposeProvenance
+                | mir::CastKind::PointerWithExposedProvenance,
+                op,
+                _,
+            ) => self.pointer_cast(local, op, span),
+            Rvalue::Cast(
+                mir::CastKind::PointerCoercion(ty::adjustment::PointerCoercion::Unsize, _),
+                op,
+                _,
+            ) => self.unsize_cast(local, op, span),
+            Rvalue::Use(Operand::Constant(c), _) => {
+                if let Some(sdid) = extract_static_def_id(
+                    self.tcx,
+                    self.caller_instance,
+                    self.typing_env,
+                    c.const_,
+                    span,
+                ) {
+                    self.facts.static_refs.insert(local, sdid);
+                }
+                match self.fns_of_const(local, c.const_, span).as_slice() {
+                    [vtable_ty] => {
+                        join_unsize_known(&mut self.facts.unsize_types, local, *vtable_ty);
+                    }
+                    _ => {
+                        self.facts
+                            .unsize_types
+                            .insert(local, UnsizeLattice::Unknown);
+                    }
+                }
+            }
+            Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
+            | Rvalue::Ref(_, _, src)
+            | Rvalue::CopyForDeref(src)
+            | Rvalue::RawPtr(_, src) => self.copy(local, src),
+            Rvalue::Aggregate(kind, fields) => match **kind {
+                AggregateKind::Tuple => {
+                    self.facts
+                        .tuple_args
+                        .insert(local, fields.iter().cloned().collect());
+                    self.forget(local);
+                }
+                AggregateKind::Adt(adt_did, _, _, _, _) => self.adt(local, adt_did, &fields.raw),
+                _ => self.forget(local),
+            },
+            _ => self.forget(local),
+        }
+    }
+
+    /// `local = op as *const _` and the other casts that keep the pointer.
+    fn pointer_cast(&mut self, local: mir::Local, op: &Operand<'tcx>, span: Span) {
+        match op {
+            Operand::Copy(src) | Operand::Move(src) => {
+                self.fns_of_local(local, src.local);
+                if let Some(&sdid) = self.facts.static_refs.get(&src.local) {
+                    self.facts.static_refs.insert(local, sdid);
+                }
+                if let Some(src_unsize) = self.facts.unsize_types.get(&src.local).cloned() {
+                    join_unsize_lattice(&mut self.facts.unsize_types, local, &src_unsize);
+                }
+            }
+            Operand::Constant(c) => {
+                self.fns_of_const(local, c.const_, span);
+                self.facts
+                    .unsize_types
+                    .insert(local, UnsizeLattice::Unknown);
+            }
+            Operand::RuntimeChecks(_) => self.forget(local),
+        }
+    }
+
+    /// `local = op as &dyn Trait` and the other unsizing coercions.
+    fn unsize_cast(&mut self, local: mir::Local, op: &Operand<'tcx>, span: Span) {
+        let src_ty = self.operand_ty(op);
+        if matches!(src_ty.peel_refs().kind(), TyKind::Dynamic(..)) {
+            self.facts
+                .unsize_types
+                .insert(local, UnsizeLattice::Unknown);
+        } else {
+            join_unsize_known(&mut self.facts.unsize_types, local, src_ty);
+        }
+
+        // Also preserve `const` fn-table provenance across `&[T; N]` -> `&[T]` unsizing!
+        match op {
+            Operand::Copy(src) | Operand::Move(src) => self.fns_of_local(local, src.local),
+            Operand::Constant(c) => {
+                self.fns_of_const(local, c.const_, span);
+            }
+            Operand::RuntimeChecks(_) => self.forget_fns(local),
+        }
+    }
+
+    /// `local = src`, `&src` or `&raw src`: the facts of `src`, or of the closed struct field
+    /// that `src` reads.
+    fn copy(&mut self, local: mir::Local, src: &Place<'tcx>) {
+        if let Some(&sdid) = self.facts.static_refs.get(&src.local) {
+            self.facts.static_refs.insert(local, sdid);
+        }
+
+        let mut resolved_fn_from_field = false;
+        let mut resolved_unsize_from_field = false;
+        if let Some((adt_did, fidx, fty)) = place_field_target(
+            self.body,
+            self.tcx,
+            self.caller_instance,
+            self.typing_env,
+            src,
+        ) {
+            if let Some(field_fns) = self.crate_index.get_field_fns(adt_did, fidx) {
+                join_fn_known(&mut self.facts.fn_targets, local, field_fns);
+                resolved_fn_from_field = true;
+            }
+            if let Some(field_tys) = self.crate_index.get_field_unsize(adt_did, fidx) {
+                join_unsize_known_slice(&mut self.facts.unsize_types, local, field_tys);
+                resolved_unsize_from_field = true;
+            }
+            // Propagate specialized `Formatter` (or wrapper struct) `unsize_types`
+            // into its `&mut dyn fmt::Write` / `&dyn Trait` field!
+            if !resolved_unsize_from_field
+                && is_dyn_value_ty(self.tcx, fty)
+                && let Some(src_unsize) = self.facts.unsize_types.get(&src.local).cloned()
+            {
+                join_unsize_lattice(&mut self.facts.unsize_types, local, &src_unsize);
+                resolved_unsize_from_field = true;
+            }
+        }
+
+        if !resolved_fn_from_field
+            && let Some(src_lat) = self.facts.fn_targets.get(&src.local).cloned()
+        {
+            join_fn_lattice(&mut self.facts.fn_targets, local, &src_lat);
+        }
+
+        if !resolved_unsize_from_field {
+            let simple_proj = src.projection.is_empty()
+                || matches!(src.projection.as_slice(), [mir::ProjectionElem::Deref]);
+            if !simple_proj {
+                self.facts
+                    .unsize_types
+                    .insert(local, UnsizeLattice::Unknown);
+            } else if let Some(src_unsize) = self.facts.unsize_types.get(&src.local).cloned() {
+                join_unsize_lattice(&mut self.facts.unsize_types, local, &src_unsize);
+            }
+        }
+    }
+
+    /// `local = Adt { fields }`: `Option::Some(x)` and `core::fmt::Formatter` forward the known
+    /// facts of their fields.
+    fn adt(&mut self, local: mir::Local, adt_did: DefId, fields: &[Operand<'tcx>]) {
+        let adt_path = self.tcx.def_path_str(adt_did);
+        let mut got_unsize = false;
+        let mut got_fn = false;
+        if adt_path.ends_with("::Option") || adt_path.ends_with("::Formatter") {
+            for field_op in fields {
+                let (Operand::Copy(p) | Operand::Move(p)) = field_op else {
+                    continue;
+                };
+                if let Some(u) = self.facts.unsize_types.get(&p.local).cloned()
+                    && matches!(u, UnsizeLattice::Known(_))
+                {
+                    join_unsize_lattice(&mut self.facts.unsize_types, local, &u);
+                    got_unsize = true;
+                }
+                if let Some(f) = self.facts.fn_targets.get(&p.local).cloned()
+                    && matches!(f, FnPtrLattice::Known(_))
+                {
+                    join_fn_lattice(&mut self.facts.fn_targets, local, &f);
+                    got_fn = true;
+                }
+            }
+        }
+        if !got_fn {
+            self.forget_fns(local);
+        }
+        if !got_unsize {
+            self.facts
+                .unsize_types
+                .insert(local, UnsizeLattice::Unknown);
+        }
+    }
+
+    /// The facts of the destination of a call: `const` table fn-ptr provenances,
+    /// `AtomicPtr`/`OnceLock` static loads, and `Formatter::new` unsized writers.
+    fn call(
+        &mut self,
+        func: &Operand<'tcx>,
+        args: &[Spanned<Operand<'tcx>>],
+        destination: &Place<'tcx>,
+        call_span: Span,
+    ) {
+        if !destination.projection.is_empty() {
+            return;
+        }
+        let dest = destination.local;
+        let (propagated_fn, propagated_unsize) = match call_func_def_path(self.tcx, func) {
+            Some(callee_path) => self.forward_call(&callee_path, args, dest, call_span),
+            None => (false, false),
+        };
+        if !propagated_fn {
+            self.forget_fns(dest);
+        }
+        if !propagated_unsize {
+            self.facts.unsize_types.insert(dest, UnsizeLattice::Unknown);
+        }
+    }
+
+    /// Forwards the facts of the first argument of `callee_path` to `dest`; whether the call
+    /// forwarded function pointers and `dyn` types.
+    fn forward_call(
+        &mut self,
+        callee_path: &str,
+        args: &[Spanned<Operand<'tcx>>],
+        dest: mir::Local,
+        call_span: Span,
+    ) -> (bool, bool) {
+        let Some(receiver) = args.first().map(|arg| &arg.node) else {
+            return (false, false);
+        };
+        let mut propagated_fn = false;
+        let mut propagated_unsize = false;
+        let arg0_unsize = match receiver {
+            Operand::Copy(p) | Operand::Move(p) => self
+                .facts
+                .unsize_types
+                .get(&p.local)
+                .filter(|u| matches!(u, UnsizeLattice::Known(_)))
+                .cloned(),
+            _ => None,
+        };
+
+        // 1. `AtomicPtr::load/swap`, `OnceLock::get/get_or_init`, `OnceCell::get`
+        let is_atomic_ptr =
+            callee_path.contains("AtomicPtr") || callee_path.contains("atomic::Atomic");
+        let is_once_cell = callee_path.contains("OnceLock") || callee_path.contains("OnceCell");
+        if ((is_atomic_ptr && (callee_path.ends_with("::load") || callee_path.ends_with("::swap")))
+            || (is_once_cell
+                && (callee_path.ends_with("::get") || callee_path.ends_with("::get_or_init"))))
+            && let Some(sdid) = operand_static_def_id(
+                self.tcx,
+                self.caller_instance,
+                self.typing_env,
+                receiver,
+                &self.facts.static_refs,
+                call_span,
+            )
+            && let Some(sfns) = self.crate_index.get_static_fns(sdid)
+        {
+            join_fn_known(&mut self.facts.fn_targets, dest, sfns);
+            propagated_fn = true;
+        }
+        // 2. `core::fmt::Formatter::new` (forwards concrete `&mut dyn fmt::Write`)
+        if (callee_path.ends_with("::Formatter::new")
+            || callee_path.ends_with("::Formatter::new_v1"))
+            && let Some(u) = &arg0_unsize
+        {
+            join_unsize_lattice(&mut self.facts.unsize_types, dest, u);
+            propagated_unsize = true;
+        }
+        // 3. Slice/array/Option iterators, accessors & `transmute`
+        if !propagated_fn
+            && (is_const_table_forwarding_call(callee_path) || callee_path.ends_with("::transmute"))
+            && let Some(fns) = operand_const_fns(
+                self.tcx,
+                self.caller_instance,
+                self.typing_env,
+                receiver,
+                &self.facts.fn_targets,
+                call_span,
+            )
+        {
+            join_fn_known(&mut self.facts.fn_targets, dest, &fns);
+            propagated_fn = true;
+        }
+        // 4. `Option::unwrap` / `as_ref` / `as_mut` / `deref` forwarding unsize
+        if !propagated_unsize
+            && ["::deref", "::deref_mut", "::as_ref", "::as_mut", "::unwrap"]
+                .iter()
+                .any(|suffix| callee_path.ends_with(suffix))
+            && let Some(u) = &arg0_unsize
+        {
+            join_unsize_lattice(&mut self.facts.unsize_types, dest, u);
+            propagated_unsize = true;
+        }
+        (propagated_fn, propagated_unsize)
+    }
+}

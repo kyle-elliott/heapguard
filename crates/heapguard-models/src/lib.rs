@@ -1,21 +1,23 @@
 //! Compiler-independent allocation effect domain, Layer 1 allocator terminals,
 //! and Layer 2 standard library semantic models for HeapGuard.
 
-pub mod effects;
-pub mod stdlib;
-pub mod terminals;
-pub mod types;
+mod effects;
+mod stdlib;
+mod terminals;
+mod types;
 
+#[doc(inline)]
 pub use effects::{EffectSummary, ExtendedEffects, HeapEffects, classify_extended_effects};
+#[doc(inline)]
 pub use stdlib::{
     CallTypeContext, CollectionOp, ModelGuarantee, ModelLookup, ModelRegistry, SemanticModelSummary,
 };
+#[doc(inline)]
 pub use terminals::{
     AllocatorTerminal, AllocatorTerminalKind, match_allocator_terminal, normalize_def_path,
 };
-pub use types::{
-    AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, UnresolvedReason,
-};
+#[doc(inline)]
+pub use types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, UnresolvedReason};
 
 #[cfg(test)]
 mod tests {
@@ -86,7 +88,10 @@ mod tests {
             let model = reg
                 .match_stdlib_model(path, &ctx)
                 .unwrap_or_else(|| panic!("expected stdlib model for {path}"));
-            assert!(model.effects.may_allocate(), "expected {path} to may-allocate");
+            assert!(
+                model.effects.may_allocate(),
+                "expected {path} to may-allocate"
+            );
         }
     }
 

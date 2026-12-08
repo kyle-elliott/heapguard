@@ -1,3 +1,5 @@
+//! The comparison of two workspace reports: regressions and improvements by function.
+
 use crate::diagnostic::LintCategory;
 use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
 use rustc_hash::FxHashMap;
@@ -8,16 +10,27 @@ use std::fmt::Write;
 /// Per-crate before/after aggregate counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrateDiff {
+    /// The crate; `TOTAL` for the totals.
     pub crate_name: String,
+    /// Local functions before.
     pub funcs_before: usize,
+    /// Local functions after.
     pub funcs_after: usize,
+    /// Allocation-free functions before.
     pub free_before: usize,
+    /// Allocation-free functions after.
     pub free_after: usize,
+    /// Allocation diagnostics before.
     pub alloc_diags_before: usize,
+    /// Allocation diagnostics after.
     pub alloc_diags_after: usize,
+    /// Direct and conditional allocation diagnostics before.
     pub direct_cond_before: usize,
+    /// Direct and conditional allocation diagnostics after.
     pub direct_cond_after: usize,
+    /// Unknown-effect diagnostics before.
     pub unknown_before: usize,
+    /// Unknown-effect diagnostics after.
     pub unknown_after: usize,
 }
 
@@ -39,6 +52,7 @@ pub enum FunctionDiffKind {
 
 impl FunctionDiffKind {
     #[must_use]
+    /// The change makes the function worse.
     pub const fn is_regression(self) -> bool {
         matches!(
             self,
@@ -47,6 +61,7 @@ impl FunctionDiffKind {
     }
 
     #[must_use]
+    /// The phrase that the diff table shows.
     pub const fn label(self) -> &'static str {
         match self {
             Self::BecameAllocating => "alloc-free -> allocating",
@@ -61,25 +76,36 @@ impl FunctionDiffKind {
 /// Per-function regression or improvement entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionDiff {
+    /// The crate of the function.
     pub crate_name: String,
+    /// The function.
     pub function: String,
+    /// How it changed.
     pub kind: FunctionDiffKind,
+    /// Allocation sites before.
     pub sites_before: usize,
+    /// Allocation sites after.
     pub sites_after: usize,
+    /// The witness of the newer report, when it has one.
     pub primary_witness: Option<Vec<String>>,
 }
 
 /// Complete diff between a baseline and candidate `WorkspaceReport`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportDiff {
+    /// The counts of each crate.
     pub crates: Vec<CrateDiff>,
+    /// The counts of every crate together.
     pub totals: CrateDiff,
+    /// The functions that got worse.
     pub regressions: Vec<FunctionDiff>,
+    /// The functions that got better.
     pub improvements: Vec<FunctionDiff>,
 }
 
 impl ReportDiff {
     #[must_use]
+    /// Some function got worse.
     pub fn has_regressions(&self) -> bool {
         !self.regressions.is_empty()
     }
@@ -257,14 +283,15 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
     }
 
     regressions.sort_by(|a, b| {
-        (b.sites_after as isize - b.sites_before as isize)
-            .cmp(&(a.sites_after as isize - a.sites_before as isize))
+        // `b`'s growth against `a`'s, without signed differences.
+        (b.sites_after + a.sites_before)
+            .cmp(&(a.sites_after + b.sites_before))
             .then_with(|| a.crate_name.cmp(&b.crate_name))
             .then_with(|| a.function.cmp(&b.function))
     });
     improvements.sort_by(|a, b| {
-        (b.sites_before as isize - b.sites_after as isize)
-            .cmp(&(a.sites_before as isize - a.sites_after as isize))
+        (b.sites_before + a.sites_after)
+            .cmp(&(a.sites_before + b.sites_after))
             .then_with(|| a.crate_name.cmp(&b.crate_name))
             .then_with(|| a.function.cmp(&b.function))
     });
@@ -278,11 +305,10 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
 }
 
 fn fmt_delta(before: usize, after: usize) -> String {
-    let delta = after as isize - before as isize;
-    if delta == 0 {
-        format!("{before} -> {after}")
-    } else {
-        format!("{before} -> {after} ({delta:+})")
+    match after.cmp(&before) {
+        std::cmp::Ordering::Equal => format!("{before} -> {after}"),
+        std::cmp::Ordering::Greater => format!("{before} -> {after} (+{})", after - before),
+        std::cmp::Ordering::Less => format!("{before} -> {after} (-{})", before - after),
     }
 }
 
@@ -343,10 +369,10 @@ pub fn render_diff(diff: &ReportDiff) -> String {
                 r.sites_before,
                 r.sites_after
             );
-            if let Some(w) = &r.primary_witness {
-                if !w.is_empty() {
-                    let _ = writeln!(out, "      witness: {}", w.join(" -> "));
-                }
+            if let Some(w) = &r.primary_witness
+                && !w.is_empty()
+            {
+                let _ = writeln!(out, "      witness: {}", w.join(" -> "));
             }
         }
     }

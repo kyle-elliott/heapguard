@@ -1,5 +1,5 @@
-#![allow(dead_code, unused_variables)]
-
+//! Allocations through generic callees, and their witnesses.
+#![expect(dead_code, reason = "the fixture keeps items that only the analysis reads")]
 use std::sync::Arc;
 
 #[derive(Clone)]

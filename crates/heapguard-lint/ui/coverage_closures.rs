@@ -1,4 +1,4 @@
-#![allow(dead_code, unused_variables)]
+//! Allocations inside closures and the combinators that call them.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, Ordering};

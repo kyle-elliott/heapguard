@@ -1,3 +1,5 @@
+//! The SARIF 2.1.0 form of a workspace report.
+
 use crate::diagnostic::LintCategory;
 use crate::report::WorkspaceReport;
 use serde_json::{Value, json};
@@ -47,11 +49,11 @@ pub fn to_sarif(report: &WorkspaceReport) -> Value {
                 full_msg.push_str(&diag.witness_tree);
             }
             if let Some(cond) = &diag.condition {
-                full_msg.push_str("\n");
+                full_msg.push('\n');
                 full_msg.push_str(cond);
             }
             if let Some(size) = &diag.size {
-                full_msg.push_str("\n");
+                full_msg.push('\n');
                 full_msg.push_str(size);
             }
 

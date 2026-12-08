@@ -1,5 +1,5 @@
-#![allow(dead_code, unused_variables)]
-
+//! Class hierarchy analysis of private and sealed traits behind `dyn` calls.
+#![expect(dead_code, reason = "the fixture keeps items that only the analysis reads")]
 // 1. Private trait with only allocation-free impls -> Layer 3A proves `&dyn PureEngine` free!
 trait PureEngine {
     fn step(&self, x: u64) -> u64;

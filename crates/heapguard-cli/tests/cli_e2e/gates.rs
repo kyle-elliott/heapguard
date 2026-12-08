@@ -1,0 +1,364 @@
+//! The gates of hot paths: allocation-free assertions, cold paths, generic calls and the
+//! assumptions of `--assume-alloc-free`.
+
+use super::cli_bin;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+/// napbat/heapguard#3: `--assert-alloc-free` must not pass a generic function whose trait-method
+/// call through a type parameter may allocate; its allocating instance must show the impl.
+#[test]
+fn cli_generic_trait_parameter_call_is_not_allocation_free() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"generic_repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r"pub trait Source { fn size(&self) -> usize; }
+
+/// Any implementation may allocate, so this is not provably allocation-free.
+pub fn generic_size<S: Source>(source: &S) -> usize { source.size() }
+
+pub struct Heap;
+impl Source for Heap { fn size(&self) -> usize { vec![1u8, 2, 3].len() } }
+
+pub struct Stack;
+impl Source for Stack { fn size(&self) -> usize { 3 } }
+
+pub fn heap_size() -> usize { generic_size(&Heap) }
+
+pub fn stack_size() -> usize { generic_size(&Stack) }
+",
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let check = |query: &str| {
+        Command::new(cli_bin())
+            .args(["check", "--mode", "deep", "--manifest-path"])
+            .arg(&manifest)
+            .args(["--format", "json", "--assert-alloc-free", query])
+            .output()
+            .expect("run cargo-heapguard check")
+    };
+
+    let generic = check("generic_size");
+    assert!(
+        !generic.status.success(),
+        "generic_size calls `S::size`, which may allocate: it must fail --assert-alloc-free"
+    );
+    let generic_stderr = String::from_utf8_lossy(&generic.stderr);
+    assert!(
+        generic_stderr.contains("trait method of a type parameter"),
+        "expected the unresolved type-parameter call in the witness, got:\n{generic_stderr}"
+    );
+
+    let heap = check("heap_size");
+    assert!(
+        !heap.status.success(),
+        "heap_size reaches `<Heap as Source>::size`, which allocates"
+    );
+    let heap_stderr = String::from_utf8_lossy(&heap.stderr);
+    assert!(
+        heap_stderr.contains("<Heap as Source>::size"),
+        "expected the concrete impl in the witness of heap_size, got:\n{heap_stderr}"
+    );
+
+    let stack = check("stack_size");
+    assert!(
+        stack.status.success(),
+        "stack_size resolves to `<Stack as Source>::size`, which allocates nothing:\n{}",
+        String::from_utf8_lossy(&stack.stderr)
+    );
+}
+
+/// napbat/heapguard#4: a workspace member analyzed only as a dependency stays in the report of
+/// every run, and a quiet (`--format json`) run prints no warnings that cargo replays from an
+/// earlier run (here those of `ext`, a path dependency outside the workspace, which stays fresh).
+#[test]
+fn cli_warm_runs_keep_dependency_members_and_stay_quiet() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nexclude = [\"ext\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (name, dep, body) in [
+        (
+            "ext",
+            "",
+            "pub fn ext(x: u64) -> u64 { let unused = x; 1 }\n",
+        ),
+        (
+            "a",
+            "ext",
+            "pub fn boxed(x: u64) -> Box<u64> { Box::new(ext::ext(x)) }\n",
+        ),
+        (
+            "b",
+            "a",
+            "pub fn via_b(x: u64) -> Box<u64> { a::boxed(x) }\n",
+        ),
+        (
+            "c",
+            "a",
+            "pub fn via_c(x: u64) -> Box<u64> { a::boxed(x) }\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        let deps = if dep.is_empty() {
+            String::new()
+        } else {
+            format!("\n[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n")
+        };
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{deps}"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
+    }
+    let manifest = root.join("Cargo.toml");
+    let run = |package: &str, format: &str| {
+        let out_path = root.join(format!("{package}.{format}"));
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", "deep", "--manifest-path"])
+            .arg(&manifest)
+            .args(["-p", package, "--format", format, "-o"])
+            .arg(&out_path)
+            .output()
+            .expect("run cargo-heapguard check");
+        assert!(
+            out.status.success(),
+            "check -p {package} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out, out_path)
+    };
+    let crates = |path: &Path| -> Vec<String> {
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        report["crates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["crate_name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // A terminal run first, so cargo has warnings of `ext` to replay.
+    let (summary, _) = run("b", "summary");
+    let summary_stderr = String::from_utf8_lossy(&summary.stderr);
+    assert!(
+        summary_stderr.contains("warning: Heap allocation")
+            && summary_stderr.contains("unused variable"),
+        "expected the lint's and `ext`'s warnings, got:\n{summary_stderr}"
+    );
+
+    let (first, first_path) = run("b", "json");
+    assert_eq!(crates(&first_path), ["a", "b"]);
+    let quiet_stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        !quiet_stderr.contains("warning"),
+        "a --format json run must not replay cached warnings, got:\n{quiet_stderr}"
+    );
+
+    let (_, c_path) = run("c", "json");
+    assert_eq!(crates(&c_path), ["a", "c"]);
+    let (_, again_path) = run("b", "json");
+    assert_eq!(crates(&again_path), ["a", "b"]);
+}
+
+/// napbat/heapguard#5: `--ignore-cold` gates leave out error-path allocations,
+/// `--assert-alloc-free` names whole paths (`--assert-alloc-free-prefix` a module), and witness
+/// frames carry their source locations.
+#[test]
+fn cli_hot_path_gates_ignore_cold_paths_and_match_whole_paths() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"cold_repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"pub mod digits {
+    pub fn parse_digit(b: u8) -> Result<u8, String> {
+        if b.is_ascii_digit() { Ok(b - b'0') } else { Err(format!("not a digit: {b}")) }
+    }
+
+    pub fn parse_pair(a: u8, b: u8) -> Result<u8, String> {
+        Ok(parse_digit(a)? * 10 + parse_digit(b)?)
+    }
+}
+
+pub fn parse_pair_boxed(a: u8, b: u8) -> Result<Box<u8>, String> {
+    Ok(Box::new(digits::parse_pair(a, b)?))
+}
+"#,
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let report_path = root.join("report.json");
+    let check = |args: &[&str]| {
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", "fast", "--manifest-path"])
+            .arg(&manifest)
+            .args(["--format", "json", "-o"])
+            .arg(&report_path)
+            .args(args)
+            .output()
+            .expect("run cargo-heapguard check");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // The only allocation of `parse_pair` is the `format!` of the error of `parse_digit`.
+    let (ok, stderr) = check(&["--assert-alloc-free", "digits::parse_pair"]);
+    assert!(!ok, "parse_pair allocates on its error path:\n{stderr}");
+    let (ok, stderr) = check(&["--ignore-cold", "--assert-alloc-free", "digits::parse_pair"]);
+    assert!(
+        ok,
+        "--ignore-cold leaves out the error path of parse_pair:\n{stderr}"
+    );
+    // The crate name and the whole module both name it.
+    let (ok, stderr) = check(&[
+        "--ignore-cold",
+        "--assert-alloc-free",
+        "cold_repro::digits::parse_pair",
+        "--assert-alloc-free-prefix",
+        "digits",
+    ]);
+    assert!(
+        ok,
+        "both functions of `digits` allocate only on cold paths:\n{stderr}"
+    );
+    // A path is not a substring: `dig` names no function.
+    let (ok, stderr) = check(&["--ignore-cold", "--assert-alloc-free-prefix", "dig"]);
+    assert!(!ok && stderr.contains("matched no functions"), "{stderr}");
+    // The `Box` of `parse_pair_boxed` is on the path that succeeds.
+    let (ok, stderr) = check(&["--ignore-cold", "--assert-alloc-free", "parse_pair_boxed"]);
+    assert!(!ok, "parse_pair_boxed allocates on its hot path:\n{stderr}");
+    assert!(
+        stderr.contains("std::boxed::Box::<u8>::new()") && stderr.contains("  at src"),
+        "expected the hot witness with source locations, got:\n{stderr}"
+    );
+
+    // The JSON report: cold diagnostics are flagged (and left out with `--ignore-cold`), and
+    // each witness frame of a function body has its location.
+    let (ok, _) = check(&[]);
+    assert!(ok);
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let krate = &report["crates"][0];
+    let function = |name: &str| {
+        krate["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {krate}"))
+            .clone()
+    };
+    let pair = function("digits::parse_pair");
+    assert_eq!(pair["allocation_free"], false);
+    assert_eq!(pair["hot_allocation_free"], true);
+    assert_eq!(function("parse_pair_boxed")["hot_allocation_free"], false);
+    let locations = pair["primary_witness_locations"].as_array().unwrap();
+    assert!(
+        locations[1]
+            .as_str()
+            .is_some_and(|l| l.starts_with("src") && l.contains("lib.rs:3:")),
+        "the frame of parse_digit is at its `format!`: {pair}"
+    );
+    let diagnostics = krate["diagnostics"].as_array().unwrap();
+    assert!(diagnostics.iter().any(|d| d["cold"] == true));
+    assert!(diagnostics.iter().any(|d| d["cold"] == false));
+    let (ok, _) = check(&["--ignore-cold"]);
+    assert!(ok);
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert!(
+        report["crates"][0]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["cold"] == false),
+        "--ignore-cold leaves cold diagnostics out of the report"
+    );
+}
+
+/// napbat/heapguard#6: `--assume-alloc-free` trusts one call site (by its caller or its line) or
+/// one generic instance, and leaves the other calls of the same function to the analysis.
+#[test]
+fn cli_assume_alloc_free_trusts_one_call_site_or_one_instance() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"assume_repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r"pub fn bytes(input: &[u8]) -> Vec<u8> {
+    input.iter().copied().collect()
+}
+
+pub fn text(input: &str) -> String {
+    input.chars().collect()
+}
+
+pub fn checked(input: &[u8]) -> Result<u8, Vec<u8>> {
+    match input.first() {
+        Some(&b) => Ok(b),
+        None => Err(input.iter().copied().collect()),
+    }
+}
+",
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let passes = |assume: &str, assert: &str| {
+        Command::new(cli_bin())
+            .args(["check", "--mode", "deep", "--manifest-path"])
+            .arg(&manifest)
+            .args(["--format", "json", "--assume-alloc-free", assume])
+            .args(["--assert-alloc-free", assert])
+            .output()
+            .expect("run cargo-heapguard check")
+            .status
+            .success()
+    };
+    let chars_collect =
+        "<std::str::Chars<'_> as std::iter::Iterator>::collect::<std::string::String>";
+
+    assert!(passes("Iterator::collect@checked", "checked"));
+    assert!(
+        !passes("Iterator::collect@checked", "bytes"),
+        "a rule of the calls of `checked` must not trust the `collect` of `bytes`"
+    );
+    assert!(passes("collect@src/lib.rs:12", "checked"));
+    assert!(
+        !passes("collect@src/lib.rs:11", "checked"),
+        "a rule of line 11 must not trust the call on line 12"
+    );
+    assert!(passes(chars_collect, "text"));
+    assert!(
+        !passes(chars_collect, "bytes"),
+        "a rule of the `String` instance must not trust the `Vec<u8>` instance"
+    );
+}

@@ -19,3 +19,6 @@ heapguard-analysis.workspace = true
 heapguard-models.workspace = true
 heapguard-report.workspace = true
 rustc-hash.workspace = true
+
+[lints]
+workspace = true

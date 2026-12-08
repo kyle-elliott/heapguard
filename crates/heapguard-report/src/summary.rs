@@ -1,3 +1,5 @@
+//! The terminal tables of a workspace report: the summary, the hotspots and the effect card.
+
 use crate::diagnostic::LintCategory;
 use crate::report::{FunctionReportEntry, WorkspaceReport};
 use heapguard_models::ExtendedEffects;
@@ -49,9 +51,8 @@ pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> Strin
     };
 
     let ext = func.extended_effects;
-    let flag_label = |flag: ExtendedEffects| -> &'static str {
-        if ext.contains(flag) { "May" } else { "None" }
-    };
+    let flag_label =
+        |flag: ExtendedEffects| -> &'static str { if ext.contains(flag) { "May" } else { "None" } };
 
     let _ = writeln!(out, "    Heap allocation:   {alloc_status}");
     let _ = writeln!(out, "    Heap reallocation: {realloc_status}");
@@ -93,29 +94,32 @@ pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> Strin
         );
     }
 
-    if let Some(witness) = &func.primary_witness {
-        if !witness.is_empty() {
-            let _ = writeln!(out);
-            let _ = writeln!(out, "Primary allocation witness:");
-            let locations = func.primary_witness_locations.as_deref().unwrap_or_default();
-            for (idx, frame) in witness.iter().enumerate() {
-                if idx == 0 {
-                    out.push_str("    ");
-                } else {
-                    for _ in 0..(4 + 2 + (idx - 1) * 5) {
-                        out.push(' ');
-                    }
-                    out.push_str("└─ ");
+    if let Some(witness) = &func.primary_witness
+        && !witness.is_empty()
+    {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Primary allocation witness:");
+        let locations = func
+            .primary_witness_locations
+            .as_deref()
+            .unwrap_or_default();
+        for (idx, frame) in witness.iter().enumerate() {
+            if idx == 0 {
+                out.push_str("    ");
+            } else {
+                for _ in 0..(4 + 2 + (idx - 1) * 5) {
+                    out.push(' ');
                 }
-                out.push_str(frame);
-                if !frame.ends_with(')') {
-                    out.push_str("()");
-                }
-                if let Some(Some(location)) = locations.get(idx) {
-                    let _ = write!(out, "  at {location}");
-                }
-                out.push('\n');
+                out.push_str("└─ ");
             }
+            out.push_str(frame);
+            if !frame.ends_with(')') {
+                out.push_str("()");
+            }
+            if let Some(Some(location)) = locations.get(idx) {
+                let _ = write!(out, "  at {location}");
+            }
+            out.push('\n');
         }
     }
 
@@ -127,13 +131,19 @@ pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> Strin
 pub fn render_workspace_summary(report: &WorkspaceReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "HeapGuard Analysis Summary");
-    let _ = writeln!(out, "==========================================================================");
+    let _ = writeln!(
+        out,
+        "=========================================================================="
+    );
     let _ = writeln!(
         out,
         "{:<24} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
         "Crate", "Funcs", "Free", "Direct", "Cond", "Trans", "Unknown"
     );
-    let _ = writeln!(out, "--------------------------------------------------------------------------");
+    let _ = writeln!(
+        out,
+        "--------------------------------------------------------------------------"
+    );
 
     let mut tot_funcs = 0usize;
     let mut tot_free = 0usize;
@@ -171,7 +181,10 @@ pub fn render_workspace_summary(report: &WorkspaceReport) -> String {
         );
     }
 
-    let _ = writeln!(out, "--------------------------------------------------------------------------");
+    let _ = writeln!(
+        out,
+        "--------------------------------------------------------------------------"
+    );
     let _ = writeln!(
         out,
         "{:<24} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
@@ -225,15 +238,18 @@ pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
     );
     let _ = writeln!(
         out,
-        "{:>5}  {:>6}  {:>5}  {}",
-        "Sites", "Direct", "Depth", "Function"
+        "{:>5}  {:>6}  {:>5}  Function",
+        "Sites", "Direct", "Depth"
     );
     let _ = writeln!(
         out,
         "--------------------------------------------------------------------------------"
     );
     for ((krate, func), (total, direct, max_depth)) in ranked.into_iter().take(top_n) {
-        let _ = writeln!(out, "{total:>5}  {direct:>6}  {max_depth:>5}  {krate}::{func}");
+        let _ = writeln!(
+            out,
+            "{total:>5}  {direct:>6}  {max_depth:>5}  {krate}::{func}"
+        );
     }
     out
 }

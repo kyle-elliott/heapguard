@@ -1,6 +1,9 @@
+//! The lowering of MIR bodies to the control-flow graphs of the abstract interpreter, and the
+//! blocks that run on every normal path.
+
 use heapguard_analysis::{
     AbstractVec, BinArithOp, CowState, EdgeId, Interval, LocalId, LocalOrConst, MiniBlock,
-    MiniBlockId, MiniCfg, MiniMirBody, MiniOp,
+    MiniBlockId, MiniCfg, MiniOp,
 };
 use heapguard_models::{AbstractSize, CollectionOp};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -153,27 +156,25 @@ pub fn local_debug_name(body: &Body<'_>, target: mir::Local) -> Option<String> {
     let mut cur = target;
     for _ in 0..4 {
         for info in &body.var_debug_info {
-            if let mir::VarDebugInfoContents::Place(place) = &info.value {
-                if place.local == cur && place.projection.is_empty() {
-                    return Some(info.name.as_str().to_owned());
-                }
+            if let mir::VarDebugInfoContents::Place(place) = &info.value
+                && place.local == cur
+                && place.projection.is_empty()
+            {
+                return Some(info.name.as_str().to_owned());
             }
         }
         // Trace back trivial `_cur = Copy(_src) | Move(_src)`
         let mut prev = None;
         for bb in body.basic_blocks.iter() {
             for stmt in &bb.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind {
-                    if let (place, Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)) =
+                if let StatementKind::Assign(assign) = &stmt.kind
+                    && let (place, Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)) =
                         &**assign
-                    {
-                        if place.local == cur
-                            && place.projection.is_empty()
-                            && src.projection.is_empty()
-                        {
-                            prev = Some(src.local);
-                        }
-                    }
+                    && place.local == cur
+                    && place.projection.is_empty()
+                    && src.projection.is_empty()
+                {
+                    prev = Some(src.local);
                 }
             }
         }
@@ -187,6 +188,7 @@ pub fn local_debug_name(body: &Body<'_>, target: mir::Local) -> Option<String> {
 
 /// Lower a MIR `Body` into a true compiler-independent `MiniCfg` preserving branches,
 /// binary integer arithmetic, string literal / fixed-array lengths, and collapsed counted loops!
+#[must_use]
 pub fn lower_mir_to_cfg<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -221,18 +223,18 @@ pub fn lower_mir_to_cfg<'tcx>(
             loop_all.insert(lp.header);
 
             for &inner_bb in &lp.body_blocks {
-                if let Some(inner_data) = body.basic_blocks.get(inner_bb) {
-                    if !inner_data.is_cleanup {
-                        lower_block_ops(
-                            tcx,
-                            typing_env,
-                            body,
-                            inner_bb,
-                            inner_data,
-                            block_calls,
-                            &mut inner_ops,
-                        );
-                    }
+                if let Some(inner_data) = body.basic_blocks.get(inner_bb)
+                    && !inner_data.is_cleanup
+                {
+                    lower_block_ops(
+                        tcx,
+                        typing_env,
+                        body,
+                        inner_bb,
+                        inner_data,
+                        block_calls,
+                        &mut inner_ops,
+                    );
                 }
             }
 
@@ -283,28 +285,6 @@ pub fn lower_mir_to_cfg<'tcx>(
         blocks,
         return_local: LocalId(mir::RETURN_PLACE.as_u32()),
     }
-}
-
-/// Legacy flat lowering kept for direct unit/compatibility use.
-pub fn lower_mir_to_mini<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-    body: &Body<'tcx>,
-    block_calls: &FxHashMap<BasicBlock, MirCollectionCallInfo>,
-) -> MiniMirBody {
-    let cfg = lower_mir_to_cfg(tcx, typing_env, body, block_calls);
-    let mut ops = Vec::new();
-    for b in cfg.blocks {
-        if let Some(trips) = b.loop_trip_count {
-            ops.push(MiniOp::CountedLoop {
-                trip_count: trips,
-                body: b.ops,
-            });
-        } else {
-            ops.extend(b.ops);
-        }
-    }
-    MiniMirBody { ops }
 }
 
 fn lower_block_ops<'tcx>(
@@ -359,33 +339,28 @@ fn lower_block_ops<'tcx>(
                         }
                         _ => None,
                     };
-                    if let Some(op) = arith {
-                        if let (Some(lhs), Some(rhs)) = (
+                    if let Some(op) = arith
+                        && let (Some(lhs), Some(rhs)) = (
                             operand_loc_or_const(tcx, typing_env, &ops_pair.0),
                             operand_loc_or_const(tcx, typing_env, &ops_pair.1),
-                        ) {
-                            out.push(MiniOp::AssignBinOp { dest, op, lhs, rhs });
-                        }
+                        )
+                    {
+                        out.push(MiniOp::AssignBinOp { dest, op, lhs, rhs });
                     }
                 }
                 Rvalue::Cast(
-                    mir::CastKind::PointerCoercion(
-                        ty::adjustment::PointerCoercion::Unsize,
-                        _,
-                    ),
+                    mir::CastKind::PointerCoercion(ty::adjustment::PointerCoercion::Unsize, _),
                     op,
                     _,
                 ) => {
                     // Track fixed-size array length when coercing `&[T; N]` to `&[T]` (e.g. `extend_from_slice(&[1, 2, 3])`)
                     let src_ty = op.ty(body, tcx).peel_refs();
-                    if let TyKind::Array(_, len_const) = src_ty.kind() {
-                        if !ty::TypeVisitableExt::has_param(len_const)
-                            && !ty::TypeVisitableExt::has_escaping_bound_vars(len_const)
-                        {
-                            if let Some(n) = len_const.try_to_target_usize(tcx) {
-                                out.push(MiniOp::AssignConstInt { dest, value: n });
-                            }
-                        }
+                    if let TyKind::Array(_, len_const) = src_ty.kind()
+                        && !ty::TypeVisitableExt::has_param(len_const)
+                        && !ty::TypeVisitableExt::has_escaping_bound_vars(len_const)
+                        && let Some(n) = len_const.try_to_target_usize(tcx)
+                    {
+                        out.push(MiniOp::AssignConstInt { dest, value: n });
                     }
                 }
                 Rvalue::Ref(_, _, target) | Rvalue::RawPtr(_, target) => {
@@ -422,40 +397,39 @@ fn lower_block_ops<'tcx>(
     if let TerminatorKind::Call {
         args, destination, ..
     } = &term.kind
+        && let Some(info) = block_calls.get(&bb)
     {
-        if let Some(info) = block_calls.get(&bb) {
-            if let Some(ret_vec) = &info.return_vec_state {
-                if destination.projection.is_empty() {
-                    out.push(MiniOp::AssignVecState {
-                        dest: LocalId(destination.local.as_u32()),
-                        state: ret_vec.clone(),
-                    });
+        if let Some(ret_vec) = &info.return_vec_state
+            && destination.projection.is_empty()
+        {
+            out.push(MiniOp::AssignVecState {
+                dest: LocalId(destination.local.as_u32()),
+                state: ret_vec.clone(),
+            });
+        }
+        if info.is_unknown_mutator {
+            for arg in args {
+                if let Some(local) = operand_local(&arg.node) {
+                    out.push(MiniOp::InvalidateLocal { local });
                 }
             }
-            if info.is_unknown_mutator {
-                for arg in args.iter() {
-                    if let Some(local) = operand_local(&arg.node) {
-                        out.push(MiniOp::InvalidateLocal { local });
-                    }
-                }
+        } else {
+            let dest = if destination.projection.is_empty() {
+                Some(LocalId(destination.local.as_u32()))
             } else {
-                let dest = if destination.projection.is_empty() {
-                    Some(LocalId(destination.local.as_u32()))
-                } else {
-                    None
-                };
-                let (receiver, arg_int, const_arg) =
-                    extract_collection_call_args(tcx, typing_env, info.op, args);
-                out.push(MiniOp::CollectionCall {
-                    edge_id: info.edge_id,
-                    op: info.op,
-                    receiver,
-                    dest,
-                    arg_int,
-                    const_arg,
-                    elem_size: info.elem_size.clone(),
-                });
-            }
+                None
+            };
+            let (receiver, arg_int, const_arg) =
+                extract_collection_call_args(tcx, typing_env, info.op, args);
+            out.push(MiniOp::CollectionCall {
+                edge_id: info.edge_id,
+                op: info.op,
+                receiver,
+                dest,
+                arg_int,
+                const_arg,
+                elem_size: info.elem_size.clone(),
+            });
         }
     }
 }
@@ -486,9 +460,9 @@ fn extract_collection_call_args<'tcx>(
         | CollectionOp::StringWithCapacity
         | CollectionOp::VecDequeWithCapacity
         | CollectionOp::HashMapWithCapacity => {
-            let arg0 = args.first().map(|a| &a.node);
-            let local = arg0.and_then(operand_local);
-            let const_val = arg0.and_then(|o| operand_const_u64(tcx, typing_env, o));
+            let first = args.first().map(|a| &a.node);
+            let local = first.and_then(operand_local);
+            let const_val = first.and_then(|o| operand_const_u64(tcx, typing_env, o));
             (None, local, const_val)
         }
         CollectionOp::VecPush
@@ -505,9 +479,9 @@ fn extract_collection_call_args<'tcx>(
         }
         CollectionOp::StringPushStr | CollectionOp::VecExtendFromSlice => {
             let recv = args.first().and_then(|a| operand_local(&a.node));
-            let arg1 = args.get(1).map(|a| &a.node);
-            let local = arg1.and_then(operand_local);
-            let const_str_len = arg1.and_then(|o| operand_const_str_len(tcx, typing_env, o));
+            let second = args.get(1).map(|a| &a.node);
+            let local = second.and_then(operand_local);
+            let const_str_len = second.and_then(|o| operand_const_str_len(tcx, typing_env, o));
             (recv, local, const_str_len)
         }
         CollectionOp::VecReserve
@@ -515,9 +489,9 @@ fn extract_collection_call_args<'tcx>(
         | CollectionOp::HashMapReserve
         | CollectionOp::VecTruncate => {
             let recv = args.first().and_then(|a| operand_local(&a.node));
-            let arg1 = args.get(1).map(|a| &a.node);
-            let local = arg1.and_then(operand_local);
-            let const_val = arg1.and_then(|o| operand_const_u64(tcx, typing_env, o));
+            let second = args.get(1).map(|a| &a.node);
+            let local = second.and_then(operand_local);
+            let const_val = second.and_then(|o| operand_const_u64(tcx, typing_env, o));
             (recv, local, const_val)
         }
         _ => (
@@ -539,6 +513,7 @@ fn operand_local(op: &Operand<'_>) -> Option<LocalId> {
     }
 }
 
+#[must_use]
 pub fn operand_const_u64<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -551,6 +526,7 @@ pub fn operand_const_u64<'tcx>(
 }
 
 /// Extract the exact byte length of a constant `&str` literal operand (for `String::push_str`).
+#[must_use]
 pub fn operand_const_str_len<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -703,38 +679,35 @@ fn detect_range_locals<'tcx>(
             destination,
             ..
         } = &term.kind
+            && let Some(fn_path) = call_func_def_path(tcx, func)
         {
-            if let Some(fn_path) = call_func_def_path(tcx, func) {
-                let dest = LocalId(destination.local.as_u32());
-                if fn_path.ends_with("::into_iter") {
-                    if let Some(arg0) = args.first() {
-                        if let Some(arg_local) = operand_local(&arg0.node) {
-                            if let Some(&r) = ranges.get(&arg_local) {
-                                ranges.insert(dest, r);
-                            }
-                        }
-                        // Also handle `[T; N]::into_iter` by inspecting the array type directly
-                        let arg_ty = arg0.node.ty(body, tcx).peel_refs();
-                        if let TyKind::Array(_, len_const) = arg_ty.kind() {
-                            if !ty::TypeVisitableExt::has_param(len_const)
-                                && !ty::TypeVisitableExt::has_escaping_bound_vars(len_const)
-                            {
-                                if let Some(n) = len_const.try_to_target_usize(tcx) {
-                                    ranges.insert(dest, Interval::exact(n));
-                                }
-                            }
-                        }
+            let dest = LocalId(destination.local.as_u32());
+            if fn_path.ends_with("::into_iter") {
+                if let Some(first) = args.first() {
+                    if let Some(arg_local) = operand_local(&first.node)
+                        && let Some(&r) = ranges.get(&arg_local)
+                    {
+                        ranges.insert(dest, r);
                     }
-                } else if (fn_path == "core::ops::range::RangeInclusive::new"
-                    || fn_path == "std::ops::RangeInclusive::new")
-                    && args.len() == 2
-                {
-                    let start = resolve_op_u64(tcx, typing_env, &args[0].node, &const_ints);
-                    let end = resolve_op_u64(tcx, typing_env, &args[1].node, &const_ints);
-                    if let (Some(s), Some(e)) = (start, end) {
-                        let count = if e >= s { e - s + 1 } else { 0 };
-                        ranges.insert(dest, Interval::exact(count));
+                    // Also handle `[T; N]::into_iter` by inspecting the array type directly
+                    let arg_ty = first.node.ty(body, tcx).peel_refs();
+                    if let TyKind::Array(_, len_const) = arg_ty.kind()
+                        && !ty::TypeVisitableExt::has_param(len_const)
+                        && !ty::TypeVisitableExt::has_escaping_bound_vars(len_const)
+                        && let Some(n) = len_const.try_to_target_usize(tcx)
+                    {
+                        ranges.insert(dest, Interval::exact(n));
                     }
+                }
+            } else if (fn_path == "core::ops::range::RangeInclusive::new"
+                || fn_path == "std::ops::RangeInclusive::new")
+                && args.len() == 2
+            {
+                let start = resolve_op_u64(tcx, typing_env, &args[0].node, &const_ints);
+                let end = resolve_op_u64(tcx, typing_env, &args[1].node, &const_ints);
+                if let (Some(s), Some(e)) = (start, end) {
+                    let count = if e >= s { e - s + 1 } else { 0 };
+                    ranges.insert(dest, Interval::exact(count));
                 }
             }
         }
@@ -756,10 +729,10 @@ fn resolve_op_u64<'tcx>(
 }
 
 fn call_func_def_path<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> Option<String> {
-    if let Operand::Constant(c) = func {
-        if let TyKind::FnDef(def_id, _) = c.const_.ty().kind() {
-            return Some(tcx.def_path_str(*def_id));
-        }
+    if let Operand::Constant(c) = func
+        && let TyKind::FnDef(def_id, _) = c.const_.ty().kind()
+    {
+        return Some(tcx.def_path_str(*def_id));
     }
     None
 }
@@ -805,19 +778,14 @@ fn detect_counted_loops<'tcx>(
         };
         let trip_count = range_bounds.get(&iter_arg).copied().or_else(|| {
             for stmt in &bb_data.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind {
-                    if let (place, Rvalue::Ref(_, _, target)) = &**assign {
-                        if place.projection.is_empty()
-                            && LocalId(place.local.as_u32()) == iter_arg
-                            && (target.projection.is_empty()
-                                || matches!(
-                                    target.projection.as_slice(),
-                                    [mir::ProjectionElem::Deref]
-                                ))
-                        {
-                            return range_bounds.get(&LocalId(target.local.as_u32())).copied();
-                        }
-                    }
+                if let StatementKind::Assign(assign) = &stmt.kind
+                    && let (place, Rvalue::Ref(_, _, target)) = &**assign
+                    && place.projection.is_empty()
+                    && LocalId(place.local.as_u32()) == iter_arg
+                    && (target.projection.is_empty()
+                        || matches!(target.projection.as_slice(), [mir::ProjectionElem::Deref]))
+                {
+                    return range_bounds.get(&LocalId(target.local.as_u32())).copied();
                 }
             }
             None
@@ -842,19 +810,18 @@ fn detect_counted_loops<'tcx>(
         loop_set.insert(bb);
         let mut worklist = back_preds;
         while let Some(cur) = worklist.pop() {
-            if loop_set.insert(cur) {
-                if let Some(ps) = preds.get(&cur) {
-                    for &p in ps {
-                        if !loop_set.contains(&p) {
-                            worklist.push(p);
-                        }
+            if loop_set.insert(cur)
+                && let Some(ps) = preds.get(&cur)
+            {
+                for &p in ps {
+                    if !loop_set.contains(&p) {
+                        worklist.push(p);
                     }
                 }
             }
         }
 
-        let mut body_blocks: Vec<BasicBlock> =
-            loop_set.into_iter().filter(|&b| b != bb).collect();
+        let mut body_blocks: Vec<BasicBlock> = loop_set.into_iter().filter(|&b| b != bb).collect();
         body_blocks.sort_by_key(|b| rpo_index.get(b).copied().unwrap_or(usize::MAX));
 
         result.push(DetectedLoop {

@@ -1,15 +1,21 @@
+//! The witnesses: the call chains that explain where an allocation comes from.
+
 use crate::graph::{SourceSpan, WitnessId};
 use serde::{Deserialize, Serialize};
 
 /// A single frame in an allocation witness call stack.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WitnessFrame {
+    /// The name of the function.
     pub function_name: String,
+    /// The location of the call in this function, when it is known.
     pub span: Option<SourceSpan>,
+    /// A remark that the frame shows, such as a refinement.
     pub note: Option<String>,
 }
 
 impl WitnessFrame {
+    /// A frame without a location.
     #[must_use]
     pub fn named(name: impl Into<String>) -> Self {
         Self {
@@ -19,6 +25,7 @@ impl WitnessFrame {
         }
     }
 
+    /// A frame at `span`, or without a location when `span` names none.
     #[must_use]
     pub fn with_span(name: impl Into<String>, span: SourceSpan) -> Self {
         Self {
@@ -41,7 +48,9 @@ impl WitnessFrame {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Witness {
+    /// The identity of the witness.
     pub id: WitnessId,
+    /// The frames, from the caller to the allocation.
     pub frames: Vec<WitnessFrame>,
     /// Number of real user/library call edges traversed before reaching the allocation model/terminal.
     pub call_edges: usize,
@@ -54,13 +63,21 @@ pub struct WitnessStore {
 }
 
 impl WitnessStore {
+    /// An empty store.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Stores a witness.
+    ///
+    /// # Panics
+    ///
+    /// When the store holds `u32::MAX` witnesses.
     pub fn insert(&mut self, frames: Vec<WitnessFrame>, call_edges: usize) -> WitnessId {
-        let id = WitnessId(self.witnesses.len() as u32);
+        let id = WitnessId(
+            u32::try_from(self.witnesses.len()).expect("WitnessStore index exceeds u32::MAX"),
+        );
         self.witnesses.push(Witness {
             id,
             frames,
@@ -69,11 +86,13 @@ impl WitnessStore {
         id
     }
 
+    /// One witness.
     #[must_use]
     pub fn get(&self, id: WitnessId) -> &Witness {
         &self.witnesses[id.0 as usize]
     }
 
+    /// Every witness, in the order of their identities.
     #[must_use]
     pub fn all(&self) -> &[Witness] {
         &self.witnesses

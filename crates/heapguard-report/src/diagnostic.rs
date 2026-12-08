@@ -1,3 +1,5 @@
+//! The diagnostics of allocation sites: their lint, headline and witness tree.
+
 use heapguard_analysis::{AllocationSite, Witness, WitnessStore};
 use heapguard_models::{AbstractPredicate, AbstractSize, AllocationKind};
 use serde::{Deserialize, Serialize};
@@ -6,16 +8,23 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LintCategory {
+    /// `heap_allocation`: a direct allocation.
     HeapAllocation,
+    /// `heap_reallocation`: buffer growth.
     HeapReallocation,
+    /// `heap_deallocation`: a release or heap-owning drop.
     HeapDeallocation,
+    /// `heap_conditional_allocation`: an allocation under a condition.
     HeapConditionalAllocation,
+    /// `heap_transitive_allocation`: an allocation in a callee.
     HeapTransitiveAllocation,
+    /// `heap_unknown_effect`: an unresolved callee.
     HeapUnknownEffect,
 }
 
 impl LintCategory {
     #[must_use]
+    /// The name of the lint.
     pub const fn lint_name(self) -> &'static str {
         match self {
             Self::HeapAllocation => "heap_allocation",
@@ -31,11 +40,17 @@ impl LintCategory {
 /// Projected diagnostic ready for emission via rustc/Dylint or an IDE extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectedDiagnostic {
+    /// The lint of the diagnostic.
     pub category: LintCategory,
+    /// The first line, such as `Heap allocation · 8 bytes`.
     pub headline: String,
+    /// The witness as an indented tree.
     pub witness_tree: String,
+    /// The condition of the allocation, when it has one.
     pub condition_note: Option<String>,
+    /// The size of the allocation, when it is known.
     pub size_note: Option<String>,
+    /// The call edges between the site and the allocation.
     pub call_edges: usize,
     /// True if the site runs only on the way to a panic or an `Err` return, or calls a `#[cold]`
     /// function.

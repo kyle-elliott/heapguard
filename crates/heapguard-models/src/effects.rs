@@ -1,3 +1,5 @@
+//! The heap effect lattice: the effects of one call or function, and the auxiliary effects.
+
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -6,8 +8,11 @@ bitflags! {
     /// Core heap-allocation effects tracked by HeapGuard.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     pub struct HeapEffects: u8 {
+        /// A new heap block.
         const ALLOCATE   = 1 << 0;
+        /// The growth or shrinking of a heap block.
         const REALLOCATE = 1 << 1;
+        /// The release of a heap block.
         const DEALLOCATE = 1 << 2;
     }
 }
@@ -54,8 +59,11 @@ impl fmt::Display for HeapEffects {
 /// a function can have both a provable allocation and an unresolved indirect call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct EffectSummary {
+    /// The effects that some path may have.
     pub may: HeapEffects,
+    /// The effects that every path has.
     pub must: HeapEffects,
+    /// Some callee is unresolved, so `may` can miss effects.
     pub incomplete: bool,
 }
 
@@ -172,14 +180,23 @@ bitflags! {
     /// and structured reports expose atomics, locks, blocking, panics, I/O, and FFI.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     pub struct ExtendedEffects: u16 {
+        /// A new heap block.
         const HEAP_ALLOCATE   = 1 << 0;
+        /// The growth or shrinking of a heap block.
         const HEAP_REALLOCATE = 1 << 1;
+        /// The release of a heap block.
         const HEAP_DEALLOCATE = 1 << 2;
+        /// An atomic memory operation.
         const ATOMIC          = 1 << 3;
+        /// The acquisition of a lock.
         const LOCK            = 1 << 4;
+        /// A call that can block the thread.
         const BLOCKING        = 1 << 5;
+        /// A panic.
         const PANIC           = 1 << 6;
+        /// An I/O operation.
         const IO              = 1 << 7;
+        /// A call through a foreign function interface.
         const FFI             = 1 << 8;
     }
 }

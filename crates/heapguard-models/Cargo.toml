@@ -10,3 +10,6 @@ description = "Allocation effect lattice, allocator terminals, and standard libr
 [dependencies]
 bitflags.workspace = true
 serde.workspace = true
+
+[lints]
+workspace = true

@@ -22,3 +22,6 @@ rustc_private = true
 anyhow = "1"
 dylint_driver.workspace = true
 env_logger = "0.11"
+
+[lints]
+workspace = true

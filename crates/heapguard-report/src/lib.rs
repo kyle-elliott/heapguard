@@ -1,19 +1,27 @@
 //! Allocation witness rendering, diagnostic projection, structured JSON & SARIF 2.1.0
 //! reporting, terminal summary tables, and cross-crate summary caching for HeapGuard.
 
-pub mod diagnostic;
-pub mod diff;
-pub mod report;
-pub mod sarif;
-pub mod summary;
+mod diagnostic;
+mod diff;
+mod json;
+mod report;
+mod sarif;
+mod summary;
 
+#[doc(inline)]
 pub use diagnostic::{LintCategory, ProjectedDiagnostic, project_site, render_witness_tree};
+#[doc(inline)]
 pub use diff::{CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, diff_reports, render_diff};
+#[doc(inline)]
+pub use json::JsonFileError;
+#[doc(inline)]
 pub use report::{
     CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionMatch,
     FunctionReportEntry, TraitImplSummary, WorkspaceChaIndex, WorkspaceReport,
 };
+#[doc(inline)]
 pub use sarif::to_sarif;
+#[doc(inline)]
 pub use summary::{render_effect_card, render_hotspots, render_workspace_summary};
 
 #[cfg(test)]
@@ -154,7 +162,10 @@ decode_instruction()
 
         let sarif = to_sarif(&ws);
         assert_eq!(sarif["version"], "2.1.0");
-        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "heap_transitive_allocation");
+        assert_eq!(
+            sarif["runs"][0]["results"][0]["ruleId"],
+            "heap_transitive_allocation"
+        );
     }
 
     #[test]
@@ -214,8 +225,7 @@ decode_instruction()
         assert!(idx.is_trait_open("core::ops::FnMut::call_mut", "std::ops::FnMut::call_mut"));
 
         // Explicit `--open-trait` keeps a workspace trait open
-        let idx_open =
-            WorkspaceChaIndex::merge_from_caches(&[c1], vec!["core_lib::Codec".into()]);
+        let idx_open = WorkspaceChaIndex::merge_from_caches(&[c1], vec!["core_lib::Codec".into()]);
         assert!(
             idx_open
                 .lookup("core_lib::Codec::encode", "core_lib::Codec::encode")
@@ -240,7 +250,11 @@ decode_instruction()
             allocation_free: free,
             hot_allocation_free: free,
             asserted_alloc_free: false,
-            primary_witness: if free { None } else { Some(vec![name.into(), "Box::new".into()]) },
+            primary_witness: if free {
+                None
+            } else {
+                Some(vec![name.into(), "Box::new".into()])
+            },
             primary_witness_locations: None,
         };
         let mk_diag = |func: &str| ExprReportEntry {
@@ -283,7 +297,10 @@ decode_instruction()
         assert_eq!(d.regressions[0].kind, FunctionDiffKind::BecameAllocating);
         assert_eq!(d.improvements.len(), 1);
         assert_eq!(d.improvements[0].function, "old_alloc");
-        assert_eq!(d.improvements[0].kind, FunctionDiffKind::BecameAllocationFree);
+        assert_eq!(
+            d.improvements[0].kind,
+            FunctionDiffKind::BecameAllocationFree
+        );
 
         let rendered = render_diff(&d);
         assert!(rendered.contains("Regressions (1):"));
@@ -326,14 +343,23 @@ decode_instruction()
 
         // Exact: the whole path, not a function whose name starts with it.
         assert_eq!(
-            names("generated::instruction::Instruction::operand", FunctionMatch::Exact),
+            names(
+                "generated::instruction::Instruction::operand",
+                FunctionMatch::Exact
+            ),
             ["generated::instruction::Instruction::operand"]
         );
         assert_eq!(
-            names("x86_decoder::generated::instruction::Instruction::operand", FunctionMatch::Exact),
+            names(
+                "x86_decoder::generated::instruction::Instruction::operand",
+                FunctionMatch::Exact
+            ),
             ["generated::instruction::Instruction::operand"]
         );
-        assert!(names("Instruction::operand", FunctionMatch::Exact).is_empty());
+        assert_eq!(
+            names("Instruction::operand", FunctionMatch::Exact),
+            [] as [&str; 0]
+        );
         // Generic arguments are optional.
         assert_eq!(
             names("Disassembler::decode_at", FunctionMatch::Exact),
@@ -350,13 +376,22 @@ decode_instruction()
             2,
             "both functions of the module"
         );
-        assert!(names("generated::instr", FunctionMatch::Prefix).is_empty());
         assert_eq!(
-            names("generated::instruction::Instruction::operand", FunctionMatch::Prefix),
+            names("generated::instr", FunctionMatch::Prefix),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            names(
+                "generated::instruction::Instruction::operand",
+                FunctionMatch::Prefix
+            ),
             ["generated::instruction::Instruction::operand"]
         );
 
         // Substring (`inspect`) keeps finding both.
-        assert_eq!(names("Instruction::operand", FunctionMatch::Substring).len(), 2);
+        assert_eq!(
+            names("Instruction::operand", FunctionMatch::Substring).len(),
+            2
+        );
     }
 }

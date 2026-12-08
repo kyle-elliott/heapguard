@@ -26,6 +26,7 @@ enum Exit {
 }
 
 /// The blocks whose terminator is a cold call, by block index.
+#[must_use]
 pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<bool> {
     let blocks = &body.basic_blocks;
     // The greatest fixed point: a loop whose only exits are cold is cold.
@@ -76,9 +77,12 @@ fn before_terminator<'tcx>(
         | TerminatorKind::Assert { target, .. } => at(target),
         TerminatorKind::FalseEdge { real_target, .. }
         | TerminatorKind::FalseUnwind { real_target, .. } => at(real_target),
-        TerminatorKind::SwitchInt { targets, .. } => {
-            targets.all_targets().iter().map(at).min().unwrap_or(Exit::Cold)
-        }
+        TerminatorKind::SwitchInt { targets, .. } => targets
+            .all_targets()
+            .iter()
+            .map(at)
+            .min()
+            .unwrap_or(Exit::Cold),
         TerminatorKind::Call {
             func,
             destination,
@@ -92,7 +96,11 @@ fn before_terminator<'tcx>(
             let after = at(target);
             if after == Exit::PendingReturn && is_return_place(destination) {
                 // `?` returns the residual: the error of the callee, converted.
-                return if is_from_residual(tcx, body, func) { Exit::Cold } else { Exit::Hot };
+                return if is_from_residual(tcx, body, func) {
+                    Exit::Cold
+                } else {
+                    Exit::Hot
+                };
             }
             after
         }
@@ -137,7 +145,9 @@ fn before_statement<'tcx>(
             place,
             variant_index,
         } if is_return_place(place) => match body.local_decls[mir::RETURN_PLACE].ty.kind() {
-            TyKind::Adt(adt, _) if is_result_err(tcx, adt.did(), adt.variant(*variant_index).name) => {
+            TyKind::Adt(adt, _)
+                if is_result_err(tcx, adt.did(), adt.variant(*variant_index).name) =>
+            {
                 Exit::Cold
             }
             _ => Exit::Hot,

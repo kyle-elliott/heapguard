@@ -12,3 +12,6 @@ cfglib.workspace = true
 heapguard-models.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
+
+[lints]
+workspace = true

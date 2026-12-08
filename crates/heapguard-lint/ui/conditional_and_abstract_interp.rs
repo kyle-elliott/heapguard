@@ -1,4 +1,4 @@
-#![allow(dead_code, unused_variables)]
+//! Conditional allocations that the abstract interpreter proves or refines.
 
 use std::borrow::Cow;
 

@@ -1,5 +1,5 @@
-// napbat/heapguard#3: a trait-method call through a type parameter in a polymorphic body is
-// unknown (any implementation may allocate); a monomorphized instance resolves it to the impl.
+//! napbat/heapguard#3: a trait-method call through a type parameter in a polymorphic body is
+//! unknown (any implementation may allocate); a monomorphized instance resolves it to the impl.
 #![crate_type = "lib"]
 
 pub trait Source {

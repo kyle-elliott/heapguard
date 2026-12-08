@@ -1,3 +1,5 @@
+//! The options of `heapguard.toml`.
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::fs;
@@ -6,6 +8,10 @@ use std::path::{Path, PathBuf};
 /// Optional persistent workspace/crate configuration loaded from `heapguard.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent option of `heapguard.toml`"
+)]
 pub struct HeapGuardFileConfig {
     /// Default analysis mode: `"fast"`, `"cached"`, or `"deep"`.
     pub mode: Option<String>,
@@ -25,7 +31,8 @@ pub struct HeapGuardFileConfig {
     pub no_default_features: bool,
     /// Additional custom allocator function paths (Layer 1 terminals).
     pub custom_allocators: Vec<String>,
-    /// External or FFI function paths/symbols explicitly trusted as allocation-free.
+    /// Callees trusted as allocation-free (`--assume-alloc-free`): functions, instances and call
+    /// sites.
     pub assume_alloc_free: Vec<String>,
     /// Trait path prefixes to keep open under `--closed-world`.
     pub open_traits: Vec<String>,
@@ -61,8 +68,7 @@ impl HeapGuardFileConfig {
             Some(mp) => mp
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from(".")),
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
             None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         };
 

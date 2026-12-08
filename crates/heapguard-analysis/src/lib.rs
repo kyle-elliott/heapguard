@@ -6,21 +6,25 @@
 //! - Abstract interpretation domain for conditional allocations (`domain`)
 //! - Interprocedural fixed-point solver (`solver`)
 
-pub mod domain;
-pub mod graph;
-pub mod solver;
-pub mod witness;
+mod domain;
+mod graph;
+mod solver;
+mod witness;
 
+#[doc(inline)]
 pub use domain::{
     AbstractEnv, AbstractValue, AbstractVec, BinArithOp, CfgInterpretOutput,
     CollectionEffectOutcome, CowState, Interval, LenCapRelation, LocalId, LocalOrConst, MiniBlock,
     MiniBlockId, MiniCfg, MiniMirBody, MiniOp, interpret_body, interpret_cfg,
 };
+#[doc(inline)]
 pub use graph::{
     CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, LocalEffectFact, NodeId,
     RefinedCallEffect, SourceSpan, WitnessId,
 };
+#[doc(inline)]
 pub use solver::{AllocationSite, AnalysisResult, FunctionSummary, SolverConfig, solve};
+#[doc(inline)]
 pub use witness::{Witness, WitnessFrame, WitnessStore};
 
 #[cfg(test)]
@@ -36,12 +40,24 @@ mod tests {
         let mut graph = CallGraph::new();
 
         // decode_instruction -> decode_operands -> Vec<Operand>::push (model)
-        let decode_instr =
-            graph.get_or_insert_node("crate::decode_instruction", "decode_instruction", "decode_instruction", true);
-        let decode_ops =
-            graph.get_or_insert_node("crate::decode_operands", "decode_operands", "decode_operands", true);
-        let vec_push =
-            graph.get_or_insert_node("alloc::vec::Vec::<Operand>::push", "Vec<Operand>::push", "alloc::vec::Vec::push", false);
+        let decode_instr = graph.get_or_insert_node(
+            "crate::decode_instruction",
+            "decode_instruction",
+            "decode_instruction",
+            true,
+        );
+        let decode_ops = graph.get_or_insert_node(
+            "crate::decode_operands",
+            "decode_operands",
+            "decode_operands",
+            true,
+        );
+        let vec_push = graph.get_or_insert_node(
+            "alloc::vec::Vec::<Operand>::push",
+            "Vec<Operand>::push",
+            "alloc::vec::Vec::push",
+            false,
+        );
 
         graph.node_mut(decode_instr).has_body = true;
         graph.node_mut(decode_ops).has_body = true;
@@ -88,7 +104,10 @@ mod tests {
         );
 
         let result = solve(&graph, &SolverConfig::default());
-        let site = result.edge_sites.get(&e_top).expect("should detect transitive allocation");
+        let site = result
+            .edge_sites
+            .get(&e_top)
+            .expect("should detect transitive allocation");
         assert_eq!(site.kind, AllocationKind::Transitive);
         assert!(site.effects.may_allocate());
 
@@ -115,7 +134,12 @@ mod tests {
         let mut graph = CallGraph::new();
         let a = graph.get_or_insert_node("crate::a", "a", "a", true);
         let b = graph.get_or_insert_node("crate::b", "b", "b", true);
-        let alloc = graph.get_or_insert_node("alloc::boxed::Box::<u64>::new", "Box::<u64>::new", "alloc::boxed::Box::new", false);
+        let alloc = graph.get_or_insert_node(
+            "alloc::boxed::Box::<u64>::new",
+            "Box::<u64>::new",
+            "alloc::boxed::Box::new",
+            false,
+        );
 
         graph.node_mut(a).has_body = true;
         graph.node_mut(b).has_body = true;
@@ -132,9 +156,30 @@ mod tests {
         }
 
         // Cycle: a -> b -> a, and b -> Box::new
-        graph.add_edge(a, CallTarget::Direct(b), SourceSpan::default(), "b", false, false);
-        graph.add_edge(b, CallTarget::Direct(a), SourceSpan::default(), "a", false, false);
-        graph.add_edge(b, CallTarget::Direct(alloc), SourceSpan::default(), "Box::<u64>::new", false, false);
+        graph.add_edge(
+            a,
+            CallTarget::Direct(b),
+            SourceSpan::default(),
+            "b",
+            false,
+            false,
+        );
+        graph.add_edge(
+            b,
+            CallTarget::Direct(a),
+            SourceSpan::default(),
+            "a",
+            false,
+            false,
+        );
+        graph.add_edge(
+            b,
+            CallTarget::Direct(alloc),
+            SourceSpan::default(),
+            "Box::<u64>::new",
+            false,
+            false,
+        );
 
         let result = solve(&graph, &SolverConfig::default());
         assert!(result.summaries[&a].effects.may_allocate());

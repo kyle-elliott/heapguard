@@ -1,4 +1,4 @@
-#![allow(dead_code, unused_variables)]
+//! Branch joins of the control-flow graph, closures and async bodies.
 
 fn cfg_branch_join_proves_capacity(cond: bool) -> Vec<u64> {
     let mut v: Vec<u64> = Vec::with_capacity(2);

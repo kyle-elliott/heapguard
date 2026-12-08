@@ -1,3 +1,6 @@
+//! The instance-sensitive call graph: one node per function instance, one edge per call site.
+
+use cfglib::DenseId;
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects,
     UnresolvedReason,
@@ -30,14 +33,20 @@ pub struct WitnessId(pub u32);
 /// Compiler-independent source span anchor.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct SourceSpan {
+    /// The file, as the compiler names it in diagnostics.
     pub file: String,
+    /// The line, from 1.
     pub line: u32,
+    /// The column, from 1.
     pub col: u32,
+    /// The byte offset of the start in the source map.
     pub byte_start: u32,
+    /// The byte offset of the end in the source map.
     pub byte_end: u32,
 }
 
 impl SourceSpan {
+    /// The span names no location.
     #[must_use]
     pub fn is_dummy(&self) -> bool {
         self.file.is_empty() && self.line == 0 && self.byte_start == 0 && self.byte_end == 0
@@ -48,16 +57,24 @@ impl SourceSpan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefinedCallEffect {
     /// Abstract interpretation proved this call cannot allocate (e.g. `Vec::push` within capacity).
-    ProvenAllocationFree { reason: String },
+    ProvenAllocationFree {
+        /// Why the call cannot allocate.
+        reason: String,
+    },
     /// Abstract interpretation refined the allocation to a definite allocation with known size.
     DefiniteAllocation {
+        /// The bytes of the allocation.
         size: AbstractSize,
+        /// When the call allocates.
         predicate: AbstractPredicate,
     },
     /// Abstract interpretation refined a conditional allocation (e.g. capacity exhausted after loop).
     ConditionalAllocation {
+        /// The bytes of the allocation.
         size: AbstractSize,
+        /// When the call allocates.
         predicate: AbstractPredicate,
+        /// The facts behind the condition, such as the capacity that the call exceeds.
         detail: Option<String>,
     },
 }
@@ -65,20 +82,34 @@ pub enum RefinedCallEffect {
 /// Target of a call site in the instance-sensitive call graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallTarget {
+    /// One known callee.
     Direct(NodeId),
+    /// One of several known callees, such as the entries of a function table.
     Indirect(Vec<NodeId>),
+    /// No known callee.
     Unresolved(UnresolvedReason),
 }
 
 /// A directed edge from a caller instance to a callee target at a specific MIR location / span.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one call site, each set by a different stage of the walk"
+)]
 pub struct CallEdge {
+    /// The identity of the edge.
     pub id: EdgeId,
+    /// The function that makes the call.
     pub caller: NodeId,
+    /// The function or functions that the call reaches.
     pub callee: CallTarget,
+    /// The location of the call.
     pub span: SourceSpan,
+    /// The name of the callee in witnesses.
     pub callee_display: String,
+    /// The call is drop glue.
     pub is_drop: bool,
+    /// The call runs only while unwinding.
     pub is_unwind_path: bool,
     /// True if this call site post-dominates function entry along all normal return paths
     /// (used for sound `must`-effect accumulation).
@@ -96,15 +127,24 @@ pub struct CallEdge {
 /// Local effect fact directly associated with a node (e.g. allocator terminal or stdlib model).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalEffectFact {
+    /// How the function allocates.
     pub kind: AllocationKind,
+    /// The bytes of one allocation.
     pub size: AbstractSize,
+    /// When the function allocates.
     pub predicate: AbstractPredicate,
+    /// The internal frames below the function that witnesses show.
     pub witness_tail: Vec<String>,
 }
 
 /// A node in the instance-sensitive call graph representing one concrete `Instance<'tcx>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one function, each set by a different stage of the walk"
+)]
 pub struct FunctionNode {
+    /// The identity of the node.
     pub id: NodeId,
     /// Unique monomorphized instance key (e.g. `my_crate::duplicate::<alloc::string::String>`).
     pub key: String,
@@ -112,18 +152,26 @@ pub struct FunctionNode {
     pub display_name: String,
     /// Uninstantiated def-path for model matching and grouping.
     pub def_path: String,
-    /// Compiler-canonical crate-qualified DefPath (invariant across `pub use` re-exports) for caching.
+    /// Compiler-canonical crate-qualified `DefPath` (invariant across `pub use` re-exports) for caching.
     pub cache_key: String,
+    /// The function belongs to the analyzed crate.
     pub is_local: bool,
+    /// The walk read the MIR of the function.
     pub has_body: bool,
+    /// A model, a cached summary or an assumption gives the effects; the walk does not enter the
+    /// body.
     pub is_model_derived: bool,
     /// True if calls into this function are cold: a `#[cold]` function, or a cached summary whose
     /// allocations are all cold.
     #[serde(default)]
     pub is_cold: bool,
+    /// The effects of the function itself, without its calls.
     pub local_effects: EffectSummary,
+    /// The auxiliary effects of the function itself.
     pub local_extended: ExtendedEffects,
+    /// The allocation of the function itself, when it has one.
     pub local_fact: Option<LocalEffectFact>,
+    /// The location of the definition.
     pub span: SourceSpan,
 }
 
@@ -138,48 +186,63 @@ pub struct CallGraph {
 }
 
 impl CallGraph {
+    /// An empty graph.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// The node of an instance key.
+    #[must_use]
     pub fn get_node_by_key(&self, key: &str) -> Option<NodeId> {
         self.key_to_node.get(key).copied()
     }
 
+    /// One node.
     #[must_use]
     pub fn node(&self, id: NodeId) -> &FunctionNode {
         &self.nodes[id.0 as usize]
     }
 
+    /// One node, to change.
     pub fn node_mut(&mut self, id: NodeId) -> &mut FunctionNode {
         &mut self.nodes[id.0 as usize]
     }
 
+    /// Every node, in the order of their identities.
     #[must_use]
     pub fn nodes(&self) -> &[FunctionNode] {
         &self.nodes
     }
 
+    /// One edge.
     #[must_use]
     pub fn edge(&self, id: EdgeId) -> &CallEdge {
         &self.edges[id.0 as usize]
     }
 
+    /// One edge, to change.
     pub fn edge_mut(&mut self, id: EdgeId) -> &mut CallEdge {
         &mut self.edges[id.0 as usize]
     }
 
+    /// Every edge, in the order of their identities.
     #[must_use]
     pub fn edges(&self) -> &[CallEdge] {
         &self.edges
     }
 
+    /// The calls that one function makes.
     #[must_use]
     pub fn outgoing_edges(&self, id: NodeId) -> &[EdgeId] {
         &self.outgoing[id.0 as usize]
     }
 
+    /// The node of `key`, which this call adds when the graph does not hold it.
+    ///
+    /// # Panics
+    ///
+    /// When the graph holds `u32::MAX` nodes.
     pub fn get_or_insert_node(
         &mut self,
         key: impl Into<String>,
@@ -191,7 +254,7 @@ impl CallGraph {
         if let Some(&id) = self.key_to_node.get(&key) {
             return id;
         }
-        let id = NodeId(self.nodes.len() as u32);
+        let id = NodeId::from_index(self.nodes.len());
         self.key_to_node.insert(key.clone(), id);
         self.nodes.push(FunctionNode {
             id,
@@ -213,30 +276,36 @@ impl CallGraph {
         id
     }
 
+    /// Adds a call from `from` to `callee` at `span`.
+    ///
+    /// # Panics
+    ///
+    /// When the graph holds `u32::MAX` edges.
     pub fn add_edge(
         &mut self,
-        caller: NodeId,
+        from: NodeId,
         callee: CallTarget,
         span: SourceSpan,
         callee_display: impl Into<String>,
         is_drop: bool,
         is_unwind_path: bool,
     ) -> EdgeId {
-        let id = EdgeId(self.edges.len() as u32);
+        let id =
+            EdgeId(u32::try_from(self.edges.len()).expect("CallGraph edge index exceeds u32::MAX"));
         match &callee {
             CallTarget::Direct(target) => {
-                self.incoming[target.0 as usize].push(caller);
+                self.incoming[target.0 as usize].push(from);
             }
             CallTarget::Indirect(targets) => {
                 for &target in targets {
-                    self.incoming[target.0 as usize].push(caller);
+                    self.incoming[target.0 as usize].push(from);
                 }
             }
             CallTarget::Unresolved(_) => {}
         }
         self.edges.push(CallEdge {
             id,
-            caller,
+            caller: from,
             callee,
             span,
             callee_display: callee_display.into(),
@@ -247,7 +316,7 @@ impl CallGraph {
             refined_effect: None,
             is_cold: false,
         });
-        self.outgoing[caller.0 as usize].push(id);
+        self.outgoing[from.0 as usize].push(id);
         id
     }
 
@@ -264,7 +333,7 @@ impl CallGraph {
     pub fn compute_sccs_reverse_topo(&self) -> Vec<Vec<NodeId>> {
         self.scc_decomposition()
             .components()
-            .map(|c| c.to_vec())
+            .map(<[NodeId]>::to_vec)
             .collect()
     }
 }
@@ -277,17 +346,17 @@ impl cfglib::GraphView for CallGraph {
     }
 
     fn node_ids(&self) -> impl Iterator<Item = Self::NodeId> + '_ {
-        (0..self.nodes.len()).map(|i| NodeId(i as u32))
+        (0..self.nodes.len()).map(NodeId::from_index)
     }
 
     fn successors(&self, node: Self::NodeId) -> impl Iterator<Item = Self::NodeId> + '_ {
-        self.outgoing_edges(node)
-            .iter()
-            .flat_map(move |&edge_id| match &self.edge(edge_id).callee {
+        self.outgoing_edges(node).iter().flat_map(move |&edge_id| {
+            match &self.edge(edge_id).callee {
                 CallTarget::Direct(target) => std::slice::from_ref(target).iter().copied(),
                 CallTarget::Indirect(targets) => targets.iter().copied(),
                 CallTarget::Unresolved(_) => [].iter().copied(),
-            })
+            }
+        })
     }
 
     fn predecessors(&self, node: Self::NodeId) -> impl Iterator<Item = Self::NodeId> + '_ {

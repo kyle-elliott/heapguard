@@ -1,4 +1,4 @@
-#![allow(dead_code, unused_variables)]
+//! Direct allocations of `Box`, `Vec`, `String`, `Arc` and the allocator.
 
 use std::sync::Arc;
 

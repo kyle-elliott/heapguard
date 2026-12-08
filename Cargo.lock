@@ -456,6 +456,7 @@ dependencies = [
  "cargo_metadata",
  "clap",
  "heapguard-report",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tempfile",
