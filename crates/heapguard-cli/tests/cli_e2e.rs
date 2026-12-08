@@ -713,3 +713,85 @@ pub fn stack_size() -> usize { generic_size(&Stack) }
         String::from_utf8_lossy(&stack.stderr)
     );
 }
+
+/// napbat/heapguard#4: a workspace member analyzed only as a dependency stays in the report of
+/// every run, and a quiet (`--format json`) run prints no warnings that cargo replays from an
+/// earlier run (here those of `ext`, a path dependency outside the workspace, which stays fresh).
+#[test]
+fn cli_warm_runs_keep_dependency_members_and_stay_quiet() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nexclude = [\"ext\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (name, dep, body) in [
+        ("ext", "", "pub fn ext(x: u64) -> u64 { let unused = x; 1 }\n"),
+        ("a", "ext", "pub fn boxed(x: u64) -> Box<u64> { Box::new(ext::ext(x)) }\n"),
+        ("b", "a", "pub fn via_b(x: u64) -> Box<u64> { a::boxed(x) }\n"),
+        ("c", "a", "pub fn via_c(x: u64) -> Box<u64> { a::boxed(x) }\n"),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        let deps = if dep.is_empty() {
+            String::new()
+        } else {
+            format!("\n[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n")
+        };
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{deps}"),
+        )
+        .unwrap();
+        fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
+    }
+    let manifest = root.join("Cargo.toml");
+    let run = |package: &str, format: &str| {
+        let out_path = root.join(format!("{package}.{format}"));
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", "deep", "--manifest-path"])
+            .arg(&manifest)
+            .args(["-p", package, "--format", format, "-o"])
+            .arg(&out_path)
+            .output()
+            .expect("run cargo-heapguard check");
+        assert!(
+            out.status.success(),
+            "check -p {package} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out, out_path)
+    };
+    let crates = |path: &Path| -> Vec<String> {
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        report["crates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["crate_name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // A terminal run first, so cargo has warnings of `ext` to replay.
+    let (summary, _) = run("b", "summary");
+    let summary_stderr = String::from_utf8_lossy(&summary.stderr);
+    assert!(
+        summary_stderr.contains("warning: Heap allocation")
+            && summary_stderr.contains("unused variable"),
+        "expected the lint's and `ext`'s warnings, got:\n{summary_stderr}"
+    );
+
+    let (first, first_path) = run("b", "json");
+    assert_eq!(crates(&first_path), ["a", "b"]);
+    let quiet_stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        !quiet_stderr.contains("warning"),
+        "a --format json run must not replay cached warnings, got:\n{quiet_stderr}"
+    );
+
+    let (_, c_path) = run("c", "json");
+    assert_eq!(crates(&c_path), ["a", "c"]);
+    let (_, again_path) = run("b", "json");
+    assert_eq!(crates(&again_path), ["a", "b"]);
+}

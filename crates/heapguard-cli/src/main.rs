@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 /// HeapGuard: interprocedural heap-allocation effect analyzer for Rust.
 #[derive(Parser, Debug)]
@@ -545,9 +545,11 @@ fn execute_analysis(common: &CommonArgs, quiet_compiler: bool) -> Result<Workspa
 
     let selected = select_packages(&metadata, common)?;
 
-    // Invalidate only the target workspace packages' fingerprints so Cargo re-invokes
-    // `dylint-driver` on them every run while keeping all third-party dependencies cached!
-    invalidate_package_fingerprints(&target_dir, &selected);
+    // Invalidate the fingerprints of every workspace member (not only the selected packages) so
+    // Cargo re-invokes `dylint-driver` on each member the run compiles, the members it compiles as
+    // dependencies included: `reports/` was cleared, and a fresh member would write no report.
+    // Third-party dependencies stay cached.
+    invalidate_package_fingerprints(&target_dir, &workspace_members(&metadata));
 
     let pass1_quiet = quiet_compiler || common.closed_world;
     match mode {
@@ -804,16 +806,36 @@ fn run_cargo_check(
         );
     }
 
-    // Invalidate fingerprints inside both `std` and `deep` subdirs if present.
-    let _ = packages;
-
-    if quiet_compiler {
-        cmd.arg("--quiet");
+    if !quiet_compiler {
+        let status = cmd.status().context("failed to execute `cargo check`")?;
+        if !status.success() {
+            bail!("`cargo check` failed with exit code {:?}", status.code());
+        }
+        return Ok(());
     }
 
-    let status = cmd.status().context("failed to execute `cargo check`")?;
-    if !status.success() {
-        bail!("`cargo check` failed with exit code {:?}", status.code());
+    // Cargo replays the cached diagnostics of every fresh crate (those of an earlier run that was
+    // not quiet included), whatever `HEAPGUARD_QUIET` says. As JSON messages on stdout they never
+    // reach the terminal; only the errors of a failed build are printed.
+    cmd.args(["--quiet", "--message-format=json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let output = cmd.output().context("failed to execute `cargo check`")?;
+    if !output.status.success() {
+        for line in output.stdout.split(|&b| b == b'\n') {
+            let Ok(msg) = serde_json::from_slice::<serde_json::Value>(line) else {
+                continue;
+            };
+            let message = &msg["message"];
+            if msg["reason"] == "compiler-message"
+                && message["level"].as_str().is_some_and(|l| l.starts_with("error"))
+            {
+                if let Some(rendered) = message["rendered"].as_str() {
+                    eprint!("{rendered}");
+                }
+            }
+        }
+        bail!("`cargo check` failed with exit code {:?}", output.status.code());
     }
     Ok(())
 }
@@ -899,17 +921,21 @@ fn select_packages(
         }
         return Ok(out);
     }
+    Ok(workspace_members(metadata))
+}
+
+/// Every workspace member, by name.
+fn workspace_members(metadata: &cargo_metadata::Metadata) -> Vec<SelectedPkg> {
     let mut pkgs: Vec<SelectedPkg> = metadata
-        .packages
-        .iter()
-        .filter(|p| member_ids.contains(&p.id))
+        .workspace_packages()
+        .into_iter()
         .map(|p| SelectedPkg {
             name: p.name.to_string(),
             spec: p.id.repr.clone(),
         })
         .collect();
     pkgs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(pkgs)
+    pkgs
 }
 
 /// Topologically sort selected workspace packages (dependencies before dependents) so `--mode cached`
