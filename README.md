@@ -24,7 +24,7 @@ warning: Transitive allocation · 2 call edges
 
 ## Architecture
 
-The workspace is separated into six crates so compiler-independent models, analysis, reporting, and CLI orchestration stay insulated from `rustc_private` changes:
+The workspace is separated into seven crates so compiler-independent models, analysis, reporting, and CLI orchestration stay insulated from `rustc_private` changes:
 
 | Crate | Compiler-independent | Responsibility |
 | --- | --- | --- |
@@ -34,6 +34,24 @@ The workspace is separated into six crates so compiler-independent models, analy
 | [`heapguard-rustc`](crates/heapguard-rustc) | No (`rustc_private`) | Demand-driven `Instance<'tcx>` discovery, MIR extraction, layout queries, counted-loop & string-literal MIR lowering, local fn-ptr & `dyn` devirtualization, macro callsite span projection |
 | [`heapguard_lint`](crates/heapguard-lint) | No (`rustc_private`) | Thin Dylint `LateLintPass` registering 6 lints, deduplicating macro expansions, skipping noisy `#[derive]` boilerplate by default, and writing JSON reports & caches |
 | [`heapguard-cli`](crates/heapguard-cli) | Yes | `cargo-heapguard` CLI orchestrating `fast`, `cached` (topological cross-crate caching), and `deep` (`-Zalways-encode-mir`) analysis modes, CI gates, SARIF export, and function inspection |
+| [`heapguard-driver`](crates/heapguard-driver) | No (`rustc_private`) | The Dylint driver (`dylint-driver`) that `cargo-heapguard` loads the lint into, built from the Dylint revision of `dylint_linting` for the pinned nightly |
+
+## Installation
+
+HeapGuard runs on the nightly pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`nightly-2026-12-07`): the lint links to that `rustc_driver` and loads into no other. The install scripts install that nightly with `rustc-dev` and `llvm-tools-preview`, install `dylint-link` when it is missing, and build and install:
+
+- `cargo-heapguard` and the lint library `heapguard_lint@<toolchain>` into `~/.cargo/bin`;
+- the Dylint driver into `~/.dylint_drivers/<toolchain>/dylint-driver` (`<toolchain>` is the full name, such as `nightly-2026-12-07-x86_64-pc-windows-msvc`).
+
+```bash
+git clone https://github.com/napbat/heapguard && cd heapguard
+pwsh ./install.ps1   # Windows
+sh ./install.sh      # Linux and macOS
+```
+
+The driver is built from this workspace (`heapguard-driver`), not by Dylint's driver builder: that one builds `dylint_driver` 6.4.0 from crates.io, which does not compile on the pinned nightly (it names the private `rustc_session::config::ErrorOutputType`).
+
+`cargo-heapguard` runs the toolchain of the lint library installed beside it (override with `HEAPGUARD_TOOLCHAIN`) with that toolchain's own `cargo` and `rustc`, whatever a version manager such as mise sets in `RUSTUP_TOOLCHAIN`, and without a configured `rustc-wrapper` (sccache would replay cached outputs instead of running the lint).
 
 ## CLI Usage (`cargo-heapguard`)
 
@@ -135,13 +153,15 @@ summary_cache_paths = []
 
 ## Building & Testing
 
-Requires `nightly` with `rustc-dev` and `llvm-tools-preview` (configured in `rust-toolchain.toml`) and `dylint-link`:
+Requires the nightly of `rust-toolchain.toml` with `rustc-dev` and `llvm-tools-preview`, and `dylint-link` (the linker of `.cargo/config.toml`):
 
 ```bash
 cargo install dylint-link --version 6.4.0 --locked
 cargo build --workspace
 cargo test --workspace -- --test-threads=1
 ```
+
+When `RUSTUP_TOOLCHAIN` is set (mise sets it to `stable` in projects with `rust = "stable"`), it overrides `rust-toolchain.toml`: run `cargo +nightly-2026-12-07 …` instead. The tests build the lint library and the driver of the workspace and run those, without the installed ones.
 
 ## Semantics & Limitations
 

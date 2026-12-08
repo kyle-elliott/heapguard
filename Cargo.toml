@@ -6,6 +6,7 @@ members = [
     "crates/heapguard-rustc",
     "crates/heapguard-lint",
     "crates/heapguard-cli",
+    "crates/heapguard-driver",
 ]
 resolver = "2"
 
@@ -19,6 +20,7 @@ authors = ["HeapGuard Contributors"]
 [workspace.dependencies]
 bitflags = { version = "2", features = ["serde"] }
 cfglib = { git = "https://github.com/napbat/cfglib" }
+dylint_driver = { git = "https://github.com/trailofbits/dylint", rev = "59a0a21ff5ca4910cd66389efe9bcb15d727f298" }
 dylint_linting = { git = "https://github.com/trailofbits/dylint", rev = "59a0a21ff5ca4910cd66389efe9bcb15d727f298" }
 dylint_testing = { git = "https://github.com/trailofbits/dylint", rev = "59a0a21ff5ca4910cd66389efe9bcb15d727f298" }
 rustc-hash = "2"

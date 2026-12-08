@@ -573,9 +573,48 @@ fn kind_priority(kind: AllocationKind) -> u8 {
 mod tests {
     use heapguard_report::{CrateReport, CrateSummaryCache};
     use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Once;
+
+    /// Points Dylint at the workspace's `heapguard-driver`. Dylint's driver builder would build
+    /// `dylint_driver` from crates.io, which does not compile on the pinned nightly; it takes a
+    /// driver that is already in `$DYLINT_HOME/drivers/<toolchain>/` instead. That directory is
+    /// under the target directory, so the tests leave `~/.dylint_drivers` alone.
+    fn use_workspace_driver() {
+        static DRIVER: Once = Once::new();
+        DRIVER.call_once(|| {
+            // `<target>/<profile>/deps/<test>`
+            let exe = std::env::current_exe().expect("test executable path");
+            let target = exe.ancestors().nth(3).expect("target directory");
+            let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let status = Command::new(cargo)
+                .args(["build", "-p", "heapguard-driver", "--target-dir"])
+                .arg(target)
+                .current_dir(&workspace)
+                .status()
+                .expect("run `cargo build -p heapguard-driver`");
+            assert!(status.success(), "`cargo build -p heapguard-driver` failed");
+
+            let built = target
+                .join("debug")
+                .join(format!("dylint-driver{}", std::env::consts::EXE_SUFFIX));
+            let home = target.join("dylint");
+            let dir = home.join("drivers").join(env!("RUSTUP_TOOLCHAIN"));
+            fs::create_dir_all(&dir).expect("create the driver directory");
+            // Dylint runs `dylint-driver`; Windows needs the `.exe` name as well.
+            for name in ["dylint-driver", "dylint-driver.exe"] {
+                fs::copy(&built, dir.join(name)).expect("copy dylint-driver");
+            }
+            // SAFETY: set once, before any test of this binary starts Dylint, which reads it.
+            unsafe { std::env::set_var("DYLINT_HOME", &home) };
+        });
+    }
 
     #[test]
     fn ui_tests() {
+        use_workspace_driver();
         dylint_testing::ui::Test::src_base(env!("CARGO_PKG_NAME"), "ui")
             .rustc_flags(["--edition=2024"])
             .run();
@@ -583,6 +622,7 @@ mod tests {
 
     #[test]
     fn structured_json_report_and_summary_cache() {
+        use_workspace_driver();
         let dir = tempfile::tempdir().expect("create tempdir");
         let report_path = dir.path().join("report.json");
         let cache_path = dir.path().join("summary_cache.json");

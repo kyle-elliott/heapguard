@@ -258,6 +258,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dylint_driver"
+version = "6.4.0"
+source = "git+https://github.com/trailofbits/dylint?rev=59a0a21ff5ca4910cd66389efe9bcb15d727f298#59a0a21ff5ca4910cd66389efe9bcb15d727f298"
+dependencies = [
+ "anyhow",
+ "dylint_internal",
+ "git2",
+ "libc",
+ "libloading",
+ "log",
+ "proc-macro2",
+ "rustversion",
+ "serde_json",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "dylint_internal"
 version = "6.4.0"
 source = "git+https://github.com/trailofbits/dylint?rev=59a0a21ff5ca4910cd66389efe9bcb15d727f298#59a0a21ff5ca4910cd66389efe9bcb15d727f298"
@@ -446,6 +463,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "heapguard-driver"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dylint_driver",
+ "env_logger",
+]
+
+[[package]]
 name = "heapguard-models"
 version = "0.1.0"
 dependencies = [
@@ -601,6 +627,16 @@ dependencies = [
  "libc",
  "libz-sys",
  "pkg-config",
+]
+
+[[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
 ]
 
 [[package]]

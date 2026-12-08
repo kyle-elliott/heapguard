@@ -1,0 +1,24 @@
+[package]
+name = "heapguard-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The Dylint driver that cargo-heapguard loads the HeapGuard lint into, built for the pinned nightly"
+publish = false
+
+# `dylint_driver` from crates.io (6.4.0) does not compile on the pinned nightly (it names the private
+# `rustc_session::config::ErrorOutputType`), so the driver is built here from the Dylint revision of
+# `dylint_linting` instead of by Dylint's driver builder, which always takes the crates.io release.
+[[bin]]
+name = "dylint-driver"
+path = "src/main.rs"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[dependencies]
+anyhow = "1"
+dylint_driver.workspace = true
+env_logger = "0.11"

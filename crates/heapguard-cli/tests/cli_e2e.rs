@@ -1,9 +1,31 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Once;
 
+/// `cargo-heapguard` of this build. It runs the lint library and the Dylint driver beside it, which
+/// `cargo test` does not build (a `cdylib` and another package's binary): build them here, so the
+/// tests never run a stale lint.
 fn cli_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_cargo-heapguard"))
+    static BUILT: Once = Once::new();
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_cargo-heapguard"));
+    BUILT.call_once(|| {
+        // `<target>/<profile>/cargo-heapguard`
+        let target = bin.ancestors().nth(2).expect("target directory");
+        let profile = bin.parent().and_then(Path::file_name).expect("profile directory");
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut cmd = Command::new(cargo);
+        cmd.args(["build", "-p", "heapguard_lint", "-p", "heapguard-driver", "--target-dir"])
+            .arg(target)
+            .current_dir(&workspace);
+        if profile == "release" {
+            cmd.arg("--release");
+        }
+        let status = cmd.status().expect("run `cargo build` of the lint and the driver");
+        assert!(status.success(), "`cargo build -p heapguard_lint -p heapguard-driver` failed");
+    });
+    bin
 }
 
 fn create_fixture_workspace() -> tempfile::TempDir {

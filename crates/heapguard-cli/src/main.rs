@@ -743,18 +743,27 @@ fn run_cargo_check(
         rustflags.push_str(" -Zalways-encode-mir");
     }
 
-    // Prepend nightly toolchain bin dir to PATH (required for librustc_driver on Windows)
-    let cur_path = env::var_os("PATH").unwrap_or_default();
-    let mut path_entries = vec![rt.toolchain_bin.clone()];
-    path_entries.extend(env::split_paths(&cur_path));
-    let new_path = env::join_paths(path_entries)?;
+    // The driver links to the toolchain's `rustc_driver` library: Windows finds it on `PATH` (the
+    // toolchain's `bin`), Linux and macOS on the dynamic library path (the toolchain's `lib`).
+    let prepend = |var: &str, dir: PathBuf| -> Result<std::ffi::OsString> {
+        let cur = env::var_os(var).unwrap_or_default();
+        Ok(env::join_paths(std::iter::once(dir).chain(env::split_paths(&cur)))?)
+    };
+    cmd.env("PATH", prepend("PATH", rt.toolchain_bin.clone())?);
+    let dylib_var = match env::consts::OS {
+        "windows" => None,
+        "macos" => Some("DYLD_LIBRARY_PATH"),
+        _ => Some("LD_LIBRARY_PATH"),
+    };
+    if let (Some(var), Some(toolchain)) = (dylib_var, rt.toolchain_bin.parent()) {
+        cmd.env(var, prepend(var, toolchain.join("lib"))?);
+    }
 
     let dylint_libs = serde_json::to_string(&[rt.lint_lib_path.to_string_lossy().as_ref()])?;
 
     // An empty `RUSTC_WRAPPER` overrides a configured `build.rustc-wrapper`: a caching wrapper
     // (sccache) would replay cached outputs without running the lint and writing its reports.
-    cmd.env("PATH", new_path)
-        .env("RUSTC", rt.toolchain_bin.join("rustc"))
+    cmd.env("RUSTC", rt.toolchain_bin.join("rustc"))
         .env("RUSTC_WRAPPER", "")
         .env("RUSTUP_TOOLCHAIN", &rt.toolchain)
         .env("DYLINT_LIBS", dylint_libs)
@@ -1011,23 +1020,7 @@ fn discover_runtime(common: &CommonArgs) -> Result<RuntimeEnv> {
 
     let driver_path = match &common.driver {
         Some(p) => p.clone(),
-        None => {
-            let home = env::var_os("USERPROFILE")
-                .or_else(|| env::var_os("HOME"))
-                .map(PathBuf::from)
-                .ok_or_else(|| anyhow!("could not locate user home directory"))?;
-            let candidate = home
-                .join(".dylint_drivers")
-                .join(&toolchain)
-                .join("dylint-driver");
-            if !candidate.exists() {
-                bail!(
-                    "dylint-driver not found at `{}`. Run `cargo test -p heapguard_lint` or pass `--driver <path>`.",
-                    candidate.display()
-                );
-            }
-            candidate
-        }
+        None => find_driver(&toolchain)?,
     };
 
     let lint_lib_path = match &common.lint_lib {
@@ -1091,6 +1084,30 @@ fn find_lint_library(toolchain: &str) -> Result<PathBuf> {
             .collect::<Vec<_>>()
             .join(", ")
     );
+}
+
+/// The Dylint driver: the `dylint-driver` built beside this executable (a workspace build of
+/// heapguard, whose `heapguard-driver` package builds it for the same toolchain), else the one that
+/// `install.ps1`/`install.sh` install in `~/.dylint_drivers/<toolchain>/`.
+fn find_driver(toolchain: &str) -> Result<PathBuf> {
+    let sibling = env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(format!("dylint-driver{}", env::consts::EXE_SUFFIX))));
+    if let Some(sibling) = sibling.filter(|p| p.is_file()) {
+        return Ok(sibling);
+    }
+    let home = env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("could not locate user home directory"))?;
+    let installed = home.join(".dylint_drivers").join(toolchain).join("dylint-driver");
+    if !installed.exists() {
+        bail!(
+            "dylint-driver not found at `{}`. Run `install.ps1` (Windows) or `install.sh` of heapguard, or pass `--driver <path>`.",
+            installed.display()
+        );
+    }
+    Ok(installed)
 }
 
 fn load_all_caches(cache_dir: &Path) -> Vec<CrateSummaryCache> {
