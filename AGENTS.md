@@ -32,6 +32,11 @@ crates stay compiler-independent.
 - The crates follow the [Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines/)
   of Microsoft. Public types implement `Debug`. Errors that a caller can act on are typed and
   give their cause through `source()`, not a `String`; a conversion keeps the cause.
+- Do not write a tuning value inline. A limit, threshold, size, fraction or count is a named
+  `const` with a doc comment that states its unit and why it has that value; tests use the
+  constant, not a copy of its value. A value that a user or a machine may need to change,
+  such as a memory budget, a worker count or a limit that trades precision for time, is a
+  setting of the configuration, with a named, documented default.
 - Each public item has one path: modules stay private and the crate root re-exports their
   items with `#[doc(inline)]`. Do not re-export with globs, and do not re-export a single item
   of another crate. Only the members of this workspace use its libraries, and each names
