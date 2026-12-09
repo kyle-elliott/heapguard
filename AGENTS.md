@@ -29,10 +29,16 @@ crates stay compiler-independent.
   `// SAFETY:` comment.
 - Every file starts with `//!` documentation of its responsibility. A file holds at most 1000
   lines; split a larger one by responsibility.
-- Public types implement `Debug`. Errors that a caller can act on are typed and give their
-  cause through `source()`, not a `String`.
+- The crates follow the [Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines/)
+  of Microsoft. Public types implement `Debug`. Errors that a caller can act on are typed and
+  give their cause through `source()`, not a `String`; a conversion keeps the cause.
 - Each public item has one path: modules stay private and the crate root re-exports their
-  items with `#[doc(inline)]`. Do not re-export with globs or re-export other crates' items.
+  items with `#[doc(inline)]`. Do not re-export with globs, and do not re-export a single item
+  of another crate. Only the members of this workspace use its libraries, and each names
+  `rustc_hash` and `serde_json` through its own dependency, so no library re-exports another
+  crate whole either.
+- The analysis keeps no process-wide cache. The summary caches of the cross-crate modes are
+  files that a run reads and writes (`cache_out_path`).
 - Use `rustc_hash::FxHashMap`/`FxHashSet`, not the `std` hash maps (`clippy.toml`).
 
 ## Test value
