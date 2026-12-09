@@ -135,6 +135,23 @@ pub struct CallTypeContext {
     /// A `collect` into a `Vec` from an iterator that the in-place iteration of the standard
     /// library takes: its facts when the call is one.
     pub in_place_collect: Option<InPlaceCollect>,
+    /// The target container family of `Iterator::collect::<B>()`, when known from the compiler.
+    pub collect_target: Option<CollectTarget>,
+    /// True when a conversion such as `String::from(Box<str>)` transfers ownership of an
+    /// existing buffer without allocating.
+    pub zero_alloc_buffer_move: bool,
+}
+
+/// The target container family of an `Iterator::collect::<B>()` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CollectTarget {
+    /// Collecting into `alloc::vec::Vec<T>`.
+    Vec,
+    /// Collecting into another modeled allocating standard-library collection (`String`, `HashMap`, ...).
+    OtherModeled,
+    /// Collecting into an unmodeled target (`()`, `Result`, `Option`, custom `FromIterator`, or a
+    /// type parameter) whose `FromIterator::from_iter` MIR should be walked instead.
+    Unmodeled,
 }
 
 /// The facts of a `collect` into a `Vec<U>` from in-place adapters (`map`, `filter`,

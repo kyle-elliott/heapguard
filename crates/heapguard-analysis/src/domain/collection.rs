@@ -275,6 +275,50 @@ impl AbstractVec {
         };
     }
 
+    /// Abstract transfer function for `Vec::resize(new_len, ...)` and `Vec::resize_with(new_len, ...)`.
+    pub fn resize(&mut self, new_len: Interval) -> CollectionEffectOutcome {
+        if self.is_zst() {
+            self.len = new_len;
+            return CollectionEffectOutcome::AllocationFree {
+                reason: "zero-sized element type".into(),
+            };
+        }
+        if new_len.definitely_le(self.capacity) || new_len.definitely_le(self.len) {
+            let cap_min = self.capacity.min;
+            let max_len = new_len.max.unwrap_or(new_len.min);
+            self.len = new_len;
+            self.relation = if self.len.definitely_lt(self.capacity) {
+                LenCapRelation::StrictlyLess
+            } else if self.len.as_exact().is_some()
+                && self.len.as_exact() == self.capacity.as_exact()
+            {
+                LenCapRelation::Equal
+            } else {
+                LenCapRelation::LessOrEqual
+            };
+            return CollectionEffectOutcome::AllocationFree {
+                reason: format!("new len ({max_len}) <= capacity ({cap_min})"),
+            };
+        }
+        let outcome = if self.capacity.max.is_some_and(|c| new_len.min > c) {
+            CollectionEffectOutcome::CapacityExhausted {
+                size: self.elem_size.clone(),
+                detail: format!(
+                    "resize ({}) > capacity ({})",
+                    new_len.min, self.capacity.min
+                ),
+            }
+        } else {
+            CollectionEffectOutcome::Conditional {
+                size: self.elem_size.clone(),
+            }
+        };
+        self.len = new_len;
+        self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
+        self.relation = LenCapRelation::LessOrEqual;
+        outcome
+    }
+
     /// Abstract transfer function for pushing `count` items/bytes at once
     /// (e.g., `String::push_str("abc")` with known byte length `count = [3, 3]`).
     pub fn push_bulk(&mut self, count: Interval) -> CollectionEffectOutcome {

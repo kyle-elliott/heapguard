@@ -254,8 +254,21 @@ impl Query<'_> {
 
         if matches!(
             self.norm,
-            "alloc::vec::from_elem" | "alloc::slice::into_vec" | "alloc::slice::hack::into_vec"
+            "alloc::slice::into_vec" | "alloc::slice::hack::into_vec"
         ) {
+            // `Box<[T]>::into_vec` transfers ownership of the existing heap buffer without
+            // allocating.
+            return Some(self.model(
+                CollectionOp::VecFromElem,
+                EffectSummary::bottom(),
+                AllocationKind::Direct,
+                AbstractSize::Zero,
+                AbstractPredicate::Never,
+                AbstractCount::Zero,
+            ));
+        }
+
+        if self.norm == "alloc::vec::from_elem" {
             if self.zst || self.ctx.const_capacity_arg == Some(0) {
                 return Some(self.model(
                     CollectionOp::VecFromElem,

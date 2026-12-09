@@ -15,14 +15,27 @@ use rustc_middle::ty::{TyCtxt, TyKind};
 use rustc_span::{Symbol, sym};
 
 /// What every normal path from a program point does before the function exits.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Exit {
     /// Some path returns a success or a value the point does not determine.
     Hot,
-    /// Every path diverges or returns, and the return place is not written before the return.
-    PendingReturn,
+    /// Every path diverges or returns the value currently held in `local` (followed back across
+    /// temporary moves such as `_tmp = Result::Err(..); drop(..); _0 = move _tmp; return`).
+    PendingReturn(mir::Local),
     /// Every path diverges or returns `Err`.
     Cold,
+}
+
+impl Exit {
+    /// Greatest lower bound across control-flow branches: a point is cold only if every normal
+    /// path from it is cold.
+    fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Cold, x) | (x, Self::Cold) => x,
+            (Self::PendingReturn(a), Self::PendingReturn(b)) if a == b => Self::PendingReturn(a),
+            _ => Self::Hot,
+        }
+    }
 }
 
 /// The blocks whose terminator is a cold call, by block index.
@@ -42,8 +55,9 @@ pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<bool>
             for stmt in data.statements.iter().rev() {
                 state = before_statement(tcx, body, &stmt.kind, state);
             }
-            if state < entry[bb.as_usize()] {
-                entry[bb.as_usize()] = state;
+            let next = entry[bb.as_usize()].meet(state);
+            if next != entry[bb.as_usize()] {
+                entry[bb.as_usize()] = next;
                 changed = true;
             }
         }
@@ -68,7 +82,7 @@ fn before_terminator<'tcx>(
 ) -> Exit {
     let at = |bb: &BasicBlock| entry[bb.as_usize()];
     match kind {
-        TerminatorKind::Return => Exit::PendingReturn,
+        TerminatorKind::Return => Exit::PendingReturn(mir::RETURN_PLACE),
         TerminatorKind::Unreachable
         | TerminatorKind::UnwindResume
         | TerminatorKind::UnwindTerminate(_) => Exit::Cold,
@@ -81,8 +95,7 @@ fn before_terminator<'tcx>(
             .all_targets()
             .iter()
             .map(at)
-            .min()
-            .unwrap_or(Exit::Cold),
+            .fold(Exit::Cold, Exit::meet),
         TerminatorKind::Call {
             func,
             destination,
@@ -94,7 +107,9 @@ fn before_terminator<'tcx>(
                 return Exit::Cold;
             };
             let after = at(target);
-            if after == Exit::PendingReturn && is_return_place(destination) {
+            if let Exit::PendingReturn(watched) = after
+                && is_local_place(destination, watched)
+            {
                 // `?` returns the residual: the error of the callee, converted.
                 return if is_from_residual(tcx, body, func) {
                     Exit::Cold
@@ -105,7 +120,7 @@ fn before_terminator<'tcx>(
             after
         }
         TerminatorKind::InlineAsm { targets, .. } => {
-            targets.iter().map(at).min().unwrap_or(Exit::Cold)
+            targets.iter().map(at).fold(Exit::Cold, Exit::meet)
         }
         TerminatorKind::TailCall { .. }
         | TerminatorKind::Yield { .. }
@@ -119,17 +134,22 @@ fn before_statement<'tcx>(
     kind: &StatementKind<'tcx>,
     after: Exit,
 ) -> Exit {
-    if after != Exit::PendingReturn {
+    let Exit::PendingReturn(watched) = after else {
         return after;
-    }
+    };
     match kind {
-        StatementKind::Assign(assign) if assign.0.local == mir::RETURN_PLACE => {
+        StatementKind::Assign(assign) if assign.0.local == watched => {
             let (place, rvalue) = &**assign;
             if !place.projection.is_empty() {
-                // A field of the return value; the discriminant written after it decides.
+                // A field of the watched value; the discriminant written after it decides.
                 return after;
             }
             match rvalue {
+                Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
+                    if src.projection.is_empty() =>
+                {
+                    Exit::PendingReturn(src.local)
+                }
                 Rvalue::Aggregate(aggregate, _) => match **aggregate {
                     AggregateKind::Adt(adt, variant, ..)
                         if is_result_err(tcx, adt, tcx.adt_def(adt).variant(variant).name) =>
@@ -144,7 +164,7 @@ fn before_statement<'tcx>(
         StatementKind::SetDiscriminant {
             place,
             variant_index,
-        } if is_return_place(place) => match body.local_decls[mir::RETURN_PLACE].ty.kind() {
+        } if is_local_place(place, watched) => match body.local_decls[watched].ty.kind() {
             TyKind::Adt(adt, _)
                 if is_result_err(tcx, adt.did(), adt.variant(*variant_index).name) =>
             {
@@ -156,8 +176,8 @@ fn before_statement<'tcx>(
     }
 }
 
-fn is_return_place(place: &Place<'_>) -> bool {
-    place.local == mir::RETURN_PLACE && place.projection.is_empty()
+fn is_local_place(place: &Place<'_>, local: mir::Local) -> bool {
+    place.local == local && place.projection.is_empty()
 }
 
 fn is_result_err(tcx: TyCtxt<'_>, adt: DefId, variant: Symbol) -> bool {

@@ -545,6 +545,18 @@ fn handle_collection_call(
             }
             prove_free(refinements, edge_id, "truncate does not allocate");
         }
+        CollectionOp::VecResize => {
+            if let Some(recv) = receiver {
+                let root = env.resolve_target(recv);
+                let new_len = env
+                    .resolve_int(arg_int, const_arg)
+                    .unwrap_or(Interval::top());
+                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
+                    let outcome = vec_state.resize(new_len);
+                    record_outcome(refinements, edge_id, outcome);
+                }
+            }
+        }
         CollectionOp::VecReserve | CollectionOp::StringReserve | CollectionOp::HashMapReserve => {
             if let Some(recv) = receiver {
                 let root = env.resolve_target(recv);

@@ -263,7 +263,13 @@ impl Query<'_> {
                 | "alloc::string::String::from_iter"
                 | "std::collections::hash::map::HashMap::from_iter"
         ) {
-            if self.zst && self.norm.contains("Vec") {
+            let is_iter_collect = self.norm == "core::iter::traits::iterator::Iterator::collect";
+            if is_iter_collect && self.ctx.collect_target == Some(super::CollectTarget::Unmodeled) {
+                return None;
+            }
+            let is_vec = self.norm.contains("Vec")
+                || (is_iter_collect && self.ctx.collect_target == Some(super::CollectTarget::Vec));
+            if self.zst && is_vec {
                 return Some(self.model(
                     CollectionOp::IterCollect,
                     EffectSummary::bottom(),

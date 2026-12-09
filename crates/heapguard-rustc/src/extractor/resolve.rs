@@ -3,7 +3,10 @@
 //! closes, and the calls that stay unresolved.
 
 use super::MirExtractor;
-use super::facts::{build_call_type_context, is_known_pure_stdlib, peel_refs_and_box};
+use super::facts::{
+    CompanionCall, build_call_type_context, is_known_pure_stdlib, modeled_companion_callees,
+    peel_refs_and_box,
+};
 use crate::cha::{MAX_WORKSPACE_CHA_TARGETS, canonical_def_key, resolve_local_cha_targets};
 use crate::indirect::{
     LocalIndirectFacts, MAX_SPEC_DEPTH, MAX_SPECS_PER_NODE, SpecCall, SpecContext,
@@ -42,7 +45,7 @@ pub(super) struct CallSite<'a, 'tcx> {
 }
 
 /// The callee of a call.
-pub(super) struct Resolved {
+pub(super) struct Resolved<'tcx> {
     /// The function or functions that the call reaches.
     pub(super) target: CallTarget,
     /// The name of the callee in witnesses; empty for a call that the graph leaves out.
@@ -53,9 +56,15 @@ pub(super) struct Resolved {
     pub(super) elem_size: AbstractSize,
     /// The auxiliary effects of the call itself.
     pub(super) extended: ExtendedEffects,
+    /// Callbacks, iterator steps, or element clones invoked by a modeled call whose own summary
+    /// is allocation-free or shrink-only.
+    pub(super) immediate_companions: Vec<CompanionCall<'tcx>>,
+    /// Callbacks or element clones to check if abstract interpretation proves the outer call
+    /// allocation-free (`Vec::resize`, `Vec::resize_with`, `Vec::extend_from_slice`).
+    pub(super) deferred_companions: Vec<CompanionCall<'tcx>>,
 }
 
-impl Resolved {
+impl Resolved<'_> {
     /// A call without a known callee.
     fn unresolved(reason: UnresolvedReason, display: String, extended: ExtendedEffects) -> Self {
         Self {
@@ -64,6 +73,8 @@ impl Resolved {
             op: None,
             elem_size: AbstractSize::Unknown,
             extended,
+            immediate_companions: Vec::new(),
+            deferred_companions: Vec::new(),
         }
     }
 
@@ -85,6 +96,8 @@ impl Resolved {
             op: None,
             elem_size: AbstractSize::Unknown,
             extended,
+            immediate_companions: Vec::new(),
+            deferred_companions: Vec::new(),
         })
     }
 }
@@ -108,7 +121,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         site: &CallSite<'_, 'tcx>,
         body: &Body<'tcx>,
         func: &Operand<'tcx>,
-    ) -> Resolved {
+    ) -> Resolved<'tcx> {
         let raw_ty = match func {
             Operand::Constant(c) => c.const_.ty(),
             _ => func.ty(body, self.tcx),
@@ -136,7 +149,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         site: &CallSite<'_, 'tcx>,
         func: &Operand<'tcx>,
         func_ty: Ty<'tcx>,
-    ) -> Resolved {
+    ) -> Resolved<'tcx> {
         let call_sig = func_ty.fn_sig(self.tcx);
         let const_facts;
         let known = match func {
@@ -185,6 +198,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                         op: None,
                         elem_size: AbstractSize::Unknown,
                         extended,
+                        immediate_companions: Vec::new(),
+                        deferred_companions: Vec::new(),
                     };
                 }
             }
@@ -199,12 +214,12 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     }
 
     /// A call of a function item.
-    fn resolve_fn_def(
+    pub(super) fn resolve_fn_def(
         &mut self,
         site: &CallSite<'_, 'tcx>,
         callee_def_id: DefId,
         callee_args: GenericArgs<'tcx>,
-    ) -> Resolved {
+    ) -> Resolved<'tcx> {
         let callee_is_monomorphic = !callee_args.has_param();
         let resolve_env = if callee_is_monomorphic {
             TypingEnv::fully_monomorphized()
@@ -247,7 +262,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         site: &CallSite<'_, 'tcx>,
         callee_def_id: DefId,
         callee_args: GenericArgs<'tcx>,
-    ) -> Resolved {
+    ) -> Resolved<'tcx> {
         // `Any::type_id` and `Error::type_id` return a compile-time `TypeId`.
         let virt_path = self.names.def_path(callee_def_id);
         if matches!(
@@ -297,7 +312,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         callee_args: GenericArgs<'tcx>,
         concrete_tys: &[Ty<'tcx>],
         virt_path: &str,
-    ) -> Option<Resolved> {
+    ) -> Option<Resolved<'tcx>> {
         let mut resolved_insts = Vec::with_capacity(concrete_tys.len());
         for &cty in concrete_tys {
             let concrete_inner = peel_refs_and_box(cty);
@@ -349,7 +364,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         site: &CallSite<'_, 'tcx>,
         callee_def_id: DefId,
         callee_args: GenericArgs<'tcx>,
-    ) -> Resolved {
+    ) -> Resolved<'tcx> {
         let def_path = self.names.def_path(callee_def_id);
         let ext = classify_extended_effects(&def_path, self.tcx.is_foreign_item(callee_def_id));
         if let Some(sem) = self
@@ -378,6 +393,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 op: Some(sem.op),
                 elem_size: sem.size,
                 extended: ext,
+                immediate_companions: Vec::new(),
+                deferred_companions: Vec::new(),
             };
         }
 
@@ -445,7 +462,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         callee_def_id: DefId,
         callee_args: GenericArgs<'tcx>,
         virt_path: &str,
-    ) -> Option<Resolved> {
+    ) -> Option<Resolved<'tcx>> {
         if let Some(cha_targets) =
             resolve_local_cha_targets(self.tcx, callee_def_id, callee_args, site.typing_env)
         {
@@ -520,7 +537,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         callee_inst: Instance<'tcx>,
         resolve_env: TypingEnv<'tcx>,
         callee_is_monomorphic: bool,
-    ) -> Resolved {
+    ) -> Resolved<'tcx> {
         let def_path = self.names.model_path(callee_inst.def_id());
         let ext =
             classify_extended_effects(&def_path, self.tcx.is_foreign_item(callee_inst.def_id()));
@@ -558,20 +575,35 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let callee_node = self.register_instance(callee_inst, resolve_env, is_local, &spec_ctx);
         let display = self.graph.node(callee_node).display_name.clone();
 
+        let mut immediate_companions = Vec::new();
+        let mut deferred_companions = Vec::new();
         let mut target = CallTarget::Direct(callee_node);
-        if !self.graph.node(callee_node).is_model_derived {
-            if site.depth < self.max_call_depth {
-                self.enqueue(
-                    callee_node,
-                    callee_inst,
-                    callee_env,
-                    site.depth + 1,
-                    spec_ctx,
-                    next_spec_depth,
-                );
-            } else {
-                target = CallTarget::Unresolved(UnresolvedReason::RecursionDepthLimit);
+        if self.graph.node(callee_node).is_model_derived {
+            if op.is_some() {
+                let norm = heapguard_models::normalize_def_path(&def_path);
+                let effects = self.graph.node(callee_node).local_effects;
+                if effects.is_allocation_free() || !effects.may_allocate() {
+                    immediate_companions =
+                        modeled_companion_callees(self.tcx, resolve_env, callee_inst, &norm);
+                } else if matches!(
+                    op,
+                    Some(CollectionOp::VecResize | CollectionOp::VecExtendFromSlice)
+                ) {
+                    deferred_companions =
+                        modeled_companion_callees(self.tcx, resolve_env, callee_inst, &norm);
+                }
             }
+        } else if site.depth < self.max_call_depth {
+            self.enqueue(
+                callee_node,
+                callee_inst,
+                callee_env,
+                site.depth + 1,
+                spec_ctx,
+                next_spec_depth,
+            );
+        } else {
+            target = CallTarget::Unresolved(UnresolvedReason::RecursionDepthLimit);
         }
 
         Resolved {
@@ -580,6 +612,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             op,
             elem_size,
             extended: ext,
+            immediate_companions,
+            deferred_companions,
         }
     }
 

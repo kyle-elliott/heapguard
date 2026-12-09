@@ -487,7 +487,8 @@ fn extract_collection_call_args<'tcx>(
         CollectionOp::VecReserve
         | CollectionOp::StringReserve
         | CollectionOp::HashMapReserve
-        | CollectionOp::VecTruncate => {
+        | CollectionOp::VecTruncate
+        | CollectionOp::VecResize => {
             let recv = args.first().and_then(|a| operand_local(&a.node));
             let second = args.get(1).map(|a| &a.node);
             let local = second.and_then(operand_local);

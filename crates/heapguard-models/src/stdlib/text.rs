@@ -138,6 +138,16 @@ impl Query<'_> {
                 | "alloc::str::to_owned"
                 | "alloc::str::ToOwned::to_owned"
         ) {
+            if self.norm == "alloc::string::String::from" && self.ctx.zero_alloc_buffer_move {
+                return Some(self.model(
+                    CollectionOp::StringClone,
+                    EffectSummary::bottom(),
+                    AllocationKind::Direct,
+                    AbstractSize::Zero,
+                    AbstractPredicate::Never,
+                    AbstractCount::Zero,
+                ));
+            }
             return Some(
                 self.model(
                     CollectionOp::StringClone,

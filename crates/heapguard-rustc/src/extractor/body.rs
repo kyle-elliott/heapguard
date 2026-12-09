@@ -1,7 +1,7 @@
 //! The walk of one body: an edge for each call and heap-owning drop, the refinements of
 //! collection calls, and the call sites that `--assume-alloc-free` trusts.
 
-use super::facts::{instantiate_ty, is_heap_owning_drop_ty};
+use super::facts::{CompanionCall, instantiate_ty, is_heap_owning_drop_ty};
 use super::resolve::{CallSite, Resolved};
 use super::{MirExtractor, WorkItem};
 use crate::assume::{CalleeNames, Site};
@@ -9,7 +9,7 @@ use crate::cold::cold_call_blocks;
 use crate::indirect::LocalIndirectFacts;
 use crate::mir_lower::{
     MirCollectionCallInfo, compute_must_execute_blocks, local_debug_name, lower_mir_to_cfg,
-    operand_const_u64,
+    operand_const_str_len, operand_const_u64,
 };
 use crate::span::{project_to_user_span, to_source_span};
 use heapguard_analysis::{
@@ -23,6 +23,18 @@ use rustc_hir::def_id::LocalDefId;
 use rustc_middle::mir::{self, BasicBlock, Body, Operand, Place, TerminatorKind};
 use rustc_middle::ty::{InstanceKind, TyKind};
 use rustc_span::{Span, Spanned};
+
+/// Companion callbacks deferred until abstract interpretation proves a modeled call's own
+/// buffer operation allocation-free.
+struct DeferredCompanion<'a, 'tcx> {
+    edge_id: EdgeId,
+    companions: Vec<CompanionCall<'tcx>>,
+    args: &'a [Spanned<Operand<'tcx>>],
+    raw_span: Span,
+    source_span: SourceSpan,
+    is_cold: bool,
+    is_unwind: bool,
+}
 
 /// The facts of the body under walk that each terminator reads.
 struct BodyWalk<'a, 'tcx> {
@@ -39,6 +51,8 @@ struct BodyWalk<'a, 'tcx> {
     block_calls: FxHashMap<BasicBlock, MirCollectionCallInfo>,
     /// The edges of the calls that a site rule trusts, with the rule.
     assumed: Vec<(EdgeId, String)>,
+    /// Callbacks/clones to attach if abstract interpretation proves the buffer call free.
+    deferred_companions: Vec<DeferredCompanion<'a, 'tcx>>,
 }
 
 impl<'tcx> MirExtractor<'_, 'tcx> {
@@ -76,6 +90,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             cold_calls: cold_call_blocks(self.tcx, body),
             block_calls: FxHashMap::default(),
             assumed: Vec::new(),
+            deferred_companions: Vec::new(),
         };
 
         for (bb, bb_data) in body.basic_blocks.iter_enumerated() {
@@ -97,6 +112,25 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             let cfg = lower_mir_to_cfg(self.tcx, item.typing_env, body, &walk.block_calls);
             for (edge_id, refined) in interpret_cfg(&cfg).refinements {
                 self.graph.edge_mut(edge_id).refined_effect = Some(refined);
+            }
+        }
+        // When abstract interpretation proved a buffer operation (`Vec::resize`, `resize_with`,
+        // `extend_from_slice`) allocation-free, still check its closure / element `Clone` calls.
+        let deferred = std::mem::take(&mut walk.deferred_companions);
+        for entry in deferred {
+            if matches!(
+                self.graph.edge(entry.edge_id).refined_effect,
+                Some(RefinedCallEffect::ProvenAllocationFree { .. })
+            ) {
+                self.emit_companions(
+                    &walk,
+                    &entry.companions,
+                    entry.args,
+                    entry.raw_span,
+                    &entry.source_span,
+                    entry.is_cold,
+                    entry.is_unwind,
+                );
             }
         }
         // The user's trust overrides the interpreter.
@@ -136,12 +170,12 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     }
 
     /// The edge of the call of `func` in block `bb`.
-    fn walk_call(
+    fn walk_call<'a>(
         &mut self,
-        walk: &mut BodyWalk<'_, 'tcx>,
+        walk: &mut BodyWalk<'a, 'tcx>,
         bb: BasicBlock,
         func: &Operand<'tcx>,
-        args: &[Spanned<Operand<'tcx>>],
+        args: &'a [Spanned<Operand<'tcx>>],
         raw_span: Span,
     ) {
         let item = walk.item;
@@ -179,14 +213,22 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             op,
             elem_size,
             extended,
+            immediate_companions,
+            deferred_companions,
         } = resolved;
-        let edge_id =
-            self.graph
-                .add_edge(item.node_id, target, source_span, display, false, is_unwind);
+        let edge_id = self.graph.add_edge(
+            item.node_id,
+            target,
+            source_span.clone(),
+            display,
+            false,
+            is_unwind,
+        );
         let edge = self.graph.edge_mut(edge_id);
         edge.always_executed = !is_unwind && walk.must_exec_blocks.contains(&bb);
         edge.extended_effects |= extended;
         edge.is_cold = is_cold;
+        let is_assumed = assumed_by.is_some();
         if let Some(rule) = assumed_by {
             walk.assumed.push((edge_id, rule));
         }
@@ -194,6 +236,30 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             self.edge_spans
                 .insert(edge_id, project_to_user_span(raw_span));
             self.edge_owners.insert(edge_id, owner);
+        }
+        if !is_assumed {
+            if !immediate_companions.is_empty() {
+                self.emit_companions(
+                    walk,
+                    &immediate_companions,
+                    args,
+                    raw_span,
+                    &source_span,
+                    is_cold,
+                    is_unwind,
+                );
+            }
+            if !deferred_companions.is_empty() {
+                walk.deferred_companions.push(DeferredCompanion {
+                    edge_id,
+                    companions: deferred_companions,
+                    args,
+                    raw_span,
+                    source_span,
+                    is_cold,
+                    is_unwind,
+                });
+            }
         }
 
         if let Some(op) = op {
@@ -232,11 +298,76 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
     }
 
+    /// Resolves and attaches companion callback/iterator/clone edges for a modeled call.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the caller already holds the resolved span and cold/unwind flags of the outer call"
+    )]
+    fn emit_companions(
+        &mut self,
+        walk: &BodyWalk<'_, 'tcx>,
+        companions: &[CompanionCall<'tcx>],
+        outer_args: &[Spanned<Operand<'tcx>>],
+        raw_span: Span,
+        source_span: &SourceSpan,
+        is_cold: bool,
+        is_unwind: bool,
+    ) {
+        let item = walk.item;
+        for comp in companions {
+            let comp_args = comp
+                .receiver_arg
+                .and_then(|idx| outer_args.get(idx))
+                .map_or(&[][..], std::slice::from_ref);
+            let comp_site = CallSite {
+                caller: item.instance,
+                typing_env: item.typing_env,
+                args: comp_args,
+                facts: &walk.facts,
+                span: raw_span,
+                depth: item.depth + 1,
+                spec_depth: item.spec_depth,
+            };
+            let resolved = self.resolve_fn_def(&comp_site, comp.def_id, comp.args);
+            if resolved.display.is_empty() {
+                if !resolved.extended.is_empty() {
+                    self.graph.node_mut(item.node_id).local_extended |= resolved.extended;
+                }
+                continue;
+            }
+            let comp_cold = is_cold
+                || match &resolved.target {
+                    CallTarget::Direct(node) => self.graph.node(*node).is_cold,
+                    CallTarget::Indirect(nodes) => {
+                        nodes.iter().all(|node| self.graph.node(*node).is_cold)
+                    }
+                    CallTarget::Unresolved(_) => false,
+                };
+            let edge_id = self.graph.add_edge(
+                item.node_id,
+                resolved.target,
+                source_span.clone(),
+                resolved.display,
+                false,
+                is_unwind,
+            );
+            let edge = self.graph.edge_mut(edge_id);
+            edge.always_executed = false;
+            edge.extended_effects |= resolved.extended;
+            edge.is_cold = comp_cold;
+            if let Some(owner) = walk.local_owner {
+                self.edge_spans
+                    .insert(edge_id, project_to_user_span(raw_span));
+                self.edge_owners.insert(edge_id, owner);
+            }
+        }
+    }
+
     /// The site rule of `--assume-alloc-free` that trusts the call of `resolved`.
     fn site_rule(
         &self,
         walk: &BodyWalk<'_, 'tcx>,
-        resolved: &Resolved,
+        resolved: &Resolved<'tcx>,
         source_span: &SourceSpan,
         raw_span: Span,
     ) -> Option<String> {
@@ -286,8 +417,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         rule.map(str::to_owned)
     }
 
-    /// The refinement of a constructor with a capacity (`Vec::with_capacity`, `vec![x; n]`):
-    /// definite for a constant, conditional and symbolic for a named parameter.
+    /// The refinement of a constructor with a capacity (`Vec::with_capacity`, `vec![x; n]`) or
+    /// an empty string literal (`String::from("")`, `"".to_owned()`, `"".to_string()`).
     fn refine_capacity_call(
         &self,
         walk: &BodyWalk<'_, 'tcx>,
@@ -295,6 +426,15 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         elem_size: &AbstractSize,
         args: &[Spanned<Operand<'tcx>>],
     ) -> Option<RefinedCallEffect> {
+        if matches!(op, CollectionOp::StringClone | CollectionOp::ToString) {
+            let arg = &args.first()?.node;
+            if self.arg_const_str_len(walk, arg) == Some(0) {
+                return Some(RefinedCallEffect::ProvenAllocationFree {
+                    reason: "empty string literal".into(),
+                });
+            }
+            return None;
+        }
         if !matches!(
             op,
             CollectionOp::VecWithCapacity
@@ -337,6 +477,64 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             predicate: AbstractPredicate::NonZeroCapacity,
             detail: None,
         })
+    }
+
+    /// The exact byte length of a constant `&str` argument, following single-assignment local
+    /// temporaries and reborrows (`"".to_owned()`).
+    fn arg_const_str_len(&self, walk: &BodyWalk<'_, 'tcx>, arg: &Operand<'tcx>) -> Option<u64> {
+        if let Some(len) = operand_const_str_len(self.tcx, walk.item.typing_env, arg) {
+            return Some(len);
+        }
+        let (Operand::Copy(p) | Operand::Move(p)) = arg else {
+            return None;
+        };
+        if !p.projection.is_empty() {
+            return None;
+        }
+        let mut cur = p.local;
+        for _ in 0..4 {
+            let mut single_rhs = None;
+            let mut count = 0usize;
+            for bb_data in walk.body.basic_blocks.iter() {
+                for stmt in &bb_data.statements {
+                    if let mir::StatementKind::Assign(assign) = &stmt.kind
+                        && assign.0.local == cur
+                        && assign.0.projection.is_empty()
+                    {
+                        count += 1;
+                        single_rhs = Some(&assign.1);
+                    }
+                }
+            }
+            if count != 1 {
+                return None;
+            }
+            match single_rhs? {
+                mir::Rvalue::Use(op, _) => {
+                    if let Some(len) = operand_const_str_len(self.tcx, walk.item.typing_env, op) {
+                        return Some(len);
+                    }
+                    let (Operand::Copy(src) | Operand::Move(src)) = op else {
+                        return None;
+                    };
+                    if !src.projection.is_empty() || src.local == cur {
+                        return None;
+                    }
+                    cur = src.local;
+                }
+                mir::Rvalue::Ref(_, _, src)
+                    if src.projection.is_empty()
+                        || matches!(src.projection.as_slice(), [mir::ProjectionElem::Deref]) =>
+                {
+                    if src.local == cur {
+                        return None;
+                    }
+                    cur = src.local;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// The edge of the drop of `place` when its type owns heap memory.

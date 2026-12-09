@@ -1,0 +1,306 @@
+warning: Transitive allocation · 1 call edge
+  --> $DIR/core_and_callback_soundness.rs:10:5
+   |
+LL |     s.into()
+   |     ^^^^^^^^
+   |
+   = note: allocation witness:
+           str_into_string()
+             └─ <&str as std::convert::Into<std::string::String>>::into()
+                  └─ <std::string::String as std::convert::From<&str>>::from()
+                       └─ Vec::clone()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 4 call edges
+  --> $DIR/core_and_callback_soundness.rs:15:5
+   |
+LL |     x.unwrap_or_default()
+   |     ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           unwrap_box_default()
+             └─ std::option::Option::<std::boxed::Box<u64>>::unwrap_or_default()
+                  └─ <std::boxed::Box<u64> as std::default::Default>::default()
+                       └─ std::boxed::box_new_uninit()
+                            └─ std::alloc::Global::alloc_impl_runtime()
+                                 └─ alloc::alloc::__rust_alloc_zeroed()
+                                      └─ __rust_alloc_zeroed()
+
+warning: Transitive allocation · 4 call edges
+  --> $DIR/core_and_callback_soundness.rs:25:5
+   |
+LL |     core::mem::take(x)
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           take_box()
+             └─ std::mem::take::<std::boxed::Box<u64>>()
+                  └─ <std::boxed::Box<u64> as std::default::Default>::default()
+                       └─ std::boxed::box_new_uninit()
+                            └─ std::alloc::Global::alloc_impl_runtime()
+                                 └─ alloc::alloc::__rust_alloc_zeroed()
+                                      └─ __rust_alloc_zeroed()
+
+warning: Transitive allocation · 5 call edges
+  --> $DIR/core_and_callback_soundness.rs:30:5
+   |
+LL |     xs.iter().map(|&x| Box::new(x)).count()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           count_allocating_map()
+             └─ <std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/core_and_callback_soundness.rs:30:19: 30:23}> as std::iter::Iterator>::count()
+                  └─ <std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/core_and_callback_soundness.rs:30:19: 30:23}> as std::iter::Iterator>::fold::<usize, {closure@<std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/core_and_callback_soundness.rs:30:19: 30:23}> as std::iter::Iterator>::count::{closure#0}}>()
+                       └─ <std::slice::Iter<'_, u64> as std::iter::Iterator>::fold::<usize, {closure@std::iter::adapters::map::map_fold<&u64, std::boxed::Box<u64>, usize, {closure@$DIR/core_and_callback_soundness.rs:30:19: 30:23}, {closure@<std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/core_and_callback_soundness.rs:30:19: 30:23}> as std::iter::Iterator>::count::{closure#0}}>::{closure#0}}>()
+                            └─ std::iter::adapters::map::map_fold::<&u64, std::boxed::Box<u64>, usize, {closure@$DIR/core_and_callback_soundness.rs:30:19: 30:23}, {closure@<std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/core_and_callback_soundness.rs:30:19: 30:23}> as std::iter::Iterator>::count::{closure#0}}>::{closure#0}()
+                                 └─ count_allocating_map::{closure#0}()
+                                      └─ std::boxed::Box::<u64>::new()
+                                           └─ alloc::alloc::exchange_malloc()
+                                                └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/core_and_callback_soundness.rs:35:8
+   |
+LL |     Ok(r?)
+   |        ^^
+   |
+   = note: allocation witness:
+           question_mark_alloc_err()
+             └─ <std::result::Result<u8, std::boxed::Box<u8>> as std::ops::FromResidual<std::result::Result<!, u8>>>::from_residual()
+                  └─ std::boxed::convert::<impl std::convert::From<u8> for std::boxed::Box<u8>>::from()
+                       └─ std::boxed::Box::<u8>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 1 byte
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Unknown · trait method of a type parameter
+  --> $DIR/core_and_callback_soundness.rs:40:5
+   |
+LL |     T::default()
+   |     ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           generic_default::<T>()
+             └─ <T as std::default::Default>::default (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/core_and_callback_soundness.rs:46:5
+   |
+LL |     items.into_iter().map(Box::new).collect()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           in_place_collect_alloc_map()
+             └─ <std::iter::Map<std::vec::IntoIter<usize>, fn(usize) -> std::boxed::Box<usize> {std::boxed::Box::<usize>::new}> as std::iter::Iterator>::next()
+                  └─ <fn(usize) -> std::boxed::Box<usize> {std::boxed::Box::<usize>::new} as std::ops::FnMut<(usize,)>>::call_mut()
+                       └─ std::boxed::Box::<usize>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Unknown · trait method of a type parameter
+  --> $DIR/core_and_callback_soundness.rs:51:5
+   |
+LL |     items.into_iter().map(f).collect()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           in_place_collect_generic_map::<F>()
+             └─ <std::iter::Map<std::vec::IntoIter<u32>, F> as std::iter::Iterator>::next()
+                  └─ <F as std::ops::FnMut<(u32,)>>::call_mut (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/core_and_callback_soundness.rs:56:5
+   |
+LL | /     items
+LL | |         .into_iter()
+LL | |         .map(|x| {
+LL | |             let _ = Box::new(x);
+LL | |         })
+LL | |         .collect()
+   | |__________________^
+   |
+   = note: allocation witness:
+           zst_collect_alloc_map()
+             └─ <std::iter::Map<std::vec::IntoIter<u32>, {closure@$DIR/core_and_callback_soundness.rs:58:14: 58:17}> as std::iter::Iterator>::next()
+                  └─ zst_collect_alloc_map::{closure#0}()
+                       └─ std::boxed::Box::<u32>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/core_and_callback_soundness.rs:66:5
+   |
+LL | /     v.resize_with(n, || {
+LL | |         let _ = Box::new(1u64);
+LL | |     });
+   | |______^
+   |
+   = note: allocation witness:
+           zst_resize_with_alloc()
+             └─ zst_resize_with_alloc::{closure#0}()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 192 bytes
+  --> $DIR/core_and_callback_soundness.rs:73:17
+   |
+LL |     let mut v = Vec::with_capacity(8);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           preallocated_resize_clones_string()
+             └─ std::vec::Vec::<std::string::String>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 192 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Potential allocation · input-dependent
+  --> $DIR/core_and_callback_soundness.rs:74:5
+   |
+LL |     v.resize(4, s);
+   |     ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           preallocated_resize_clones_string()
+             └─ <std::string::String as std::clone::Clone>::clone()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Heap allocation · 64 bytes
+  --> $DIR/core_and_callback_soundness.rs:80:17
+   |
+LL |     let mut v = Vec::with_capacity(8);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           preallocated_resize_with_alloc_closure()
+             └─ std::vec::Vec::<std::boxed::Box<u64>>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 64 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/core_and_callback_soundness.rs:81:5
+   |
+LL |     v.resize_with(4, || Box::new(1u64));
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           preallocated_resize_with_alloc_closure()
+             └─ preallocated_resize_with_alloc_closure::{closure#0}()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 192 bytes
+  --> $DIR/core_and_callback_soundness.rs:87:17
+   |
+LL |     let mut v = Vec::with_capacity(8);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           preallocated_extend_from_slice_clones_string()
+             └─ std::vec::Vec::<std::string::String>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 192 bytes
+
+warning: Potential allocation · input-dependent
+  --> $DIR/core_and_callback_soundness.rs:88:5
+   |
+LL |     v.extend_from_slice(xs);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           preallocated_extend_from_slice_clones_string()
+             └─ <std::string::String as std::clone::Clone>::clone()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/core_and_callback_soundness.rs:94:13
+   |
+LL |     let _ = write!(s, "{x}");
+   |             ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           write_into_string()
+             └─ <std::string::String as std::fmt::Write>::write_fmt()
+                  └─ <&mut std::string::String as std::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt()
+                       └─ <std::string::String as std::fmt::Write>::write_str()
+                            └─ std::string::String::push_str()
+                                 └─ Vec::reserve()
+                                      └─ RawVec::grow_one()
+                                           └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/core_and_callback_soundness.rs:30:24
+   |
+LL |     xs.iter().map(|&x| Box::new(x)).count()
+   |                        ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           count_allocating_map::{closure#0}()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 4 bytes
+  --> $DIR/core_and_callback_soundness.rs:59:21
+   |
+LL |             let _ = Box::new(x);
+   |                     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           zst_collect_alloc_map::{closure#0}()
+             └─ std::boxed::Box::<u32>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/core_and_callback_soundness.rs:67:17
+   |
+LL |         let _ = Box::new(1u64);
+   |                 ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           zst_resize_with_alloc::{closure#0}()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/core_and_callback_soundness.rs:81:25
+   |
+LL |     v.resize_with(4, || Box::new(1u64));
+   |                         ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           preallocated_resize_with_alloc_closure::{closure#0}()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: 21 warnings emitted
+

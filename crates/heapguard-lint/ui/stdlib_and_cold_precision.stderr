@@ -1,0 +1,70 @@
+warning: Transitive allocation · 7 call edges
+  --> $DIR/stdlib_and_cold_precision.rs:17:5
+   |
+LL | /     xs.iter()
+LL | |         .map(|&x| {
+LL | |             let _ = Box::new(x);
+LL | |         })
+LL | |         .collect::<()>();
+   | |________________________^
+   |
+   = note: allocation witness:
+           collect_unit_allocating()
+             └─ <std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/stdlib_and_cold_precision.rs:18:14: 18:18}> as std::iter::Iterator>::collect::<()>()
+                  └─ core::unit::<impl std::iter::FromIterator<()> for ()>::from_iter::<std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/stdlib_and_cold_precision.rs:18:14: 18:18}>>()
+                       └─ <std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/stdlib_and_cold_precision.rs:18:14: 18:18}> as std::iter::Iterator>::for_each::<{closure@core::unit::<impl std::iter::FromIterator<()> for ()>::from_iter<std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/stdlib_and_cold_precision.rs:18:14: 18:18}>>::{closure#0}}>()
+                            └─ <std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/stdlib_and_cold_precision.rs:18:14: 18:18}> as std::iter::Iterator>::fold::<(), {closure@std::iter::Iterator::for_each::call<(), {closure@core::unit::<impl std::iter::FromIterator<()> for ()>::from_iter<std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/stdlib_and_cold_precision.rs:18:14: 18:18}>>::{closure#0}}>::{closure#0}}>()
+                                 └─ <std::slice::Iter<'_, u64> as std::iter::Iterator>::fold::<(), {closure@std::iter::adapters::map::map_fold<&u64, (), (), {closure@$DIR/stdlib_and_cold_precision.rs:18:14: 18:18}, {closure@std::iter::Iterator::for_each::call<(), {closure@core::unit::<impl std::iter::FromIterator<()> for ()>::from_iter<std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/stdlib_and_cold_precision.rs:18:14: 18:18}>>::{closure#0}}>::{closure#0}}>::{closure#0}}>()
+                                      └─ std::iter::adapters::map::map_fold::<&u64, (), (), {closure@$DIR/stdlib_and_cold_precision.rs:18:14: 18:18}, {closure@std::iter::Iterator::for_each::call<(), {closure@core::unit::<impl std::iter::FromIterator<()> for ()>::from_iter<std::iter::Map<std::slice::Iter<'_, u64>, {closure@$DIR/stdlib_and_cold_precision.rs:18:14: 18:18}>>::{closure#0}}>::{closure#0}}>::{closure#0}()
+                                           └─ collect_unit_allocating::{closure#0}()
+                                                └─ std::boxed::Box::<u64>::new()
+                                                     └─ alloc::alloc::exchange_malloc()
+                                                          └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Heap allocation · 16 bytes
+  --> $DIR/stdlib_and_cold_precision.rs:41:17
+   |
+LL |     let mut v = Vec::with_capacity(16);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           preallocated_resize_u8()
+             └─ std::vec::Vec::<u8>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Potential allocation · input-dependent
+  --> $DIR/stdlib_and_cold_precision.rs:52:23
+   |
+LL |         let err = Err(format!("bad: {b}"));
+   |                       ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           err_through_temp_with_drop()
+             └─ std::fmt::format()
+                  └─ alloc::fmt::format()
+                       └─ String::push_str()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/stdlib_and_cold_precision.rs:19:21
+   |
+LL |             let _ = Box::new(x);
+   |                     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           collect_unit_allocating::{closure#0}()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: 4 warnings emitted
+
