@@ -5,7 +5,7 @@ use crate::config::{DiagnosticFilter, SCHEMA_VERSION};
 use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{AnalysisResult, CallGraph, SourceSpan, Witness, site_priority};
-use heapguard_models::{EffectSummary, ExtendedEffects};
+use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -629,6 +629,41 @@ pub struct CachedFunctionSummary {
     pub witness_frames: Vec<String>,
     /// The call edges between the function and the allocation.
     pub call_edges: usize,
+    /// The predicate of the primary site (`Unknown` in caches that predate this field).
+    #[serde(default)]
+    pub predicate: AbstractPredicate,
+}
+
+impl CachedFunctionSummary {
+    /// Builds a cached summary entry from an analyzed node summary.
+    #[must_use]
+    pub fn from_node_summary(
+        def_path: String,
+        sum: &heapguard_analysis::FunctionSummary,
+        witnesses: &heapguard_analysis::WitnessStore,
+    ) -> Self {
+        let (witness_frames, call_edges, predicate) = match &sum.primary_site {
+            Some(site) => {
+                let w = witnesses.get(site.witness);
+                (
+                    w.frames.iter().map(|f| f.function_name.clone()).collect(),
+                    site.call_edges,
+                    site.condition.clone(),
+                )
+            }
+            None => (Vec::new(), 0, AbstractPredicate::Unknown),
+        };
+        Self {
+            display_name: sum.display_name.clone(),
+            def_path,
+            effects: sum.effects,
+            hot_effects: Some(sum.hot_effects),
+            extended_effects: sum.extended_effects,
+            witness_frames,
+            call_edges,
+            predicate,
+        }
+    }
 }
 
 impl CrateSummaryCache {
@@ -646,25 +681,11 @@ impl CrateSummaryCache {
                 continue;
             }
             if let Some(sum) = result.summaries.get(&node.id) {
-                let (witness_frames, call_edges) = match &sum.primary_site {
-                    Some(site) => {
-                        let w = result.witnesses.get(site.witness);
-                        (
-                            w.frames.iter().map(|f| f.function_name.clone()).collect(),
-                            site.call_edges,
-                        )
-                    }
-                    None => (Vec::new(), 0),
-                };
-                let entry = CachedFunctionSummary {
-                    display_name: sum.display_name.clone(),
-                    def_path: node.def_path.clone(),
-                    effects: sum.effects,
-                    hot_effects: Some(sum.hot_effects),
-                    extended_effects: sum.extended_effects,
-                    witness_frames,
-                    call_edges,
-                };
+                let entry = CachedFunctionSummary::from_node_summary(
+                    node.def_path.clone(),
+                    sum,
+                    &result.witnesses,
+                );
                 // Store under canonical DefPath cache_key (invariant across `pub use` re-exports),
                 // local key, and crate-qualified key for reliable cross-crate resolution!
                 let already_qualified = sum

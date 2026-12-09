@@ -198,6 +198,7 @@ decode_instruction()
                     extended_effects: ExtendedEffects::empty(),
                     witness_frames: Vec::new(),
                     call_edges: 0,
+                    predicate: AbstractPredicate::Never,
                 },
             }],
         );
@@ -215,6 +216,7 @@ decode_instruction()
                     extended_effects: ExtendedEffects::empty(),
                     witness_frames: Vec::new(),
                     call_edges: 0,
+                    predicate: AbstractPredicate::Unknown,
                 },
             }],
         );

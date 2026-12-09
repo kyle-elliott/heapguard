@@ -308,17 +308,50 @@ pub fn filter_compatible_fn_targets<'tcx>(
         if matches!(cand.def, ty::InstanceKind::Virtual(_, _)) {
             continue;
         }
-        let cand_ty = cand.ty(tcx, TypingEnv::fully_monomorphized());
-        // Closure-to-fn-ptr coercions are represented in `GlobalAlloc::Function` as
-        // `Shim(ClosureOnce { call_once, closure })` whose `cand_ty` is `FnOnce::call_once`
-        // with `args[0] = TyKind::Closure(_, cargs)`. Check the closure's own unpacked signature!
-        let closure_args_opt = match cand_ty.kind() {
-            TyKind::Closure(_, cargs) => Some(*cargs),
-            TyKind::FnDef(_, _) => cand.args.types().next().and_then(|t| match t.kind() {
+        // `Instance::ty(tcx, TypingEnv::fully_monomorphized())` calls panicking
+        // `normalize_erasing_regions` and ICEs if `cand` still carries generic/const parameters
+        // (e.g. polymorphic closures in `sqlx-core`). Extract the unnormalized closure/fn type
+        // directly in that case.
+        let (cand_ty_opt, closure_args_opt) = if cand.args.has_param()
+            || cand.args.has_infer()
+            || cand.args.has_placeholders()
+            || cand.args.has_escaping_bound_vars()
+        {
+            if tcx.is_closure_like(cand.def_id()) {
+                (None, Some(cand.args))
+            } else if let Some(cargs) = cand.args.types().next().and_then(|t| match t.kind() {
                 TyKind::Closure(_, cargs) => Some(*cargs),
                 _ => None,
-            }),
-            _ => None,
+            }) {
+                (None, Some(cargs))
+            } else if cand.args.len() == tcx.generics_of(cand.def_id()).count() {
+                (
+                    Some(
+                        tcx.type_of(cand.def_id())
+                            .instantiate(tcx, cand.args)
+                            .skip_normalization(),
+                    ),
+                    None,
+                )
+            } else {
+                // Polymorphic shim whose args cannot be safely instantiated: keep conservatively.
+                matched.push(cand);
+                continue;
+            }
+        } else {
+            let cand_ty = cand.ty(tcx, TypingEnv::fully_monomorphized());
+            // Closure-to-fn-ptr coercions are represented in `GlobalAlloc::Function` as
+            // `Shim(ClosureOnce { call_once, closure })` whose `cand_ty` is `FnOnce::call_once`
+            // with `args[0] = TyKind::Closure(_, cargs)`. Check the closure's own unpacked signature!
+            let closure_args = match cand_ty.kind() {
+                TyKind::Closure(_, cargs) => Some(*cargs),
+                TyKind::FnDef(_, _) => cand.args.types().next().and_then(|t| match t.kind() {
+                    TyKind::Closure(_, cargs) => Some(*cargs),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            (Some(cand_ty), closure_args)
         };
 
         let sig_match = if let Some(cargs) = closure_args_opt {
@@ -341,7 +374,9 @@ pub fn filter_compatible_fn_targets<'tcx>(
                 }
             };
             inputs_match && types_structurally_compatible(csig.output(), expected_output)
-        } else if cand_ty.is_fn() {
+        } else if let Some(cand_ty) = cand_ty_opt
+            && cand_ty.is_fn()
+        {
             let cand_sig = cand_ty.fn_sig(tcx).skip_binder();
             cand_sig.inputs().len() == expected_inputs.len()
                 && cand_sig

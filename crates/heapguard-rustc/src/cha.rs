@@ -10,7 +10,7 @@
 
 use crate::rustc_util::{canonical_def_key, is_smart_ptr_adt, is_stdlib_crate, resolve_env};
 use heapguard_analysis::{AnalysisResult, CallGraph, NodeId};
-use heapguard_models::{EffectSummary, ExtendedEffects};
+use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use heapguard_report::{CachedFunctionSummary, TraitImplSummary};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::{DefId, LocalDefId};
@@ -402,6 +402,7 @@ pub fn collect_local_trait_impl_summaries(
                                 extended_effects: ExtendedEffects::empty(),
                                 witness_frames: Vec::new(),
                                 call_edges: 0,
+                                predicate: AbstractPredicate::UnresolvedDynamicDispatch,
                             },
                         });
                 }
@@ -486,23 +487,9 @@ fn build_cached_summary(
 ) -> Option<CachedFunctionSummary> {
     let node = graph.node(node_id);
     let sum = result.summaries.get(&node_id)?;
-    let (witness_frames, call_edges) = match &sum.primary_site {
-        Some(site) => {
-            let w = result.witnesses.get(site.witness);
-            (
-                w.frames.iter().map(|f| f.function_name.clone()).collect(),
-                site.call_edges,
-            )
-        }
-        None => (Vec::new(), 0),
-    };
-    Some(CachedFunctionSummary {
-        display_name: sum.display_name.clone(),
-        def_path: node.def_path.clone(),
-        effects: sum.effects,
-        hot_effects: Some(sum.hot_effects),
-        extended_effects: sum.extended_effects,
-        witness_frames,
-        call_edges,
-    })
+    Some(CachedFunctionSummary::from_node_summary(
+        node.def_path.clone(),
+        sum,
+        &result.witnesses,
+    ))
 }

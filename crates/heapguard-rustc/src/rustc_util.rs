@@ -1,7 +1,7 @@
 //! Shared compiler-query and MIR helpers internal to `heapguard-rustc`.
 
 use heapguard_analysis::{FunctionNode, LocalEffectFact};
-use heapguard_models::{AbstractPredicate, AbstractSize, EffectSummary};
+use heapguard_models::{AbstractSize, EffectSummary};
 use heapguard_report::CachedFunctionSummary;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -192,7 +192,7 @@ pub(crate) fn apply_cached_summary(node: &mut FunctionNode, cached: &CachedFunct
         node.local_fact = Some(LocalEffectFact {
             kind: cached.effects.classify(cached.call_edges > 0),
             size: AbstractSize::Unknown,
-            predicate: AbstractPredicate::Unknown,
+            predicate: cached.predicate.clone(),
             witness_tail: cached.witness_frames.clone(),
         });
     }

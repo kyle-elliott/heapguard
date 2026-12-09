@@ -23,7 +23,7 @@ use heapguard_models::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::mir::{self, BasicBlock, Body, Operand, TerminatorKind};
-use rustc_middle::ty::{InstanceKind, Ty, TyKind};
+use rustc_middle::ty::{InstanceKind, Ty, TyKind, TypeVisitableExt};
 use rustc_span::{Span, Spanned};
 
 /// Companion callbacks deferred until abstract interpretation proves a modeled call's own
@@ -183,7 +183,20 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 node.local_effects = EffectSummary::bottom();
                 return None;
             }
-            InstanceKind::Shim(_) => Some(self.tcx.instance_mir(item.instance.def)),
+            InstanceKind::Shim(_) => {
+                // `tcx.instance_mir` synthesizes shim MIR (e.g. `build_drop_shim`) under the
+                // shim's own `ParamEnv`, which ICEs if the instance carries polymorphic type or
+                // const parameters (e.g. `drop_in_place<[T; N]>` in `rkyv`).
+                if item.instance.has_param()
+                    || item.instance.has_infer()
+                    || item.instance.has_placeholders()
+                    || item.instance.has_escaping_bound_vars()
+                {
+                    None
+                } else {
+                    Some(self.tcx.instance_mir(item.instance.def))
+                }
+            }
         };
         if body.is_none() {
             let node = self.graph.node_mut(item.node_id);
