@@ -31,7 +31,7 @@ use heapguard_report::{
     CachedFunctionSummary, CrateSummaryCache, TraitImplSummary, WorkspaceChaIndex,
 };
 use in_place::{InPlaceItems, is_vec_collect};
-use names::{Names, canonical_cache_key};
+use names::{Names, canonical_cache_key, strip_global_alloc_suffix};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
@@ -302,27 +302,26 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         is_local: bool,
         spec_ctx: &[(usize, ParamSpec<'tcx>)],
     ) -> NodeId {
+        let base_key = self.names.instance_key(instance);
+        let spec_key = (!spec_ctx.is_empty())
+            .then(|| format!("{base_key}{}", format_spec_suffix(self.tcx, spec_ctx)));
+        let key: &str = spec_key.as_deref().unwrap_or(&base_key);
+
+        if let Some(existing) = self.graph.get_node_by_key(key) {
+            return existing;
+        }
+
         let def_id = instance.def_id();
         let def_path = self.names.model_path(def_id);
-        let base_key = self.names.instance_key(instance);
-        let key = if spec_ctx.is_empty() {
-            base_key
-        } else {
-            format!("{base_key}{}", format_spec_suffix(self.tcx, spec_ctx))
-        };
-        let display_name = self.names.display(instance);
+        let display_name = strip_global_alloc_suffix(base_key.clone());
         // Never mark 1-CFA specialized clones as local roots so `CrateReport.functions`
         // counts each local function exactly once.
         let effective_local = is_local && spec_ctx.is_empty();
 
-        if let Some(existing) = self.graph.get_node_by_key(&key) {
-            return existing;
-        }
-
         let node_id = self.graph.get_or_insert_node(
-            key.clone(),
-            display_name.clone(),
-            def_path.clone(),
+            key,
+            display_name.as_str(),
+            def_path.as_str(),
             effective_local,
         );
         let cache_key = canonical_cache_key(self.tcx, def_id);
@@ -350,14 +349,17 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             !in_std && fn_attrs.flags.contains(CodegenFnAttrFlags::COLD);
 
         // 1. Check Layer 1 allocator terminals & Layer 2 stdlib semantic models
-        let link_sym = fn_attrs.symbol_name.map(|s| s.as_str().to_owned());
+        let link_sym = fn_attrs
+            .symbol_name
+            .as_ref()
+            .map(rustc_span::Symbol::as_str);
 
         // 0. The user's trust (`--assume-alloc-free` / `heapguard.toml`) overrides the models.
         if self.assume.trusts_callee(&CalleeNames {
             def_path: &def_path,
             cache_key: &cache_key,
             display: &display_name,
-            link_symbol: link_sym.as_deref(),
+            link_symbol: link_sym,
         }) {
             let node = self.graph.node_mut(node_id);
             node.is_model_derived = true;
@@ -365,44 +367,52 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             return node_id;
         }
 
-        let mut type_ctx = build_call_type_context(self.tcx, &self.names, typing_env, instance);
-        if is_vec_collect(self.tcx, def_id)
-            && let Some(items) = self
-                .in_place_items
-                .get_or_init(|| InPlaceItems::find(self.tcx))
+        if in_std
+            || is_foreign_ffi
+            || link_sym.is_some()
+            || !self.models.custom_allocators.is_empty()
         {
-            type_ctx.in_place_collect = items.facts(self.tcx, typing_env, instance);
-        }
+            let mut type_ctx = if in_std {
+                build_call_type_context(self.tcx, &self.names, typing_env, instance)
+            } else {
+                heapguard_models::CallTypeContext::default()
+            };
+            if in_std
+                && is_vec_collect(self.tcx, def_id)
+                && let Some(items) = self
+                    .in_place_items
+                    .get_or_init(|| InPlaceItems::find(self.tcx))
+            {
+                type_ctx.in_place_collect = items.facts(self.tcx, typing_env, instance);
+            }
 
-        if let Some(lookup) = self
-            .models
-            .lookup(&def_path, link_sym.as_deref(), &type_ctx)
-        {
-            let node = self.graph.node_mut(node_id);
-            node.is_model_derived = true;
-            match lookup {
-                ModelLookup::Terminal(term) => {
-                    node.local_effects = term.effects;
-                    node.local_fact = Some(LocalEffectFact {
-                        kind: term.allocation_kind,
-                        size: term.size,
-                        predicate: term.predicate,
-                        witness_tail: vec![term.canonical_name],
-                    });
-                }
-                ModelLookup::Semantic(sem) => {
-                    node.local_effects = sem.effects;
-                    if !sem.effects.is_allocation_free() {
+            if let Some(lookup) = self.models.lookup(&def_path, link_sym, &type_ctx) {
+                let node = self.graph.node_mut(node_id);
+                node.is_model_derived = true;
+                match lookup {
+                    ModelLookup::Terminal(term) => {
+                        node.local_effects = term.effects;
                         node.local_fact = Some(LocalEffectFact {
-                            kind: sem.kind,
-                            size: sem.size,
-                            predicate: sem.predicate,
-                            witness_tail: sem.witness_tail,
+                            kind: term.allocation_kind,
+                            size: term.size,
+                            predicate: term.predicate,
+                            witness_tail: vec![term.canonical_name],
                         });
                     }
+                    ModelLookup::Semantic(sem) => {
+                        node.local_effects = sem.effects;
+                        if !sem.effects.is_allocation_free() {
+                            node.local_fact = Some(LocalEffectFact {
+                                kind: sem.kind,
+                                size: sem.size,
+                                predicate: sem.predicate,
+                                witness_tail: sem.witness_tail,
+                            });
+                        }
+                    }
                 }
+                return node_id;
             }
-            return node_id;
         }
 
         // 2. Check cross-crate cached summaries (only for external/upstream crates, and skip
@@ -414,7 +424,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let generic_with_mir = mir_available
             && (instance.args.types().next().is_some() || instance.args.consts().next().is_some());
         if !is_local && (spec_ctx.is_empty() || !mir_available) {
-            let by_instance = self.cached_summaries.get(key.as_str());
+            let by_instance = self.cached_summaries.get(key);
             let cached_opt = if generic_with_mir {
                 by_instance
             } else {

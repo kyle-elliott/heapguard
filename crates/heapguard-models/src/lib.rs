@@ -16,6 +16,7 @@ pub use stdlib::{
 #[doc(inline)]
 pub use terminals::{
     AllocatorTerminal, AllocatorTerminalKind, match_allocator_terminal, normalize_def_path,
+    normalize_def_path_cow,
 };
 #[doc(inline)]
 pub use types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, UnresolvedReason};

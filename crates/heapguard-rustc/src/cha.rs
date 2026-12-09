@@ -17,6 +17,7 @@ use rustc_middle::ty::{
     self, GenericArg, GenericArgKind, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind,
     TypeVisitableExt, TypingEnv,
 };
+use rustc_span::sym;
 use std::collections::BTreeMap;
 
 /// Maximum concrete impls for Layer 3A live-MIR CHA (keeps intra-crate graph bounded).
@@ -100,10 +101,9 @@ fn unwrap_delegating_wrapper_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Opt
             _ => None,
         },
         TyKind::Adt(adt, args) => {
-            let is_smart_ptr = adt.is_box() || {
-                let path = tcx.def_path_str(adt.did());
-                path.ends_with("::Arc") || path.ends_with("::Rc")
-            };
+            let is_smart_ptr = adt.is_box()
+                || tcx.is_diagnostic_item(sym::Arc, adt.did())
+                || tcx.is_diagnostic_item(sym::Rc, adt.did());
             if is_smart_ptr
                 && let Some(inner) = args.types().next()
                 && let TyKind::Param(p) = inner.kind()

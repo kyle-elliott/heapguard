@@ -221,19 +221,16 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             immediate_companions,
             deferred_companions,
         } = resolved;
-        let edge_id = self.graph.add_edge(
-            item.node_id,
-            target,
-            source_span.clone(),
-            display,
-            false,
-            is_unwind,
-        );
+        let has_companions = assumed_by.is_none()
+            && (!immediate_companions.is_empty() || !deferred_companions.is_empty());
+        let companion_span = has_companions.then(|| source_span.clone());
+        let edge_id =
+            self.graph
+                .add_edge(item.node_id, target, source_span, display, false, is_unwind);
         let edge = self.graph.edge_mut(edge_id);
         edge.always_executed = !is_unwind && walk.must_exec_blocks.contains(&bb);
         edge.extended_effects |= extended;
         edge.is_cold = is_cold;
-        let is_assumed = assumed_by.is_some();
         if let Some(rule) = assumed_by {
             walk.assumed.push((edge_id, rule));
         }
@@ -242,14 +239,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 .insert(edge_id, project_to_user_span(raw_span));
             self.edge_owners.insert(edge_id, owner);
         }
-        if !is_assumed {
+        if let Some(comp_span) = companion_span {
             if !immediate_companions.is_empty() {
                 self.emit_companions(
                     walk,
                     &immediate_companions,
                     args,
                     raw_span,
-                    &source_span,
+                    &comp_span,
                     is_cold,
                     is_unwind,
                 );
@@ -260,7 +257,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     companions: deferred_companions,
                     args,
                     raw_span,
-                    source_span,
+                    source_span: comp_span,
                     is_cold,
                     is_unwind,
                 });

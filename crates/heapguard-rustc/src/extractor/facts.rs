@@ -39,7 +39,7 @@ pub(super) fn collect_custom_destructors<'tcx>(
     if !ty.needs_drop(tcx, typing_env) {
         return Vec::new();
     }
-    let mut visited = FxHashSet::default();
+    let mut visited = None;
     let mut out = Vec::new();
     collect_custom_destructors_rec(tcx, typing_env, ty, true, 0, &mut visited, &mut out);
     out
@@ -51,10 +51,13 @@ fn collect_custom_destructors_rec<'tcx>(
     ty: Ty<'tcx>,
     definite: bool,
     depth: usize,
-    visited: &mut FxHashSet<Ty<'tcx>>,
+    visited: &mut Option<FxHashSet<Ty<'tcx>>>,
     out: &mut Vec<(DefId, GenericArgs<'tcx>, bool)>,
 ) {
-    if depth > 16 || !ty.needs_drop(tcx, typing_env) || !visited.insert(ty) {
+    if depth > 16 || !ty.needs_drop(tcx, typing_env) {
+        return;
+    }
+    if depth > 0 && !visited.get_or_insert_with(FxHashSet::default).insert(ty) {
         return;
     }
     match ty.kind() {
@@ -242,9 +245,11 @@ fn populate_elem_layout<'tcx>(
 }
 
 fn is_string_adt(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
-    tcx.is_diagnostic_item(sym::String, adt_did)
-        || heapguard_models::normalize_def_path(&tcx.def_path_str(adt_did))
-            == "alloc::string::String"
+    if tcx.is_diagnostic_item(sym::String, adt_did) {
+        return true;
+    }
+    matches!(tcx.crate_name(adt_did.krate).as_str(), "alloc" | "std")
+        && tcx.opt_item_name(adt_did) == Some(sym::String)
 }
 
 fn is_other_modeled_collect_target(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
@@ -462,36 +467,36 @@ pub(super) fn has_alloc_free_marker(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
 }
 
 pub(super) fn is_heap_owning_drop_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    match ty.kind() {
-        TyKind::Adt(adt_def, args) => {
-            let path = heapguard_models::normalize_def_path(&tcx.def_path_str(adt_def.did()));
-            if matches!(
-                path.as_str(),
-                "alloc::vec::Vec"
-                    | "alloc::string::String"
-                    | "alloc::boxed::Box"
-                    | "alloc::sync::Arc"
-                    | "alloc::rc::Rc"
-                    | "alloc::collections::vec_deque::VecDeque"
-                    | "alloc::collections::btree::map::BTreeMap"
-                    | "std::collections::hash::map::HashMap"
-                    | "std::collections::hash::set::HashSet"
-            ) {
-                if matches!(path.as_str(), "alloc::vec::Vec" | "alloc::boxed::Box")
-                    && let Some(elem_ty) = args.types().next()
-                    && let Some(layout) =
-                        safe_layout_of(tcx, TypingEnv::fully_monomorphized(), elem_ty)
-                    && layout.is_sized()
-                    && layout.is_zst()
-                {
-                    return false;
-                }
-                return true;
-            }
-            false
-        }
-        _ => false,
+    let TyKind::Adt(adt_def, args) = ty.kind() else {
+        return false;
+    };
+    let did = adt_def.did();
+    if !matches!(tcx.crate_name(did.krate).as_str(), "alloc" | "std") {
+        return false;
     }
+    let is_vec_or_box = adt_def.is_box() || tcx.is_diagnostic_item(sym::Vec, did);
+    let is_heap_container = is_vec_or_box
+        || is_string_adt(tcx, did)
+        || tcx.is_diagnostic_item(sym::Arc, did)
+        || tcx.is_diagnostic_item(sym::Rc, did)
+        || tcx.is_diagnostic_item(sym::HashMap, did)
+        || tcx.is_diagnostic_item(sym::HashSet, did)
+        || tcx.is_diagnostic_item(sym::BTreeMap, did)
+        || tcx
+            .opt_item_name(did)
+            .is_some_and(|s| matches!(s.as_str(), "VecDeque" | "BTreeSet"));
+    if !is_heap_container {
+        return false;
+    }
+    if is_vec_or_box
+        && let Some(elem_ty) = args.types().next()
+        && let Some(layout) = safe_layout_of(tcx, TypingEnv::fully_monomorphized(), elem_ty)
+        && layout.is_sized()
+        && layout.is_zst()
+    {
+        return false;
+    }
+    true
 }
 
 pub(super) fn is_known_pure_stdlib<'tcx>(
@@ -664,9 +669,16 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
         return args.is_none_or(|ga| ga.types().all(|t| is_pure_core_primitive_ty(tcx, t, 0)));
     }
 
-    let norm = heapguard_models::normalize_def_path(def_path);
+    if !matches!(krate.as_str(), "alloc" | "std") {
+        return false;
+    }
+    let norm = heapguard_models::normalize_def_path_cow(def_path);
+    is_known_pure_normalized_stdlib(&norm)
+}
+
+fn is_known_pure_normalized_stdlib(norm: &str) -> bool {
     matches!(
-        norm.as_str(),
+        norm,
         "alloc::vec::Vec::len"
             | "alloc::vec::Vec::capacity"
             | "alloc::vec::Vec::is_empty"

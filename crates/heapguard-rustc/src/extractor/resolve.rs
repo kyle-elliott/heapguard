@@ -538,27 +538,41 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         resolve_env: TypingEnv<'tcx>,
         callee_is_monomorphic: bool,
     ) -> Resolved<'tcx> {
-        let def_path = self.names.model_path(callee_inst.def_id());
-        let ext =
-            classify_extended_effects(&def_path, self.tcx.is_foreign_item(callee_inst.def_id()));
-
         if matches!(
             callee_inst.def,
             InstanceKind::Intrinsic(_) | InstanceKind::LlvmIntrinsic(_)
         ) {
+            let def_path = self.names.model_path(callee_inst.def_id());
+            let ext = classify_extended_effects(
+                &def_path,
+                self.tcx.is_foreign_item(callee_inst.def_id()),
+            );
             return Resolved::omitted(ext);
         }
 
-        let type_ctx = build_call_type_context(self.tcx, &self.names, resolve_env, callee_inst);
-        let elem_size = match (type_ctx.is_elem_zst, type_ctx.elem_size) {
-            (Some(true), _) => AbstractSize::Zero,
-            (_, Some(b)) => AbstractSize::from_bytes(b),
-            _ => AbstractSize::Unknown,
+        let def_id = callee_inst.def_id();
+        let def_path = self.names.model_path(def_id);
+        let ext = classify_extended_effects(&def_path, self.tcx.is_foreign_item(def_id));
+        let in_std = matches!(
+            self.tcx.crate_name(def_id.krate).as_str(),
+            "core" | "alloc" | "std"
+        );
+
+        let (op, elem_size) = if in_std {
+            let type_ctx = build_call_type_context(self.tcx, &self.names, resolve_env, callee_inst);
+            let elem_size = match (type_ctx.is_elem_zst, type_ctx.elem_size) {
+                (Some(true), _) => AbstractSize::Zero,
+                (_, Some(b)) => AbstractSize::from_bytes(b),
+                _ => AbstractSize::Unknown,
+            };
+            let op = self
+                .models
+                .match_stdlib_model(&def_path, &type_ctx)
+                .map(|m| m.op);
+            (op, elem_size)
+        } else {
+            (None, AbstractSize::Unknown)
         };
-        let op = self
-            .models
-            .match_stdlib_model(&def_path, &type_ctx)
-            .map(|m| m.op);
 
         // Keep `callee_inst.args` paired with the exact `ParamEnv` its generic/const
         // parameters belong to (`fully_monomorphized` if monomorphic, otherwise `resolve_env`
@@ -580,7 +594,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let mut target = CallTarget::Direct(callee_node);
         if self.graph.node(callee_node).is_model_derived {
             if op.is_some() {
-                let norm = heapguard_models::normalize_def_path(&def_path);
+                let norm = heapguard_models::normalize_def_path_cow(&def_path);
                 let effects = self.graph.node(callee_node).local_effects;
                 if effects.is_allocation_free() || !effects.may_allocate() {
                     immediate_companions =

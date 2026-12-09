@@ -161,10 +161,10 @@ impl<'tcx> ConstProvenanceFacts<'tcx> {
         }
     }
 
-    /// The functions that the value may point to.
-    fn lattice(&self) -> FnPtrLattice<'tcx> {
+    /// The functions that the value may point to, moving them out without cloning.
+    fn into_lattice(self) -> FnPtrLattice<'tcx> {
         if self.complete {
-            FnPtrLattice::Known(self.fn_targets.clone())
+            FnPtrLattice::Known(self.fn_targets)
         } else {
             FnPtrLattice::Unknown
         }
@@ -207,15 +207,41 @@ pub fn extract_const_provenance_facts<'tcx>(
 
     match val {
         ConstValue::Scalar(Scalar::Ptr(ptr, _)) => {
-            walk_allocs(tcx, vec![ptr.provenance.alloc_id()], max_fns, &mut facts);
+            walk_single_alloc(tcx, ptr.provenance.alloc_id(), max_fns, &mut facts);
         }
         ConstValue::Slice { alloc_id, .. } | ConstValue::Indirect { alloc_id, .. } => {
-            walk_allocs(tcx, vec![alloc_id], max_fns, &mut facts);
+            walk_single_alloc(tcx, alloc_id, max_fns, &mut facts);
         }
         ConstValue::Scalar(Scalar::Int(_)) | ConstValue::ZeroSized => {}
     }
 
     facts
+}
+
+/// Fast path for a single root `AllocId` (avoids allocating `Vec` and `FxHashSet` for direct
+/// function pointers, vtables, and `TypeId`s).
+fn walk_single_alloc<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    alloc_id: AllocId,
+    max_fns: usize,
+    facts: &mut ConstProvenanceFacts<'tcx>,
+) {
+    match tcx.global_alloc(alloc_id) {
+        GlobalAlloc::Function { instance } => {
+            if max_fns == 0 {
+                facts.complete = false;
+            } else {
+                facts.fn_targets.push(instance);
+            }
+        }
+        GlobalAlloc::VTable(ty, _) => {
+            facts.vtable_tys.push(ty);
+        }
+        GlobalAlloc::TypeId { .. } => {}
+        GlobalAlloc::Memory(_) | GlobalAlloc::Static(_) => {
+            walk_allocs(tcx, vec![alloc_id], max_fns, facts);
+        }
+    }
 }
 
 /// Adds to `facts` the functions and vtables of the memory that `pending` reaches. The walk
@@ -570,7 +596,7 @@ fn is_direct_fn_ptr_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     let inner = ty.peel_refs();
     match inner.kind() {
         TyKind::FnPtr(..) => true,
-        TyKind::Adt(adt, args) if tcx.def_path_str(adt.did()).ends_with("::Option") => args
+        TyKind::Adt(adt, args) if tcx.is_diagnostic_item(sym::Option, adt.did()) => args
             .types()
             .next()
             .is_some_and(|t| matches!(t.peel_refs().kind(), TyKind::FnPtr(..))),
@@ -595,7 +621,7 @@ fn is_dyn_value_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
                     .next()
                     .is_some_and(|t| matches!(t.kind(), TyKind::Dynamic(..)));
             }
-            if tcx.def_path_str(adt.did()).ends_with("::Option") {
+            if tcx.is_diagnostic_item(sym::Option, adt.did()) {
                 return args.types().next().is_some_and(|t| is_dyn_value_ty(tcx, t));
             }
             false

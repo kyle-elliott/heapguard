@@ -97,6 +97,125 @@ impl AbstractVec {
         self.elem_size == AbstractSize::Zero
     }
 
+    /// Allocation-free state update for `push` during fixpoint iterations that do not collect
+    /// diagnostics.
+    pub(crate) fn step_push(&mut self) {
+        let within = self.is_zst()
+            || self.len.definitely_lt(self.capacity)
+            || self.relation == LenCapRelation::StrictlyLess;
+        self.len = self.len.add_const(1);
+        if self.is_zst() {
+            return;
+        }
+        if within {
+            self.refresh_relation_after_grow_within_cap();
+        } else {
+            self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
+            self.relation = LenCapRelation::LessOrEqual;
+        }
+    }
+
+    /// Allocation-free state update for `push_loop` during fixpoint iterations.
+    pub(crate) fn step_push_loop(&mut self, trip_count: Interval) {
+        if self.is_zst() {
+            self.len = self.len.add(trip_count);
+            return;
+        }
+        if trip_count.definitely_zero() {
+            return;
+        }
+        let end_len = self.len.add(trip_count);
+        if let Some(end_max) = end_len.max
+            && end_max <= self.capacity.min
+        {
+            self.len = end_len;
+            self.relation = if end_max < self.capacity.min {
+                LenCapRelation::StrictlyLess
+            } else if self.len.as_exact() == self.capacity.as_exact() {
+                LenCapRelation::Equal
+            } else {
+                LenCapRelation::LessOrEqual
+            };
+        } else {
+            self.len = end_len;
+            self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
+            self.relation = LenCapRelation::LessOrEqual;
+        }
+    }
+
+    /// Allocation-free state update for `reserve` during fixpoint iterations.
+    pub(crate) fn step_reserve(&mut self, additional: Interval) {
+        if self.is_zst() || additional.definitely_zero() {
+            return;
+        }
+        let needed = self.len.add(additional);
+        if needed.definitely_le(self.capacity) {
+            return;
+        }
+        self.capacity = Interval::at_least(self.capacity.min.max(needed.min));
+        self.relation = if additional.definitely_nonzero() {
+            LenCapRelation::StrictlyLess
+        } else {
+            LenCapRelation::LessOrEqual
+        };
+    }
+
+    /// Allocation-free state update for `shrink_to_fit` during fixpoint iterations.
+    pub(crate) fn step_shrink_to_fit(&mut self) {
+        if self.is_zst()
+            || self.relation == LenCapRelation::Equal
+            || (self.len.as_exact().is_some() && self.len.as_exact() == self.capacity.as_exact())
+        {
+            return;
+        }
+        self.capacity = Interval::at_least(self.len.min);
+        self.relation = LenCapRelation::LessOrEqual;
+    }
+
+    /// Allocation-free state update for `resize` during fixpoint iterations.
+    pub(crate) fn step_resize(&mut self, new_len: Interval) {
+        if self.is_zst() {
+            self.len = new_len;
+            return;
+        }
+        if new_len.definitely_le(self.capacity) || new_len.definitely_le(self.len) {
+            self.len = new_len;
+            self.refresh_relation_after_grow_within_cap();
+        } else {
+            self.len = new_len;
+            self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
+            self.relation = LenCapRelation::LessOrEqual;
+        }
+    }
+
+    /// Allocation-free state update for `push_bulk` during fixpoint iterations.
+    pub(crate) fn step_push_bulk(&mut self, count: Interval) {
+        if self.is_zst() || count.definitely_zero() {
+            return;
+        }
+        let end_len = self.len.add(count);
+        if end_len.definitely_le(self.capacity) {
+            self.len = end_len;
+            self.refresh_relation_after_grow_within_cap();
+        } else {
+            self.len = end_len;
+            self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
+            self.relation = LenCapRelation::LessOrEqual;
+        }
+    }
+
+    fn refresh_relation_after_grow_within_cap(&mut self) {
+        self.relation = if self.len.definitely_lt(self.capacity) {
+            LenCapRelation::StrictlyLess
+        } else if self.len.as_exact().is_some() && self.len.as_exact() == self.capacity.as_exact() {
+            LenCapRelation::Equal
+        } else if self.len.definitely_le(self.capacity) {
+            LenCapRelation::LessOrEqual
+        } else {
+            LenCapRelation::Unknown
+        };
+    }
+
     /// Abstract transfer function for `Vec::push(value)`.
     pub fn push(&mut self) -> CollectionEffectOutcome {
         if self.is_zst() {

@@ -4,6 +4,7 @@
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::{AbstractPredicate, AbstractSize, AllocationKind};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Layer 1: Low-level allocator primitive terminal classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -45,12 +46,33 @@ pub struct AllocatorTerminal {
     pub size: AbstractSize,
 }
 
+/// Normalize a Rust def-path or pretty-printed symbol for reliable matching, borrowing `raw`
+/// without allocating when it is already normalized.
+///
+/// Strips generic arguments (`<...>`), `impl` prefixes, and crate disambiguators.
+#[must_use]
+pub fn normalize_def_path_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("::")
+        && !trimmed.starts_with("std::")
+        && !trimmed.contains(['<', '>', ' '])
+        && !trimmed.contains("::_private::")
+        && !trimmed.contains(":::")
+    {
+        return Cow::Borrowed(trimmed);
+    }
+    Cow::Owned(normalize_def_path_owned(trimmed))
+}
+
 /// Normalize a Rust def-path or pretty-printed symbol for reliable matching.
 ///
 /// Strips generic arguments (`<...>`), `impl` prefixes, and crate disambiguators.
 #[must_use]
 pub fn normalize_def_path(raw: &str) -> String {
-    let trimmed = raw.trim();
+    normalize_def_path_cow(raw).into_owned()
+}
+
+fn normalize_def_path_owned(trimmed: &str) -> String {
     let mut buf = String::with_capacity(trimmed.len());
     write_stripped_no_spaces(trimmed, &mut buf);
 
@@ -239,13 +261,13 @@ pub fn match_allocator_terminal(
         return Some(term);
     }
 
-    let norm = normalize_def_path(def_path);
+    let norm = normalize_def_path_cow(def_path);
 
     // 2. User-configured custom allocator paths
     for custom in custom_allocators {
-        let custom_norm = normalize_def_path(custom);
+        let custom_norm = normalize_def_path_cow(custom);
         if path_matches_custom(&norm, &custom_norm) {
-            return Some(build_custom_terminal(norm));
+            return Some(build_custom_terminal(norm.into_owned()));
         }
     }
 

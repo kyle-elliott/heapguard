@@ -8,7 +8,7 @@ use super::{
 };
 use crate::graph::{EdgeId, RefinedCallEffect};
 use heapguard_models::{AbstractPredicate, AbstractSize, CollectionOp};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 struct MiniCfgView<'a> {
     cfg: &'a MiniCfg,
@@ -19,7 +19,8 @@ struct MiniCfgView<'a> {
 
 impl<'a> MiniCfgView<'a> {
     fn new(cfg: &'a MiniCfg) -> Option<Self> {
-        let mut block_index: FxHashMap<MiniBlockId, usize> = FxHashMap::default();
+        let mut block_index: FxHashMap<MiniBlockId, usize> =
+            FxHashMap::with_capacity_and_hasher(cfg.blocks.len(), FxBuildHasher);
         for (idx, b) in cfg.blocks.iter().enumerate() {
             block_index.insert(b.id, idx);
         }
@@ -455,11 +456,18 @@ fn handle_collection_call(
             if let Some(recv) = receiver {
                 let root = env.resolve_target(recv);
                 if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    let outcome = match loop_trips {
-                        Some(trips) => vec_state.push_loop(trips),
-                        None => vec_state.push(),
-                    };
-                    record_outcome(refinements, edge_id, outcome);
+                    if refinements.is_some() {
+                        let outcome = match loop_trips {
+                            Some(trips) => vec_state.push_loop(trips),
+                            None => vec_state.push(),
+                        };
+                        record_outcome(refinements, edge_id, outcome);
+                    } else {
+                        match loop_trips {
+                            Some(trips) => vec_state.step_push_loop(trips),
+                            None => vec_state.step_push(),
+                        }
+                    }
                 }
             }
         }
@@ -480,8 +488,12 @@ fn handle_collection_call(
                     None => byte_len,
                 };
                 if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    let outcome = vec_state.push_bulk(total_len);
-                    record_outcome(refinements, edge_id, outcome);
+                    if refinements.is_some() {
+                        let outcome = vec_state.push_bulk(total_len);
+                        record_outcome(refinements, edge_id, outcome);
+                    } else {
+                        vec_state.step_push_bulk(total_len);
+                    }
                 }
             }
         }
@@ -489,19 +501,28 @@ fn handle_collection_call(
             if let Some(recv) = receiver {
                 let root = env.resolve_target(recv);
                 if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    let outcome = vec_state.push_bulk(Interval::top());
-                    record_outcome(refinements, edge_id, outcome);
+                    if refinements.is_some() {
+                        let outcome = vec_state.push_bulk(Interval::top());
+                        record_outcome(refinements, edge_id, outcome);
+                    } else {
+                        vec_state.step_push_bulk(Interval::top());
+                    }
                 }
             }
         }
         CollectionOp::VecShrink => {
             if let Some(recv) = receiver {
                 let root = env.resolve_target(recv);
-                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root)
-                    && let CollectionEffectOutcome::AllocationFree { reason } =
-                        vec_state.shrink_to_fit()
-                {
-                    prove_free(refinements, edge_id, &reason);
+                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
+                    if refinements.is_some() {
+                        if let CollectionEffectOutcome::AllocationFree { reason } =
+                            vec_state.shrink_to_fit()
+                        {
+                            prove_free(refinements, edge_id, &reason);
+                        }
+                    } else {
+                        vec_state.step_shrink_to_fit();
+                    }
                 }
             }
         }
@@ -533,8 +554,12 @@ fn handle_collection_call(
                     .resolve_int(arg_int, const_arg)
                     .unwrap_or(Interval::top());
                 if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    let outcome = vec_state.resize(new_len);
-                    record_outcome(refinements, edge_id, outcome);
+                    if refinements.is_some() {
+                        let outcome = vec_state.resize(new_len);
+                        record_outcome(refinements, edge_id, outcome);
+                    } else {
+                        vec_state.step_resize(new_len);
+                    }
                 }
             }
         }
@@ -545,8 +570,12 @@ fn handle_collection_call(
                     .resolve_int(arg_int, const_arg)
                     .unwrap_or(Interval::top());
                 if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    let outcome = vec_state.reserve(add_iv);
-                    record_outcome(refinements, edge_id, outcome);
+                    if refinements.is_some() {
+                        let outcome = vec_state.reserve(add_iv);
+                        record_outcome(refinements, edge_id, outcome);
+                    } else {
+                        vec_state.step_reserve(add_iv);
+                    }
                 }
             }
         }
@@ -560,33 +589,43 @@ fn handle_collection_call(
             prove_free(refinements, edge_id, "buffer clear does not allocate");
         }
         CollectionOp::CowToMut | CollectionOp::CowIntoOwned => {
-            if let Some(recv) = receiver {
-                let root = env.resolve_target(recv);
-                if let Some(AbstractValue::Cow(state)) = env.values.get_mut(&root) {
-                    match *state {
-                        CowState::Owned => {
-                            prove_free(refinements, edge_id, "Cow is provably Owned");
-                        }
-                        CowState::Borrowed => {
-                            *state = CowState::Owned;
-                            if let Some(map) = refinements {
-                                map.insert(
-                                    edge_id,
-                                    RefinedCallEffect::DefiniteAllocation {
-                                        size: elem_size.clone(),
-                                        predicate: AbstractPredicate::BorrowedVariant,
-                                    },
-                                );
-                            }
-                        }
-                        CowState::Unknown => {
-                            *state = CowState::Owned;
-                        }
-                    }
-                }
-            }
+            handle_cow_call(call, env, refinements);
         }
         _ => {}
+    }
+}
+
+fn handle_cow_call(
+    call: &CollectionCall<'_>,
+    env: &mut AbstractEnv,
+    refinements: Option<&mut FxHashMap<EdgeId, RefinedCallEffect>>,
+) {
+    let Some(recv) = call.receiver else {
+        return;
+    };
+    let root = env.resolve_target(recv);
+    let Some(AbstractValue::Cow(state)) = env.values.get_mut(&root) else {
+        return;
+    };
+    match *state {
+        CowState::Owned => {
+            prove_free(refinements, call.edge_id, "Cow is provably Owned");
+        }
+        CowState::Borrowed => {
+            *state = CowState::Owned;
+            if let Some(map) = refinements {
+                map.insert(
+                    call.edge_id,
+                    RefinedCallEffect::DefiniteAllocation {
+                        size: call.elem_size.clone(),
+                        predicate: AbstractPredicate::BorrowedVariant,
+                    },
+                );
+            }
+        }
+        CowState::Unknown => {
+            *state = CowState::Owned;
+        }
     }
 }
 

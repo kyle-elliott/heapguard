@@ -23,7 +23,7 @@ use rustc_middle::mir::{
 use rustc_middle::ty::{
     self, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
 };
-use rustc_span::{Span, Spanned};
+use rustc_span::{Span, Spanned, sym};
 
 /// Per-body local dataflow facts for indirect `fn_ptr` resolution and `&dyn Trait` devirtualization.
 #[derive(Debug)]
@@ -342,13 +342,15 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         span: Span,
     ) -> Option<Ty<'tcx>> {
         let facts = self.const_facts(c, span);
+        let vtable = facts.known_vtable();
+        let lattice = facts.into_lattice();
         join_fn_lattice(
             &mut self.facts.fn_targets,
             local,
-            &facts.lattice(),
+            &lattice,
             self.facts.max_fn_targets,
         );
-        facts.known_vtable()
+        vtable
     }
 
     /// `local` takes the function pointers of `src`.
@@ -374,7 +376,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 .get(&p.local)
                 .cloned()
                 .unwrap_or(FnPtrLattice::Unknown),
-            Operand::Constant(c) => self.const_facts(c.const_, span).lattice(),
+            Operand::Constant(c) => self.const_facts(c.const_, span).into_lattice(),
             Operand::RuntimeChecks(_) => FnPtrLattice::Unknown,
         }
     }
@@ -642,9 +644,13 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
     /// `local = Adt { fields }`: `Option::Some(x)` and `core::fmt::Formatter` forward the known
     /// `dyn` types of their fields.
     fn adt_unsize(&mut self, local: mir::Local, adt_did: DefId, fields: &[Operand<'tcx>]) {
-        let adt_path = self.tcx.def_path_str(adt_did);
         let mut got_unsize = false;
-        if adt_path.ends_with("::Option") || adt_path.ends_with("::Formatter") {
+        if self.tcx.is_diagnostic_item(sym::Option, adt_did)
+            || self
+                .tcx
+                .opt_item_name(adt_did)
+                .is_some_and(|n| n.as_str() == "Formatter")
+        {
             for field_op in fields {
                 let (Operand::Copy(p) | Operand::Move(p)) = field_op else {
                     continue;
@@ -680,9 +686,12 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             return;
         }
         let dest = destination.local;
-        let (propagated_fn, propagated_unsize) = match call_func_def_path(self.tcx, func) {
-            Some(callee_path) => self.forward_call(&callee_path, args, dest, call_span),
-            None => (false, false),
+        let (propagated_fn, propagated_unsize) = if self.is_potential_forwarding_call(func)
+            && let Some(callee_path) = call_func_def_path(self.tcx, func)
+        {
+            self.forward_call(&callee_path, args, dest, call_span)
+        } else {
+            (false, false)
         };
         if !propagated_fn {
             match self.returned_fns(func, args, dest, call_span) {
@@ -757,6 +766,48 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         }))
     }
 
+    /// Cheap pre-filter by interned item name so `forward_call` avoids formatting `def_path_str`
+    /// on calls that cannot match any forwarding rule.
+    fn is_potential_forwarding_call(&self, func: &Operand<'tcx>) -> bool {
+        let Operand::Constant(c) = func else {
+            return false;
+        };
+        let TyKind::FnDef(def_id, _) = c.const_.ty().kind() else {
+            return false;
+        };
+        self.tcx.opt_item_name(*def_id).is_some_and(|name| {
+            matches!(
+                name.as_str(),
+                "load"
+                    | "swap"
+                    | "get"
+                    | "get_or_init"
+                    | "new"
+                    | "new_v1"
+                    | "into_iter"
+                    | "iter"
+                    | "next"
+                    | "first"
+                    | "last"
+                    | "index"
+                    | "as_slice"
+                    | "deref"
+                    | "deref_mut"
+                    | "copied"
+                    | "cloned"
+                    | "clone"
+                    | "as_ref"
+                    | "as_mut"
+                    | "as_deref"
+                    | "as_deref_mut"
+                    | "unwrap"
+                    | "unwrap_unchecked"
+                    | "expect"
+                    | "transmute"
+            )
+        })
+    }
+
     /// Forwards the facts of the first argument of `callee_path` to `dest`; whether the call
     /// forwarded function pointers and `dyn` types.
     fn forward_call(
@@ -772,13 +823,8 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         let max_fns = self.facts.max_fn_targets;
         let mut propagated_fn = false;
         let mut propagated_unsize = false;
-        let arg0_unsize = match receiver {
-            Operand::Copy(p) | Operand::Move(p) => self
-                .facts
-                .unsize_types
-                .get(&p.local)
-                .filter(|u| matches!(u, UnsizeLattice::Known(_)))
-                .cloned(),
+        let arg0_local = match receiver {
+            Operand::Copy(p) | Operand::Move(p) => Some(p.local),
             _ => None,
         };
 
@@ -805,9 +851,15 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         // 2. `core::fmt::Formatter::new` (forwards concrete `&mut dyn fmt::Write`)
         if (callee_path.ends_with("::Formatter::new")
             || callee_path.ends_with("::Formatter::new_v1"))
-            && let Some(u) = &arg0_unsize
+            && let Some(src_local) = arg0_local
+            && let Some(u) = self
+                .facts
+                .unsize_types
+                .get(&src_local)
+                .filter(|u| matches!(u, UnsizeLattice::Known(_)))
+                .cloned()
         {
-            join_unsize_lattice(&mut self.facts.unsize_types, dest, u);
+            join_unsize_lattice(&mut self.facts.unsize_types, dest, &u);
             propagated_unsize = true;
         }
         // 3. Slice/array/Option iterators, accessors & `transmute`
@@ -827,13 +879,13 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         }
         // 4. `Option::unwrap` / `expect` / `as_ref` / `as_deref` / `deref` / `Arc::clone` / `Rc::clone`
         //    forwarding unsize
-        let is_smart_ptr_clone = callee_path.ends_with("::clone")
-            && matches!(
-                self.operand_ty(receiver).peel_refs().kind(),
-                TyKind::Adt(adt, _) if super::is_smart_ptr_adt(self.tcx, *adt)
-            );
-        if !propagated_unsize
-            && ([
+        if !propagated_unsize && let Some(src_local) = arg0_local {
+            let is_smart_ptr_clone = callee_path.ends_with("::clone")
+                && matches!(
+                    self.operand_ty(receiver).peel_refs().kind(),
+                    TyKind::Adt(adt, _) if super::is_smart_ptr_adt(self.tcx, *adt)
+                );
+            if ([
                 "::deref",
                 "::deref_mut",
                 "::as_ref",
@@ -847,10 +899,16 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             .iter()
             .any(|suffix| callee_path.ends_with(suffix))
                 || is_smart_ptr_clone)
-            && let Some(u) = &arg0_unsize
-        {
-            join_unsize_lattice(&mut self.facts.unsize_types, dest, u);
-            propagated_unsize = true;
+                && let Some(u) = self
+                    .facts
+                    .unsize_types
+                    .get(&src_local)
+                    .filter(|u| matches!(u, UnsizeLattice::Known(_)))
+                    .cloned()
+            {
+                join_unsize_lattice(&mut self.facts.unsize_types, dest, &u);
+                propagated_unsize = true;
+            }
         }
         (propagated_fn, propagated_unsize)
     }

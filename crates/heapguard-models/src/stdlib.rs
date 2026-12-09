@@ -11,6 +11,7 @@ mod vec;
 use crate::effects::EffectSummary;
 use crate::terminals::{
     AllocatorTerminal, match_allocator_terminal_normalized, match_link_symbol, normalize_def_path,
+    normalize_def_path_cow,
 };
 use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
 use serde::{Deserialize, Serialize};
@@ -264,7 +265,7 @@ impl ModelRegistry {
             return Some(ModelLookup::Terminal(terminal));
         }
 
-        let norm = normalize_def_path(def_path);
+        let norm = normalize_def_path_cow(def_path);
         if let Some(terminal) = match_allocator_terminal_normalized(&norm, &self.custom_allocators)
         {
             return Some(ModelLookup::Terminal(terminal));
@@ -281,7 +282,7 @@ impl ModelRegistry {
         def_path: &str,
         ctx: &CallTypeContext,
     ) -> Option<SemanticModelSummary> {
-        let norm = normalize_def_path(def_path);
+        let norm = normalize_def_path_cow(def_path);
         self.model_of(def_path, &norm, ctx)
     }
 

@@ -8,7 +8,7 @@ use super::{
 use rustc_hash::FxHashSet;
 use rustc_middle::mir::{self, Body, Operand};
 use rustc_middle::ty::{Instance, Ty, TyCtxt, TyKind, TypingEnv, Unnormalized};
-use rustc_span::{Span, Spanned};
+use rustc_span::{Span, Spanned, sym};
 
 /// One call whose callee the walk may specialize.
 #[derive(Clone, Copy)]
@@ -169,14 +169,16 @@ fn is_dyn_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         {
             return matches!(t.kind(), TyKind::Dynamic(..));
         }
-        let path = tcx.def_path_str(adt.did());
-        if path.ends_with("::Formatter") {
-            return true;
-        }
-        if path.ends_with("::Option")
+        if tcx.is_diagnostic_item(sym::Option, adt.did())
             && let Some(t) = args.types().next()
         {
             return is_dyn_param(tcx, t);
+        }
+        if tcx
+            .opt_item_name(adt.did())
+            .is_some_and(|n| n.as_str() == "Formatter")
+        {
+            return true;
         }
     }
     false
@@ -189,8 +191,33 @@ pub(super) fn may_hold_fn_ptr<'tcx>(
     typing_env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
 ) -> bool {
+    // Fast path for primitives and single-level wrappers (avoids allocating `Vec` + `FxHashSet`
+    // for the vast majority of MIR locals).
+    let mut cur = ty;
+    loop {
+        match cur.kind() {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::FnDef(..)
+            | TyKind::Dynamic(..) => return false,
+            TyKind::FnPtr(..) => return true,
+            TyKind::Ref(_, inner, _)
+            | TyKind::RawPtr(inner, _)
+            | TyKind::Slice(inner)
+            | TyKind::Array(inner, _)
+            | TyKind::Pat(inner, _) => cur = *inner,
+            TyKind::Tuple(tys) if tys.is_empty() => return false,
+            _ => break,
+        }
+    }
+
     let mut seen = FxHashSet::default();
-    let mut pending = vec![ty];
+    let mut pending = vec![cur];
     while let Some(ty) = pending.pop() {
         if !seen.insert(ty) {
             continue;

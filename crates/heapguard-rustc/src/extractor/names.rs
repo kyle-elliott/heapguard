@@ -60,11 +60,6 @@ impl<'tcx> Names<'tcx> {
         self.with_args(instance.def_id(), instance.args)
     }
 
-    /// The name of an instance in witnesses: its key without the global allocator argument.
-    pub(crate) fn display(&self, instance: Instance<'tcx>) -> String {
-        strip_global_alloc_suffix(self.instance_key(instance))
-    }
-
     /// The name of a type in witnesses, without the global allocator argument.
     pub(crate) fn ty(&self, ty: Ty<'tcx>) -> String {
         strip_global_alloc_suffix(self.unalias(ty.to_string()))
@@ -137,7 +132,7 @@ fn canonicalize_stdlib_reexport(tcx: TyCtxt<'_>, def_id: DefId, def_path: String
 }
 
 /// `s` without the `Global` allocator argument of `Vec`, `Box` and the other collections.
-fn strip_global_alloc_suffix(s: String) -> String {
+pub(super) fn strip_global_alloc_suffix(s: String) -> String {
     if s.contains(", alloc::alloc::Global") || s.contains(", std::alloc::Global") {
         s.replace(", alloc::alloc::Global", "")
             .replace(", std::alloc::Global", "")

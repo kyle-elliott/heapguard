@@ -74,7 +74,9 @@ pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<bool>
                     TerminatorKind::Call { .. } | TerminatorKind::Drop { .. }
                 )
                 && (entry[bb.as_usize()] == Exit::Cold
-                    || cold_from_entry[bb.as_usize()]
+                    || cold_from_entry
+                        .as_ref()
+                        .is_some_and(|flags| flags[bb.as_usize()])
                     || before_terminator(tcx, body, &data.terminator.kind, &entry) == Exit::Cold)
         })
         .collect()
@@ -82,8 +84,24 @@ pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<bool>
 
 /// Forward must-analysis for blocks reached exclusively through `core::hint::cold_path()` or
 /// through a block whose entry is already `Exit::Cold` (e.g., drop chains after `_0 = Err(..)`).
-fn forward_cold_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, entry: &[Exit]) -> Vec<bool> {
+fn forward_cold_blocks<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    entry: &[Exit],
+) -> Option<Vec<bool>> {
     let blocks = &body.basic_blocks;
+    let has_seed = blocks.iter_enumerated().any(|(bb, data)| {
+        !data.is_cleanup
+            && (entry[bb.as_usize()] == Exit::Cold
+                || matches!(
+                    &data.terminator.kind,
+                    TerminatorKind::Call { func, .. } if is_cold_path_hint(tcx, body, func)
+                ))
+    });
+    if !has_seed {
+        return None;
+    }
+
     let seeds_cold: Vec<bool> = blocks
         .iter_enumerated()
         .map(|(bb, data)| {
@@ -95,9 +113,6 @@ fn forward_cold_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, entry: &[Exit
                     ))
         })
         .collect();
-    if !seeds_cold.iter().any(|&b| b) {
-        return vec![false; blocks.len()];
-    }
 
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
     for (bb, data) in blocks.iter_enumerated() {
@@ -130,7 +145,7 @@ fn forward_cold_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, entry: &[Exit
             }
         }
     }
-    in_cold
+    Some(in_cold)
 }
 
 fn is_cold_path_hint<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, func: &Operand<'tcx>) -> bool {

@@ -374,18 +374,20 @@ fn lower_block_ops<'tcx>(
                     }
                 }
                 Rvalue::Aggregate(kind, _) => {
-                    if let AggregateKind::Adt(adt_def_id, variant_idx, _, _, _) = kind.as_ref() {
-                        let path = tcx.def_path_str(*adt_def_id);
-                        if path.ends_with("::Cow") || path == "alloc::borrow::Cow" {
-                            let adt = tcx.adt_def(*adt_def_id);
-                            let variant_name = adt.variant(*variant_idx).name.as_str();
-                            let state = match variant_name {
-                                "Borrowed" => CowState::Borrowed,
-                                "Owned" => CowState::Owned,
-                                _ => CowState::Unknown,
-                            };
-                            out.push(MiniOp::AssignCowVariant { dest, state });
-                        }
+                    if let AggregateKind::Adt(adt_def_id, variant_idx, _, _, _) = kind.as_ref()
+                        && matches!(tcx.crate_name(adt_def_id.krate).as_str(), "alloc" | "std")
+                        && tcx
+                            .opt_item_name(*adt_def_id)
+                            .is_some_and(|n| n.as_str() == "Cow")
+                    {
+                        let adt = tcx.adt_def(*adt_def_id);
+                        let variant_name = adt.variant(*variant_idx).name.as_str();
+                        let state = match variant_name {
+                            "Borrowed" => CowState::Borrowed,
+                            "Owned" => CowState::Owned,
+                            _ => CowState::Unknown,
+                        };
+                        out.push(MiniOp::AssignCowVariant { dest, state });
                     }
                 }
                 _ => {}
