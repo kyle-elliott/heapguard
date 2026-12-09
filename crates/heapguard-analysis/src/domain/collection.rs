@@ -275,6 +275,30 @@ impl AbstractVec {
         };
     }
 
+    /// Abstract transfer function for `Vec::shrink_to_fit` and `Vec::shrink_to`.
+    ///
+    /// When `len == capacity`, shrinking is a no-op; otherwise capacity may shrink down to `len`,
+    /// so subsequent pushes can no longer rely on prior spare capacity.
+    pub fn shrink_to_fit(&mut self) -> CollectionEffectOutcome {
+        if self.is_zst() {
+            return CollectionEffectOutcome::AllocationFree {
+                reason: "zero-sized element type".into(),
+            };
+        }
+        if self.relation == LenCapRelation::Equal
+            || (self.len.as_exact().is_some() && self.len.as_exact() == self.capacity.as_exact())
+        {
+            return CollectionEffectOutcome::AllocationFree {
+                reason: "len == capacity".into(),
+            };
+        }
+        self.capacity = Interval::at_least(self.len.min);
+        self.relation = LenCapRelation::LessOrEqual;
+        CollectionEffectOutcome::Conditional {
+            size: self.elem_size.clone(),
+        }
+    }
+
     /// Abstract transfer function for `Vec::resize(new_len, ...)` and `Vec::resize_with(new_len, ...)`.
     pub fn resize(&mut self, new_len: Interval) -> CollectionEffectOutcome {
         if self.is_zst() {

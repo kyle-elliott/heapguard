@@ -36,8 +36,10 @@ pub enum CollectionOp {
     VecWithCapacity,
     /// `Vec::push`: grows when the capacity is exhausted.
     VecPush,
-    /// `Vec::extend_from_slice` and `extend`: grows by the input length.
+    /// `Vec::extend_from_slice`: grows by the slice length.
     VecExtendFromSlice,
+    /// `Vec::extend` and `Vec::append`: grows by an unknown iterator or source-vector length.
+    VecExtend,
     /// `Vec::resize`: grows to the new length.
     VecResize,
     /// `Vec::reserve`: grows when the spare capacity is short.

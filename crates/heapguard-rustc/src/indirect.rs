@@ -23,7 +23,7 @@ use rustc_middle::mir::{self, Body, ConstValue, Operand, Place, ProjectionElem};
 use rustc_middle::ty::{
     self, EarlyBinder, Instance, PolyFnSig, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
 };
-use rustc_span::Span;
+use rustc_span::{Span, sym};
 
 /// The number of functions that one value may point to, unless the configuration sets another:
 /// a table of more functions resolves to none.
@@ -578,12 +578,18 @@ fn is_direct_fn_ptr_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     }
 }
 
+pub(super) fn is_smart_ptr_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
+    adt.is_box()
+        || tcx.is_diagnostic_item(sym::Arc, adt.did())
+        || tcx.is_diagnostic_item(sym::Rc, adt.did())
+}
+
 fn is_dyn_value_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     let inner = ty.peel_refs();
     match inner.kind() {
         TyKind::Dynamic(..) => true,
         TyKind::Adt(adt, args) => {
-            if adt.is_box() {
+            if is_smart_ptr_adt(tcx, *adt) {
                 return args
                     .types()
                     .next()

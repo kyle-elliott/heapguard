@@ -95,7 +95,6 @@ impl Query<'_> {
             self.norm,
             "alloc::collections::vec_deque::VecDeque::push_back"
                 | "alloc::collections::vec_deque::VecDeque::push_front"
-                | "alloc::collections::vec_deque::VecDeque::reserve"
         ) {
             if self.zst {
                 return Some(self.model(
@@ -117,6 +116,98 @@ impl Query<'_> {
                     AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .via(&["VecDeque::grow", "allocator::allocate"]),
+            );
+        }
+
+        if matches!(
+            self.norm,
+            "alloc::collections::vec_deque::VecDeque::reserve"
+                | "alloc::collections::vec_deque::VecDeque::reserve_exact"
+        ) {
+            if self.zst || self.ctx.const_capacity_arg == Some(0) {
+                return Some(self.model(
+                    CollectionOp::VecReserve,
+                    EffectSummary::bottom(),
+                    AllocationKind::Direct,
+                    AbstractSize::Zero,
+                    AbstractPredicate::Never,
+                    AbstractCount::Zero,
+                ));
+            }
+            return Some(
+                self.model(
+                    CollectionOp::VecReserve,
+                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
+                    AllocationKind::Conditional,
+                    self.elem_size(),
+                    AbstractPredicate::CapacityExhausted,
+                    AbstractCount::Bounded { min: 0, max: 1 },
+                )
+                .via(&["VecDeque::grow", "allocator::allocate"]),
+            );
+        }
+
+        if matches!(
+            self.norm,
+            "alloc::collections::vec_deque::VecDeque::clear"
+                | "alloc::collections::vec_deque::VecDeque::truncate"
+        ) {
+            let op = if self.norm.ends_with("truncate") {
+                CollectionOp::VecTruncate
+            } else {
+                CollectionOp::VecClear
+            };
+            return Some(self.model(
+                op,
+                EffectSummary::bottom(),
+                AllocationKind::Direct,
+                AbstractSize::Zero,
+                AbstractPredicate::Never,
+                AbstractCount::Zero,
+            ));
+        }
+
+        if matches!(
+            self.norm,
+            "alloc::collections::vec_deque::VecDeque::pop_front"
+                | "alloc::collections::vec_deque::VecDeque::pop_back"
+        ) {
+            return Some(self.model(
+                CollectionOp::VecPop,
+                EffectSummary::bottom(),
+                AllocationKind::Direct,
+                AbstractSize::Zero,
+                AbstractPredicate::Never,
+                AbstractCount::Zero,
+            ));
+        }
+
+        if matches!(
+            self.norm,
+            "alloc::collections::vec_deque::VecDeque::shrink_to_fit"
+                | "alloc::collections::vec_deque::VecDeque::shrink_to"
+        ) {
+            if self.zst {
+                return Some(self.model(
+                    CollectionOp::VecShrink,
+                    EffectSummary::bottom(),
+                    AllocationKind::Direct,
+                    AbstractSize::Zero,
+                    AbstractPredicate::Never,
+                    AbstractCount::Zero,
+                ));
+            }
+            return Some(
+                self.model(
+                    CollectionOp::VecShrink,
+                    EffectSummary::conditional(HeapEffects::REALLOCATE | HeapEffects::DEALLOCATE),
+                    AllocationKind::Reallocation,
+                    AbstractSize::Unknown,
+                    AbstractPredicate::CapacityExhausted,
+                    AbstractCount::Bounded { min: 0, max: 1 },
+                )
+                .implementation_specific()
+                .via(&["RawVec::shrink", "allocator::reallocate"]),
             );
         }
 

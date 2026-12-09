@@ -63,14 +63,84 @@ pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<bool>
         }
     }
 
+    let cold_from_entry = forward_cold_blocks(tcx, body, &entry);
+
     blocks
-        .iter()
-        .map(|data| {
+        .iter_enumerated()
+        .map(|(bb, data)| {
             !data.is_cleanup
-                && matches!(data.terminator.kind, TerminatorKind::Call { .. })
-                && before_terminator(tcx, body, &data.terminator.kind, &entry) == Exit::Cold
+                && matches!(
+                    data.terminator.kind,
+                    TerminatorKind::Call { .. } | TerminatorKind::Drop { .. }
+                )
+                && (entry[bb.as_usize()] == Exit::Cold
+                    || cold_from_entry[bb.as_usize()]
+                    || before_terminator(tcx, body, &data.terminator.kind, &entry) == Exit::Cold)
         })
         .collect()
+}
+
+/// Forward must-analysis for blocks reached exclusively through `core::hint::cold_path()` or
+/// through a block whose entry is already `Exit::Cold` (e.g., drop chains after `_0 = Err(..)`).
+fn forward_cold_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, entry: &[Exit]) -> Vec<bool> {
+    let blocks = &body.basic_blocks;
+    let seeds_cold: Vec<bool> = blocks
+        .iter_enumerated()
+        .map(|(bb, data)| {
+            !data.is_cleanup
+                && (entry[bb.as_usize()] == Exit::Cold
+                    || matches!(
+                        &data.terminator.kind,
+                        TerminatorKind::Call { func, .. } if is_cold_path_hint(tcx, body, func)
+                    ))
+        })
+        .collect();
+    if !seeds_cold.iter().any(|&b| b) {
+        return vec![false; blocks.len()];
+    }
+
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    for (bb, data) in blocks.iter_enumerated() {
+        if data.is_cleanup {
+            continue;
+        }
+        let u = bb.as_usize();
+        for succ in data.terminator.successors() {
+            if !blocks[succ].is_cleanup {
+                preds[succ.as_usize()].push(u);
+            }
+        }
+    }
+
+    let mut in_cold = vec![true; blocks.len()];
+    in_cold[mir::START_BLOCK.as_usize()] = false;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb, data) in blocks.iter_enumerated() {
+            let u = bb.as_usize();
+            if data.is_cleanup || u == mir::START_BLOCK.as_usize() {
+                continue;
+            }
+            let next =
+                !preds[u].is_empty() && preds[u].iter().all(|&p| in_cold[p] || seeds_cold[p]);
+            if next != in_cold[u] {
+                in_cold[u] = next;
+                changed = true;
+            }
+        }
+    }
+    in_cold
+}
+
+fn is_cold_path_hint<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, func: &Operand<'tcx>) -> bool {
+    let TyKind::FnDef(def_id, _) = func.ty(body, tcx).kind() else {
+        return false;
+    };
+    tcx.crate_name(def_id.krate).as_str() == "core"
+        && tcx
+            .opt_item_name(*def_id)
+            .is_some_and(|n| n.as_str() == "cold_path")
 }
 
 /// The exit state before `kind` runs, from the entry states of its normal successors.

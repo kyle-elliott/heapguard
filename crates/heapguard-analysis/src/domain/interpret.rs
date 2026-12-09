@@ -446,47 +446,7 @@ fn handle_collection_call(
         | CollectionOp::StringWithCapacity
         | CollectionOp::VecDequeWithCapacity
         | CollectionOp::HashMapWithCapacity => {
-            let cap = env.resolve_int(arg_int, const_arg);
-            if let Some(cap_iv) = cap {
-                let is_hash = op == CollectionOp::HashMapWithCapacity;
-                let es_ref = if op == CollectionOp::StringWithCapacity {
-                    &AbstractSize::Exact(1)
-                } else if is_hash {
-                    &AbstractSize::Unknown
-                } else {
-                    elem_size
-                };
-                if let Some(d) = dest {
-                    let av = if let Some(exact) = cap_iv.as_exact() {
-                        AbstractVec::with_exact_capacity_hint(exact, es_ref.clone())
-                    } else {
-                        AbstractVec::with_capacity(cap_iv, es_ref.clone())
-                    };
-                    env.values.insert(d, AbstractValue::Vec(av));
-                }
-                if let Some(map) = refinements {
-                    if cap_iv.definitely_zero() || (!is_hash && *es_ref == AbstractSize::Zero) {
-                        map.insert(
-                            edge_id,
-                            RefinedCallEffect::ProvenAllocationFree {
-                                reason: "zero capacity or ZST".into(),
-                            },
-                        );
-                    } else if let Some(exact) = cap_iv.as_exact() {
-                        map.insert(
-                            edge_id,
-                            RefinedCallEffect::DefiniteAllocation {
-                                size: if is_hash {
-                                    AbstractSize::Unknown
-                                } else {
-                                    es_ref.mul_const(exact)
-                                },
-                                predicate: AbstractPredicate::Always,
-                            },
-                        );
-                    }
-                }
-            }
+            handle_with_capacity(call, env, refinements);
         }
         CollectionOp::VecPush
         | CollectionOp::StringPush
@@ -506,21 +466,42 @@ fn handle_collection_call(
         CollectionOp::StringPushStr | CollectionOp::VecExtendFromSlice => {
             if let Some(recv) = receiver {
                 let root = env.resolve_target(recv);
-                if let Some(byte_len) = env.resolve_int(arg_int, const_arg) {
-                    let total_len = match loop_trips {
-                        Some(trips) => Interval {
-                            min: byte_len.min.saturating_mul(trips.min),
-                            max: match (byte_len.max, trips.max) {
-                                (Some(a), Some(b)) => a.checked_mul(b),
-                                _ => None,
-                            },
+                let byte_len = env
+                    .resolve_int(arg_int, const_arg)
+                    .unwrap_or(Interval::top());
+                let total_len = match loop_trips {
+                    Some(trips) => Interval {
+                        min: byte_len.min.saturating_mul(trips.min),
+                        max: match (byte_len.max, trips.max) {
+                            (Some(a), Some(b)) => a.checked_mul(b),
+                            _ => None,
                         },
-                        None => byte_len,
-                    };
-                    if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                        let outcome = vec_state.push_bulk(total_len);
-                        record_outcome(refinements, edge_id, outcome);
-                    }
+                    },
+                    None => byte_len,
+                };
+                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
+                    let outcome = vec_state.push_bulk(total_len);
+                    record_outcome(refinements, edge_id, outcome);
+                }
+            }
+        }
+        CollectionOp::VecExtend => {
+            if let Some(recv) = receiver {
+                let root = env.resolve_target(recv);
+                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
+                    let outcome = vec_state.push_bulk(Interval::top());
+                    record_outcome(refinements, edge_id, outcome);
+                }
+            }
+        }
+        CollectionOp::VecShrink => {
+            if let Some(recv) = receiver {
+                let root = env.resolve_target(recv);
+                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root)
+                    && let CollectionEffectOutcome::AllocationFree { reason } =
+                        vec_state.shrink_to_fit()
+                {
+                    prove_free(refinements, edge_id, &reason);
                 }
             }
         }
@@ -606,5 +587,53 @@ fn handle_collection_call(
             }
         }
         _ => {}
+    }
+}
+
+fn handle_with_capacity(
+    call: &CollectionCall<'_>,
+    env: &mut AbstractEnv,
+    refinements: Option<&mut FxHashMap<EdgeId, RefinedCallEffect>>,
+) {
+    let Some(cap_iv) = env.resolve_int(call.arg_int, call.const_arg) else {
+        return;
+    };
+    let is_hash = call.op == CollectionOp::HashMapWithCapacity;
+    let es_ref = if call.op == CollectionOp::StringWithCapacity {
+        &AbstractSize::Exact(1)
+    } else if is_hash {
+        &AbstractSize::Unknown
+    } else {
+        call.elem_size
+    };
+    if let Some(d) = call.dest {
+        let av = if let Some(exact) = cap_iv.as_exact() {
+            AbstractVec::with_exact_capacity_hint(exact, es_ref.clone())
+        } else {
+            AbstractVec::with_capacity(cap_iv, es_ref.clone())
+        };
+        env.values.insert(d, AbstractValue::Vec(av));
+    }
+    if let Some(map) = refinements {
+        if cap_iv.definitely_zero() || (!is_hash && *es_ref == AbstractSize::Zero) {
+            map.insert(
+                call.edge_id,
+                RefinedCallEffect::ProvenAllocationFree {
+                    reason: "zero capacity or ZST".into(),
+                },
+            );
+        } else if let Some(exact) = cap_iv.as_exact() {
+            map.insert(
+                call.edge_id,
+                RefinedCallEffect::DefiniteAllocation {
+                    size: if is_hash {
+                        AbstractSize::Unknown
+                    } else {
+                        es_ref.mul_const(exact)
+                    },
+                    predicate: AbstractPredicate::Always,
+                },
+            );
+        }
     }
 }

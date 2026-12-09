@@ -825,11 +825,28 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             join_fn_known(&mut self.facts.fn_targets, dest, &fns, max_fns);
             propagated_fn = true;
         }
-        // 4. `Option::unwrap` / `as_ref` / `as_mut` / `deref` forwarding unsize
+        // 4. `Option::unwrap` / `expect` / `as_ref` / `as_deref` / `deref` / `Arc::clone` / `Rc::clone`
+        //    forwarding unsize
+        let is_smart_ptr_clone = callee_path.ends_with("::clone")
+            && matches!(
+                self.operand_ty(receiver).peel_refs().kind(),
+                TyKind::Adt(adt, _) if super::is_smart_ptr_adt(self.tcx, *adt)
+            );
         if !propagated_unsize
-            && ["::deref", "::deref_mut", "::as_ref", "::as_mut", "::unwrap"]
-                .iter()
-                .any(|suffix| callee_path.ends_with(suffix))
+            && ([
+                "::deref",
+                "::deref_mut",
+                "::as_ref",
+                "::as_mut",
+                "::as_deref",
+                "::as_deref_mut",
+                "::unwrap",
+                "::unwrap_unchecked",
+                "::expect",
+            ]
+            .iter()
+            .any(|suffix| callee_path.ends_with(suffix))
+                || is_smart_ptr_clone)
             && let Some(u) = &arg0_unsize
         {
             join_unsize_lattice(&mut self.facts.unsize_types, dest, u);

@@ -164,7 +164,7 @@ fn is_dyn_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         return true;
     }
     if let TyKind::Adt(adt, args) = inner.kind() {
-        if adt.is_box()
+        if super::is_smart_ptr_adt(tcx, *adt)
             && let Some(t) = args.types().next()
         {
             return matches!(t.kind(), TyKind::Dynamic(..));

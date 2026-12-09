@@ -315,7 +315,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     ) -> Option<Resolved<'tcx>> {
         let mut resolved_insts = Vec::with_capacity(concrete_tys.len());
         for &cty in concrete_tys {
-            let concrete_inner = peel_refs_and_box(cty);
+            let concrete_inner = peel_refs_and_box(self.tcx, cty);
             if concrete_inner.has_param() {
                 return None;
             }

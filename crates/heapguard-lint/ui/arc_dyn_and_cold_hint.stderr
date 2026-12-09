@@ -1,0 +1,164 @@
+warning: Heap allocation · 8 bytes
+  --> $DIR/arc_dyn_and_cold_hint.rs:23:10
+   |
+LL |         *Box::new(1u64)
+   |          ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <AllocWorker as Worker>::run()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Heap allocation · 16 bytes
+  --> $DIR/arc_dyn_and_cold_hint.rs:29:30
+   |
+LL |     let w: Arc<dyn Worker> = Arc::new(PureWorker);
+   |                              ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           local_arc_dyn_pure()
+             └─ std::sync::Arc::<PureWorker>::new()
+                  └─ alloc::boxed::Box::new()
+                       └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+
+warning: Heap allocation · 16 bytes
+  --> $DIR/arc_dyn_and_cold_hint.rs:36:29
+   |
+LL |     let w: Rc<dyn Worker> = Rc::new(AllocWorker);
+   |                             ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           local_rc_dyn_alloc()
+             └─ std::rc::Rc::<AllocWorker>::new()
+                  └─ alloc::boxed::Box::new()
+                       └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/arc_dyn_and_cold_hint.rs:37:5
+   |
+LL |     w.run()
+   |     ^^^^^^^
+   |
+   = note: allocation witness:
+           local_rc_dyn_alloc()
+             └─ <AllocWorker as Worker>::run()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Unknown · unresolved dynamic dispatch
+  --> $DIR/arc_dyn_and_cold_hint.rs:41:5
+   |
+LL |     w.run()
+   |     ^^^^^^^
+   |
+   = note: allocation witness:
+           run_arc_worker()
+             └─ Worker::run (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Heap allocation · 16 bytes
+  --> $DIR/arc_dyn_and_cold_hint.rs:46:30
+   |
+LL |     let w: Arc<dyn Worker> = Arc::new(PureWorker);
+   |                              ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           cfa_arc_pure()
+             └─ std::sync::Arc::<PureWorker>::new()
+                  └─ alloc::boxed::Box::new()
+                       └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+
+warning: Heap allocation · 16 bytes
+  --> $DIR/arc_dyn_and_cold_hint.rs:52:30
+   |
+LL |     let w: Arc<dyn Worker> = Arc::new(AllocWorker);
+   |                              ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           cfa_arc_alloc()
+             └─ std::sync::Arc::<AllocWorker>::new()
+                  └─ alloc::boxed::Box::new()
+                       └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/arc_dyn_and_cold_hint.rs:53:5
+   |
+LL |     run_arc_worker(&w)
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           cfa_arc_alloc()
+             └─ run_arc_worker()
+                  └─ <AllocWorker as Worker>::run()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 16 bytes
+  --> $DIR/arc_dyn_and_cold_hint.rs:63:21
+   |
+LL |             worker: Arc::new(PureWorker),
+   |                     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           PureHolder::new()
+             └─ std::sync::Arc::<PureWorker>::new()
+                  └─ alloc::boxed::Box::new()
+                       └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/arc_dyn_and_cold_hint.rs:74:13
+   |
+LL |     let h = PureHolder::new();
+   |             ^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           make_holder()
+             └─ PureHolder::new()
+                  └─ std::sync::Arc::<PureWorker>::new()
+                       └─ alloc::boxed::Box::new()
+                            └─ allocator::allocate()
+   = note: allocation size: 16 bytes
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/arc_dyn_and_cold_hint.rs:82:10
+   |
+LL |         *Box::new(99u64)
+   |          ^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           cold_hint_branch()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/arc_dyn_and_cold_hint.rs:93:5
+   |
+LL |     Box::new(7u64)
+   |     ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           hot_after_cold_hint_merge()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: 12 warnings emitted
+

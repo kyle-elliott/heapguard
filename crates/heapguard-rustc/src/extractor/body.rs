@@ -1,7 +1,9 @@
 //! The walk of one body: an edge for each call and heap-owning drop, the refinements of
 //! collection calls, and the call sites that `--assume-alloc-free` trusts.
 
-use super::facts::{CompanionCall, instantiate_ty, is_heap_owning_drop_ty};
+use super::facts::{
+    CompanionCall, collect_custom_destructors, instantiate_ty, is_heap_owning_drop_ty,
+};
 use super::resolve::{CallSite, Resolved};
 use super::{MirExtractor, WorkItem};
 use crate::assume::{CalleeNames, Site};
@@ -100,8 +102,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 | TerminatorKind::TailCall { func, args, .. } => {
                     self.walk_call(&mut walk, bb, func, args, term.source_info.span);
                 }
-                TerminatorKind::Drop { place, .. } if self.include_drops && !bb_data.is_cleanup => {
-                    self.walk_drop(&walk, place, term.source_info.span);
+                TerminatorKind::Drop { place, .. } if !bb_data.is_cleanup => {
+                    self.walk_custom_drop(&mut walk, bb, place, term.source_info.span);
+                    if self.include_drops {
+                        self.walk_drop(&walk, place, term.source_info.span);
+                    }
                 }
                 _ => {}
             }
@@ -535,6 +540,75 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             }
         }
         None
+    }
+
+    /// Edges for non-stdlib `Drop::drop` implementations reached by dropping `place`, so
+    /// allocations inside custom destructors are reported even when `include_drops` is false.
+    fn walk_custom_drop(
+        &mut self,
+        walk: &mut BodyWalk<'_, 'tcx>,
+        bb: BasicBlock,
+        place: &Place<'tcx>,
+        raw_span: Span,
+    ) {
+        let item = walk.item;
+        let place_ty = place.ty(walk.body, self.tcx).ty;
+        let Some(inst_ty) = instantiate_ty(self.tcx, item.instance, item.typing_env, place_ty)
+        else {
+            return;
+        };
+        let dtors = collect_custom_destructors(self.tcx, item.typing_env, inst_ty);
+        if dtors.is_empty() {
+            return;
+        }
+        let source_span = to_source_span(self.tcx, raw_span);
+        let site = CallSite {
+            caller: item.instance,
+            typing_env: item.typing_env,
+            args: &[],
+            facts: &walk.facts,
+            span: raw_span,
+            depth: item.depth,
+            spec_depth: item.spec_depth,
+        };
+        for (dtor_def_id, dtor_args, definite) in dtors {
+            let resolved = self.resolve_fn_def(&site, dtor_def_id, dtor_args);
+            if resolved.display.is_empty() {
+                if !resolved.extended.is_empty() {
+                    self.graph.node_mut(item.node_id).local_extended |= resolved.extended;
+                }
+                continue;
+            }
+            let is_cold = walk.cold_calls[bb.as_usize()]
+                || match &resolved.target {
+                    CallTarget::Direct(node) => self.graph.node(*node).is_cold,
+                    CallTarget::Indirect(nodes) => {
+                        nodes.iter().all(|node| self.graph.node(*node).is_cold)
+                    }
+                    CallTarget::Unresolved(_) => false,
+                };
+            let assumed_by = self.site_rule(walk, &resolved, &source_span, raw_span);
+            let edge_id = self.graph.add_edge(
+                item.node_id,
+                resolved.target,
+                source_span.clone(),
+                resolved.display,
+                false,
+                false,
+            );
+            let edge = self.graph.edge_mut(edge_id);
+            edge.always_executed = definite && walk.must_exec_blocks.contains(&bb);
+            edge.extended_effects |= resolved.extended;
+            edge.is_cold = is_cold;
+            if let Some(rule) = assumed_by {
+                walk.assumed.push((edge_id, rule));
+            }
+            if let Some(owner) = walk.local_owner {
+                self.edge_spans
+                    .insert(edge_id, project_to_user_span(raw_span));
+                self.edge_owners.insert(edge_id, owner);
+            }
+        }
     }
 
     /// The edge of the drop of `place` when its type owns heap memory.

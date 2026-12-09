@@ -4,24 +4,145 @@
 
 use super::names::Names;
 use heapguard_models::{CallTypeContext, CollectTarget};
+use rustc_hash::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{
     self, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind, TypingEnv, Unnormalized,
 };
 use rustc_span::sym;
 
-pub(super) fn peel_refs_and_box(ty: Ty<'_>) -> Ty<'_> {
+pub(super) fn peel_refs_and_box<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
     let mut cur = ty.peel_refs();
     while let TyKind::Adt(adt, args) = cur.kind() {
-        if adt.is_box()
-            && let Some(inner) = args.types().next()
-        {
+        let is_smart_ptr = adt.is_box()
+            || tcx.is_diagnostic_item(sym::Arc, adt.did())
+            || tcx.is_diagnostic_item(sym::Rc, adt.did());
+        if is_smart_ptr && let Some(inner) = args.types().next() {
             cur = inner.peel_refs();
             continue;
         }
         break;
     }
     cur
+}
+
+/// Collects non-stdlib `Drop::drop` destructors reachable when a value of `ty` is dropped.
+///
+/// Each entry is `(drop_fn_def_id, drop_args, definite)`, where `definite` is true when the
+/// destructor is guaranteed to run whenever `ty` is dropped (not behind an enum, collection,
+/// or shared pointer).
+pub(super) fn collect_custom_destructors<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> Vec<(DefId, GenericArgs<'tcx>, bool)> {
+    if !ty.needs_drop(tcx, typing_env) {
+        return Vec::new();
+    }
+    let mut visited = FxHashSet::default();
+    let mut out = Vec::new();
+    collect_custom_destructors_rec(tcx, typing_env, ty, true, 0, &mut visited, &mut out);
+    out
+}
+
+fn collect_custom_destructors_rec<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+    definite: bool,
+    depth: usize,
+    visited: &mut FxHashSet<Ty<'tcx>>,
+    out: &mut Vec<(DefId, GenericArgs<'tcx>, bool)>,
+) {
+    if depth > 16 || !ty.needs_drop(tcx, typing_env) || !visited.insert(ty) {
+        return;
+    }
+    match ty.kind() {
+        TyKind::Adt(adt, args) => {
+            if adt.is_manually_drop()
+                || adt.is_phantom_data()
+                || tcx.def_path_str(adt.did()).ends_with("::MaybeUninit")
+            {
+                return;
+            }
+            if let Some(dtor) = adt.destructor(tcx)
+                && !matches!(
+                    tcx.crate_name(dtor.did.krate).as_str(),
+                    "core" | "alloc" | "std"
+                )
+            {
+                out.push((dtor.did, *args, definite));
+            }
+            if adt.is_union() {
+                return;
+            }
+            if matches!(
+                tcx.crate_name(adt.did().krate).as_str(),
+                "core" | "alloc" | "std"
+            ) {
+                // Stdlib wrappers (`Box`, `Option`, `Result`, `Vec`, `Arc`, `Mutex`, ...)
+                // drop values of their generic type parameters; avoid walking private raw-pointer
+                // fields.
+                let child_definite = definite && adt.is_box();
+                for inner_ty in args.types() {
+                    collect_custom_destructors_rec(
+                        tcx,
+                        typing_env,
+                        inner_ty,
+                        child_definite,
+                        depth + 1,
+                        visited,
+                        out,
+                    );
+                }
+            } else {
+                let child_definite = definite && adt.is_struct();
+                for field in adt.all_fields() {
+                    let raw_fty = field.ty(tcx, *args);
+                    let fty = tcx
+                        .try_normalize_erasing_regions(typing_env, raw_fty)
+                        .unwrap_or_else(|_| raw_fty.skip_normalization());
+                    collect_custom_destructors_rec(
+                        tcx,
+                        typing_env,
+                        fty,
+                        child_definite,
+                        depth + 1,
+                        visited,
+                        out,
+                    );
+                }
+            }
+        }
+        TyKind::Tuple(elems) => {
+            for elem in *elems {
+                collect_custom_destructors_rec(
+                    tcx,
+                    typing_env,
+                    elem,
+                    definite,
+                    depth + 1,
+                    visited,
+                    out,
+                );
+            }
+        }
+        TyKind::Array(elem, _) | TyKind::Slice(elem) => {
+            collect_custom_destructors_rec(tcx, typing_env, *elem, false, depth + 1, visited, out);
+        }
+        TyKind::Closure(_, args) => {
+            collect_custom_destructors_rec(
+                tcx,
+                typing_env,
+                args.as_closure().tupled_upvars_ty(),
+                definite,
+                depth + 1,
+                visited,
+                out,
+            );
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn instantiate_ty<'tcx>(

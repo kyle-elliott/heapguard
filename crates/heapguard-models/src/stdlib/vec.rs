@@ -66,6 +66,7 @@ impl Query<'_> {
             "alloc::vec::Vec::push"
                 | "alloc::vec::Vec::push_mut"
                 | "alloc::vec::Vec::push_within_capacity"
+                | "alloc::vec::Vec::insert"
         ) {
             if self.zst || self.norm.ends_with("push_within_capacity") {
                 return Some(self.model(
@@ -158,11 +159,15 @@ impl Query<'_> {
             "alloc::vec::Vec::extend_from_slice"
                 | "alloc::vec::Vec::extend"
                 | "alloc::vec::Vec::append"
-                | "alloc::vec::Vec::insert"
         ) {
+            let op = if self.norm == "alloc::vec::Vec::extend_from_slice" {
+                CollectionOp::VecExtendFromSlice
+            } else {
+                CollectionOp::VecExtend
+            };
             if self.zst {
                 return Some(self.model(
-                    CollectionOp::VecExtendFromSlice,
+                    op,
                     EffectSummary::bottom(),
                     AllocationKind::Direct,
                     AbstractSize::Zero,
@@ -172,7 +177,7 @@ impl Query<'_> {
             }
             return Some(
                 self.model(
-                    CollectionOp::VecExtendFromSlice,
+                    op,
                     EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
                     AllocationKind::Conditional,
                     self.elem_size(),
@@ -214,6 +219,16 @@ impl Query<'_> {
             self.norm,
             "alloc::vec::Vec::shrink_to_fit" | "alloc::vec::Vec::shrink_to"
         ) {
+            if self.zst {
+                return Some(self.model(
+                    CollectionOp::VecShrink,
+                    EffectSummary::bottom(),
+                    AllocationKind::Direct,
+                    AbstractSize::Zero,
+                    AbstractPredicate::Never,
+                    AbstractCount::Zero,
+                ));
+            }
             return Some(
                 self.model(
                     CollectionOp::VecShrink,

@@ -1,0 +1,200 @@
+warning: Heap allocation · 8 bytes
+  --> $DIR/drop_and_capacity_soundness.rs:12:17
+   |
+LL |         let _ = Box::new(1u64);
+   |                 ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <AllocGuard as std::ops::Drop>::drop()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/drop_and_capacity_soundness.rs:34:5
+   |
+LL |     drop(opt);
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           drop_alloc_guard_in_option()
+             └─ std::mem::drop::<std::option::Option<AllocGuard>>()
+                  └─ <AllocGuard as std::ops::Drop>::drop()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Conditional allocation · capacity exhausted (0/0)
+  --> $DIR/drop_and_capacity_soundness.rs:50:5
+   |
+LL |     v.insert(0, 42);
+   |     ^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           vec_insert_zero_allocates()
+             └─ std::vec::Vec::<u64>::insert()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Heap allocation · 128 bytes
+  --> $DIR/drop_and_capacity_soundness.rs:56:17
+   |
+LL |     let mut q = VecDeque::with_capacity(16);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           vecdeque_reserve_exceeds_cap()
+             └─ std::collections::VecDeque::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 128 bytes
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:57:5
+   |
+LL |     q.reserve(100);
+   |     ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           vecdeque_reserve_exceeds_cap()
+             └─ std::collections::VecDeque::<u64>::reserve()
+                  └─ VecDeque::grow()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 4 bytes
+  --> $DIR/drop_and_capacity_soundness.rs:63:17
+   |
+LL |     let mut s = String::with_capacity(4);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           push_after_dynamic_push_str()
+             └─ std::string::String::with_capacity()
+                  └─ Vec::with_capacity()
+                       └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:64:5
+   |
+LL |     s.push_str(extra);
+   |     ^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           push_after_dynamic_push_str()
+             └─ std::string::String::push_str()
+                  └─ Vec::reserve()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 1 byte
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:65:5
+   |
+LL |     s.push('!');
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           push_after_dynamic_push_str()
+             └─ std::string::String::push()
+                  └─ Vec::reserve()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 1 byte
+
+warning: Heap allocation · 128 bytes
+  --> $DIR/drop_and_capacity_soundness.rs:71:17
+   |
+LL |     let mut v = Vec::with_capacity(16);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           push_after_shrink_to_fit()
+             └─ std::vec::Vec::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 128 bytes
+
+warning: Heap reallocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:73:5
+   |
+LL |     v.shrink_to_fit();
+   |     ^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           push_after_shrink_to_fit()
+             └─ std::vec::Vec::<u64>::shrink_to_fit()
+                  └─ RawVec::shrink()
+                       └─ allocator::reallocate()
+   = note: condition: capacity exhausted
+   = note: `#[warn(heap_reallocation)]` on by default
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:74:5
+   |
+LL |     v.push(2);
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           push_after_shrink_to_fit()
+             └─ std::vec::Vec::<u64>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 32 bytes
+  --> $DIR/drop_and_capacity_soundness.rs:80:17
+   |
+LL |     let mut q = VecDeque::with_capacity(4);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           vecdeque_clear_reuses_capacity()
+             └─ std::collections::VecDeque::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 32 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/drop_and_capacity_soundness.rs:30:1
+   |
+LL | }
+   | ^
+   |
+   = note: allocation witness:
+           drop_alloc_guard()
+             └─ <AllocGuard as std::ops::Drop>::drop()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/drop_and_capacity_soundness.rs:44:5
+   |
+LL |     }
+   |     ^
+   |
+   = note: allocation witness:
+           drop_alloc_guard_cold_err()
+             └─ <AllocGuard as std::ops::Drop>::drop()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: 14 warnings emitted
+
