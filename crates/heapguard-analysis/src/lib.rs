@@ -24,7 +24,8 @@ pub use graph::{
 };
 #[doc(inline)]
 pub use solver::{
-    AllocationSite, AnalysisResult, FunctionSummary, SolverConfig, site_priority, solve,
+    AllocationSite, AnalysisResult, FunctionSummary, SitePriority, SolverConfig, site_priority,
+    solve,
 };
 #[doc(inline)]
 pub use witness::{Witness, WitnessFrame, WitnessStore};
@@ -409,6 +410,64 @@ mod tests {
                 .hot_effects
                 .is_allocation_free(),
             "A caller whose only allocation is inside a #[cold] callee is hot-allocation-free"
+        );
+
+        // 4. A hot pure Deallocation must never beat a cold Unknown as a function's primary_site,
+        //    and RecursionDepthLimit maps to a descriptive predicate label.
+        let mut g2 = CallGraph::new();
+        let outer = g2.get_or_insert_node("crate::outer", "outer", "outer", true);
+        let inner = g2.get_or_insert_node("crate::inner", "inner", "inner", true);
+        let dealloc = g2.get_or_insert_node("alloc::dealloc", "dealloc", "alloc::dealloc", false);
+        g2.node_mut(outer).has_body = true;
+        g2.node_mut(inner).has_body = true;
+        {
+            let d = g2.node_mut(dealloc);
+            d.is_model_derived = true;
+            d.local_effects = EffectSummary::definite(HeapEffects::DEALLOCATE);
+            d.local_fact = Some(LocalEffectFact {
+                kind: AllocationKind::Deallocation,
+                size: AbstractSize::Unknown,
+                predicate: AbstractPredicate::Always,
+                witness_tail: vec!["allocator::deallocate".into()],
+            });
+        }
+        // Hot deallocation + cold unknown inside `inner`.
+        g2.add_edge(
+            inner,
+            CallTarget::Direct(dealloc),
+            SourceSpan::default(),
+            "dealloc",
+            false,
+            false,
+        );
+        let cold_unk = g2.add_edge(
+            inner,
+            CallTarget::Unresolved(UnresolvedReason::RecursionDepthLimit),
+            SourceSpan::default(),
+            "deep_call",
+            false,
+            false,
+        );
+        g2.edge_mut(cold_unk).is_cold = true;
+        let outer_edge = g2.add_edge(
+            outer,
+            CallTarget::Direct(inner),
+            SourceSpan::default(),
+            "inner",
+            false,
+            false,
+        );
+        let res2 = solve(&g2, &SolverConfig::default());
+        let outer_site = &res2.edge_sites[&outer_edge];
+        assert_eq!(outer_site.kind, AllocationKind::Unknown);
+        assert_eq!(
+            outer_site.condition,
+            AbstractPredicate::RecursionDepthLimit,
+            "primary_site must carry the Unknown predicate, not the hot Deallocation's Always"
+        );
+        assert_eq!(
+            outer_site.condition.short_label(),
+            "call depth limit reached"
         );
     }
 }

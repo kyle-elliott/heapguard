@@ -187,12 +187,14 @@ impl Query<'_> {
                 | "std::sys::fs::remove_file"
                 | "std::sys::fs::read_link"
                 | "std::sys::fs::set_times"
+                | "std::sys::fs::set_times_nofollow"
                 | "std::sys::fs::windows::symlink_inner"
                 | "std::sys::path::windows::absolute"
                 | "std::sys::path::unix::absolute"
                 | "std::path::absolute"
                 | "std::path::PathBuf::from"
                 | "std::path::PathBuf::push"
+                | "std::path::PathBuf::_add_extension"
                 | "std::path::PathBuf::_set_extension"
                 | "std::path::PathBuf::_set_file_name"
                 | "std::path::Path::to_path_buf"
@@ -213,6 +215,7 @@ impl Query<'_> {
                 | "std::env::var_os"
                 | "std::env::args"
                 | "std::env::args_os"
+                | "std::env::vars_os"
                 | "std::backtrace::Backtrace::capture"
                 | "std::backtrace::Backtrace::force_capture"
                 | "std::process::Command::spawn"
@@ -233,6 +236,7 @@ impl Query<'_> {
                 | "std::sys::env::windows::getenv"
                 | "std::sys::env::windows::setenv"
                 | "std::sys::env::windows::unsetenv"
+                | "std::sys::net::connection::socket::TcpStream::connect::inner"
                 | "std::sys::net::connection::socket::UdpSocket::bind::inner"
                 | "std::sys::thread_local::destructors::list::register"
                 | "std::ffi::OsString::push"
@@ -249,7 +253,10 @@ impl Query<'_> {
             || ((self.def_path.starts_with("<std::io::Stdout as ")
                 || self.def_path.starts_with("<std::io::Stderr as "))
                 && self.def_path.ends_with("::write_fmt"))
-            || (self.norm == "alloc::boxed::convert::from" && self.def_path.contains("Box<dyn "))
+            || (self.norm == "alloc::boxed::convert::from"
+                && (self.def_path.contains("Box<dyn ") || self.def_path.contains("Box<(dyn ")))
+            || (matches!(self.norm, "std::path::from" | "alloc::string::from")
+                && self.def_path.contains("Box<"))
         {
             return Some(
                 self.conditional_grow(

@@ -166,6 +166,10 @@ pub enum AbstractPredicate {
     ForeignFunction,
     /// Upstream MIR was unavailable (fast mode).
     MissingMir,
+    /// Analysis call depth limit was reached.
+    RecursionDepthLimit,
+    /// Inline assembly block whose heap effects cannot be analyzed statically.
+    InlineAsm,
     /// Generic or custom predicate text.
     Custom(String),
     /// Unknown condition.
@@ -191,6 +195,8 @@ impl AbstractPredicate {
             Self::OpaqueExternal => UnresolvedReason::OpaqueExternal.label(),
             Self::ForeignFunction => UnresolvedReason::ForeignFunction.label(),
             Self::MissingMir => UnresolvedReason::MissingMir.label(),
+            Self::RecursionDepthLimit => UnresolvedReason::RecursionDepthLimit.label(),
+            Self::InlineAsm => UnresolvedReason::InlineAsm.label(),
             Self::Custom(s) => s.as_str(),
             Self::Unknown => "unknown condition",
         }
@@ -266,7 +272,8 @@ impl UnresolvedReason {
             Self::ForeignFunction => AbstractPredicate::ForeignFunction,
             Self::OpaqueExternal => AbstractPredicate::OpaqueExternal,
             Self::MissingMir => AbstractPredicate::MissingMir,
-            Self::RecursionDepthLimit | Self::InlineAsm => AbstractPredicate::Unknown,
+            Self::RecursionDepthLimit => AbstractPredicate::RecursionDepthLimit,
+            Self::InlineAsm => AbstractPredicate::InlineAsm,
         }
     }
 

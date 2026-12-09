@@ -520,12 +520,20 @@ fn evaluate_direct_callee(
     })
 }
 
+/// Sort key returned by [`site_priority`]: lower values represent higher-priority sites.
+pub type SitePriority = (bool, bool, u8, usize);
+
 /// Canonical priority ordering for selecting a representative allocation site at a span or
-/// function summary: lower tuple wins (hot before cold, `AllocationKind::priority_rank`, shorter
-/// witness chain).
+/// function summary: lower tuple wins (allocating/unknown sites before pure deallocations, hot
+/// before cold, `AllocationKind::priority_rank`, shorter witness chain).
 #[must_use]
-pub const fn site_priority(site: &AllocationSite) -> (bool, u8, usize) {
-    (site.cold, site.kind.priority_rank(), site.call_edges)
+pub const fn site_priority(site: &AllocationSite) -> SitePriority {
+    (
+        matches!(site.kind, AllocationKind::Deallocation),
+        site.cold,
+        site.kind.priority_rank(),
+        site.call_edges,
+    )
 }
 
 fn pick_better_site(current: Option<AllocationSite>, candidate: AllocationSite) -> AllocationSite {

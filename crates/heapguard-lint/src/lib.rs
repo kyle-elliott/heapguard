@@ -16,7 +16,7 @@ extern crate rustc_lint;
 extern crate rustc_session;
 extern crate rustc_span;
 
-use heapguard_analysis::{EdgeId, site_priority};
+use heapguard_analysis::{EdgeId, SitePriority, site_priority};
 use heapguard_report::{
     COLD_PATH_NOTE, CrateReport, CrateSummaryCache, LintCategory, LintRunConfig,
     ProjectedDiagnostic, WorkspaceChaIndex, cache_file_name, project_site, report_file_name,
@@ -125,7 +125,7 @@ struct AnchorKey {
 struct PendingDiagnostic {
     owner: LocalDefId,
     span: Span,
-    priority: (bool, u8, usize),
+    priority: SitePriority,
     projected: ProjectedDiagnostic,
     emitted: bool,
 }

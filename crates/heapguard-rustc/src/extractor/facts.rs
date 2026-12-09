@@ -76,8 +76,11 @@ fn collect_custom_destructors_rec<'tcx>(
             }
             if let Some(dtor) = adt.destructor(tcx)
                 && !is_stdlib_crate(tcx, dtor.did)
+                && let Some(drop_trait) = tcx.lang_items().drop_trait()
+                && let Some(drop_method) = assoc_named(tcx, drop_trait, "drop")
             {
-                out.push((dtor.did, *args, definite));
+                let drop_args = tcx.mk_args(&[ty::GenericArg::from(ty)]);
+                out.push((drop_method, drop_args, definite));
             }
             if adt.is_union() {
                 return;
@@ -662,10 +665,15 @@ fn is_known_pure_normalized_stdlib(norm: &str) -> bool {
             | "alloc::string::String::as_str"
             | "alloc::string::String::as_bytes"
             | "alloc::string::String::deref"
+            | "alloc::string::Drain::as_str"
             | "alloc::boxed::Box::deref"
             | "alloc::boxed::Box::deref_mut"
             | "alloc::sync::Arc::deref"
             | "alloc::rc::Rc::deref"
+            | "std::fs::File::set_times"
+            | "std::net::TcpListener::local_addr"
+            | "std::net::TcpStream::local_addr"
+            | "std::net::UdpSocket::local_addr"
             | "std::path::Components::as_path"
             | "std::io::BufWriter::flush_buf::BufGuard::remaining"
             | "std::hint::black_box"
@@ -676,6 +684,7 @@ fn is_known_pure_normalized_stdlib(norm: &str) -> bool {
             | "std::path::Path::parent"
             | "std::path::Path::file_name"
             | "std::path::Path::file_stem"
+            | "std::path::Path::file_prefix"
             | "std::path::Path::extension"
             | "std::path::Path::as_os_str"
             | "std::path::Path::display"

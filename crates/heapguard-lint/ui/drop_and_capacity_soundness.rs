@@ -93,3 +93,15 @@ pub fn shrink_to_fit_when_full_and_zst() {
     zst.push(());
     zst.shrink_to_fit();
 }
+
+/// Custom `Drop` impl with an extra lifetime parameter relative to the ADT (mirrors `brotli`'s
+/// `BrotliState<A, B, C>`): must resolve `Drop::drop` impl args without panicking.
+pub struct ExtraLifetimeDrop<A, B>(pub A, pub B);
+
+impl<'unused, A, B> Drop for ExtraLifetimeDrop<A, B> {
+    fn drop(&mut self) {}
+}
+
+pub fn drop_extra_lifetime_guard() {
+    let _g = ExtraLifetimeDrop(1u8, 2u32);
+}

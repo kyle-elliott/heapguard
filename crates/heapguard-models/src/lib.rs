@@ -180,5 +180,17 @@ mod tests {
             .unwrap();
         assert!(vec_cap.effects.must_allocate());
         assert_eq!(vec_cap.size, AbstractSize::Exact(1024));
+
+        // Box<dyn Error> / Box<Path> / Box<str> `From` impls (including parenthesized `Box<(dyn ...)>`).
+        for path in [
+            "std::boxed::convert::<impl std::convert::From<&str> for std::boxed::Box<(dyn std::error::Error + 'static)>>::from",
+            "std::path::<impl std::convert::From<&std::path::Path> for std::boxed::Box<std::path::Path>>::from",
+            "std::string::<impl std::convert::From<std::string::String> for std::boxed::Box<str>>::from",
+        ] {
+            let m = reg
+                .match_stdlib_model(path, &CallTypeContext::default())
+                .unwrap_or_else(|| panic!("expected model for {path}"));
+            assert!(m.effects.may_allocate(), "{path} should may_allocate");
+        }
     }
 }
