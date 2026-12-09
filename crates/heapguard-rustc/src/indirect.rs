@@ -15,10 +15,14 @@ pub(crate) use index::CrateIndirectIndex;
 pub(crate) use local::LocalIndirectFacts;
 pub(crate) use spec::{SpecCall, build_call_spec_context, format_spec_suffix};
 
+use crate::rustc_util::{
+    call_fn_def_id, instantiate_ty, is_formatter_adt, is_lazy_cell_adt, is_smart_ptr_adt,
+    resolve_env,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, Scalar};
+use rustc_middle::mir::interpret::{AllocId, ConstAllocation, GlobalAlloc, Scalar};
 use rustc_middle::mir::{self, Body, ConstValue, Operand, Place, ProjectionElem};
 use rustc_middle::ty::{
     self, EarlyBinder, Instance, PolyFnSig, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
@@ -50,61 +54,29 @@ pub enum ParamSpec<'tcx> {
 /// Ordered list of `(1-based MIR param local index, ParamSpec)`.
 pub type SpecContext<'tcx> = Vec<(usize, ParamSpec<'tcx>)>;
 
-/// Lattice value for known concrete function targets stored in a MIR local.
+/// Generic bounded-set lattice for tracking concrete function instances or concrete unsized
+/// types up to a finite bound before widening to `Unknown`.
 #[derive(Debug, Clone)]
-pub enum FnPtrLattice<'tcx> {
-    Known(Vec<Instance<'tcx>>),
+pub enum BoundedSetLattice<T> {
+    Known(Vec<T>),
     Unknown,
 }
 
-impl<'tcx> FnPtrLattice<'tcx> {
-    /// The functions, when they are known and there are any.
-    fn known(&self) -> Option<&[Instance<'tcx>]> {
+impl<T: PartialEq + Copy> BoundedSetLattice<T> {
+    /// The known items, when known and non-empty.
+    fn known(&self) -> Option<&[T]> {
         match self {
-            Self::Known(fns) if !fns.is_empty() => Some(fns.as_slice()),
+            Self::Known(items) if !items.is_empty() => Some(items.as_slice()),
             _ => None,
         }
     }
 
-    fn join_known(&mut self, incoming: &[Instance<'tcx>], max_fns: usize) {
-        match self {
-            Self::Unknown => {}
-            Self::Known(existing) => {
-                for &inst in incoming {
-                    if !existing.contains(&inst) {
-                        if existing.len() >= max_fns {
-                            *self = Self::Unknown;
-                            return;
-                        }
-                        existing.push(inst);
-                    }
-                }
-            }
-        }
-    }
-
-    fn join_lattice(&mut self, other: &Self, max_fns: usize) {
-        match other {
-            Self::Unknown => *self = Self::Unknown,
-            Self::Known(fns) => self.join_known(fns, max_fns),
-        }
-    }
-}
-
-/// Lattice value for known concrete unsized receiver/argument types stored in a MIR local.
-#[derive(Debug, Clone)]
-pub enum UnsizeLattice<'tcx> {
-    Known(Vec<Ty<'tcx>>),
-    Unknown,
-}
-
-impl<'tcx> UnsizeLattice<'tcx> {
-    fn join_known(&mut self, incoming: Ty<'tcx>) {
+    fn join_one(&mut self, incoming: T, limit: usize) {
         match self {
             Self::Unknown => {}
             Self::Known(existing) => {
                 if !existing.contains(&incoming) {
-                    if existing.len() >= MAX_UNSIZE_TARGETS {
+                    if existing.len() >= limit {
                         *self = Self::Unknown;
                         return;
                     }
@@ -114,19 +86,27 @@ impl<'tcx> UnsizeLattice<'tcx> {
         }
     }
 
-    fn join_known_slice(&mut self, incoming: &[Ty<'tcx>]) {
-        for &ty in incoming {
-            self.join_known(ty);
+    fn join_known(&mut self, incoming: &[T], limit: usize) {
+        for &item in incoming {
+            self.join_one(item, limit);
+            if matches!(self, Self::Unknown) {
+                return;
+            }
         }
     }
 
-    fn join_lattice(&mut self, other: &Self) {
+    fn join_lattice(&mut self, other: &Self, limit: usize) {
         match other {
             Self::Unknown => *self = Self::Unknown,
-            Self::Known(tys) => self.join_known_slice(tys),
+            Self::Known(items) => self.join_known(items, limit),
         }
     }
 }
+
+/// Lattice value for known concrete function targets stored in a MIR local.
+pub type FnPtrLattice<'tcx> = BoundedSetLattice<Instance<'tcx>>;
+/// Lattice value for known concrete unsized receiver/argument types stored in a MIR local.
+pub type UnsizeLattice<'tcx> = BoundedSetLattice<Ty<'tcx>>;
 
 /// Constant provenance facts extracted from evaluating a `mir::Const`.
 #[derive(Debug)]
@@ -477,11 +457,7 @@ fn resolve_fn_def_instance<'tcx>(
     match ty.kind() {
         TyKind::FnDef(def_id, args_binder) => {
             let args = args_binder.skip_binder();
-            let env = if args.has_param() {
-                typing_env
-            } else {
-                TypingEnv::fully_monomorphized()
-            };
+            let (env, _) = resolve_env(args, typing_env);
             if let Ok(Some(inst)) = Instance::try_resolve(tcx, env, *def_id, args)
                 && !matches!(inst.def, ty::InstanceKind::Virtual(_, _))
             {
@@ -496,42 +472,155 @@ fn resolve_fn_def_instance<'tcx>(
     None
 }
 
-fn instantiate_ty_local<'tcx>(
+/// Walks all provenance pointers inside `alloc` into `ConstProvenanceFacts`.
+fn walk_const_allocation<'tcx>(
     tcx: TyCtxt<'tcx>,
-    instance: Instance<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-    ty: Ty<'tcx>,
-) -> Option<Ty<'tcx>> {
-    instance
-        .try_instantiate_mir_and_normalize_erasing_regions(
-            tcx,
-            typing_env,
-            EarlyBinder::bind(tcx, ty),
-        )
-        .ok()
+    alloc: ConstAllocation<'tcx>,
+    max_fns: usize,
+) -> ConstProvenanceFacts<'tcx> {
+    let mut facts = ConstProvenanceFacts::new();
+    let roots = alloc
+        .inner()
+        .provenance()
+        .ptrs()
+        .iter()
+        .map(|(_, prov)| prov.alloc_id())
+        .collect();
+    walk_allocs(tcx, roots, max_fns, &mut facts);
+    facts
 }
 
-fn call_func_def_path<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> Option<String> {
-    if let Operand::Constant(c) = func
-        && let TyKind::FnDef(def_id, _) = c.const_.ty().kind()
-    {
-        return Some(tcx.def_path_str(*def_id));
+/// Returns `(is_atomic_ptr, is_once_cell)` for a callee def-path.
+fn classify_static_cell_path(callee_path: &str) -> (bool, bool) {
+    let is_atomic_ptr = callee_path.contains("AtomicPtr") || callee_path.contains("atomic::Atomic");
+    let is_once_cell = callee_path.contains("OnceLock") || callee_path.contains("OnceCell");
+    (is_atomic_ptr, is_once_cell)
+}
+
+/// Flags describing which provenance-forwarding rules apply to a direct call.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent provenance-forwarding channels on one direct call"
+)]
+#[derive(Default, Clone, Copy)]
+struct ForwardingFlags {
+    /// Load from a closed `static AtomicPtr` / `OnceLock` / `OnceCell` / `LazyLock` / `LazyCell`.
+    static_cell_load: bool,
+    /// `core::fmt::Formatter::new` / `new_v1` forwarding `&mut dyn fmt::Write`.
+    formatter_ctor: bool,
+    /// Slice/array/Option accessor or `transmute` forwarding constant fn-pointer provenance.
+    const_table_fn: bool,
+    /// Reference/Option/smart-pointer forwarding of `dyn` concrete receiver types.
+    unsize_forward: bool,
+}
+
+/// Returns true if `name` is one of the slice/array/Option accessor methods that preserve
+/// constant-table function-pointer provenance without mutating element functions.
+pub(super) fn is_const_table_method_name(name: &str) -> bool {
+    matches!(
+        name,
+        "into_iter"
+            | "iter"
+            | "next"
+            | "get"
+            | "first"
+            | "last"
+            | "index"
+            | "as_slice"
+            | "deref"
+            | "copied"
+            | "cloned"
+    )
+}
+
+/// Single source of truth for indirect-call provenance forwarding.
+///
+/// Dispatches on the interned item name first so non-matching calls never format `def_path_str`.
+fn classify_forwarding_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    func: &Operand<'tcx>,
+    receiver_ty: impl FnOnce() -> Ty<'tcx>,
+) -> ForwardingFlags {
+    let Some(def_id) = call_fn_def_id(func) else {
+        return ForwardingFlags::default();
+    };
+    let Some(name_sym) = tcx.opt_item_name(def_id) else {
+        return ForwardingFlags::default();
+    };
+    let name = name_sym.as_str();
+    let mut flags = ForwardingFlags::default();
+
+    if is_const_table_method_name(name) || name == "transmute" {
+        flags.const_table_fn = true;
     }
-    None
+
+    match name {
+        // Static-cell reads & lazy deref/force
+        "load" | "swap" => {
+            let path = tcx.def_path_str(def_id);
+            let (is_atomic, _) = classify_static_cell_path(&path);
+            flags.static_cell_load = is_atomic;
+        }
+        "get" | "get_or_init" | "get_or_try_init" => {
+            let path = tcx.def_path_str(def_id);
+            let (_, is_once) = classify_static_cell_path(&path);
+            flags.static_cell_load = is_once;
+        }
+        "force" => {
+            flags.static_cell_load = matches!(
+                receiver_ty().peel_refs().kind(),
+                TyKind::Adt(adt, _) if is_lazy_cell_adt(tcx, adt.did())
+            );
+        }
+        "deref" => {
+            flags.static_cell_load = matches!(
+                receiver_ty().peel_refs().kind(),
+                TyKind::Adt(adt, _) if is_lazy_cell_adt(tcx, adt.did())
+            );
+            flags.unsize_forward = true;
+        }
+        "new" | "new_v1" => {
+            let path = tcx.def_path_str(def_id);
+            flags.formatter_ctor = (path.ends_with("::Formatter::new")
+                || path.ends_with("::Formatter::new_v1"))
+                && crate::rustc_util::is_core_or_std_crate(tcx, def_id);
+        }
+        "deref_mut" | "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "unwrap"
+        | "unwrap_unchecked" | "expect" => {
+            flags.unsize_forward = true;
+        }
+        "clone" => {
+            flags.unsize_forward = matches!(
+                receiver_ty().peel_refs().kind(),
+                TyKind::Adt(adt, _) if is_smart_ptr_adt(tcx, *adt)
+            );
+        }
+        _ => {}
+    }
+
+    flags
 }
 
-fn is_const_table_forwarding_call(def_path: &str) -> bool {
-    def_path.ends_with("::into_iter")
-        || def_path.ends_with("::iter")
-        || def_path.ends_with("::next")
-        || def_path.ends_with("::get")
-        || def_path.ends_with("::first")
-        || def_path.ends_with("::last")
-        || def_path.ends_with("::index")
-        || def_path.ends_with("::as_slice")
-        || def_path.ends_with("::deref")
-        || def_path.ends_with("::copied")
-        || def_path.ends_with("::cloned")
+fn join_map_slice<K: Eq + std::hash::Hash, T: PartialEq + Copy>(
+    map: &mut FxHashMap<K, BoundedSetLattice<T>>,
+    key: K,
+    items: &[T],
+    limit: usize,
+) {
+    map.entry(key)
+        .or_insert_with(|| BoundedSetLattice::Known(Vec::new()))
+        .join_known(items, limit);
+}
+
+fn join_map_lattice<K: Eq + std::hash::Hash, T: PartialEq + Copy>(
+    map: &mut FxHashMap<K, BoundedSetLattice<T>>,
+    key: K,
+    other: &BoundedSetLattice<T>,
+    limit: usize,
+) {
+    map.entry(key)
+        .or_insert_with(|| BoundedSetLattice::Known(Vec::new()))
+        .join_lattice(other, limit);
 }
 
 fn join_fn_known<'tcx, K: Eq + std::hash::Hash>(
@@ -540,9 +629,7 @@ fn join_fn_known<'tcx, K: Eq + std::hash::Hash>(
     fns: &[Instance<'tcx>],
     max_fns: usize,
 ) {
-    map.entry(key)
-        .or_insert_with(|| FnPtrLattice::Known(Vec::new()))
-        .join_known(fns, max_fns);
+    join_map_slice(map, key, fns, max_fns);
 }
 
 fn join_fn_lattice<'tcx, K: Eq + std::hash::Hash>(
@@ -551,9 +638,7 @@ fn join_fn_lattice<'tcx, K: Eq + std::hash::Hash>(
     other: &FnPtrLattice<'tcx>,
     max_fns: usize,
 ) {
-    map.entry(key)
-        .or_insert_with(|| FnPtrLattice::Known(Vec::new()))
-        .join_lattice(other, max_fns);
+    join_map_lattice(map, key, other, max_fns);
 }
 
 fn join_unsize_known<'tcx, K: Eq + std::hash::Hash>(
@@ -561,9 +646,7 @@ fn join_unsize_known<'tcx, K: Eq + std::hash::Hash>(
     key: K,
     ty: Ty<'tcx>,
 ) {
-    map.entry(key)
-        .and_modify(|e| e.join_known(ty))
-        .or_insert_with(|| UnsizeLattice::Known(vec![ty]));
+    join_map_slice(map, key, std::slice::from_ref(&ty), MAX_UNSIZE_TARGETS);
 }
 
 fn join_unsize_known_slice<'tcx, K: Eq + std::hash::Hash>(
@@ -571,15 +654,7 @@ fn join_unsize_known_slice<'tcx, K: Eq + std::hash::Hash>(
     key: K,
     tys: &[Ty<'tcx>],
 ) {
-    map.entry(key)
-        .and_modify(|e| e.join_known_slice(tys))
-        .or_insert_with(|| {
-            if tys.len() > MAX_UNSIZE_TARGETS {
-                UnsizeLattice::Unknown
-            } else {
-                UnsizeLattice::Known(tys.to_vec())
-            }
-        });
+    join_map_slice(map, key, tys, MAX_UNSIZE_TARGETS);
 }
 
 fn join_unsize_lattice<'tcx, K: Eq + std::hash::Hash>(
@@ -587,9 +662,7 @@ fn join_unsize_lattice<'tcx, K: Eq + std::hash::Hash>(
     key: K,
     other: &UnsizeLattice<'tcx>,
 ) {
-    map.entry(key)
-        .and_modify(|e| e.join_lattice(other))
-        .or_insert_with(|| other.clone());
+    join_map_lattice(map, key, other, MAX_UNSIZE_TARGETS);
 }
 
 fn is_direct_fn_ptr_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
@@ -602,12 +675,6 @@ fn is_direct_fn_ptr_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
             .is_some_and(|t| matches!(t.peel_refs().kind(), TyKind::FnPtr(..))),
         _ => false,
     }
-}
-
-pub(super) fn is_smart_ptr_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
-    adt.is_box()
-        || tcx.is_diagnostic_item(sym::Arc, adt.did())
-        || tcx.is_diagnostic_item(sym::Rc, adt.did())
 }
 
 fn is_dyn_value_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
@@ -628,6 +695,16 @@ fn is_dyn_value_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_dyn_or_formatter_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    if is_dyn_value_ty(tcx, ty) {
+        return true;
+    }
+    matches!(
+        ty.peel_refs().kind(),
+        TyKind::Adt(adt, _) if is_formatter_adt(tcx, adt.did())
+    )
 }
 
 fn is_null_or_none_constant(op: &Operand<'_>) -> bool {
@@ -670,9 +747,8 @@ fn place_field_target<'tcx>(
             _ => return None,
         };
     }
-    let base_ty = instantiate_ty_local(tcx, instance, typing_env, cur_ty).unwrap_or(cur_ty);
-    let field_ty =
-        instantiate_ty_local(tcx, instance, typing_env, raw_field_ty).unwrap_or(raw_field_ty);
+    let base_ty = instantiate_ty(tcx, instance, typing_env, cur_ty).unwrap_or(cur_ty);
+    let field_ty = instantiate_ty(tcx, instance, typing_env, raw_field_ty).unwrap_or(raw_field_ty);
     match base_ty.peel_refs().kind() {
         TyKind::Adt(adt, _) if adt.is_struct() => Some((adt.did(), field_idx.as_usize(), field_ty)),
         _ => None,

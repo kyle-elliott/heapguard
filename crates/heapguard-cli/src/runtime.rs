@@ -19,6 +19,18 @@ pub(crate) struct RuntimeEnv {
     pub(crate) lint_lib_path: PathBuf,
 }
 
+fn lint_lib_prefix() -> String {
+    format!("{}heapguard_lint@", env::consts::DLL_PREFIX)
+}
+
+fn lint_lib_file_name(toolchain: &str) -> String {
+    format!(
+        "{}{toolchain}{}",
+        lint_lib_prefix(),
+        env::consts::DLL_SUFFIX
+    )
+}
+
 /// The nightly toolchain the analysis runs on: `HEAPGUARD_TOOLCHAIN`, else the toolchain the
 /// `heapguard_lint@<toolchain>` library installed next to this executable was built for (the lint
 /// only loads into that exact `rustc_driver`), else `nightly`.
@@ -26,7 +38,7 @@ pub(crate) fn requested_toolchain() -> String {
     if let Ok(tc) = env::var("HEAPGUARD_TOOLCHAIN") {
         return tc;
     }
-    let prefix = format!("{}heapguard_lint@", env::consts::DLL_PREFIX);
+    let prefix = lint_lib_prefix();
     let installed = env::current_exe().ok().and_then(|exe| {
         fs::read_dir(exe.parent()?)
             .ok()?
@@ -91,9 +103,7 @@ pub(crate) fn find_lint_library(toolchain: &str) -> Result<PathBuf> {
         }
     }
 
-    let dll_prefix = env::consts::DLL_PREFIX;
-    let dll_suffix = env::consts::DLL_SUFFIX;
-    let file_name = format!("{dll_prefix}heapguard_lint@{toolchain}{dll_suffix}");
+    let file_name = lint_lib_file_name(toolchain);
 
     let mut candidates = Vec::new();
     if let Ok(exe) = env::current_exe()
@@ -137,12 +147,10 @@ pub(crate) fn find_lint_library(toolchain: &str) -> Result<PathBuf> {
 /// heapguard, whose `heapguard-driver` package builds it for the same toolchain), else the one that
 /// `install.ps1`/`install.sh` install in `~/.dylint_drivers/<toolchain>/`.
 pub(crate) fn find_driver(toolchain: &str) -> Result<PathBuf> {
-    let sibling = env::current_exe().ok().and_then(|exe| {
-        Some(
-            exe.parent()?
-                .join(format!("dylint-driver{}", env::consts::EXE_SUFFIX)),
-        )
-    });
+    let driver_name = format!("dylint-driver{}", env::consts::EXE_SUFFIX);
+    let sibling = env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(&driver_name)));
     if let Some(sibling) = sibling.filter(|p| p.is_file()) {
         return Ok(sibling);
     }
@@ -150,10 +158,12 @@ pub(crate) fn find_driver(toolchain: &str) -> Result<PathBuf> {
         .or_else(|| env::var_os("HOME"))
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("could not locate user home directory"))?;
-    let installed = home
-        .join(".dylint_drivers")
-        .join(toolchain)
-        .join("dylint-driver");
+    let driver_dir = home.join(".dylint_drivers").join(toolchain);
+    let with_exe = driver_dir.join(&driver_name);
+    if with_exe.is_file() {
+        return Ok(with_exe);
+    }
+    let installed = driver_dir.join("dylint-driver");
     if !installed.exists() {
         bail!(
             "dylint-driver not found at `{}`. Run `install.ps1` (Windows) or `install.sh` of heapguard, or pass `--driver <path>`.",

@@ -72,14 +72,6 @@ pub struct CfgInterpretOutput {
     pub return_vec: Option<AbstractVec>,
 }
 
-/// Lightweight compiler-independent MIR representation for intraprocedural
-/// conditional-allocation abstract interpretation.
-#[derive(Debug, Clone, Default)]
-pub struct MiniMirBody {
-    /// The operations, in order.
-    pub ops: Vec<MiniOp>,
-}
-
 /// Structured abstract operations lowered from a MIR function body.
 #[derive(Debug, Clone)]
 pub enum MiniOp {
@@ -146,20 +138,6 @@ pub enum MiniOp {
         /// The size of one element.
         elem_size: AbstractSize,
     },
-    /// Counted loop region (`for _ in start..end { body }`) recognized from MIR CFG.
-    CountedLoop {
-        /// The iterations of the loop.
-        trip_count: Interval,
-        /// The operations of one iteration.
-        body: Vec<MiniOp>,
-    },
-    /// Branch join (`if cond { then_ops } else { else_ops }`).
-    Branch {
-        /// The operations of the taken branch.
-        then_ops: Vec<MiniOp>,
-        /// The operations of the other branch.
-        else_ops: Vec<MiniOp>,
-    },
     /// Unknown mutation/escape of a local: conservatively invalidates its abstract state.
     InvalidateLocal {
         /// The local whose value is lost.
@@ -201,38 +179,34 @@ impl AbstractEnv {
         }
     }
 
-    pub(super) fn join(&self, other: &Self) -> Self {
+    pub(super) fn vec_mut(&mut self, recv: Option<LocalId>) -> Option<&mut AbstractVec> {
+        let root = self.resolve_target(recv?);
+        match self.values.get_mut(&root) {
+            Some(AbstractValue::Vec(vec_state)) => Some(vec_state),
+            _ => None,
+        }
+    }
+
+    fn combine(
+        &self,
+        other: &Self,
+        f: impl Fn(&AbstractValue, &AbstractValue) -> AbstractValue,
+    ) -> Self {
         let mut merged = FxHashMap::default();
         for (&k, v1) in &self.values {
             if let Some(v2) = other.values.get(&k) {
-                merged.insert(k, v1.join(v2));
+                merged.insert(k, f(v1, v2));
             }
         }
         Self { values: merged }
     }
 
+    pub(super) fn join(&self, other: &Self) -> Self {
+        self.combine(other, AbstractValue::join)
+    }
+
     pub(super) fn widen(&self, next: &Self) -> Self {
-        let mut merged = FxHashMap::default();
-        for (&k, v1) in &self.values {
-            if let Some(v2) = next.values.get(&k) {
-                let w = match (v1, v2) {
-                    (AbstractValue::Int(a), AbstractValue::Int(b)) => {
-                        AbstractValue::Int(a.widen(*b))
-                    }
-                    (AbstractValue::Vec(a), AbstractValue::Vec(b)) => {
-                        AbstractValue::Vec(AbstractVec {
-                            len: a.len.widen(b.len),
-                            capacity: a.capacity.widen(b.capacity),
-                            elem_size: a.elem_size.join(&b.elem_size),
-                            relation: a.relation.join(b.relation),
-                        })
-                    }
-                    _ => v1.join(v2),
-                };
-                merged.insert(k, w);
-            }
-        }
-        Self { values: merged }
+        self.combine(next, AbstractValue::widen)
     }
 
     pub(super) fn resolve_loc_or_const(&self, v: LocalOrConst) -> Option<Interval> {

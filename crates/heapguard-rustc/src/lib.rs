@@ -24,6 +24,7 @@ mod cold;
 mod extractor;
 mod indirect;
 mod mir_lower;
+mod rustc_util;
 mod span;
 
 #[doc(inline)]

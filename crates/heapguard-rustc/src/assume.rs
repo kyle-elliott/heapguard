@@ -13,7 +13,7 @@
 //! - `callee@file.rs:LINE` trusts the calls of `callee` whose expression spans line `LINE` of a
 //!   file whose path ends with `file.rs`.
 
-use heapguard_models::normalize_def_path;
+use heapguard_models::{normalize_def_path, path_ends_with};
 
 /// The rules of one analysis.
 #[derive(Debug, Default)]
@@ -143,11 +143,11 @@ impl Callee {
     fn matches(&self, callee: &CalleeNames<'_>) -> bool {
         match self {
             Self::Path(path) => {
-                ends_with_path(&normalize_def_path(callee.def_path), path)
-                    || ends_with_path(&normalize_def_path(callee.cache_key), path)
+                path_ends_with(&normalize_def_path(callee.def_path), path)
+                    || path_ends_with(&normalize_def_path(callee.cache_key), path)
                     || callee.link_symbol == Some(path.as_str())
             }
-            Self::Instance(name) => ends_with_path(&compact(callee.display), name),
+            Self::Instance(name) => path_ends_with(&compact(callee.display), name),
         }
     }
 }
@@ -170,8 +170,8 @@ impl SiteFilter {
     fn matches(&self, site: &Site<'_>) -> bool {
         match self {
             Self::Caller(path) => {
-                ends_with_path(&normalize_def_path(site.caller_path), path)
-                    || ends_with_path(&normalize_def_path(site.caller_display), path)
+                path_ends_with(&normalize_def_path(site.caller_path), path)
+                    || path_ends_with(&normalize_def_path(site.caller_display), path)
             }
             Self::Line { file, line } => {
                 (site.lines.0..=site.lines.1).contains(line)
@@ -184,12 +184,6 @@ impl SiteFilter {
 /// `text` without whitespace.
 fn compact(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-/// `name` is `suffix`, or ends with `::suffix`.
-fn ends_with_path(name: &str, suffix: &str) -> bool {
-    name.strip_suffix(suffix)
-        .is_some_and(|rest| rest.is_empty() || rest.ends_with("::"))
 }
 
 /// `path` is `suffix`, or ends with `/suffix`.

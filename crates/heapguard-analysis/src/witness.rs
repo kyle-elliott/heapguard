@@ -98,6 +98,16 @@ impl WitnessStore {
         &self.witnesses
     }
 
+    /// Appends `frame` to `frames` unless the previous frame already has the same function name.
+    pub(crate) fn push_frame_dedup(frames: &mut Vec<WitnessFrame>, frame: WitnessFrame) {
+        if frames
+            .last()
+            .is_none_or(|prev| prev.function_name != frame.function_name)
+        {
+            frames.push(frame);
+        }
+    }
+
     /// Create a new witness by prepending a caller frame to an existing callee witness.
     pub fn prepend_frame(
         &mut self,
@@ -110,13 +120,7 @@ impl WitnessStore {
         let mut frames = Vec::with_capacity((existing.frames.len() + 1).min(max_depth + 1));
         frames.push(caller_frame);
         for frame in existing.frames.iter().take(max_depth) {
-            // Avoid duplicating adjacent identical frame names
-            if frames
-                .last()
-                .is_none_or(|prev| prev.function_name != frame.function_name)
-            {
-                frames.push(frame.clone());
-            }
+            Self::push_frame_dedup(&mut frames, frame.clone());
         }
         let call_edges = existing.call_edges + usize::from(increment_edge);
         self.insert(frames, call_edges)

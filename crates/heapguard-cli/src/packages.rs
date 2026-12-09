@@ -8,6 +8,10 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 
+/// Mode-isolated target subdirectories under `target/heapguard/`.
+pub(crate) const STD_TARGET_SUBDIR: &str = "std";
+pub(crate) const DEEP_TARGET_SUBDIR: &str = "deep";
+
 #[derive(Debug, Clone)]
 /// One package of an analysis.
 pub(crate) struct SelectedPkg {
@@ -15,6 +19,18 @@ pub(crate) struct SelectedPkg {
     pub(crate) name: String,
     /// Unambiguous Cargo package spec `name@version` so self-referential dev-deps never collide.
     pub(crate) spec: String,
+}
+
+impl SelectedPkg {
+    /// Returns true if `crate_name` matches this package name (allowing `-` vs `_`).
+    pub(crate) fn matches_crate_name(&self, crate_name: &str) -> bool {
+        self.name.len() == crate_name.len()
+            && self
+                .name
+                .bytes()
+                .zip(crate_name.bytes())
+                .all(|(a, b)| a == b || (a == b'-' && b == b'_'))
+    }
 }
 
 pub(crate) fn matches_pkg_fingerprint_prefix(entry_name: &str, pkg_name: &str) -> bool {
@@ -31,7 +47,7 @@ pub(crate) fn matches_pkg_fingerprint_prefix(entry_name: &str, pkg_name: &str) -
 }
 
 pub(crate) fn invalidate_package_fingerprints(target_dir: &Path, packages: &[SelectedPkg]) {
-    for sub in ["std", "deep"] {
+    for sub in [STD_TARGET_SUBDIR, DEEP_TARGET_SUBDIR] {
         let debug_dir = target_dir.join(sub).join("debug");
         // Legacy Cargo layout: debug/.fingerprint/<pkg>-*
         let fp_dir = debug_dir.join(".fingerprint");

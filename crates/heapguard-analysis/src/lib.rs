@@ -15,7 +15,7 @@ mod witness;
 pub use domain::{
     AbstractEnv, AbstractValue, AbstractVec, BinArithOp, CfgInterpretOutput,
     CollectionEffectOutcome, CowState, Interval, LenCapRelation, LocalId, LocalOrConst, MiniBlock,
-    MiniBlockId, MiniCfg, MiniMirBody, MiniOp, interpret_body, interpret_cfg,
+    MiniBlockId, MiniCfg, MiniOp, interpret_cfg,
 };
 #[doc(inline)]
 pub use graph::{
@@ -23,7 +23,9 @@ pub use graph::{
     RefinedCallEffect, SourceSpan, WitnessId,
 };
 #[doc(inline)]
-pub use solver::{AllocationSite, AnalysisResult, FunctionSummary, SolverConfig, solve};
+pub use solver::{
+    AllocationSite, AnalysisResult, FunctionSummary, SolverConfig, site_priority, solve,
+};
 #[doc(inline)]
 pub use witness::{Witness, WitnessFrame, WitnessStore};
 
@@ -198,24 +200,34 @@ mod tests {
         let e_loop_push = EdgeId(1);
         let e_overflow_push = EdgeId(2);
 
-        let body = MiniMirBody {
-            ops: vec![
-                MiniOp::CollectionCall {
-                    edge_id: e_with_cap,
-                    op: CollectionOp::VecWithCapacity,
-                    receiver: None,
-                    dest: Some(LocalId(1)),
-                    arg_int: None,
-                    const_arg: Some(128),
-                    elem_size: AbstractSize::Exact(8),
+        let cfg = MiniCfg {
+            entry: MiniBlockId(0),
+            return_local: LocalId(0),
+            blocks: vec![
+                MiniBlock {
+                    id: MiniBlockId(0),
+                    ops: vec![
+                        MiniOp::CollectionCall {
+                            edge_id: e_with_cap,
+                            op: CollectionOp::VecWithCapacity,
+                            receiver: None,
+                            dest: Some(LocalId(1)),
+                            arg_int: None,
+                            const_arg: Some(128),
+                            elem_size: AbstractSize::Exact(8),
+                        },
+                        MiniOp::AssignRef {
+                            dest: LocalId(2),
+                            target: LocalId(1),
+                        },
+                    ],
+                    successors: vec![MiniBlockId(1)],
+                    loop_trip_count: None,
+                    is_return: false,
                 },
-                MiniOp::AssignRef {
-                    dest: LocalId(2),
-                    target: LocalId(1),
-                },
-                MiniOp::CountedLoop {
-                    trip_count: Interval::exact(128),
-                    body: vec![MiniOp::CollectionCall {
+                MiniBlock {
+                    id: MiniBlockId(1),
+                    ops: vec![MiniOp::CollectionCall {
                         edge_id: e_loop_push,
                         op: CollectionOp::VecPush,
                         receiver: Some(LocalId(2)),
@@ -224,20 +236,29 @@ mod tests {
                         const_arg: None,
                         elem_size: AbstractSize::Exact(8),
                     }],
+                    successors: vec![MiniBlockId(2)],
+                    loop_trip_count: Some(Interval::exact(128)),
+                    is_return: false,
                 },
-                MiniOp::CollectionCall {
-                    edge_id: e_overflow_push,
-                    op: CollectionOp::VecPush,
-                    receiver: Some(LocalId(2)),
-                    dest: None,
-                    arg_int: None,
-                    const_arg: None,
-                    elem_size: AbstractSize::Exact(8),
+                MiniBlock {
+                    id: MiniBlockId(2),
+                    ops: vec![MiniOp::CollectionCall {
+                        edge_id: e_overflow_push,
+                        op: CollectionOp::VecPush,
+                        receiver: Some(LocalId(2)),
+                        dest: None,
+                        arg_int: None,
+                        const_arg: None,
+                        elem_size: AbstractSize::Exact(8),
+                    }],
+                    successors: Vec::new(),
+                    loop_trip_count: None,
+                    is_return: true,
                 },
             ],
         };
 
-        let refinements = interpret_body(&body);
+        let refinements = interpret_cfg(&cfg).refinements;
 
         // 1. Initial Vec::with_capacity(128) => definite 1024-byte allocation
         assert_eq!(
@@ -285,5 +306,109 @@ mod tests {
         let site = result.edge_sites.get(&edge).unwrap();
         assert_eq!(site.kind, AllocationKind::Unknown);
         assert_eq!(site.condition, AbstractPredicate::UnresolvedDynamicDispatch);
+    }
+
+    #[test]
+    fn abstract_vec_and_solver_split_brain_invariants() {
+        // 1. Bounded non-exact push_loop must not claim LenCapRelation::Equal.
+        let mut v = AbstractVec::with_capacity(Interval::exact(10), AbstractSize::Exact(4));
+        let outcome = v.push_loop(Interval::range(1, 10));
+        assert!(matches!(
+            outcome,
+            CollectionEffectOutcome::AllocationFree { .. }
+        ));
+        assert_eq!(v.relation, LenCapRelation::LessOrEqual);
+
+        // 2. ZST push_bulk still advances len, and unbounded push_bulk reports Conditional.
+        let mut zst = AbstractVec::new(AbstractSize::Zero);
+        assert!(matches!(
+            zst.push_bulk(Interval::exact(3)),
+            CollectionEffectOutcome::AllocationFree { .. }
+        ));
+        assert_eq!(zst.len, Interval::exact(3));
+
+        let mut v_top = AbstractVec::with_capacity(Interval::exact(4), AbstractSize::Exact(8));
+        assert!(matches!(
+            v_top.push_bulk(Interval::top()),
+            CollectionEffectOutcome::Conditional { .. }
+        ));
+
+        // 3. Solver reclassifies Indirect Direct+Free join to Conditional and honors node.is_cold.
+        let mut graph = CallGraph::new();
+        let caller = graph.get_or_insert_node("crate::caller", "caller", "caller", true);
+        let hot_caller =
+            graph.get_or_insert_node("crate::hot_caller", "hot_caller", "hot_caller", true);
+        let cold_callee =
+            graph.get_or_insert_node("crate::cold_callee", "cold_callee", "cold_callee", true);
+        let free_fn = graph.get_or_insert_node("crate::free_fn", "free_fn", "free_fn", true);
+        let alloc_fn = graph.get_or_insert_node(
+            "alloc::boxed::Box::<u64>::new",
+            "Box::<u64>::new",
+            "alloc::boxed::Box::new",
+            false,
+        );
+        graph.node_mut(caller).has_body = true;
+        graph.node_mut(hot_caller).has_body = true;
+        graph.node_mut(cold_callee).has_body = true;
+        graph.node_mut(cold_callee).is_cold = true;
+        graph.node_mut(free_fn).has_body = true;
+        {
+            let n = graph.node_mut(alloc_fn);
+            n.is_model_derived = true;
+            n.local_effects = EffectSummary::definite(HeapEffects::ALLOCATE);
+            n.local_fact = Some(LocalEffectFact {
+                kind: AllocationKind::Direct,
+                size: AbstractSize::Exact(8),
+                predicate: AbstractPredicate::Always,
+                witness_tail: vec!["allocator::allocate".into()],
+            });
+        }
+        let indirect_edge = graph.add_edge(
+            caller,
+            CallTarget::Indirect(vec![free_fn, alloc_fn]),
+            SourceSpan::default(),
+            "fn_ptr",
+            false,
+            false,
+        );
+        graph.add_edge(
+            cold_callee,
+            CallTarget::Direct(alloc_fn),
+            SourceSpan::default(),
+            "Box::<u64>::new",
+            false,
+            false,
+        );
+        let call_to_cold = graph.add_edge(
+            hot_caller,
+            CallTarget::Direct(cold_callee),
+            SourceSpan::default(),
+            "cold_callee",
+            false,
+            false,
+        );
+
+        let result = solve(&graph, &SolverConfig::default());
+        assert_eq!(
+            result.edge_sites[&indirect_edge].kind,
+            AllocationKind::Conditional,
+            "Indirect join of Direct and allocation-free target must be Conditional"
+        );
+        assert!(
+            result.summaries[&cold_callee]
+                .hot_effects
+                .is_allocation_free(),
+            "A #[cold] function has no hot allocation effects"
+        );
+        assert!(
+            result.edge_sites[&call_to_cold].cold,
+            "A call to a #[cold] function is marked cold via callee hot_effects"
+        );
+        assert!(
+            result.summaries[&hot_caller]
+                .hot_effects
+                .is_allocation_free(),
+            "A caller whose only allocation is inside a #[cold] callee is hot-allocation-free"
+        );
     }
 }

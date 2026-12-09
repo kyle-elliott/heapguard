@@ -1,8 +1,8 @@
 //! The models of `Vec<T>`, its `RawVec` and `Box<T>`.
 
-use super::{CollectionOp, Query, SemanticModelSummary};
+use super::{CollectionOp, CompanionKind, ElemCloneSource, Query, SemanticModelSummary};
 use crate::effects::{EffectSummary, HeapEffects};
-use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
+use crate::types::{AbstractCount, AbstractPredicate, AllocationKind};
 
 impl Query<'_> {
     /// `Vec<T>` constructors, `push`, `reserve` and the operations that keep the buffer.
@@ -11,81 +11,37 @@ impl Query<'_> {
             self.norm,
             "alloc::vec::Vec::new" | "alloc::vec::Vec::new_in" | "alloc::vec::Vec::default"
         ) {
-            return Some(self.model(
-                CollectionOp::VecNew,
-                EffectSummary::bottom(),
-                AllocationKind::Direct,
-                AbstractSize::Zero,
-                AbstractPredicate::Never,
-                AbstractCount::Zero,
-            ));
+            return Some(self.free(CollectionOp::VecNew));
         }
 
         if matches!(
             self.norm,
             "alloc::vec::Vec::with_capacity" | "alloc::vec::Vec::with_capacity_in"
         ) {
-            if self.zst || self.ctx.const_capacity_arg == Some(0) {
-                return Some(self.model(
-                    CollectionOp::VecWithCapacity,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
-            }
-            if let Some(cap) = self.ctx.const_capacity_arg {
-                return Some(
-                    self.model(
-                        CollectionOp::VecWithCapacity,
-                        EffectSummary::definite(HeapEffects::ALLOCATE),
-                        AllocationKind::Direct,
-                        self.elem_size().mul_const(cap),
-                        AbstractPredicate::Always,
-                        AbstractCount::One,
-                    )
-                    .via(&["RawVec::with_capacity_in", "allocator::allocate"]),
-                );
-            }
-            return Some(
-                self.model(
-                    CollectionOp::VecWithCapacity,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
-                    self.elem_size(),
-                    AbstractPredicate::NonZeroCapacity,
-                    AbstractCount::Bounded { min: 0, max: 1 },
-                )
-                .via(&["RawVec::with_capacity_in", "allocator::allocate"]),
-            );
+            return Some(self.with_capacity(
+                CollectionOp::VecWithCapacity,
+                true,
+                None,
+                &["RawVec::with_capacity_in", "allocator::allocate"],
+            ));
+        }
+
+        if self.norm == "alloc::vec::Vec::push_within_capacity" {
+            return Some(self.free(CollectionOp::VecPushWithinCapacity));
         }
 
         if matches!(
             self.norm,
-            "alloc::vec::Vec::push"
-                | "alloc::vec::Vec::push_mut"
-                | "alloc::vec::Vec::push_within_capacity"
-                | "alloc::vec::Vec::insert"
+            "alloc::vec::Vec::push" | "alloc::vec::Vec::push_mut" | "alloc::vec::Vec::insert"
         ) {
-            if self.zst || self.norm.ends_with("push_within_capacity") {
-                return Some(self.model(
-                    CollectionOp::VecPush,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
+            if self.zst {
+                return Some(self.free(CollectionOp::VecPush));
             }
             return Some(
-                self.model(
+                self.conditional_grow(
                     CollectionOp::VecPush,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AllocationKind::Conditional,
                     self.elem_size(),
                     AbstractPredicate::CapacityExhausted,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .via(&["RawVec::grow_one", "allocator::allocate"]),
             );
@@ -95,27 +51,12 @@ impl Query<'_> {
             self.norm,
             "alloc::vec::Vec::reserve" | "alloc::vec::Vec::reserve_exact"
         ) {
-            if self.zst || self.ctx.const_capacity_arg == Some(0) {
-                return Some(self.model(
-                    CollectionOp::VecReserve,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
-            }
-            return Some(
-                self.model(
-                    CollectionOp::VecReserve,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AllocationKind::Conditional,
-                    self.elem_size(),
-                    AbstractPredicate::CapacityExhausted,
-                    AbstractCount::Bounded { min: 0, max: 1 },
-                )
-                .via(&["RawVec::reserve", "allocator::allocate"]),
-            );
+            return Some(self.reserve(
+                CollectionOp::VecReserve,
+                true,
+                None,
+                &["RawVec::reserve", "allocator::allocate"],
+            ));
         }
 
         if self.norm == "alloc::vec::Vec::clear" || self.norm == "alloc::vec::Vec::truncate" {
@@ -124,28 +65,14 @@ impl Query<'_> {
             } else {
                 CollectionOp::VecClear
             };
-            return Some(self.model(
-                op,
-                EffectSummary::bottom(),
-                AllocationKind::Direct,
-                AbstractSize::Zero,
-                AbstractPredicate::Never,
-                AbstractCount::Zero,
-            ));
+            return Some(self.free(op));
         }
 
         if matches!(
             self.norm,
             "alloc::vec::Vec::pop" | "alloc::vec::Vec::swap_remove" | "alloc::vec::Vec::remove"
         ) {
-            return Some(self.model(
-                CollectionOp::VecPop,
-                EffectSummary::bottom(),
-                AllocationKind::Direct,
-                AbstractSize::Zero,
-                AbstractPredicate::Never,
-                AbstractCount::Zero,
-            ));
+            return Some(self.free(CollectionOp::VecPop));
         }
 
         None
@@ -160,31 +87,27 @@ impl Query<'_> {
                 | "alloc::vec::Vec::extend"
                 | "alloc::vec::Vec::append"
         ) {
-            let op = if self.norm == "alloc::vec::Vec::extend_from_slice" {
-                CollectionOp::VecExtendFromSlice
-            } else {
-                CollectionOp::VecExtend
+            let (op, companion) = match self.norm {
+                "alloc::vec::Vec::extend_from_slice" => (
+                    CollectionOp::VecExtendFromSlice,
+                    CompanionKind::ElemClone {
+                        source: ElemCloneSource::InputSliceElem(1),
+                        defer_if_allocating: true,
+                    },
+                ),
+                "alloc::vec::Vec::extend" => (
+                    CollectionOp::VecExtend,
+                    CompanionKind::IntoIterNext { arg_idx: 1 },
+                ),
+                _ => (CollectionOp::VecExtend, CompanionKind::None),
             };
             if self.zst {
-                return Some(self.model(
-                    op,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
+                return Some(self.free(op).with_companion(companion));
             }
             return Some(
-                self.model(
-                    op,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AllocationKind::Conditional,
-                    self.elem_size(),
-                    AbstractPredicate::CapacityExhausted,
-                    AbstractCount::Bounded { min: 0, max: 1 },
-                )
-                .via(&["RawVec::reserve", "allocator::allocate"]),
+                self.conditional_grow(op, self.elem_size(), AbstractPredicate::CapacityExhausted)
+                    .via(&["RawVec::reserve", "allocator::allocate"])
+                    .with_companion(companion),
             );
         }
 
@@ -192,26 +115,28 @@ impl Query<'_> {
             self.norm,
             "alloc::vec::Vec::resize" | "alloc::vec::Vec::resize_with"
         ) {
+            let companion = if self.norm == "alloc::vec::Vec::resize" {
+                CompanionKind::ElemClone {
+                    source: ElemCloneSource::InputParam(2),
+                    defer_if_allocating: true,
+                }
+            } else {
+                CompanionKind::FnMutArg {
+                    arg_idx: 2,
+                    defer_if_allocating: true,
+                }
+            };
             if self.zst {
-                return Some(self.model(
-                    CollectionOp::VecResize,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
+                return Some(self.free(CollectionOp::VecResize).with_companion(companion));
             }
             return Some(
-                self.model(
+                self.conditional_grow(
                     CollectionOp::VecResize,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AllocationKind::Conditional,
                     self.elem_size(),
                     AbstractPredicate::CapacityExhausted,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
-                .via(&["RawVec::reserve", "allocator::allocate"]),
+                .via(&["RawVec::reserve", "allocator::allocate"])
+                .with_companion(companion),
             );
         }
 
@@ -219,51 +144,25 @@ impl Query<'_> {
             self.norm,
             "alloc::vec::Vec::shrink_to_fit" | "alloc::vec::Vec::shrink_to"
         ) {
-            if self.zst {
-                return Some(self.model(
-                    CollectionOp::VecShrink,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
-            }
-            return Some(
-                self.model(
-                    CollectionOp::VecShrink,
-                    EffectSummary::conditional(HeapEffects::REALLOCATE | HeapEffects::DEALLOCATE),
-                    AllocationKind::Reallocation,
-                    AbstractSize::Unknown,
-                    AbstractPredicate::CapacityExhausted,
-                    AbstractCount::Bounded { min: 0, max: 1 },
-                )
-                .implementation_specific()
-                .via(&["RawVec::shrink", "allocator::reallocate"]),
-            );
+            return Some(self.shrink(CollectionOp::VecShrink));
         }
 
         if self.norm == "alloc::vec::Vec::clone" {
+            let companion = CompanionKind::ElemClone {
+                source: ElemCloneSource::FirstTypeArg,
+                defer_if_allocating: false,
+            };
             if self.zst {
-                return Some(self.model(
-                    CollectionOp::VecClone,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
+                return Some(self.free(CollectionOp::VecClone).with_companion(companion));
             }
             return Some(
-                self.model(
+                self.conditional_alloc(
                     CollectionOp::VecClone,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
                     self.elem_size(),
                     AbstractPredicate::NonEmptyInput,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
-                .via(&["RawVec::with_capacity_in", "allocator::allocate"]),
+                .via(&["RawVec::with_capacity_in", "allocator::allocate"])
+                .with_companion(companion),
             );
         }
 
@@ -273,26 +172,19 @@ impl Query<'_> {
         ) {
             // `Box<[T]>::into_vec` transfers ownership of the existing heap buffer without
             // allocating.
-            return Some(self.model(
-                CollectionOp::VecFromElem,
-                EffectSummary::bottom(),
-                AllocationKind::Direct,
-                AbstractSize::Zero,
-                AbstractPredicate::Never,
-                AbstractCount::Zero,
-            ));
+            return Some(self.free(CollectionOp::ZeroAllocMove));
         }
 
         if self.norm == "alloc::vec::from_elem" {
+            let companion = CompanionKind::ElemClone {
+                source: ElemCloneSource::InputParam(0),
+                defer_if_allocating: false,
+            };
             if self.zst || self.ctx.const_capacity_arg == Some(0) {
-                return Some(self.model(
-                    CollectionOp::VecFromElem,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
+                return Some(
+                    self.free(CollectionOp::VecFromElem)
+                        .with_companion(companion),
+                );
             }
             let size = self
                 .ctx
@@ -320,7 +212,8 @@ impl Query<'_> {
                     predicate,
                     AbstractCount::One,
                 )
-                .via(&["allocator::allocate"]),
+                .via(&["allocator::allocate"])
+                .with_companion(companion),
             );
         }
 
@@ -341,25 +234,15 @@ impl Query<'_> {
         {
             if self.zst {
                 return Some(
-                    self.model(
-                        CollectionOp::RawVecGrow,
-                        EffectSummary::bottom(),
-                        AllocationKind::Direct,
-                        AbstractSize::Zero,
-                        AbstractPredicate::Never,
-                        AbstractCount::Zero,
-                    )
-                    .implementation_specific(),
+                    self.free(CollectionOp::RawVecGrow)
+                        .implementation_specific(),
                 );
             }
             return Some(
-                self.model(
+                self.conditional_grow(
                     CollectionOp::RawVecGrow,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AllocationKind::Conditional,
                     self.elem_size(),
                     AbstractPredicate::CapacityExhausted,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .implementation_specific()
                 .via(&["allocator::allocate"]),
@@ -383,51 +266,26 @@ impl Query<'_> {
                 | "alloc::boxed::Box::try_new_uninit_in"
         ) {
             if self.zst {
-                return Some(self.model(
-                    CollectionOp::BoxNew,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
+                return Some(self.free(CollectionOp::BoxNew));
             }
             return Some(
-                self.model(
-                    CollectionOp::BoxNew,
-                    EffectSummary::definite(HeapEffects::ALLOCATE),
-                    AllocationKind::Direct,
-                    self.elem_size(),
-                    AbstractPredicate::Always,
-                    AbstractCount::One,
-                )
-                .via(&["alloc::alloc::exchange_malloc", "allocator::allocate"]),
+                self.definite_alloc(CollectionOp::BoxNew, self.elem_size())
+                    .via(&["alloc::alloc::exchange_malloc", "allocator::allocate"]),
             );
         }
 
-        if self.norm == "alloc::boxed::Box::clone"
-            || (self.norm.ends_with("::clone") && self.norm.contains("Box"))
-        {
+        if self.norm == "alloc::boxed::Box::clone" {
+            let companion = CompanionKind::ElemClone {
+                source: ElemCloneSource::FirstTypeArg,
+                defer_if_allocating: false,
+            };
             if self.zst {
-                return Some(self.model(
-                    CollectionOp::BoxNew,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
+                return Some(self.free(CollectionOp::BoxNew).with_companion(companion));
             }
             return Some(
-                self.model(
-                    CollectionOp::BoxNew,
-                    EffectSummary::definite(HeapEffects::ALLOCATE),
-                    AllocationKind::Direct,
-                    self.elem_size(),
-                    AbstractPredicate::Always,
-                    AbstractCount::One,
-                )
-                .via(&["alloc::boxed::Box::new", "allocator::allocate"]),
+                self.definite_alloc(CollectionOp::BoxNew, self.elem_size())
+                    .via(&["alloc::boxed::Box::new", "allocator::allocate"])
+                    .with_companion(companion),
             );
         }
 

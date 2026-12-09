@@ -3,8 +3,7 @@
 
 use super::{
     AbstractEnv, AbstractValue, AbstractVec, BinArithOp, CfgInterpretOutput,
-    CollectionEffectOutcome, CowState, Interval, LocalId, MiniBlockId, MiniCfg, MiniMirBody,
-    MiniOp,
+    CollectionEffectOutcome, CowState, Interval, LocalId, MiniBlockId, MiniCfg, MiniOp,
 };
 use crate::graph::{EdgeId, RefinedCallEffect};
 use heapguard_models::{AbstractPredicate, AbstractSize, CollectionOp};
@@ -203,7 +202,6 @@ fn join_refinements(a: &RefinedCallEffect, b: &RefinedCallEffect) -> RefinedCall
             size: s1.join(s2),
             predicate: p1.clone(),
         },
-        // Joining a free path with an allocating path yields ConditionalAllocation!
         (
             RefinedCallEffect::ProvenAllocationFree { .. },
             RefinedCallEffect::DefiniteAllocation { size, predicate },
@@ -237,16 +235,6 @@ fn join_refinements(a: &RefinedCallEffect, b: &RefinedCallEffect) -> RefinedCall
             detail: detail.clone(),
         },
     }
-}
-
-/// Run lightweight intraprocedural abstract interpretation over a lowered `MiniMirBody`,
-/// returning per-call-edge allocation refinements.
-#[must_use]
-pub fn interpret_body(body: &MiniMirBody) -> FxHashMap<EdgeId, RefinedCallEffect> {
-    let mut env = AbstractEnv::default();
-    let mut refinements = FxHashMap::default();
-    exec_ops(&body.ops, &mut env, None, Some(&mut refinements));
-    refinements
 }
 
 fn exec_ops(
@@ -296,36 +284,6 @@ fn exec_ops(
             MiniOp::InvalidateLocal { local } => {
                 let root = env.resolve_target(*local);
                 env.values.insert(root, AbstractValue::Unknown);
-            }
-            MiniOp::CountedLoop { trip_count, body } => {
-                let combined_trips = match enclosing_loop_trips {
-                    Some(outer) => {
-                        let min = outer.min.saturating_mul(trip_count.min);
-                        let max = match (outer.max, trip_count.max) {
-                            (Some(a), Some(b)) => a.checked_mul(b),
-                            _ => None,
-                        };
-                        Interval { min, max }
-                    }
-                    None => *trip_count,
-                };
-                exec_ops(body, env, Some(combined_trips), refinements.as_deref_mut());
-            }
-            MiniOp::Branch { then_ops, else_ops } => {
-                let mut else_env = env.clone();
-                exec_ops(
-                    then_ops,
-                    env,
-                    enclosing_loop_trips,
-                    refinements.as_deref_mut(),
-                );
-                exec_ops(
-                    else_ops,
-                    &mut else_env,
-                    enclosing_loop_trips,
-                    refinements.as_deref_mut(),
-                );
-                *env = env.join(&else_env);
             }
             MiniOp::CollectionCall {
                 edge_id,
@@ -410,6 +368,16 @@ fn prove_free(
     }
 }
 
+fn collection_elem_size(op: CollectionOp, elem_size: &AbstractSize) -> AbstractSize {
+    if op.is_byte_buffer() {
+        AbstractSize::Exact(1)
+    } else if op.is_hash_table() {
+        AbstractSize::Unknown
+    } else {
+        elem_size.clone()
+    }
+}
+
 fn handle_collection_call(
     call: &CollectionCall<'_>,
     loop_trips: Option<Interval>,
@@ -431,13 +399,7 @@ fn handle_collection_call(
         | CollectionOp::VecDequeNew
         | CollectionOp::HashMapNew => {
             if let Some(d) = dest {
-                let es = if op == CollectionOp::StringNew {
-                    AbstractSize::Exact(1)
-                } else if op == CollectionOp::HashMapNew {
-                    AbstractSize::Unknown
-                } else {
-                    elem_size.clone()
-                };
+                let es = collection_elem_size(op, elem_size);
                 env.values
                     .insert(d, AbstractValue::Vec(AbstractVec::new(es)));
             }
@@ -449,149 +411,140 @@ fn handle_collection_call(
         | CollectionOp::HashMapWithCapacity => {
             handle_with_capacity(call, env, refinements);
         }
+        CollectionOp::VecPushWithinCapacity => {
+            if let Some(vec_state) = env.vec_mut(receiver) {
+                vec_state.push_within_capacity();
+            }
+            prove_free(refinements, edge_id, "push_within_capacity does not grow");
+        }
         CollectionOp::VecPush
         | CollectionOp::StringPush
         | CollectionOp::VecDequePush
         | CollectionOp::HashMapInsert => {
-            if let Some(recv) = receiver {
-                let root = env.resolve_target(recv);
-                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    if refinements.is_some() {
-                        let outcome = match loop_trips {
-                            Some(trips) => vec_state.push_loop(trips),
-                            None => vec_state.push(),
-                        };
-                        record_outcome(refinements, edge_id, outcome);
-                    } else {
-                        match loop_trips {
-                            Some(trips) => vec_state.step_push_loop(trips),
-                            None => vec_state.step_push(),
-                        }
+            if let Some(vec_state) = env.vec_mut(receiver) {
+                if refinements.is_some() {
+                    let outcome = match loop_trips {
+                        Some(trips) => vec_state.push_loop(trips),
+                        None => vec_state.push(),
+                    };
+                    record_outcome(refinements, edge_id, outcome);
+                } else {
+                    match loop_trips {
+                        Some(trips) => vec_state.step_push_loop(trips),
+                        None => vec_state.step_push(),
                     }
                 }
             }
         }
         CollectionOp::StringPushStr | CollectionOp::VecExtendFromSlice => {
-            if let Some(recv) = receiver {
-                let root = env.resolve_target(recv);
-                let byte_len = env
-                    .resolve_int(arg_int, const_arg)
-                    .unwrap_or(Interval::top());
-                let total_len = match loop_trips {
-                    Some(trips) => Interval {
-                        min: byte_len.min.saturating_mul(trips.min),
-                        max: match (byte_len.max, trips.max) {
-                            (Some(a), Some(b)) => a.checked_mul(b),
-                            _ => None,
-                        },
-                    },
-                    None => byte_len,
-                };
-                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    if refinements.is_some() {
-                        let outcome = vec_state.push_bulk(total_len);
-                        record_outcome(refinements, edge_id, outcome);
-                    } else {
-                        vec_state.step_push_bulk(total_len);
-                    }
+            let byte_len = env
+                .resolve_int(arg_int, const_arg)
+                .unwrap_or(Interval::top());
+            let total_len = match loop_trips {
+                Some(trips) => byte_len.mul(trips),
+                None => byte_len,
+            };
+            if let Some(vec_state) = env.vec_mut(receiver) {
+                if refinements.is_some() {
+                    let outcome = vec_state.push_bulk(total_len);
+                    record_outcome(refinements, edge_id, outcome);
+                } else {
+                    vec_state.step_push_bulk(total_len);
                 }
             }
         }
         CollectionOp::VecExtend => {
-            if let Some(recv) = receiver {
-                let root = env.resolve_target(recv);
-                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    if refinements.is_some() {
-                        let outcome = vec_state.push_bulk(Interval::top());
-                        record_outcome(refinements, edge_id, outcome);
-                    } else {
-                        vec_state.step_push_bulk(Interval::top());
-                    }
+            if let Some(vec_state) = env.vec_mut(receiver) {
+                if refinements.is_some() {
+                    let outcome = vec_state.push_bulk(Interval::top());
+                    record_outcome(refinements, edge_id, outcome);
+                } else {
+                    vec_state.step_push_bulk(Interval::top());
                 }
             }
         }
         CollectionOp::VecShrink => {
-            if let Some(recv) = receiver {
-                let root = env.resolve_target(recv);
-                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    if refinements.is_some() {
-                        if let CollectionEffectOutcome::AllocationFree { reason } =
-                            vec_state.shrink_to_fit()
-                        {
-                            prove_free(refinements, edge_id, &reason);
-                        }
-                    } else {
-                        vec_state.step_shrink_to_fit();
+            if let Some(vec_state) = env.vec_mut(receiver) {
+                if refinements.is_some() {
+                    if let CollectionEffectOutcome::AllocationFree { reason } =
+                        vec_state.shrink_to_fit()
+                    {
+                        prove_free(refinements, edge_id, &reason);
                     }
+                } else {
+                    vec_state.step_shrink_to_fit();
                 }
             }
         }
         CollectionOp::VecPop => {
-            if let Some(recv) = receiver {
-                let root = env.resolve_target(recv);
-                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    vec_state.pop();
-                }
+            if let Some(vec_state) = env.vec_mut(receiver) {
+                vec_state.pop();
             }
             prove_free(refinements, edge_id, "pop does not allocate");
         }
         CollectionOp::VecTruncate => {
-            if let Some(recv) = receiver {
-                let root = env.resolve_target(recv);
-                let new_len = env
-                    .resolve_int(arg_int, const_arg)
-                    .unwrap_or(Interval::top());
-                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    vec_state.truncate(new_len);
-                }
+            let new_len = env
+                .resolve_int(arg_int, const_arg)
+                .unwrap_or(Interval::top());
+            if let Some(vec_state) = env.vec_mut(receiver) {
+                vec_state.truncate(new_len);
             }
             prove_free(refinements, edge_id, "truncate does not allocate");
         }
         CollectionOp::VecResize => {
-            if let Some(recv) = receiver {
-                let root = env.resolve_target(recv);
-                let new_len = env
-                    .resolve_int(arg_int, const_arg)
-                    .unwrap_or(Interval::top());
-                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    if refinements.is_some() {
-                        let outcome = vec_state.resize(new_len);
-                        record_outcome(refinements, edge_id, outcome);
-                    } else {
-                        vec_state.step_resize(new_len);
-                    }
+            let new_len = env
+                .resolve_int(arg_int, const_arg)
+                .unwrap_or(Interval::top());
+            if let Some(vec_state) = env.vec_mut(receiver) {
+                if refinements.is_some() {
+                    let outcome = vec_state.resize(new_len);
+                    record_outcome(refinements, edge_id, outcome);
+                } else {
+                    vec_state.step_resize(new_len);
                 }
             }
         }
         CollectionOp::VecReserve | CollectionOp::StringReserve | CollectionOp::HashMapReserve => {
-            if let Some(recv) = receiver {
-                let root = env.resolve_target(recv);
-                let add_iv = env
-                    .resolve_int(arg_int, const_arg)
-                    .unwrap_or(Interval::top());
-                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    if refinements.is_some() {
-                        let outcome = vec_state.reserve(add_iv);
-                        record_outcome(refinements, edge_id, outcome);
-                    } else {
-                        vec_state.step_reserve(add_iv);
-                    }
+            let add_iv = env
+                .resolve_int(arg_int, const_arg)
+                .unwrap_or(Interval::top());
+            if let Some(vec_state) = env.vec_mut(receiver) {
+                if refinements.is_some() {
+                    let outcome = vec_state.reserve(add_iv);
+                    record_outcome(refinements, edge_id, outcome);
+                } else {
+                    vec_state.step_reserve(add_iv);
                 }
             }
         }
         CollectionOp::VecClear | CollectionOp::StringClear => {
-            if let Some(recv) = receiver {
-                let root = env.resolve_target(recv);
-                if let Some(AbstractValue::Vec(vec_state)) = env.values.get_mut(&root) {
-                    vec_state.clear();
-                }
+            if let Some(vec_state) = env.vec_mut(receiver) {
+                vec_state.clear();
             }
             prove_free(refinements, edge_id, "buffer clear does not allocate");
         }
         CollectionOp::CowToMut | CollectionOp::CowIntoOwned => {
             handle_cow_call(call, env, refinements);
         }
-        _ => {}
+        CollectionOp::VecClone
+        | CollectionOp::VecFromElem
+        | CollectionOp::ZeroAllocMove
+        | CollectionOp::StringClone
+        | CollectionOp::StringRepeat
+        | CollectionOp::BoxNew
+        | CollectionOp::ArcNew
+        | CollectionOp::ArcClone
+        | CollectionOp::ArcMakeMut
+        | CollectionOp::RcNew
+        | CollectionOp::RcClone
+        | CollectionOp::BTreeNew
+        | CollectionOp::BTreeInsert
+        | CollectionOp::IoAlloc
+        | CollectionOp::IterCollect
+        | CollectionOp::Format
+        | CollectionOp::ToString
+        | CollectionOp::SliceToVec
+        | CollectionOp::RawVecGrow => {}
     }
 }
 
@@ -613,7 +566,9 @@ fn handle_cow_call(
         }
         CowState::Borrowed => {
             *state = CowState::Owned;
-            if let Some(map) = refinements {
+            if *call.elem_size == AbstractSize::Zero {
+                prove_free(refinements, call.edge_id, "zero-sized element type");
+            } else if let Some(map) = refinements {
                 map.insert(
                     call.edge_id,
                     RefinedCallEffect::DefiniteAllocation {
@@ -637,42 +592,31 @@ fn handle_with_capacity(
     let Some(cap_iv) = env.resolve_int(call.arg_int, call.const_arg) else {
         return;
     };
-    let is_hash = call.op == CollectionOp::HashMapWithCapacity;
-    let es_ref = if call.op == CollectionOp::StringWithCapacity {
-        &AbstractSize::Exact(1)
-    } else if is_hash {
-        &AbstractSize::Unknown
-    } else {
-        call.elem_size
-    };
+    let is_hash = call.op.is_hash_table();
+    let es = collection_elem_size(call.op, call.elem_size);
     if let Some(d) = call.dest {
         let av = if let Some(exact) = cap_iv.as_exact() {
-            AbstractVec::with_exact_capacity_hint(exact, es_ref.clone())
+            AbstractVec::with_exact_capacity_hint(exact, es.clone())
         } else {
-            AbstractVec::with_capacity(cap_iv, es_ref.clone())
+            AbstractVec::with_capacity(cap_iv, es.clone())
         };
         env.values.insert(d, AbstractValue::Vec(av));
     }
-    if let Some(map) = refinements {
-        if cap_iv.definitely_zero() || (!is_hash && *es_ref == AbstractSize::Zero) {
-            map.insert(
-                call.edge_id,
-                RefinedCallEffect::ProvenAllocationFree {
-                    reason: "zero capacity or ZST".into(),
+    if cap_iv.definitely_zero() || (!is_hash && es == AbstractSize::Zero) {
+        prove_free(refinements, call.edge_id, "zero capacity or ZST");
+    } else if let Some(exact) = cap_iv.as_exact()
+        && let Some(map) = refinements
+    {
+        map.insert(
+            call.edge_id,
+            RefinedCallEffect::DefiniteAllocation {
+                size: if is_hash {
+                    AbstractSize::Unknown
+                } else {
+                    es.mul_const(exact)
                 },
-            );
-        } else if let Some(exact) = cap_iv.as_exact() {
-            map.insert(
-                call.edge_id,
-                RefinedCallEffect::DefiniteAllocation {
-                    size: if is_hash {
-                        AbstractSize::Unknown
-                    } else {
-                        es_ref.mul_const(exact)
-                    },
-                    predicate: AbstractPredicate::Always,
-                },
-            );
-        }
+                predicate: AbstractPredicate::Always,
+            },
+        );
     }
 }

@@ -4,13 +4,16 @@
 use crate::AnalysisMode;
 use crate::args::CommonArgs;
 use crate::packages::{
-    SelectedPkg, invalidate_package_fingerprints, select_packages, topological_order,
-    workspace_members,
+    DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR, SelectedPkg, invalidate_package_fingerprints,
+    select_packages, topological_order, workspace_members,
 };
 use crate::runtime::{RuntimeEnv, discover_runtime};
 use anyhow::{Context, Result, bail};
 use cargo_metadata::MetadataCommand;
-use heapguard_report::{CrateReport, CrateSummaryCache, WorkspaceChaIndex, WorkspaceReport};
+use heapguard_report::{
+    CONFIG_PATH_ENV, CrateReport, CrateSummaryCache, DiagnosticFilter, LEGACY_ENV_VARS,
+    LintRunConfig, WorkspaceChaIndex, WorkspaceReport,
+};
 use rustc_hash::FxHashSet;
 use std::env;
 use std::fs;
@@ -20,6 +23,7 @@ use std::process::{Command, Stdio};
 
 pub(crate) fn execute_analysis(
     common: &CommonArgs,
+    filter: DiagnosticFilter,
     quiet_compiler: bool,
 ) -> Result<WorkspaceReport> {
     let rt = discover_runtime(common)?;
@@ -73,18 +77,21 @@ pub(crate) fn execute_analysis(
     // Third-party dependencies stay cached.
     invalidate_package_fingerprints(target_dir, &workspace_members(&metadata));
 
+    let session = CheckSession {
+        rt: &rt,
+        common,
+        filter,
+        target_dir,
+        report_dir: &report_dir,
+    };
+
     let pass1_quiet = quiet_compiler || common.closed_world;
     match mode {
         AnalysisMode::Cached => {
             let ordered = topological_order(&metadata, &selected);
             for pkg in &ordered {
                 run_cargo_check(
-                    &CheckSession {
-                        rt: &rt,
-                        common,
-                        target_dir,
-                        report_dir: &report_dir,
-                    },
+                    &session,
                     &CheckPass {
                         cache_dir: Some(&cache_dir),
                         cha_index_path: None,
@@ -103,12 +110,7 @@ pub(crate) fn execute_analysis(
                 None
             };
             run_cargo_check(
-                &CheckSession {
-                    rt: &rt,
-                    common,
-                    target_dir,
-                    report_dir: &report_dir,
-                },
+                &session,
                 &CheckPass {
                     cache_dir: pass1_cache,
                     cha_index_path: None,
@@ -121,12 +123,7 @@ pub(crate) fn execute_analysis(
         AnalysisMode::Deep => {
             let pkg_refs: Vec<&str> = selected.iter().map(|p| p.spec.as_str()).collect();
             run_cargo_check(
-                &CheckSession {
-                    rt: &rt,
-                    common,
-                    target_dir,
-                    report_dir: &report_dir,
-                },
+                &session,
                 &CheckPass {
                     cache_dir: Some(&cache_dir),
                     cha_index_path: None,
@@ -140,7 +137,7 @@ pub(crate) fn execute_analysis(
 
     // Layer 3B: Opt-in workspace closed-world CHA (Pass 2, up to 2 fixed-point rounds)
     if common.closed_world {
-        let mut caches = load_all_caches(&cache_dir);
+        let mut caches = CrateSummaryCache::load_dir(&cache_dir);
         let mut cha_index =
             WorkspaceChaIndex::merge_from_caches(&caches, common.open_traits.clone());
 
@@ -159,10 +156,7 @@ pub(crate) fn execute_analysis(
 
             let affected_pkgs: Vec<SelectedPkg> = selected
                 .iter()
-                .filter(|p| {
-                    let norm = p.name.replace('-', "_");
-                    affected_crates.contains(&norm) || affected_crates.contains(&p.name)
-                })
+                .filter(|p| affected_crates.iter().any(|c| p.matches_crate_name(c)))
                 .cloned()
                 .collect();
 
@@ -179,12 +173,7 @@ pub(crate) fn execute_analysis(
                     let prev_fp = cha_index.effect_fingerprint();
                     invalidate_package_fingerprints(target_dir, &affected_pkgs);
                     run_cargo_check(
-                        &CheckSession {
-                            rt: &rt,
-                            common,
-                            target_dir,
-                            report_dir: &report_dir,
-                        },
+                        &session,
                         &CheckPass {
                             cache_dir: Some(&cache_dir),
                             cha_index_path: Some(&cha_path),
@@ -193,7 +182,7 @@ pub(crate) fn execute_analysis(
                             quiet_compiler,
                         },
                     )?;
-                    caches = load_all_caches(&cache_dir);
+                    caches = CrateSummaryCache::load_dir(&cache_dir);
                     cha_index =
                         WorkspaceChaIndex::merge_from_caches(&caches, common.open_traits.clone());
                     if cha_index.effect_fingerprint() == prev_fp {
@@ -205,18 +194,12 @@ pub(crate) fn execute_analysis(
     }
 
     // Collect all generated CrateReport JSONs from `report_dir`
-    let mut crates = Vec::new();
-    for entry in fs::read_dir(&report_dir)? {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            let rep = CrateReport::load_json(&path)
-                .with_context(|| format!("failed to load report `{}`", path.display()))?;
-            crates.push(rep);
-        }
-    }
-    crates.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+    let crates = CrateReport::load_dir(&report_dir)
+        .with_context(|| format!("failed to load reports from `{}`", report_dir.display()))?;
 
-    Ok(WorkspaceReport::from_crates(crates))
+    let mut report = WorkspaceReport::from_crates(crates);
+    report.apply_filter(filter);
+    Ok(report)
 }
 
 /// The parts of the `cargo check` runs of one analysis that every pass shares.
@@ -224,6 +207,7 @@ pub(crate) fn execute_analysis(
 pub(crate) struct CheckSession<'a> {
     rt: &'a RuntimeEnv,
     common: &'a CommonArgs,
+    filter: DiagnosticFilter,
     target_dir: &'a Path,
     report_dir: &'a Path,
 }
@@ -248,6 +232,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     let CheckSession {
         rt,
         common,
+        filter,
         target_dir,
         report_dir,
     } = *session;
@@ -267,7 +252,11 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     }
     // Mode-isolated target directory so `--mode deep` (`-Zalways-encode-mir`) doesn't thrash
     // cached fingerprints from `--mode fast` or `--mode cached`.
-    let mode_target_dir = target_dir.join(if deep_mir { "deep" } else { "std" });
+    let mode_target_dir = target_dir.join(if deep_mir {
+        DEEP_TARGET_SUBDIR
+    } else {
+        STD_TARGET_SUBDIR
+    });
     cmd.arg("--target-dir").arg(&mode_target_dir);
     if packages.is_empty() {
         if common.workspace {
@@ -330,6 +319,27 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
 
     let dylint_libs = serde_json::to_string(&[rt.lint_lib_path.to_string_lossy().as_ref()])?;
 
+    let run_config = LintRunConfig {
+        max_call_depth: common.resolved_max_depth(),
+        max_fn_targets: common.resolved_max_fn_targets(),
+        include_unwind_paths: common.include_unwind,
+        include_drops: true,
+        skip_derive_macros: !common.include_derives,
+        ignore_cold: filter.ignore_cold,
+        no_unknown: filter.no_unknown,
+        quiet: quiet_compiler,
+        custom_allocators: common.custom_allocators.clone(),
+        assume_alloc_free: common.assume_alloc_free.clone(),
+        report_path: None,
+        report_dir: Some(report_dir.to_path_buf()),
+        cache_out_path: None,
+        cache_dir: cache_dir.map(Path::to_path_buf),
+        summary_cache_paths: Vec::new(),
+        cha_index_path: cha_index_path.map(Path::to_path_buf),
+    };
+    let run_config_path = target_dir.join("run_config.json");
+    run_config.save_json(&run_config_path)?;
+
     // An empty `RUSTC_WRAPPER` overrides a configured `build.rustc-wrapper`: a caching wrapper
     // (sccache) would replay cached outputs without running the lint and writing its reports.
     cmd.env("RUSTC", rt.toolchain_bin.join("rustc"))
@@ -337,49 +347,12 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         .env("RUSTUP_TOOLCHAIN", &rt.toolchain)
         .env("DYLINT_LIBS", dylint_libs)
         .env("RUSTC_WORKSPACE_WRAPPER", &rt.driver_path)
-        .env("HEAPGUARD_REPORT_DIR", report_dir)
-        .env(
-            "HEAPGUARD_MAX_DEPTH",
-            common.resolved_max_depth().to_string(),
-        )
-        .env(
-            "HEAPGUARD_INCLUDE_UNWIND",
-            if common.include_unwind { "1" } else { "0" },
-        )
-        .env(
-            "HEAPGUARD_INCLUDE_DERIVES",
-            if common.include_derives { "1" } else { "0" },
-        )
-        .env("HEAPGUARD_QUIET", if quiet_compiler { "1" } else { "0" });
-
-    // Unset, the lint keeps its own default.
-    match common.max_fn_targets {
-        Some(max) => cmd.env("HEAPGUARD_MAX_FN_TARGETS", max.to_string()),
-        None => cmd.env_remove("HEAPGUARD_MAX_FN_TARGETS"),
-    };
+        .env(CONFIG_PATH_ENV, &run_config_path);
+    for var in LEGACY_ENV_VARS {
+        cmd.env_remove(var);
+    }
     if !rustflags.trim().is_empty() {
         cmd.env("RUSTFLAGS", rustflags.trim());
-    }
-    if let Some(cdir) = cache_dir {
-        cmd.env("HEAPGUARD_CACHE_DIR", cdir);
-    }
-    if let Some(cha_path) = cha_index_path {
-        cmd.env("HEAPGUARD_CHA_INDEX", cha_path);
-    } else {
-        cmd.env_remove("HEAPGUARD_CHA_INDEX");
-    }
-    if !common.custom_allocators.is_empty() {
-        cmd.env(
-            "HEAPGUARD_CUSTOM_ALLOCATORS",
-            common.custom_allocators.join(","),
-        );
-    }
-    if !common.assume_alloc_free.is_empty() {
-        cmd.env(
-            "HEAPGUARD_ASSUME_ALLOC_FREE",
-            // One rule per line: a rule of a generic instance holds commas.
-            common.assume_alloc_free.join("\n"),
-        );
     }
 
     if !quiet_compiler {
@@ -418,19 +391,4 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         );
     }
     Ok(())
-}
-
-pub(crate) fn load_all_caches(cache_dir: &Path) -> Vec<CrateSummaryCache> {
-    let mut caches = Vec::new();
-    if let Ok(entries) = fs::read_dir(cache_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json")
-                && let Ok(cache) = CrateSummaryCache::load_json(&path)
-            {
-                caches.push(cache);
-            }
-        }
-    }
-    caches
 }

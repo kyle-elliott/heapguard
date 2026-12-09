@@ -4,28 +4,31 @@
 mod loops;
 
 use self::loops::{DetectedLoop, detect_counted_loops, detect_range_locals, loop_safe_to_collapse};
+use crate::rustc_util::{
+    const_array_len, is_alloc_or_std_crate, is_plain_or_deref_place, operand_plain_local,
+};
 use heapguard_analysis::{
-    AbstractVec, BinArithOp, CowState, EdgeId, LocalId, LocalOrConst, MiniBlock, MiniBlockId,
-    MiniCfg, MiniOp,
+    BinArithOp, CowState, EdgeId, LocalId, LocalOrConst, MiniBlock, MiniBlockId, MiniCfg, MiniOp,
 };
 use heapguard_models::{AbstractSize, CollectionOp};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_middle::mir::{
-    self, AggregateKind, BasicBlock, BinOp, Body, Operand, Place, Rvalue, StatementKind,
-    TerminatorKind,
+    self, AggregateKind, BasicBlock, BinOp, Body, Operand, Rvalue, StatementKind, TerminatorKind,
 };
 use rustc_middle::ty::{self, TyCtxt, TyKind, TypingEnv};
 use rustc_span::Spanned;
 
-/// Metadata about a resolved collection call terminator in a MIR basic block.
+/// Metadata about a resolved collection or unknown `&mut` call terminator in a MIR basic block.
 #[derive(Debug, Clone)]
-pub struct MirCollectionCallInfo {
-    pub edge_id: EdgeId,
-    pub op: CollectionOp,
-    pub elem_size: AbstractSize,
-    pub is_unknown_mutator: bool,
-    /// Optional interprocedural abstract Vec state returned by a helper constructor.
-    pub return_vec_state: Option<AbstractVec>,
+pub enum MirBlockCall {
+    /// A modeled collection operation tracked by the abstract interpreter.
+    Collection {
+        edge_id: EdgeId,
+        op: CollectionOp,
+        elem_size: AbstractSize,
+    },
+    /// An unmodeled call taking `&mut`: conservatively invalidates its arguments.
+    UnknownMutator,
 }
 
 /// Dense `cfglib::RootedView` over MIR basic blocks that can reach a normal `Return` terminator.
@@ -196,7 +199,7 @@ pub fn lower_mir_to_cfg<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     body: &Body<'tcx>,
-    block_calls: &FxHashMap<BasicBlock, MirCollectionCallInfo>,
+    block_calls: &FxHashMap<BasicBlock, MirBlockCall>,
 ) -> MiniCfg {
     let range_bounds = detect_range_locals(tcx, typing_env, body);
     let loops = detect_counted_loops(tcx, body, &range_bounds);
@@ -299,7 +302,7 @@ fn lower_block_ops<'tcx>(
     body: &Body<'tcx>,
     bb: BasicBlock,
     bb_data: &mir::BasicBlockData<'tcx>,
-    block_calls: &FxHashMap<BasicBlock, MirCollectionCallInfo>,
+    block_calls: &FxHashMap<BasicBlock, MirBlockCall>,
     out: &mut Vec<MiniOp>,
 ) {
     for stmt in &bb_data.statements {
@@ -360,19 +363,12 @@ fn lower_block_ops<'tcx>(
                     _,
                 ) => {
                     // Track fixed-size array length when coercing `&[T; N]` to `&[T]` (e.g. `extend_from_slice(&[1, 2, 3])`)
-                    let src_ty = op.ty(body, tcx).peel_refs();
-                    if let TyKind::Array(_, len_const) = src_ty.kind()
-                        && !ty::TypeVisitableExt::has_param(len_const)
-                        && !ty::TypeVisitableExt::has_escaping_bound_vars(len_const)
-                        && let Some(n) = len_const.try_to_target_usize(tcx)
-                    {
+                    if let Some(n) = const_array_len(tcx, op.ty(body, tcx)) {
                         out.push(MiniOp::AssignConstInt { dest, value: n });
                     }
                 }
                 Rvalue::Ref(_, _, target) | Rvalue::RawPtr(_, target) => {
-                    if target.projection.is_empty()
-                        || matches!(target.projection.as_slice(), [mir::ProjectionElem::Deref])
-                    {
+                    if is_plain_or_deref_place(target) {
                         out.push(MiniOp::AssignRef {
                             dest,
                             target: LocalId(target.local.as_u32()),
@@ -381,7 +377,7 @@ fn lower_block_ops<'tcx>(
                 }
                 Rvalue::Aggregate(kind, fields) => {
                     if let AggregateKind::Adt(adt_def_id, variant_idx, _, _, _) = kind.as_ref()
-                        && matches!(tcx.crate_name(adt_def_id.krate).as_str(), "alloc" | "std")
+                        && is_alloc_or_std_crate(tcx, *adt_def_id)
                         && tcx
                             .opt_item_name(*adt_def_id)
                             .is_some_and(|n| n.as_str() == "Cow")
@@ -417,37 +413,36 @@ fn lower_block_ops<'tcx>(
     } = &term.kind
         && let Some(info) = block_calls.get(&bb)
     {
-        if let Some(ret_vec) = &info.return_vec_state
-            && destination.projection.is_empty()
-        {
-            out.push(MiniOp::AssignVecState {
-                dest: LocalId(destination.local.as_u32()),
-                state: ret_vec.clone(),
-            });
-        }
-        if info.is_unknown_mutator {
-            for arg in args {
-                if let Some(local) = operand_local(&arg.node) {
-                    out.push(MiniOp::InvalidateLocal { local });
+        match info {
+            MirBlockCall::UnknownMutator => {
+                for arg in args {
+                    if let Some(local) = operand_local(&arg.node) {
+                        out.push(MiniOp::InvalidateLocal { local });
+                    }
                 }
             }
-        } else {
-            let dest = if destination.projection.is_empty() {
-                Some(LocalId(destination.local.as_u32()))
-            } else {
-                None
-            };
-            let (receiver, arg_int, const_arg) =
-                extract_collection_call_args(tcx, typing_env, info.op, args);
-            out.push(MiniOp::CollectionCall {
-                edge_id: info.edge_id,
-                op: info.op,
-                receiver,
-                dest,
-                arg_int,
-                const_arg,
-                elem_size: info.elem_size.clone(),
-            });
+            MirBlockCall::Collection {
+                edge_id,
+                op,
+                elem_size,
+            } => {
+                let dest = if destination.projection.is_empty() {
+                    Some(LocalId(destination.local.as_u32()))
+                } else {
+                    None
+                };
+                let (receiver, arg_int, const_arg) =
+                    extract_collection_call_args(tcx, typing_env, *op, args);
+                out.push(MiniOp::CollectionCall {
+                    edge_id: *edge_id,
+                    op: *op,
+                    receiver,
+                    dest,
+                    arg_int,
+                    const_arg,
+                    elem_size: elem_size.clone(),
+                });
+            }
         }
     }
 }
@@ -522,14 +517,7 @@ fn extract_collection_call_args<'tcx>(
 }
 
 pub(super) fn operand_local(op: &Operand<'_>) -> Option<LocalId> {
-    match op {
-        Operand::Copy(Place { local, projection }) | Operand::Move(Place { local, projection })
-            if projection.is_empty() =>
-        {
-            Some(LocalId(local.as_u32()))
-        }
-        _ => None,
-    }
+    operand_plain_local(op).map(|local| LocalId(local.as_u32()))
 }
 
 #[must_use]

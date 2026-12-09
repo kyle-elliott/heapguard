@@ -101,3 +101,39 @@ pub(crate) fn save<T: Serialize>(value: &T, path: &Path) -> Result<(), JsonFileE
     })?;
     fs::write(path, json).map_err(write_error)
 }
+
+/// Loads every `*.json` file in `dir`, returning the first read/parse error.
+pub(crate) fn load_dir<T: DeserializeOwned>(dir: &Path) -> Result<Vec<T>, JsonFileError> {
+    let entries = fs::read_dir(dir).map_err(|source| JsonFileError::Read {
+        path: dir.to_owned(),
+        source,
+    })?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| JsonFileError::Read {
+            path: dir.to_owned(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            out.push(load(&path)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Loads every readable `*.json` file in `dir`, skipping unreadable or incompatible files.
+pub(crate) fn load_dir_best_effort<T: DeserializeOwned>(dir: &Path) -> Vec<T> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Ok(doc) = load(&path)
+            {
+                out.push(doc);
+            }
+        }
+    }
+    out
+}

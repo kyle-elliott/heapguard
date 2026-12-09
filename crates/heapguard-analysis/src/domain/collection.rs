@@ -55,20 +55,20 @@ impl AbstractVec {
     #[must_use]
     /// An empty buffer of at least `cap` elements, as `Vec::with_capacity` makes it.
     pub fn with_capacity(cap: Interval, elem_size: AbstractSize) -> Self {
-        // `Vec::with_capacity(n)` guarantees `capacity >= n` (typically exact `n` for std Global).
-        let relation = if cap.definitely_nonzero() {
+        let mut av = Self {
+            len: Interval::exact(0),
+            capacity: Interval::at_least(cap.min),
+            elem_size,
+            relation: LenCapRelation::Unknown,
+        };
+        av.relation = if cap.definitely_nonzero() {
             LenCapRelation::StrictlyLess
         } else if cap.definitely_zero() {
             LenCapRelation::Equal
         } else {
             LenCapRelation::LessOrEqual
         };
-        Self {
-            len: Interval::exact(0),
-            capacity: Interval::at_least(cap.min),
-            elem_size,
-            relation,
-        }
+        av
     }
 
     #[must_use]
@@ -97,117 +97,17 @@ impl AbstractVec {
         self.elem_size == AbstractSize::Zero
     }
 
-    /// Allocation-free state update for `push` during fixpoint iterations that do not collect
-    /// diagnostics.
-    pub(crate) fn step_push(&mut self) {
-        let within = self.is_zst()
-            || self.len.definitely_lt(self.capacity)
-            || self.relation == LenCapRelation::StrictlyLess;
-        self.len = self.len.add_const(1);
-        if self.is_zst() {
-            return;
-        }
-        if within {
-            self.refresh_relation_after_grow_within_cap();
-        } else {
-            self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
-            self.relation = LenCapRelation::LessOrEqual;
-        }
+    const fn is_exact_len_eq_cap(&self) -> bool {
+        matches!(
+            (self.len.as_exact(), self.capacity.as_exact()),
+            (Some(l), Some(c)) if l == c
+        )
     }
 
-    /// Allocation-free state update for `push_loop` during fixpoint iterations.
-    pub(crate) fn step_push_loop(&mut self, trip_count: Interval) {
-        if self.is_zst() {
-            self.len = self.len.add(trip_count);
-            return;
-        }
-        if trip_count.definitely_zero() {
-            return;
-        }
-        let end_len = self.len.add(trip_count);
-        if let Some(end_max) = end_len.max
-            && end_max <= self.capacity.min
-        {
-            self.len = end_len;
-            self.relation = if end_max < self.capacity.min {
-                LenCapRelation::StrictlyLess
-            } else if self.len.as_exact() == self.capacity.as_exact() {
-                LenCapRelation::Equal
-            } else {
-                LenCapRelation::LessOrEqual
-            };
-        } else {
-            self.len = end_len;
-            self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
-            self.relation = LenCapRelation::LessOrEqual;
-        }
-    }
-
-    /// Allocation-free state update for `reserve` during fixpoint iterations.
-    pub(crate) fn step_reserve(&mut self, additional: Interval) {
-        if self.is_zst() || additional.definitely_zero() {
-            return;
-        }
-        let needed = self.len.add(additional);
-        if needed.definitely_le(self.capacity) {
-            return;
-        }
-        self.capacity = Interval::at_least(self.capacity.min.max(needed.min));
-        self.relation = if additional.definitely_nonzero() {
-            LenCapRelation::StrictlyLess
-        } else {
-            LenCapRelation::LessOrEqual
-        };
-    }
-
-    /// Allocation-free state update for `shrink_to_fit` during fixpoint iterations.
-    pub(crate) fn step_shrink_to_fit(&mut self) {
-        if self.is_zst()
-            || self.relation == LenCapRelation::Equal
-            || (self.len.as_exact().is_some() && self.len.as_exact() == self.capacity.as_exact())
-        {
-            return;
-        }
-        self.capacity = Interval::at_least(self.len.min);
-        self.relation = LenCapRelation::LessOrEqual;
-    }
-
-    /// Allocation-free state update for `resize` during fixpoint iterations.
-    pub(crate) fn step_resize(&mut self, new_len: Interval) {
-        if self.is_zst() {
-            self.len = new_len;
-            return;
-        }
-        if new_len.definitely_le(self.capacity) || new_len.definitely_le(self.len) {
-            self.len = new_len;
-            self.refresh_relation_after_grow_within_cap();
-        } else {
-            self.len = new_len;
-            self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
-            self.relation = LenCapRelation::LessOrEqual;
-        }
-    }
-
-    /// Allocation-free state update for `push_bulk` during fixpoint iterations.
-    pub(crate) fn step_push_bulk(&mut self, count: Interval) {
-        if self.is_zst() || count.definitely_zero() {
-            return;
-        }
-        let end_len = self.len.add(count);
-        if end_len.definitely_le(self.capacity) {
-            self.len = end_len;
-            self.refresh_relation_after_grow_within_cap();
-        } else {
-            self.len = end_len;
-            self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
-            self.relation = LenCapRelation::LessOrEqual;
-        }
-    }
-
-    fn refresh_relation_after_grow_within_cap(&mut self) {
+    const fn refresh_relation(&mut self) {
         self.relation = if self.len.definitely_lt(self.capacity) {
             LenCapRelation::StrictlyLess
-        } else if self.len.as_exact().is_some() && self.len.as_exact() == self.capacity.as_exact() {
+        } else if self.is_exact_len_eq_cap() {
             LenCapRelation::Equal
         } else if self.len.definitely_le(self.capacity) {
             LenCapRelation::LessOrEqual
@@ -216,85 +116,107 @@ impl AbstractVec {
         };
     }
 
+    fn grow_after_overflow(&mut self) {
+        self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
+        self.relation = LenCapRelation::LessOrEqual;
+    }
+
+    /// Allocation-free state update for `push` during fixpoint iterations.
+    pub(crate) fn step_push(&mut self) {
+        let _ = self.push_impl::<false>();
+    }
+
     /// Abstract transfer function for `Vec::push(value)`.
     pub fn push(&mut self) -> CollectionEffectOutcome {
+        self.push_impl::<true>()
+            .unwrap_or_else(|| CollectionEffectOutcome::Conditional {
+                size: self.elem_size.clone(),
+            })
+    }
+
+    fn push_impl<const RECORD: bool>(&mut self) -> Option<CollectionEffectOutcome> {
         if self.is_zst() {
             self.len = self.len.add_const(1);
-            return CollectionEffectOutcome::AllocationFree {
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: "zero-sized element type".into(),
-            };
+            });
         }
 
-        let outcome = if self.len.definitely_lt(self.capacity)
-            || self.relation == LenCapRelation::StrictlyLess
-        {
-            let detail = match (self.len.max, self.capacity.min) {
-                (Some(l), c) => format!("len ({l}) < capacity ({c})"),
-                _ => "len < capacity".into(),
-            };
-            CollectionEffectOutcome::AllocationFree { reason: detail }
-        } else if self.relation == LenCapRelation::Equal
-            || (self.len.as_exact().is_some() && self.len.as_exact() == self.capacity.as_exact())
-        {
-            let detail = match (self.len.as_exact(), self.capacity.as_exact()) {
-                (Some(l), Some(c)) => format!("capacity exhausted ({l}/{c})"),
-                _ => "len == capacity".into(),
-            };
-            CollectionEffectOutcome::CapacityExhausted {
-                size: self.elem_size.clone(),
-                detail,
-            }
+        let within =
+            self.len.definitely_lt(self.capacity) || self.relation == LenCapRelation::StrictlyLess;
+        let outcome = if RECORD {
+            Some(if within {
+                let detail = match (self.len.max, self.capacity.min) {
+                    (Some(l), c) => format!("len ({l}) < capacity ({c})"),
+                    _ => "len < capacity".into(),
+                };
+                CollectionEffectOutcome::AllocationFree { reason: detail }
+            } else if self.relation == LenCapRelation::Equal || self.is_exact_len_eq_cap() {
+                let detail = match (self.len.as_exact(), self.capacity.as_exact()) {
+                    (Some(l), Some(c)) => format!("capacity exhausted ({l}/{c})"),
+                    _ => "len == capacity".into(),
+                };
+                CollectionEffectOutcome::CapacityExhausted {
+                    size: self.elem_size.clone(),
+                    detail,
+                }
+            } else {
+                CollectionEffectOutcome::Conditional {
+                    size: self.elem_size.clone(),
+                }
+            })
         } else {
-            CollectionEffectOutcome::Conditional {
-                size: self.elem_size.clone(),
-            }
+            None
         };
 
-        // Post-state update: `len' = len + 1`
         self.len = self.len.add_const(1);
-        match outcome {
-            CollectionEffectOutcome::AllocationFree { .. } => {
-                self.relation = if self.len.definitely_lt(self.capacity) {
-                    LenCapRelation::StrictlyLess
-                } else if self.len.as_exact().is_some()
-                    && self.len.as_exact() == self.capacity.as_exact()
-                {
-                    LenCapRelation::Equal
-                } else if self.len.definitely_le(self.capacity) {
-                    LenCapRelation::LessOrEqual
-                } else {
-                    LenCapRelation::Unknown
-                };
-            }
-            CollectionEffectOutcome::CapacityExhausted { .. }
-            | CollectionEffectOutcome::Conditional { .. } => {
-                // After a growth, capacity is at least `len'`, usually doubled.
-                let new_min_cap = self.capacity.min.max(self.len.min);
-                self.capacity = Interval::at_least(new_min_cap);
-                self.relation = LenCapRelation::LessOrEqual;
-            }
+        if within {
+            self.refresh_relation();
+        } else {
+            self.grow_after_overflow();
         }
-
         outcome
+    }
+
+    /// `push_within_capacity`: increases length by at most 1 without ever growing the buffer.
+    pub(crate) fn push_within_capacity(&mut self) {
+        let max_len = self.len.add_const(1).min_bound(self.capacity);
+        self.len = self.len.join(max_len);
+        self.refresh_relation();
+    }
+
+    /// Allocation-free state update for `push_loop` during fixpoint iterations.
+    pub(crate) fn step_push_loop(&mut self, trip_count: Interval) {
+        let _ = self.push_loop_impl::<false>(trip_count);
     }
 
     /// Abstract transfer function for a loop executing `push` `trip_count` times
     /// (e.g., `for i in 0..128 { v.push(i); }`).
     pub fn push_loop(&mut self, trip_count: Interval) -> CollectionEffectOutcome {
+        self.push_loop_impl::<true>(trip_count).unwrap_or_else(|| {
+            CollectionEffectOutcome::Conditional {
+                size: self.elem_size.clone(),
+            }
+        })
+    }
+
+    fn push_loop_impl<const RECORD: bool>(
+        &mut self,
+        trip_count: Interval,
+    ) -> Option<CollectionEffectOutcome> {
         if self.is_zst() {
             self.len = self.len.add(trip_count);
-            return CollectionEffectOutcome::AllocationFree {
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: "zero-sized element type".into(),
-            };
+            });
         }
-
         if trip_count.definitely_zero() {
-            return CollectionEffectOutcome::AllocationFree {
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: "0 loop iterations".into(),
-            };
+            });
         }
 
-        // All iterations stay within capacity iff `len_max + trip_max <= cap_min`!
+        // All iterations stay within capacity iff `len_max + trip_max <= cap_min`.
         let end_len = self.len.add(trip_count);
         if let Some(end_max) = end_len.max
             && end_max <= self.capacity.min
@@ -302,96 +224,84 @@ impl AbstractVec {
             let start_min = self.len.min;
             let cap_min = self.capacity.min;
             self.len = end_len;
-            self.relation = if end_max < cap_min {
-                LenCapRelation::StrictlyLess
-            } else if self.len.as_exact() == self.capacity.as_exact() {
-                LenCapRelation::Equal
-            } else {
-                LenCapRelation::LessOrEqual
-            };
-            return CollectionEffectOutcome::AllocationFree {
+            self.refresh_relation();
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: format!(
                     "loop pushes ({start_min}..{end_max}) stay within capacity ({cap_min})"
                 ),
-            };
+            });
         }
 
-        // Otherwise capacity may be exhausted during the loop
         self.len = end_len;
-        self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
-        self.relation = LenCapRelation::LessOrEqual;
-        CollectionEffectOutcome::Conditional {
+        self.grow_after_overflow();
+        RECORD.then(|| CollectionEffectOutcome::Conditional {
             size: self.elem_size.clone(),
-        }
+        })
+    }
+
+    /// Allocation-free state update for `reserve` during fixpoint iterations.
+    pub(crate) fn step_reserve(&mut self, additional: Interval) {
+        let _ = self.reserve_impl::<false>(additional);
     }
 
     /// Abstract transfer function for `Vec::reserve(additional)`.
     pub fn reserve(&mut self, additional: Interval) -> CollectionEffectOutcome {
+        self.reserve_impl::<true>(additional).unwrap_or_else(|| {
+            CollectionEffectOutcome::Conditional {
+                size: self.elem_size.clone(),
+            }
+        })
+    }
+
+    fn reserve_impl<const RECORD: bool>(
+        &mut self,
+        additional: Interval,
+    ) -> Option<CollectionEffectOutcome> {
         if self.is_zst() || additional.definitely_zero() {
-            return CollectionEffectOutcome::AllocationFree {
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: "zero additional capacity or ZST".into(),
-            };
+            });
         }
 
         let needed = self.len.add(additional);
         if needed.definitely_le(self.capacity) {
-            return CollectionEffectOutcome::AllocationFree {
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: "len + additional <= capacity".into(),
-            };
+            });
         }
 
-        let new_min_cap = self.capacity.min.max(needed.min);
-        self.capacity = Interval::at_least(new_min_cap);
+        self.capacity = Interval::at_least(self.capacity.min.max(needed.min));
         self.relation = if additional.definitely_nonzero() {
             LenCapRelation::StrictlyLess
         } else {
             LenCapRelation::LessOrEqual
         };
-        CollectionEffectOutcome::Conditional {
+        RECORD.then(|| CollectionEffectOutcome::Conditional {
             size: self.elem_size.clone(),
-        }
+        })
     }
 
     /// `clear`: the length becomes zero and the buffer stays.
     pub fn clear(&mut self) {
         self.len = Interval::exact(0);
-        self.relation = if self.capacity.definitely_nonzero() {
-            LenCapRelation::StrictlyLess
-        } else if self.capacity.definitely_zero() {
-            LenCapRelation::Equal
-        } else {
-            LenCapRelation::LessOrEqual
-        };
+        self.refresh_relation();
     }
 
     /// `pop`: the length shrinks by one.
     pub fn pop(&mut self) {
         self.len = self.len.sub_const(1);
-        self.relation = if self.len.definitely_lt(self.capacity) {
-            LenCapRelation::StrictlyLess
-        } else if self.len.definitely_le(self.capacity) {
-            LenCapRelation::LessOrEqual
-        } else {
-            LenCapRelation::Unknown
-        };
+        self.refresh_relation();
     }
 
     /// `truncate`: the length shrinks to at most `new_len`.
     pub fn truncate(&mut self, new_len: Interval) {
-        let min = self.len.min.min(new_len.min);
-        let max = match (self.len.max, new_len.max) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        self.len = Interval { min, max };
-        self.relation = if self.len.definitely_lt(self.capacity) {
-            LenCapRelation::StrictlyLess
-        } else if self.len.definitely_le(self.capacity) {
-            LenCapRelation::LessOrEqual
-        } else {
-            LenCapRelation::Unknown
-        };
+        self.len = self.len.min_bound(new_len);
+        self.refresh_relation();
+    }
+
+    /// Allocation-free state update for `shrink_to_fit` during fixpoint iterations.
+    pub(crate) fn step_shrink_to_fit(&mut self) {
+        let _ = self.shrink_to_fit_impl::<false>();
     }
 
     /// Abstract transfer function for `Vec::shrink_to_fit` and `Vec::shrink_to`.
@@ -399,113 +309,151 @@ impl AbstractVec {
     /// When `len == capacity`, shrinking is a no-op; otherwise capacity may shrink down to `len`,
     /// so subsequent pushes can no longer rely on prior spare capacity.
     pub fn shrink_to_fit(&mut self) -> CollectionEffectOutcome {
+        self.shrink_to_fit_impl::<true>()
+            .unwrap_or_else(|| CollectionEffectOutcome::Conditional {
+                size: self.elem_size.clone(),
+            })
+    }
+
+    fn shrink_to_fit_impl<const RECORD: bool>(&mut self) -> Option<CollectionEffectOutcome> {
         if self.is_zst() {
-            return CollectionEffectOutcome::AllocationFree {
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: "zero-sized element type".into(),
-            };
+            });
         }
-        if self.relation == LenCapRelation::Equal
-            || (self.len.as_exact().is_some() && self.len.as_exact() == self.capacity.as_exact())
-        {
-            return CollectionEffectOutcome::AllocationFree {
+        if self.relation == LenCapRelation::Equal || self.is_exact_len_eq_cap() {
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: "len == capacity".into(),
-            };
+            });
         }
         self.capacity = Interval::at_least(self.len.min);
         self.relation = LenCapRelation::LessOrEqual;
-        CollectionEffectOutcome::Conditional {
+        RECORD.then(|| CollectionEffectOutcome::Conditional {
             size: self.elem_size.clone(),
-        }
+        })
+    }
+
+    /// Allocation-free state update for `resize` during fixpoint iterations.
+    pub(crate) fn step_resize(&mut self, new_len: Interval) {
+        let _ = self.resize_impl::<false>(new_len);
     }
 
     /// Abstract transfer function for `Vec::resize(new_len, ...)` and `Vec::resize_with(new_len, ...)`.
     pub fn resize(&mut self, new_len: Interval) -> CollectionEffectOutcome {
+        self.resize_impl::<true>(new_len)
+            .unwrap_or_else(|| CollectionEffectOutcome::Conditional {
+                size: self.elem_size.clone(),
+            })
+    }
+
+    fn resize_impl<const RECORD: bool>(
+        &mut self,
+        new_len: Interval,
+    ) -> Option<CollectionEffectOutcome> {
         if self.is_zst() {
             self.len = new_len;
-            return CollectionEffectOutcome::AllocationFree {
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: "zero-sized element type".into(),
-            };
+            });
         }
         if new_len.definitely_le(self.capacity) || new_len.definitely_le(self.len) {
             let cap_min = self.capacity.min;
             let max_len = new_len.max.unwrap_or(new_len.min);
             self.len = new_len;
-            self.relation = if self.len.definitely_lt(self.capacity) {
-                LenCapRelation::StrictlyLess
-            } else if self.len.as_exact().is_some()
-                && self.len.as_exact() == self.capacity.as_exact()
-            {
-                LenCapRelation::Equal
-            } else {
-                LenCapRelation::LessOrEqual
-            };
-            return CollectionEffectOutcome::AllocationFree {
+            self.refresh_relation();
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: format!("new len ({max_len}) <= capacity ({cap_min})"),
-            };
+            });
         }
-        let outcome = if self.capacity.max.is_some_and(|c| new_len.min > c) {
-            CollectionEffectOutcome::CapacityExhausted {
-                size: self.elem_size.clone(),
-                detail: format!(
-                    "resize ({}) > capacity ({})",
-                    new_len.min, self.capacity.min
-                ),
-            }
+        let outcome = if RECORD {
+            Some(if self.capacity.max.is_some_and(|c| new_len.min > c) {
+                CollectionEffectOutcome::CapacityExhausted {
+                    size: self.elem_size.clone(),
+                    detail: format!(
+                        "resize ({}) > capacity ({})",
+                        new_len.min, self.capacity.min
+                    ),
+                }
+            } else {
+                CollectionEffectOutcome::Conditional {
+                    size: self.elem_size.clone(),
+                }
+            })
         } else {
-            CollectionEffectOutcome::Conditional {
-                size: self.elem_size.clone(),
-            }
+            None
         };
         self.len = new_len;
-        self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
-        self.relation = LenCapRelation::LessOrEqual;
+        self.grow_after_overflow();
         outcome
+    }
+
+    /// Allocation-free state update for `push_bulk` during fixpoint iterations.
+    pub(crate) fn step_push_bulk(&mut self, count: Interval) {
+        let _ = self.push_bulk_impl::<false>(count);
     }
 
     /// Abstract transfer function for pushing `count` items/bytes at once
     /// (e.g., `String::push_str("abc")` with known byte length `count = [3, 3]`).
     pub fn push_bulk(&mut self, count: Interval) -> CollectionEffectOutcome {
-        if self.is_zst() || count.definitely_zero() {
-            return CollectionEffectOutcome::AllocationFree {
+        self.push_bulk_impl::<true>(count)
+            .unwrap_or_else(|| CollectionEffectOutcome::Conditional {
+                size: self.elem_size.clone(),
+            })
+    }
+
+    fn push_bulk_impl<const RECORD: bool>(
+        &mut self,
+        count: Interval,
+    ) -> Option<CollectionEffectOutcome> {
+        if self.is_zst() {
+            self.len = self.len.add(count);
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: "zero-length push or ZST".into(),
-            };
+            });
+        }
+        if count.definitely_zero() {
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
+                reason: "zero-length push or ZST".into(),
+            });
         }
         let end_len = self.len.add(count);
         if end_len.definitely_le(self.capacity) {
             let cap_min = self.capacity.min;
             let end_max = end_len.max.unwrap_or(end_len.min);
             self.len = end_len;
-            self.relation = if self.len.definitely_lt(self.capacity) {
-                LenCapRelation::StrictlyLess
-            } else if self.len.as_exact().is_some()
-                && self.len.as_exact() == self.capacity.as_exact()
-            {
-                LenCapRelation::Equal
-            } else {
-                LenCapRelation::LessOrEqual
-            };
-            return CollectionEffectOutcome::AllocationFree {
+            self.refresh_relation();
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: format!("bulk push ({end_max}) stays within capacity ({cap_min})"),
-            };
+            });
         }
 
-        let detail = match (
-            self.len.as_exact(),
-            count.as_exact(),
-            self.capacity.as_exact(),
-        ) {
-            (Some(l), Some(n), Some(c)) if l + n > c => {
-                format!("capacity exhausted ({} > {c})", l + n)
-            }
-            _ => "capacity exhausted".into(),
+        let outcome = if RECORD {
+            Some(if self.capacity.max.is_some_and(|c| end_len.min > c) {
+                let detail = match (
+                    self.len.as_exact(),
+                    count.as_exact(),
+                    self.capacity.as_exact(),
+                ) {
+                    (Some(l), Some(n), Some(c)) => {
+                        format!("capacity exhausted ({} > {c})", l.saturating_add(n))
+                    }
+                    _ => "capacity exhausted".into(),
+                };
+                CollectionEffectOutcome::CapacityExhausted {
+                    size: self.elem_size.clone(),
+                    detail,
+                }
+            } else {
+                CollectionEffectOutcome::Conditional {
+                    size: self.elem_size.clone(),
+                }
+            })
+        } else {
+            None
         };
         self.len = end_len;
-        self.capacity = Interval::at_least(self.capacity.min.max(self.len.min));
-        self.relation = LenCapRelation::LessOrEqual;
-        CollectionEffectOutcome::CapacityExhausted {
-            size: self.elem_size.clone(),
-            detail,
-        }
+        self.grow_after_overflow();
+        outcome
     }
 
     #[must_use]
@@ -516,6 +464,17 @@ impl AbstractVec {
             capacity: self.capacity.join(other.capacity),
             elem_size: self.elem_size.join(&other.elem_size),
             relation: self.relation.join(other.relation),
+        }
+    }
+
+    #[must_use]
+    /// Widening of `self` by `next` at loop headers so growing bounds terminate.
+    pub fn widen(&self, next: &Self) -> Self {
+        Self {
+            len: self.len.widen(next.len),
+            capacity: self.capacity.widen(next.capacity),
+            elem_size: self.elem_size.join(&next.elem_size),
+            relation: self.relation.join(next.relation),
         }
     }
 }
@@ -566,6 +525,18 @@ impl AbstractValue {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Self::Int(a.join(*b)),
             (Self::Vec(a), Self::Vec(b)) => Self::Vec(a.join(b)),
+            (Self::Cow(a), Self::Cow(b)) => Self::Cow(a.join(*b)),
+            (Self::RefTo(a), Self::RefTo(b)) if a == b => Self::RefTo(*a),
+            _ => Self::Unknown,
+        }
+    }
+
+    #[must_use]
+    /// Widening of `self` by `next` at loop headers.
+    pub fn widen(&self, next: &Self) -> Self {
+        match (self, next) {
+            (Self::Int(a), Self::Int(b)) => Self::Int(a.widen(*b)),
+            (Self::Vec(a), Self::Vec(b)) => Self::Vec(a.widen(b)),
             (Self::Cow(a), Self::Cow(b)) => Self::Cow(a.join(*b)),
             (Self::RefTo(a), Self::RefTo(b)) if a == b => Self::RefTo(*a),
             _ => Self::Unknown,

@@ -9,13 +9,16 @@ mod runtime;
 
 use analysis::execute_analysis;
 use anyhow::{Context, Result};
-use args::{CheckArgs, CommonArgs, DiffArgs, HotspotsArgs, InspectArgs, SummaryArgs};
+use args::{
+    CheckArgs, CommonArgs, DiffArgs, HotspotsArgs, InspectArgs, SummaryArgs, extend_unique,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::HeapGuardFileConfig;
 use heapguard_report::{
-    FunctionMatch, FunctionReportEntry, LintCategory, WorkspaceReport, diff_reports, render_diff,
+    DiagnosticFilter, FunctionMatch, WorkspaceReport, diff_reports, render_diff,
     render_effect_card, render_hotspots, render_workspace_summary, to_sarif,
 };
+use serde::Deserialize;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -44,8 +47,9 @@ enum SubCmd {
     Diff(DiffArgs),
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-enum AnalysisMode {
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AnalysisMode {
     /// Local MIR + available upstream MIR + stdlib semantic models.
     Fast,
     /// Cross-crate summary caching in dependency order across the workspace.
@@ -105,7 +109,7 @@ fn load_and_merge_config(common: &mut CommonArgs) -> Result<Option<HeapGuardFile
     if let Some((_path, cfg)) =
         HeapGuardFileConfig::load(common.config.as_deref(), common.manifest_path.as_deref())?
     {
-        common.merge_file_config(&cfg)?;
+        common.merge_file_config(&cfg);
         return Ok(Some(cfg));
     }
     Ok(None)
@@ -116,30 +120,18 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
         args.deny_alloc |= cfg.deny_alloc;
         args.no_unknown |= cfg.no_unknown;
         args.ignore_cold |= cfg.ignore_cold;
-        for f in cfg.assert_alloc_free {
-            if !args.assert_alloc_free.contains(&f) {
-                args.assert_alloc_free.push(f);
-            }
-        }
-        for f in cfg.assert_alloc_free_prefix {
-            if !args.assert_alloc_free_prefix.contains(&f) {
-                args.assert_alloc_free_prefix.push(f);
-            }
-        }
+        extend_unique(&mut args.assert_alloc_free, cfg.assert_alloc_free);
+        extend_unique(
+            &mut args.assert_alloc_free_prefix,
+            cfg.assert_alloc_free_prefix,
+        );
     }
-    let quiet = matches!(args.format, OutputFormat::Json | OutputFormat::Sarif);
-    let mut report = execute_analysis(&args.common, quiet)?;
-    for c in &mut report.crates {
-        c.diagnostics.retain(|d| {
-            let unknown = d.category == LintCategory::HeapUnknownEffect;
-            !((args.no_unknown && unknown) || (args.ignore_cold && d.cold))
-        });
-    }
-    // The allocation-free status the gates check.
-    let ignore_cold = args.ignore_cold;
-    let allocation_free = |func: &FunctionReportEntry| {
-        func.allocation_free || (ignore_cold && func.hot_allocation_free)
+    let filter = DiagnosticFilter {
+        ignore_cold: args.ignore_cold,
+        no_unknown: args.no_unknown,
     };
+    let quiet = matches!(args.format, OutputFormat::Json | OutputFormat::Sarif);
+    let report = execute_analysis(&args.common, filter, quiet)?;
 
     match args.format {
         OutputFormat::Terminal => {}
@@ -160,7 +152,7 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     if let Some(out) = &args.output
         && matches!(args.format, OutputFormat::Terminal | OutputFormat::Summary)
     {
-        report.write_json(out)?;
+        report.save_json(out)?;
     }
 
     let mut failed = false;
@@ -168,7 +160,7 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     // Enforce in-source `#[doc(alias = "heapguard::alloc_free")]` / `/// @heapguard:alloc_free` markers
     for c in &report.crates {
         for func in &c.functions {
-            if func.asserted_alloc_free && !allocation_free(func) {
+            if func.asserted_alloc_free && !func.is_allocation_free(filter.ignore_cold) {
                 eprintln!(
                     "heapguard: FAILED in-source alloc_free assertion for `{}::{}`:",
                     c.crate_name, func.display_name
@@ -197,7 +189,7 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
             continue;
         }
         for (crate_name, func) in matches {
-            if !allocation_free(func) {
+            if !func.is_allocation_free(filter.ignore_cold) {
                 eprintln!(
                     "heapguard: FAILED allocation-free assertion for `{}::{}`:",
                     crate_name, func.display_name
@@ -214,7 +206,7 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
             .crates
             .iter()
             .flat_map(|c| c.diagnostics.iter())
-            .filter(|d| d.category != heapguard_report::LintCategory::HeapDeallocation)
+            .filter(|d| d.category.blocks_deny_alloc())
             .count();
         if alloc_diags > 0 {
             eprintln!(
@@ -232,8 +224,9 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
 }
 
 fn cmd_inspect(mut args: InspectArgs) -> Result<ExitCode> {
-    let _ = load_and_merge_config(&mut args.common)?;
-    let report = execute_analysis(&args.common, true)?;
+    let filter = load_and_merge_config(&mut args.common)?
+        .map_or_else(DiagnosticFilter::default, |cfg| cfg.filter());
+    let report = execute_analysis(&args.common, filter, true)?;
     let matches = report.find_functions(&args.query, FunctionMatch::Substring);
     if matches.is_empty() {
         eprintln!("No functions matched `{}`.", args.query);
@@ -261,15 +254,17 @@ fn cmd_inspect(mut args: InspectArgs) -> Result<ExitCode> {
 }
 
 fn cmd_summary(mut args: SummaryArgs) -> Result<ExitCode> {
-    let _ = load_and_merge_config(&mut args.common)?;
-    let report = execute_analysis(&args.common, true)?;
+    let filter = load_and_merge_config(&mut args.common)?
+        .map_or_else(DiagnosticFilter::default, |cfg| cfg.filter());
+    let report = execute_analysis(&args.common, filter, true)?;
     print!("{}", render_workspace_summary(&report));
     Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_hotspots(mut args: HotspotsArgs) -> Result<ExitCode> {
-    let _ = load_and_merge_config(&mut args.common)?;
-    let report = execute_analysis(&args.common, true)?;
+    let filter = load_and_merge_config(&mut args.common)?
+        .map_or_else(DiagnosticFilter::default, |cfg| cfg.filter());
+    let report = execute_analysis(&args.common, filter, true)?;
     print!("{}", render_hotspots(&report, args.top));
     Ok(ExitCode::SUCCESS)
 }

@@ -1,5 +1,6 @@
 //! The heap effect lattice: the effects of one call or function, and the auxiliary effects.
 
+use crate::types::AllocationKind;
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -128,13 +129,45 @@ impl EffectSummary {
         }
     }
 
-    /// Lattice join used during interprocedural may-effect propagation.
+    /// Sequential composition with a conditional branch (`A; maybe B`): `may` unions and
+    /// `incomplete` ors, while `self.must` is preserved.
     #[must_use]
-    pub const fn union_may(self, other: Self) -> Self {
+    pub const fn seq_conditional(self, other: Self) -> Self {
         Self {
             may: self.may.union(other.may),
-            must: self.must.intersection(other.must),
+            must: self.must,
             incomplete: self.incomplete || other.incomplete,
+        }
+    }
+
+    /// Canonical [`AllocationKind`] classification of a non-allocation-free summary.
+    ///
+    /// - When neither allocation nor reallocation may occur, `incomplete` classifies as
+    ///   [`AllocationKind::Unknown`] (so unknown effects are never hidden behind
+    ///   [`AllocationKind::Deallocation`]); otherwise pure deallocation classifies as
+    ///   [`AllocationKind::Deallocation`].
+    /// - When allocation or reallocation may occur, `is_transitive` selects
+    ///   [`AllocationKind::Transitive`], definite allocation selects [`AllocationKind::Direct`],
+    ///   reallocation-without-allocation selects [`AllocationKind::Reallocation`], and
+    ///   conditional allocation selects [`AllocationKind::Conditional`].
+    #[must_use]
+    pub const fn classify(self, is_transitive: bool) -> AllocationKind {
+        if !self.may.allocates_or_reallocates() {
+            if self.incomplete {
+                AllocationKind::Unknown
+            } else if self.may_deallocate() {
+                AllocationKind::Deallocation
+            } else {
+                AllocationKind::Direct
+            }
+        } else if is_transitive {
+            AllocationKind::Transitive
+        } else if self.must_allocate() {
+            AllocationKind::Direct
+        } else if self.may_reallocate() && !self.may_allocate() {
+            AllocationKind::Reallocation
+        } else {
+            AllocationKind::Conditional
         }
     }
 
@@ -217,6 +250,15 @@ impl From<HeapEffects> for ExtendedEffects {
     }
 }
 
+/// Returns true if `def_path` is a standard-library panic or OOM abort entry point.
+#[must_use]
+pub fn is_stdlib_panic_path(def_path: &str) -> bool {
+    def_path.contains("::panicking::")
+        || def_path.starts_with("std::rt::panic")
+        || def_path.ends_with("::panic_fmt")
+        || def_path.ends_with("::handle_alloc_error")
+}
+
 /// Classify auxiliary non-heap effects (atomics, locks, blocking, panics, I/O, FFI) from a def-path.
 #[must_use]
 pub fn classify_extended_effects(def_path: &str, is_foreign_ffi: bool) -> ExtendedEffects {
@@ -247,10 +289,7 @@ pub fn classify_extended_effects(def_path: &str, is_foreign_ffi: bool) -> Extend
     {
         fx |= ExtendedEffects::BLOCKING;
     }
-    if def_path.contains("::panicking::")
-        || def_path.starts_with("std::rt::panic")
-        || def_path.ends_with("::panic_fmt")
-        || def_path.ends_with("::handle_alloc_error")
+    if is_stdlib_panic_path(def_path)
         || def_path.ends_with("::unwrap")
         || def_path.ends_with("::expect")
     {

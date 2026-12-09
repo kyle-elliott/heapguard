@@ -137,6 +137,22 @@ impl Interval {
     }
 
     #[must_use]
+    /// Element-wise minimum of two intervals (used for `Vec::truncate`).
+    pub const fn min_bound(self, other: Self) -> Self {
+        let min = if self.min < other.min {
+            self.min
+        } else {
+            other.min
+        };
+        let max = match (self.max, other.max) {
+            (Some(a), Some(b)) => Some(if a < b { a } else { b }),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        Self { min, max }
+    }
+
+    #[must_use]
     /// The least interval that covers both intervals.
     pub const fn join(self, other: Self) -> Self {
         let min = if self.min < other.min {

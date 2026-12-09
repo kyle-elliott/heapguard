@@ -21,6 +21,23 @@ pub enum AllocationKind {
     Unknown,
 }
 
+impl AllocationKind {
+    /// Priority rank used when deduplicating multiple effects at the same span or picking a
+    /// function's primary witness: lower value wins (`Direct` > `Conditional` > `Reallocation` >
+    /// `Transitive` > `Unknown` > `Deallocation`).
+    #[must_use]
+    pub const fn priority_rank(self) -> u8 {
+        match self {
+            Self::Direct => 0,
+            Self::Conditional => 1,
+            Self::Reallocation => 2,
+            Self::Transitive => 3,
+            Self::Unknown => 4,
+            Self::Deallocation => 5,
+        }
+    }
+}
+
 /// Abstract representation of an allocation's byte size.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum AbstractSize {
@@ -71,34 +88,29 @@ impl AbstractSize {
         }
     }
 
+    /// Numeric `(min, max)` byte bounds for finite/interval sizes.
+    const fn as_bounds(&self) -> Option<(u64, Option<u64>)> {
+        match self {
+            Self::Zero => Some((0, Some(0))),
+            Self::Exact(n) => Some((*n, Some(*n))),
+            Self::Interval { min, max } => Some((*min, *max)),
+            Self::Symbolic(_) | Self::Unknown => None,
+        }
+    }
+
     /// The least size that covers both sizes.
     #[must_use]
     pub fn join(&self, other: &Self) -> Self {
         if self == other {
             return self.clone();
         }
-        match (self, other) {
-            (Self::Zero, Self::Exact(b)) | (Self::Exact(b), Self::Zero) => Self::Interval {
-                min: 0,
-                max: Some(*b),
-            },
-            (Self::Exact(a), Self::Exact(b)) => Self::Interval {
-                min: (*a).min(*b),
-                max: Some((*a).max(*b)),
-            },
-            (Self::Interval { min: a1, max: b1 }, Self::Interval { min: a2, max: b2 }) => {
-                Self::Interval {
-                    min: (*a1).min(*a2),
-                    max: match (b1, b2) {
-                        (Some(x), Some(y)) => Some((*x).max(*y)),
-                        _ => None,
-                    },
-                }
-            }
-            (Self::Exact(a), Self::Interval { min, max })
-            | (Self::Interval { min, max }, Self::Exact(a)) => Self::Interval {
-                min: (*a).min(*min),
-                max: max.map(|m| m.max(*a)),
+        match (self.as_bounds(), other.as_bounds()) {
+            (Some((a_min, a_max)), Some((b_min, b_max))) => Self::Interval {
+                min: a_min.min(b_min),
+                max: match (a_max, b_max) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    _ => None,
+                },
             },
             _ => Self::Unknown,
         }
@@ -173,12 +185,12 @@ impl AbstractPredicate {
             Self::NonZeroCapacity => "capacity > 0",
             Self::BorrowedVariant => "borrowed variant",
             Self::IteratorDependent => "iterator-dependent",
-            Self::UnresolvedDynamicDispatch => "unresolved dynamic dispatch",
-            Self::UnresolvedTypeParameter => "trait method of a type parameter",
-            Self::UnresolvedFunctionPointer => "unresolved function pointer",
-            Self::OpaqueExternal => "opaque external call",
-            Self::ForeignFunction => "FFI boundary",
-            Self::MissingMir => "upstream MIR unavailable",
+            Self::UnresolvedDynamicDispatch => UnresolvedReason::DynamicDispatch.label(),
+            Self::UnresolvedTypeParameter => UnresolvedReason::TypeParameter.label(),
+            Self::UnresolvedFunctionPointer => UnresolvedReason::FunctionPointer.label(),
+            Self::OpaqueExternal => UnresolvedReason::OpaqueExternal.label(),
+            Self::ForeignFunction => UnresolvedReason::ForeignFunction.label(),
+            Self::MissingMir => UnresolvedReason::MissingMir.label(),
             Self::Custom(s) => s.as_str(),
             Self::Unknown => "unknown condition",
         }

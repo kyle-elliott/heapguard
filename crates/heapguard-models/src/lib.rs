@@ -7,16 +7,18 @@ mod terminals;
 mod types;
 
 #[doc(inline)]
-pub use effects::{EffectSummary, ExtendedEffects, HeapEffects, classify_extended_effects};
+pub use effects::{
+    EffectSummary, ExtendedEffects, HeapEffects, classify_extended_effects, is_stdlib_panic_path,
+};
 #[doc(inline)]
 pub use stdlib::{
-    CallTypeContext, CollectTarget, CollectionOp, ElementLayout, InPlaceCollect, ModelGuarantee,
-    ModelLookup, ModelRegistry, SemanticModelSummary,
+    CallTypeContext, CollectTarget, CollectionOp, CompanionKind, ElemCloneSource, ElementLayout,
+    InPlaceCollect, ModelGuarantee, ModelLookup, ModelRegistry, SemanticModelSummary,
 };
 #[doc(inline)]
 pub use terminals::{
     AllocatorTerminal, AllocatorTerminalKind, match_allocator_terminal, normalize_def_path,
-    normalize_def_path_cow,
+    normalize_def_path_cow, path_ends_with,
 };
 #[doc(inline)]
 pub use types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, UnresolvedReason};

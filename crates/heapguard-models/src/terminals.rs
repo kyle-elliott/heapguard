@@ -46,6 +46,26 @@ pub struct AllocatorTerminal {
     pub size: AbstractSize,
 }
 
+impl AllocatorTerminal {
+    /// Construct an unconditional Layer 1 allocator terminal with unknown byte size.
+    #[must_use]
+    fn definite(
+        kind: AllocatorTerminalKind,
+        canonical_name: impl Into<String>,
+        effect: HeapEffects,
+    ) -> Self {
+        let effects = EffectSummary::definite(effect);
+        Self {
+            kind,
+            canonical_name: canonical_name.into(),
+            effects,
+            allocation_kind: effects.classify(false),
+            predicate: AbstractPredicate::Always,
+            size: AbstractSize::Unknown,
+        }
+    }
+}
+
 /// Normalize a Rust def-path or pretty-printed symbol for reliable matching, borrowing `raw`
 /// without allocating when it is already normalized.
 ///
@@ -126,6 +146,15 @@ fn canonicalize_std_prefix_in_place(mut path: String) -> String {
                 "std::collections::BinaryHeap::",
                 "alloc::collections::binary_heap::BinaryHeap::",
             ),
+            (
+                "std::collections::HashMap::",
+                "std::collections::hash::map::HashMap::",
+            ),
+            (
+                "std::collections::HashSet::",
+                "std::collections::hash::set::HashSet::",
+            ),
+            ("std::ffi::c_str::", "alloc::ffi::c_str::"),
             ("std::str::", "alloc::str::"),
             ("std::slice::", "alloc::slice::"),
             ("std::alloc::Global::", "alloc::alloc::Global::"),
@@ -235,15 +264,10 @@ fn split_leading_angle_group(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn path_matches_custom(norm: &str, custom_norm: &str) -> bool {
-    if norm == custom_norm {
-        return true;
-    }
-    if norm.len() > custom_norm.len() + 2 && norm.ends_with(custom_norm) {
-        let prefix = &norm[..norm.len() - custom_norm.len()];
-        return prefix.ends_with("::");
-    }
-    false
+/// Returns true if `name` equals `suffix` or ends with `::suffix` on a path segment boundary.
+#[must_use]
+pub fn path_ends_with(name: &str, suffix: &str) -> bool {
+    name == suffix || name.strip_suffix(suffix).is_some_and(|p| p.ends_with("::"))
 }
 
 /// Match a canonical def-path or link symbol against Layer 1 allocator terminals.
@@ -253,53 +277,62 @@ pub fn match_allocator_terminal(
     link_symbol: Option<&str>,
     custom_allocators: &[String],
 ) -> Option<AllocatorTerminal> {
+    match_terminal_or_normalize(def_path, link_symbol, custom_allocators, false).ok()
+}
+
+/// Match Layer 1 terminals, returning either the matched terminal (`Ok`) or the normalized path
+/// (`Err`) so Layer 2 lookup can reuse it without re-normalizing.
+pub(crate) fn match_terminal_or_normalize<'a>(
+    def_path: &'a str,
+    link_symbol: Option<&str>,
+    custom_allocators: &[String],
+    custom_is_normalized: bool,
+) -> Result<AllocatorTerminal, Cow<'a, str>> {
     // 1. Check link-level Rust allocator shims first (compiler-known ABI symbols)
     if let Some(term) = link_symbol.and_then(match_link_symbol) {
-        return Some(term);
+        return Ok(term);
     }
     if let Some(term) = match_link_symbol(def_path) {
-        return Some(term);
+        return Ok(term);
     }
 
     let norm = normalize_def_path_cow(def_path);
 
     // 2. User-configured custom allocator paths
     for custom in custom_allocators {
-        let custom_norm = normalize_def_path_cow(custom);
-        if path_matches_custom(&norm, &custom_norm) {
-            return Some(build_custom_terminal(norm.into_owned()));
+        let matched = if custom_is_normalized {
+            path_ends_with(&norm, custom)
+        } else {
+            let custom_norm = normalize_def_path_cow(custom);
+            path_ends_with(&norm, &custom_norm)
+        };
+        if matched {
+            return Ok(build_custom_terminal(norm.into_owned()));
         }
     }
 
-    match_allocator_terminal_normalized(&norm, &[])
+    match match_allocator_terminal_normalized(&norm, &[]) {
+        Some(term) => Ok(term),
+        None => Err(norm),
+    }
 }
 
 fn build_custom_terminal(norm: String) -> AllocatorTerminal {
-    let frees = norm.contains("dealloc") || norm.contains("free");
-    let resizes = norm.contains("realloc") || norm.contains("grow") || norm.contains("shrink");
-    let (effects, kind) = if frees {
-        (
-            EffectSummary::definite(HeapEffects::DEALLOCATE),
-            AllocationKind::Deallocation,
-        )
-    } else if resizes {
-        (
-            EffectSummary::definite(HeapEffects::REALLOCATE),
-            AllocationKind::Reallocation,
-        )
+    let effect = if norm.contains("dealloc") || norm.contains("free") {
+        HeapEffects::DEALLOCATE
+    } else if norm.contains("realloc") || norm.contains("grow") || norm.contains("shrink") {
+        HeapEffects::REALLOCATE
     } else {
-        (
-            EffectSummary::definite(HeapEffects::ALLOCATE),
-            AllocationKind::Direct,
-        )
+        HeapEffects::ALLOCATE
     };
-    AllocatorTerminal {
-        kind: AllocatorTerminalKind::CustomAllocator,
-        canonical_name: norm,
-        effects,
-        allocation_kind: kind,
-        predicate: AbstractPredicate::Always,
-        size: AbstractSize::Unknown,
+    AllocatorTerminal::definite(AllocatorTerminalKind::CustomAllocator, norm, effect)
+}
+
+fn allocator_trait_kind(norm: &str) -> AllocatorTerminalKind {
+    if norm.contains("GlobalAlloc") || norm.contains("System") {
+        AllocatorTerminalKind::GlobalAlloc
+    } else {
+        AllocatorTerminalKind::AllocatorTrait
     }
 }
 
@@ -311,7 +344,7 @@ pub fn match_allocator_terminal_normalized(
     normalized_custom_allocators: &[String],
 ) -> Option<AllocatorTerminal> {
     for custom_norm in normalized_custom_allocators {
-        if path_matches_custom(norm, custom_norm) {
+        if path_ends_with(norm, custom_norm) {
             return Some(build_custom_terminal(norm.to_owned()));
         }
     }
@@ -321,68 +354,45 @@ pub fn match_allocator_terminal_normalized(
         "alloc::alloc::alloc"
         | "std::alloc::alloc"
         | "std::sys::alloc::windows::alloc"
-        | "std::sys::alloc::unix::alloc" => Some(AllocatorTerminal {
-            kind: AllocatorTerminalKind::Alloc,
-            canonical_name: "alloc::alloc::alloc".into(),
-            effects: EffectSummary::definite(HeapEffects::ALLOCATE),
-            allocation_kind: AllocationKind::Direct,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
+        | "std::sys::alloc::unix::alloc" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::Alloc,
+            "alloc::alloc::alloc",
+            HeapEffects::ALLOCATE,
+        )),
         "alloc::alloc::alloc_zeroed"
         | "std::alloc::alloc_zeroed"
         | "std::sys::alloc::windows::alloc_zeroed"
-        | "std::sys::alloc::unix::alloc_zeroed" => Some(AllocatorTerminal {
-            kind: AllocatorTerminalKind::AllocZeroed,
-            canonical_name: "alloc::alloc::alloc_zeroed".into(),
-            effects: EffectSummary::definite(HeapEffects::ALLOCATE),
-            allocation_kind: AllocationKind::Direct,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
-        "alloc::alloc::exchange_malloc" | "alloc::alloc::box_free" => {
-            if norm.ends_with("box_free") {
-                Some(AllocatorTerminal {
-                    kind: AllocatorTerminalKind::Dealloc,
-                    canonical_name: "alloc::alloc::box_free".into(),
-                    effects: EffectSummary::definite(HeapEffects::DEALLOCATE),
-                    allocation_kind: AllocationKind::Deallocation,
-                    predicate: AbstractPredicate::Always,
-                    size: AbstractSize::Unknown,
-                })
-            } else {
-                Some(AllocatorTerminal {
-                    kind: AllocatorTerminalKind::ExchangeMalloc,
-                    canonical_name: "alloc::alloc::exchange_malloc".into(),
-                    effects: EffectSummary::definite(HeapEffects::ALLOCATE),
-                    allocation_kind: AllocationKind::Direct,
-                    predicate: AbstractPredicate::Always,
-                    size: AbstractSize::Unknown,
-                })
-            }
-        }
+        | "std::sys::alloc::unix::alloc_zeroed" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::AllocZeroed,
+            "alloc::alloc::alloc_zeroed",
+            HeapEffects::ALLOCATE,
+        )),
+        "alloc::alloc::box_free" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::Dealloc,
+            "alloc::alloc::box_free",
+            HeapEffects::DEALLOCATE,
+        )),
+        "alloc::alloc::exchange_malloc" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::ExchangeMalloc,
+            "alloc::alloc::exchange_malloc",
+            HeapEffects::ALLOCATE,
+        )),
         "alloc::alloc::realloc"
         | "std::alloc::realloc"
         | "std::sys::alloc::windows::realloc"
-        | "std::sys::alloc::unix::realloc" => Some(AllocatorTerminal {
-            kind: AllocatorTerminalKind::Realloc,
-            canonical_name: "alloc::alloc::realloc".into(),
-            effects: EffectSummary::definite(HeapEffects::REALLOCATE),
-            allocation_kind: AllocationKind::Reallocation,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
+        | "std::sys::alloc::unix::realloc" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::Realloc,
+            "alloc::alloc::realloc",
+            HeapEffects::REALLOCATE,
+        )),
         "alloc::alloc::dealloc"
         | "std::alloc::dealloc"
         | "std::sys::alloc::windows::dealloc"
-        | "std::sys::alloc::unix::dealloc" => Some(AllocatorTerminal {
-            kind: AllocatorTerminalKind::Dealloc,
-            canonical_name: "alloc::alloc::dealloc".into(),
-            effects: EffectSummary::definite(HeapEffects::DEALLOCATE),
-            allocation_kind: AllocationKind::Deallocation,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
+        | "std::sys::alloc::unix::dealloc" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::Dealloc,
+            "alloc::alloc::dealloc",
+            HeapEffects::DEALLOCATE,
+        )),
         // Allocator / GlobalAlloc trait & Global impl methods (core, alloc, std, and allocator_api2)
         "core::alloc::Allocator::allocate"
         | "core::alloc::Allocator::allocate_zeroed"
@@ -396,18 +406,11 @@ pub fn match_allocator_terminal_normalized(
         | "core::alloc::GlobalAlloc::alloc"
         | "core::alloc::GlobalAlloc::alloc_zeroed"
         | "std::alloc::System::alloc"
-        | "std::alloc::System::alloc_zeroed" => Some(AllocatorTerminal {
-            kind: if norm.contains("GlobalAlloc") || norm.contains("System") {
-                AllocatorTerminalKind::GlobalAlloc
-            } else {
-                AllocatorTerminalKind::AllocatorTrait
-            },
-            canonical_name: "allocator::allocate".into(),
-            effects: EffectSummary::definite(HeapEffects::ALLOCATE),
-            allocation_kind: AllocationKind::Direct,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
+        | "std::alloc::System::alloc_zeroed" => Some(AllocatorTerminal::definite(
+            allocator_trait_kind(norm),
+            "allocator::allocate",
+            HeapEffects::ALLOCATE,
+        )),
         "core::alloc::Allocator::grow"
         | "core::alloc::Allocator::grow_zeroed"
         | "core::alloc::Allocator::shrink"
@@ -422,62 +425,39 @@ pub fn match_allocator_terminal_normalized(
         | "allocator_api2::alloc::Global::grow_zeroed"
         | "allocator_api2::alloc::Global::shrink"
         | "core::alloc::GlobalAlloc::realloc"
-        | "std::alloc::System::realloc" => Some(AllocatorTerminal {
-            kind: if norm.contains("GlobalAlloc") || norm.contains("System") {
-                AllocatorTerminalKind::GlobalAlloc
-            } else {
-                AllocatorTerminalKind::AllocatorTrait
-            },
-            canonical_name: "allocator::reallocate".into(),
-            effects: EffectSummary::definite(HeapEffects::REALLOCATE),
-            allocation_kind: AllocationKind::Reallocation,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
+        | "std::alloc::System::realloc" => Some(AllocatorTerminal::definite(
+            allocator_trait_kind(norm),
+            "allocator::reallocate",
+            HeapEffects::REALLOCATE,
+        )),
         "core::alloc::Allocator::deallocate"
         | "alloc::alloc::Global::deallocate"
         | "allocator_api2::alloc::Allocator::deallocate"
         | "allocator_api2::alloc::Global::deallocate"
         | "core::alloc::GlobalAlloc::dealloc"
-        | "std::alloc::System::dealloc" => Some(AllocatorTerminal {
-            kind: if norm.contains("GlobalAlloc") || norm.contains("System") {
-                AllocatorTerminalKind::GlobalAlloc
-            } else {
-                AllocatorTerminalKind::AllocatorTrait
-            },
-            canonical_name: "allocator::deallocate".into(),
-            effects: EffectSummary::definite(HeapEffects::DEALLOCATE),
-            allocation_kind: AllocationKind::Deallocation,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
+        | "std::alloc::System::dealloc" => Some(AllocatorTerminal::definite(
+            allocator_trait_kind(norm),
+            "allocator::deallocate",
+            HeapEffects::DEALLOCATE,
+        )),
         // Foreign C allocator APIs
         "libc::malloc" | "libc::calloc" | "libc::aligned_alloc" | "libc::posix_memalign" => {
-            Some(AllocatorTerminal {
-                kind: AllocatorTerminalKind::ForeignAlloc,
-                canonical_name: norm.to_owned(),
-                effects: EffectSummary::definite(HeapEffects::ALLOCATE),
-                allocation_kind: AllocationKind::Direct,
-                predicate: AbstractPredicate::Always,
-                size: AbstractSize::Unknown,
-            })
+            Some(AllocatorTerminal::definite(
+                AllocatorTerminalKind::ForeignAlloc,
+                norm,
+                HeapEffects::ALLOCATE,
+            ))
         }
-        "libc::realloc" => Some(AllocatorTerminal {
-            kind: AllocatorTerminalKind::ForeignAlloc,
-            canonical_name: "libc::realloc".into(),
-            effects: EffectSummary::definite(HeapEffects::REALLOCATE),
-            allocation_kind: AllocationKind::Reallocation,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
-        "libc::free" => Some(AllocatorTerminal {
-            kind: AllocatorTerminalKind::ForeignAlloc,
-            canonical_name: "libc::free".into(),
-            effects: EffectSummary::definite(HeapEffects::DEALLOCATE),
-            allocation_kind: AllocationKind::Deallocation,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
+        "libc::realloc" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::ForeignAlloc,
+            "libc::realloc",
+            HeapEffects::REALLOCATE,
+        )),
+        "libc::free" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::ForeignAlloc,
+            "libc::free",
+            HeapEffects::DEALLOCATE,
+        )),
         _ => None,
     }
 }
@@ -485,38 +465,26 @@ pub fn match_allocator_terminal_normalized(
 pub(crate) fn match_link_symbol(sym: &str) -> Option<AllocatorTerminal> {
     let base = sym.rsplit("::").next().unwrap_or(sym);
     match base {
-        "__rust_alloc" | "__rdl_alloc" => Some(AllocatorTerminal {
-            kind: AllocatorTerminalKind::Alloc,
-            canonical_name: "__rust_alloc".into(),
-            effects: EffectSummary::definite(HeapEffects::ALLOCATE),
-            allocation_kind: AllocationKind::Direct,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
-        "__rust_alloc_zeroed" | "__rdl_alloc_zeroed" => Some(AllocatorTerminal {
-            kind: AllocatorTerminalKind::AllocZeroed,
-            canonical_name: "__rust_alloc_zeroed".into(),
-            effects: EffectSummary::definite(HeapEffects::ALLOCATE),
-            allocation_kind: AllocationKind::Direct,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
-        "__rust_realloc" | "__rdl_realloc" => Some(AllocatorTerminal {
-            kind: AllocatorTerminalKind::Realloc,
-            canonical_name: "__rust_realloc".into(),
-            effects: EffectSummary::definite(HeapEffects::REALLOCATE),
-            allocation_kind: AllocationKind::Reallocation,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
-        "__rust_dealloc" | "__rdl_dealloc" => Some(AllocatorTerminal {
-            kind: AllocatorTerminalKind::Dealloc,
-            canonical_name: "__rust_dealloc".into(),
-            effects: EffectSummary::definite(HeapEffects::DEALLOCATE),
-            allocation_kind: AllocationKind::Deallocation,
-            predicate: AbstractPredicate::Always,
-            size: AbstractSize::Unknown,
-        }),
+        "__rust_alloc" | "__rdl_alloc" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::Alloc,
+            "__rust_alloc",
+            HeapEffects::ALLOCATE,
+        )),
+        "__rust_alloc_zeroed" | "__rdl_alloc_zeroed" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::AllocZeroed,
+            "__rust_alloc_zeroed",
+            HeapEffects::ALLOCATE,
+        )),
+        "__rust_realloc" | "__rdl_realloc" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::Realloc,
+            "__rust_realloc",
+            HeapEffects::REALLOCATE,
+        )),
+        "__rust_dealloc" | "__rdl_dealloc" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::Dealloc,
+            "__rust_dealloc",
+            HeapEffects::DEALLOCATE,
+        )),
         _ => None,
     }
 }

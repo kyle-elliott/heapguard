@@ -90,29 +90,23 @@ fn forward_cold_blocks<'tcx>(
     entry: &[Exit],
 ) -> Option<Vec<bool>> {
     let blocks = &body.basic_blocks;
-    let has_seed = blocks.iter_enumerated().any(|(bb, data)| {
-        !data.is_cleanup
-            && (entry[bb.as_usize()] == Exit::Cold
-                || matches!(
-                    &data.terminator.kind,
-                    TerminatorKind::Call { func, .. } if is_cold_path_hint(tcx, body, func)
-                ))
-    });
-    if !has_seed {
-        return None;
-    }
-
+    let mut has_seed = false;
     let seeds_cold: Vec<bool> = blocks
         .iter_enumerated()
         .map(|(bb, data)| {
-            !data.is_cleanup
+            let seed = !data.is_cleanup
                 && (entry[bb.as_usize()] == Exit::Cold
                     || matches!(
                         &data.terminator.kind,
                         TerminatorKind::Call { func, .. } if is_cold_path_hint(tcx, body, func)
-                    ))
+                    ));
+            has_seed |= seed;
+            seed
         })
         .collect();
+    if !has_seed {
+        return None;
+    }
 
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
     for (bb, data) in blocks.iter_enumerated() {

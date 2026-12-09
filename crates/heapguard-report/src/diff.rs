@@ -1,6 +1,5 @@
 //! The comparison of two workspace reports: regressions and improvements by function.
 
-use crate::diagnostic::LintCategory;
 use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -111,24 +110,6 @@ impl ReportDiff {
     }
 }
 
-fn is_alloc_diag(cat: LintCategory) -> bool {
-    matches!(
-        cat,
-        LintCategory::HeapAllocation
-            | LintCategory::HeapReallocation
-            | LintCategory::HeapConditionalAllocation
-            | LintCategory::HeapTransitiveAllocation
-            | LintCategory::HeapDeallocation
-    )
-}
-
-fn is_direct_or_cond(cat: LintCategory) -> bool {
-    matches!(
-        cat,
-        LintCategory::HeapAllocation | LintCategory::HeapConditionalAllocation
-    )
-}
-
 fn crate_counts(cr: Option<&CrateReport>) -> (usize, usize, usize, usize, usize) {
     let Some(c) = cr else {
         return (0, 0, 0, 0, 0);
@@ -139,13 +120,13 @@ fn crate_counts(cr: Option<&CrateReport>) -> (usize, usize, usize, usize, usize)
     let mut direct_cond = 0usize;
     let mut unknown = 0usize;
     for d in &c.diagnostics {
-        if is_alloc_diag(d.category) {
+        if d.category.is_allocation() {
             alloc_diags += 1;
         }
-        if is_direct_or_cond(d.category) {
+        if d.category.is_direct_or_conditional() {
             direct_cond += 1;
         }
-        if d.category == LintCategory::HeapUnknownEffect {
+        if d.category.is_unknown() {
             unknown += 1;
         }
     }
@@ -155,32 +136,40 @@ fn crate_counts(cr: Option<&CrateReport>) -> (usize, usize, usize, usize, usize)
 fn diag_counts_by_fn<'a>(cr: &'a CrateReport) -> FxHashMap<&'a str, usize> {
     let mut map: FxHashMap<&'a str, usize> = FxHashMap::default();
     for d in &cr.diagnostics {
-        if is_alloc_diag(d.category) {
+        if d.category.is_allocation() {
             *map.entry(d.function.as_str()).or_insert(0) += 1;
         }
     }
     map
 }
 
+fn fn_lookup_key(f: &FunctionReportEntry) -> &str {
+    if f.key.is_empty() {
+        f.display_name.as_str()
+    } else {
+        f.key.as_str()
+    }
+}
+
 /// Compare two `WorkspaceReport`s (`before` baseline vs. `after` candidate).
 #[must_use]
 pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> ReportDiff {
-    let before_map: FxHashMap<&str, &CrateReport> = before
+    let before_map: FxHashMap<(&str, bool), &CrateReport> = before
         .crates
         .iter()
-        .map(|c| (c.crate_name.as_str(), c))
+        .map(|c| ((c.crate_name.as_str(), c.is_bin), c))
         .collect();
-    let after_map: FxHashMap<&str, &CrateReport> = after
+    let after_map: FxHashMap<(&str, bool), &CrateReport> = after
         .crates
         .iter()
-        .map(|c| (c.crate_name.as_str(), c))
+        .map(|c| ((c.crate_name.as_str(), c.is_bin), c))
         .collect();
 
-    let mut all_names: BTreeSet<&str> = BTreeSet::new();
-    all_names.extend(before_map.keys().copied());
-    all_names.extend(after_map.keys().copied());
+    let mut all_keys: BTreeSet<(&str, bool)> = BTreeSet::new();
+    all_keys.extend(before_map.keys().copied());
+    all_keys.extend(after_map.keys().copied());
 
-    let mut crates = Vec::with_capacity(all_names.len());
+    let mut crates = Vec::with_capacity(all_keys.len());
     let mut totals = CrateDiff {
         crate_name: "TOTAL".to_owned(),
         ..CrateDiff::default()
@@ -188,14 +177,22 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
     let mut regressions = Vec::new();
     let mut improvements = Vec::new();
 
-    for name in all_names {
-        let b_cr = before_map.get(name).copied();
-        let a_cr = after_map.get(name).copied();
+    for &key @ (name, is_bin) in &all_keys {
+        let b_cr = before_map.get(&key).copied();
+        let a_cr = after_map.get(&key).copied();
         let (fb, frb, adb, dcb, ub) = crate_counts(b_cr);
         let (fa, fra, ada, dca, ua) = crate_counts(a_cr);
 
+        let has_both_targets =
+            all_keys.contains(&(name, false)) && all_keys.contains(&(name, true));
+        let label = if is_bin && has_both_targets {
+            format!("{name} (bin)")
+        } else {
+            name.to_owned()
+        };
+
         let cd = CrateDiff {
-            crate_name: name.to_owned(),
+            crate_name: label.clone(),
             funcs_before: fb,
             funcs_after: fa,
             free_before: frb,
@@ -220,39 +217,40 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
         crates.push(cd);
 
         if let (Some(bc), Some(ac)) = (b_cr, a_cr) {
-            let b_fns: FxHashMap<&str, &FunctionReportEntry> = bc
-                .functions
-                .iter()
-                .map(|f| (f.display_name.as_str(), f))
-                .collect();
+            let b_fns: FxHashMap<&str, &FunctionReportEntry> =
+                bc.functions.iter().map(|f| (fn_lookup_key(f), f)).collect();
             let b_sites = diag_counts_by_fn(bc);
             let a_sites = diag_counts_by_fn(ac);
 
             for af in &ac.functions {
-                let fn_name = af.display_name.as_str();
-                let Some(bf) = b_fns.get(fn_name).copied() else {
+                let Some(bf) = b_fns.get(fn_lookup_key(af)).copied() else {
                     continue;
                 };
+                let fn_name = af.display_name.as_str();
                 let sb = b_sites.get(fn_name).copied().unwrap_or(0);
                 let sa = a_sites.get(fn_name).copied().unwrap_or(0);
 
                 if bf.allocation_free && !af.allocation_free {
-                    let kind = if af.effects.may_allocate() || af.effects.may_reallocate() {
-                        FunctionDiffKind::BecameAllocating
+                    let kind = if af.effects.may.allocates_or_reallocates() {
+                        Some(FunctionDiffKind::BecameAllocating)
+                    } else if af.effects.incomplete {
+                        Some(FunctionDiffKind::BecameUnknown)
                     } else {
-                        FunctionDiffKind::BecameUnknown
+                        None
                     };
-                    regressions.push(FunctionDiff {
-                        crate_name: name.to_owned(),
-                        function: af.display_name.clone(),
-                        kind,
-                        sites_before: sb,
-                        sites_after: sa,
-                        primary_witness: af.primary_witness.clone(),
-                    });
+                    if let Some(kind) = kind {
+                        regressions.push(FunctionDiff {
+                            crate_name: label.clone(),
+                            function: af.display_name.clone(),
+                            kind,
+                            sites_before: sb,
+                            sites_after: sa,
+                            primary_witness: af.primary_witness.clone(),
+                        });
+                    }
                 } else if !bf.allocation_free && af.allocation_free {
                     improvements.push(FunctionDiff {
-                        crate_name: name.to_owned(),
+                        crate_name: label.clone(),
                         function: af.display_name.clone(),
                         kind: FunctionDiffKind::BecameAllocationFree,
                         sites_before: sb,
@@ -261,7 +259,7 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
                     });
                 } else if sa > sb {
                     regressions.push(FunctionDiff {
-                        crate_name: name.to_owned(),
+                        crate_name: label.clone(),
                         function: af.display_name.clone(),
                         kind: FunctionDiffKind::MoreAllocationSites,
                         sites_before: sb,
@@ -270,7 +268,7 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
                     });
                 } else if sa < sb {
                     improvements.push(FunctionDiff {
-                        crate_name: name.to_owned(),
+                        crate_name: label.clone(),
                         function: af.display_name.clone(),
                         kind: FunctionDiffKind::FewerAllocationSites,
                         sites_before: sb,

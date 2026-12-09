@@ -90,6 +90,18 @@ pub enum CallTarget {
     Unresolved(UnresolvedReason),
 }
 
+impl CallTarget {
+    /// Slice of resolved callee [`NodeId`]s (empty for [`Self::Unresolved`]).
+    #[must_use]
+    pub fn targets(&self) -> &[NodeId] {
+        match self {
+            Self::Direct(target) => std::slice::from_ref(target),
+            Self::Indirect(targets) => targets.as_slice(),
+            Self::Unresolved(_) => &[],
+        }
+    }
+}
+
 /// A directed edge from a caller instance to a callee target at a specific MIR location / span.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
@@ -173,6 +185,14 @@ pub struct FunctionNode {
     pub local_fact: Option<LocalEffectFact>,
     /// The location of the definition.
     pub span: SourceSpan,
+}
+
+impl FunctionNode {
+    /// Auxiliary effects of this node itself combined with its local heap effects.
+    #[must_use]
+    pub fn base_extended_effects(&self) -> ExtendedEffects {
+        self.local_extended | ExtendedEffects::from(self.local_effects.may)
+    }
 }
 
 /// Demand-driven, instance-sensitive call graph.
@@ -292,16 +312,8 @@ impl CallGraph {
     ) -> EdgeId {
         let id =
             EdgeId(u32::try_from(self.edges.len()).expect("CallGraph edge index exceeds u32::MAX"));
-        match &callee {
-            CallTarget::Direct(target) => {
-                self.incoming[target.0 as usize].push(from);
-            }
-            CallTarget::Indirect(targets) => {
-                for &target in targets {
-                    self.incoming[target.0 as usize].push(from);
-                }
-            }
-            CallTarget::Unresolved(_) => {}
+        for &target in callee.targets() {
+            self.incoming[target.0 as usize].push(from);
         }
         self.edges.push(CallEdge {
             id,
@@ -326,16 +338,6 @@ impl CallGraph {
     pub fn scc_decomposition(&self) -> cfglib::SccDecomposition<NodeId> {
         cfglib::SccDecomposition::compute(self, cfglib::SccNumbering::LeavesFirst)
     }
-
-    /// Computes Strongly Connected Components in **reverse topological order** (callees before
-    /// callers) using `cfglib`'s iterative Pearce/Tarjan SCC decomposition.
-    #[must_use]
-    pub fn compute_sccs_reverse_topo(&self) -> Vec<Vec<NodeId>> {
-        self.scc_decomposition()
-            .components()
-            .map(<[NodeId]>::to_vec)
-            .collect()
-    }
 }
 
 impl cfglib::GraphView for CallGraph {
@@ -350,13 +352,9 @@ impl cfglib::GraphView for CallGraph {
     }
 
     fn successors(&self, node: Self::NodeId) -> impl Iterator<Item = Self::NodeId> + '_ {
-        self.outgoing_edges(node).iter().flat_map(move |&edge_id| {
-            match &self.edge(edge_id).callee {
-                CallTarget::Direct(target) => std::slice::from_ref(target).iter().copied(),
-                CallTarget::Indirect(targets) => targets.iter().copied(),
-                CallTarget::Unresolved(_) => [].iter().copied(),
-            }
-        })
+        self.outgoing_edges(node)
+            .iter()
+            .flat_map(move |&edge_id| self.edge(edge_id).callee.targets().iter().copied())
     }
 
     fn predecessors(&self, node: Self::NodeId) -> impl Iterator<Item = Self::NodeId> + '_ {

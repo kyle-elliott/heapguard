@@ -1,6 +1,6 @@
 //! The terminal tables of a workspace report: the summary, the hotspots and the effect card.
 
-use crate::diagnostic::LintCategory;
+use crate::diagnostic::{LintCategory, write_witness_tree_lines};
 use crate::report::{FunctionReportEntry, WorkspaceReport};
 use heapguard_models::ExtendedEffects;
 use std::fmt::Write;
@@ -46,6 +46,8 @@ pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> Strin
     };
     let dealloc_status = if func.effects.may_deallocate() {
         "May"
+    } else if func.effects.incomplete {
+        "Unknown"
     } else {
         "None"
     };
@@ -103,24 +105,15 @@ pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> Strin
             .primary_witness_locations
             .as_deref()
             .unwrap_or_default();
-        for (idx, frame) in witness.iter().enumerate() {
-            if idx == 0 {
-                out.push_str("    ");
-            } else {
-                for _ in 0..(4 + 2 + (idx - 1) * 5) {
-                    out.push(' ');
-                }
-                out.push_str("└─ ");
-            }
-            out.push_str(frame);
-            if !frame.ends_with(')') {
-                out.push_str("()");
-            }
-            if let Some(Some(location)) = locations.get(idx) {
-                let _ = write!(out, "  at {location}");
-            }
-            out.push('\n');
-        }
+        write_witness_tree_lines(
+            &mut out,
+            4,
+            true,
+            witness.iter().enumerate().map(|(idx, frame)| {
+                let loc = locations.get(idx).and_then(|l| l.as_deref());
+                (frame.as_str(), None, loc)
+            }),
+        );
     }
 
     out
@@ -200,21 +193,12 @@ pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
         rustc_hash::FxHashMap::default();
     for c in &report.crates {
         for d in &c.diagnostics {
-            if matches!(
-                d.category,
-                LintCategory::HeapAllocation
-                    | LintCategory::HeapReallocation
-                    | LintCategory::HeapConditionalAllocation
-                    | LintCategory::HeapTransitiveAllocation
-            ) {
+            if d.category.is_allocation() {
                 let entry = counts
                     .entry((c.crate_name.as_str(), d.function.as_str()))
                     .or_insert((0, 0, 0));
                 entry.0 += 1;
-                if matches!(
-                    d.category,
-                    LintCategory::HeapAllocation | LintCategory::HeapConditionalAllocation
-                ) {
+                if d.category.is_direct_or_conditional() {
                     entry.1 += 1;
                 }
                 entry.2 = entry.2.max(d.call_edges);

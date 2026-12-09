@@ -1,6 +1,8 @@
 //! The options of `heapguard.toml`.
 
+use crate::AnalysisMode;
 use anyhow::{Context, Result};
+use heapguard_report::DiagnosticFilter;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ use std::path::{Path, PathBuf};
 )]
 pub struct HeapGuardFileConfig {
     /// Default analysis mode: `"fast"`, `"cached"`, or `"deep"`.
-    pub mode: Option<String>,
+    pub mode: Option<AnalysisMode>,
     /// Enable workspace `--closed-world` CHA by default.
     pub closed_world: bool,
     /// Include `#[derive(...)]` implementations in diagnostics.
@@ -53,37 +55,42 @@ pub struct HeapGuardFileConfig {
 }
 
 impl HeapGuardFileConfig {
+    /// Diagnostic filter implied by `ignore_cold` and `no_unknown`.
+    #[must_use]
+    pub const fn filter(&self) -> DiagnosticFilter {
+        DiagnosticFilter {
+            ignore_cold: self.ignore_cold,
+            no_unknown: self.no_unknown,
+        }
+    }
+
     /// Load configuration from an explicit `--config` path, or auto-discover `heapguard.toml`
     /// in the manifest directory / workspace root.
     pub fn load(
         explicit: Option<&Path>,
         manifest_path: Option<&Path>,
     ) -> Result<Option<(PathBuf, Self)>> {
-        if let Some(path) = explicit {
-            let content = fs::read_to_string(path)
-                .with_context(|| format!("failed to read config file `{}`", path.display()))?;
-            let cfg: Self = toml::from_str(&content)
-                .with_context(|| format!("failed to parse TOML config `{}`", path.display()))?;
-            return Ok(Some((path.to_path_buf(), cfg)));
-        }
-
-        let start_dir: PathBuf = match manifest_path {
-            Some(mp) => mp
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
-            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        let path = if let Some(p) = explicit {
+            p.to_path_buf()
+        } else {
+            let start_dir: PathBuf = match manifest_path {
+                Some(mp) => mp
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+                None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            };
+            let candidate = start_dir.join("heapguard.toml");
+            if !candidate.is_file() {
+                return Ok(None);
+            }
+            candidate
         };
 
-        let candidate = start_dir.join("heapguard.toml");
-        if candidate.is_file() {
-            let content = fs::read_to_string(&candidate)
-                .with_context(|| format!("failed to read `{}`", candidate.display()))?;
-            let cfg: Self = toml::from_str(&content)
-                .with_context(|| format!("failed to parse `{}`", candidate.display()))?;
-            return Ok(Some((candidate, cfg)));
-        }
-
-        Ok(None)
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read config file `{}`", path.display()))?;
+        let cfg: Self = toml::from_str(&content)
+            .with_context(|| format!("failed to parse TOML config `{}`", path.display()))?;
+        Ok(Some((path, cfg)))
     }
 }

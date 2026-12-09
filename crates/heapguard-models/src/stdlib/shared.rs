@@ -1,8 +1,7 @@
 //! The models of the shared and borrowed owners: `Arc<T>`, `Rc<T>` and `Cow<B>`.
 
-use super::{CollectionOp, Query, SemanticModelSummary};
-use crate::effects::{EffectSummary, HeapEffects};
-use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
+use super::{CollectionOp, CompanionKind, ElemCloneSource, Query, SemanticModelSummary};
+use crate::types::{AbstractPredicate, AbstractSize};
 
 impl Query<'_> {
     /// `Arc<T>` and `Rc<T>` construction and cloning.
@@ -16,14 +15,7 @@ impl Query<'_> {
             } else {
                 CollectionOp::RcClone
             };
-            return Some(self.model(
-                op,
-                EffectSummary::bottom(),
-                AllocationKind::Direct,
-                AbstractSize::Zero,
-                AbstractPredicate::Never,
-                AbstractCount::Zero,
-            ));
+            return Some(self.free(op));
         }
 
         if matches!(self.norm, "alloc::sync::Arc::new" | "alloc::rc::Rc::new") {
@@ -38,15 +30,8 @@ impl Query<'_> {
                 None => AbstractSize::Symbolic("2 * sizeof(usize) + sizeof(T)".into()),
             };
             return Some(
-                self.model(
-                    op,
-                    EffectSummary::definite(HeapEffects::ALLOCATE),
-                    AllocationKind::Direct,
-                    size,
-                    AbstractPredicate::Always,
-                    AbstractCount::One,
-                )
-                .via(&["alloc::boxed::Box::new", "allocator::allocate"]),
+                self.definite_alloc(op, size)
+                    .via(&["alloc::boxed::Box::new", "allocator::allocate"]),
             );
         }
 
@@ -55,15 +40,16 @@ impl Query<'_> {
             "alloc::sync::Arc::make_mut" | "alloc::rc::Rc::make_mut"
         ) {
             return Some(
-                self.model(
+                self.conditional_alloc(
                     CollectionOp::ArcMakeMut,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
                     self.elem_size(),
                     AbstractPredicate::InputDependent,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
-                .via(&["alloc::boxed::Box::new", "allocator::allocate"]),
+                .via(&["alloc::boxed::Box::new", "allocator::allocate"])
+                .with_companion(CompanionKind::ElemClone {
+                    source: ElemCloneSource::FirstTypeArg,
+                    defer_if_allocating: false,
+                }),
             );
         }
 
@@ -85,23 +71,13 @@ impl Query<'_> {
                 CollectionOp::CowIntoOwned
             };
             if self.zst {
-                return Some(self.model(
-                    op,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
+                return Some(self.free(op));
             }
             return Some(
-                self.model(
+                self.conditional_alloc(
                     op,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
                     AbstractSize::Unknown,
                     AbstractPredicate::BorrowedVariant,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .via(&["ToOwned::to_owned", "allocator::allocate"]),
             );

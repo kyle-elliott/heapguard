@@ -1,9 +1,10 @@
 //! The JSON reports of a crate and a workspace, the summary caches of crates, and the workspace
 //! index of trait implementations.
 
+use crate::config::{DiagnosticFilter, SCHEMA_VERSION};
 use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
-use heapguard_analysis::{AnalysisResult, CallGraph, SourceSpan, Witness};
+use heapguard_analysis::{AnalysisResult, CallGraph, SourceSpan, Witness, site_priority};
 use heapguard_models::{EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,14 @@ pub struct FunctionReportEntry {
     pub primary_witness_locations: Option<Vec<Option<String>>>,
 }
 
+impl FunctionReportEntry {
+    /// Returns true if the function satisfies an allocation-free check under `ignore_cold`.
+    #[must_use]
+    pub const fn is_allocation_free(&self, ignore_cold: bool) -> bool {
+        self.allocation_free || (ignore_cold && self.hot_allocation_free)
+    }
+}
+
 /// Complete structured crate analysis report serialized as JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrateReport {
@@ -82,6 +91,9 @@ pub struct CrateReport {
     pub schema_version: u32,
     /// The crate.
     pub crate_name: String,
+    /// True if this report was produced for a binary target rather than a library target.
+    #[serde(default)]
+    pub is_bin: bool,
     /// The local functions.
     pub functions: Vec<FunctionReportEntry>,
     /// The expression-level diagnostics.
@@ -152,49 +164,84 @@ impl CrateReport {
             }
         }
 
-        let mut diagnostics = Vec::new();
-        let mut seen_spans: rustc_hash::FxHashSet<(&str, u32, u32)> =
-            rustc_hash::FxHashSet::default();
+        // Deduplicate macro-expanded call edges mapped to the same user span by keeping the
+        // highest-priority allocation site (using the same canonical `site_priority` ordering as
+        // `heapguard-analysis` and `heapguard-lint`).
+        let mut best_by_span: FxHashMap<(&str, u32, u32), usize> = FxHashMap::default();
+        let mut selected: Vec<(
+            &heapguard_analysis::CallEdge,
+            &heapguard_analysis::AllocationSite,
+        )> = Vec::new();
         for edge in graph.edges() {
             let caller = graph.node(edge.caller);
             if !caller.is_local || skip_nodes.contains(&caller.id) {
                 continue;
             }
-            if let Some(site) = result.edge_sites.get(&edge.id) {
-                if !site.span.is_dummy()
-                    && !seen_spans.insert((
-                        site.span.file.as_str(),
-                        site.span.byte_start,
-                        site.span.byte_end,
-                    ))
-                {
-                    continue;
+            let Some(site) = result.edge_sites.get(&edge.id) else {
+                continue;
+            };
+            if site.span.is_dummy() {
+                selected.push((edge, site));
+                continue;
+            }
+            let key = (
+                site.span.file.as_str(),
+                site.span.byte_start,
+                site.span.byte_end,
+            );
+            if let Some(&slot) = best_by_span.get(&key) {
+                if site_priority(site) < site_priority(selected[slot].1) {
+                    selected[slot] = (edge, site);
                 }
-                let proj: ProjectedDiagnostic = project_site(site, &result.witnesses);
-                let (witness, witness_locations) =
-                    witness_entries(result.witnesses.get(site.witness));
-                diagnostics.push(ExprReportEntry {
-                    function: caller.display_name.clone(),
-                    span: site.span.clone(),
-                    category: proj.category,
-                    headline: proj.headline,
-                    witness,
-                    witness_locations,
-                    witness_tree: proj.witness_tree,
-                    condition: proj.condition_note,
-                    size: proj.size_note,
-                    call_edges: proj.call_edges,
-                    cold: site.cold,
-                });
+            } else {
+                let slot = selected.len();
+                best_by_span.insert(key, slot);
+                selected.push((edge, site));
             }
         }
 
+        let mut diagnostics = Vec::with_capacity(selected.len());
+        for (edge, site) in selected {
+            let caller = graph.node(edge.caller);
+            let proj: ProjectedDiagnostic = project_site(site, &result.witnesses);
+            let (witness, witness_locations) = witness_entries(result.witnesses.get(site.witness));
+            diagnostics.push(ExprReportEntry {
+                function: caller.display_name.clone(),
+                span: site.span.clone(),
+                category: proj.category,
+                headline: proj.headline,
+                witness,
+                witness_locations,
+                witness_tree: proj.witness_tree,
+                condition: proj.condition_note,
+                size: proj.size_note,
+                call_edges: proj.call_edges,
+                cold: site.cold,
+            });
+        }
+
         Self {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             crate_name: crate_name.into(),
+            is_bin: false,
             functions,
             diagnostics,
         }
+    }
+
+    /// Reads every `*.json` crate report in `dir`, sorted deterministically by `(crate_name, is_bin)`.
+    ///
+    /// # Errors
+    ///
+    /// When the directory or any JSON report inside it cannot be read or parsed.
+    pub fn load_dir(dir: &Path) -> Result<Vec<Self>, JsonFileError> {
+        let mut crates: Vec<Self> = json::load_dir(dir)?;
+        crates.sort_by(|a, b| {
+            a.crate_name
+                .cmp(&b.crate_name)
+                .then(a.is_bin.cmp(&b.is_bin))
+        });
+        Ok(crates)
     }
 
     /// Reads the JSON file of `path`.
@@ -211,8 +258,17 @@ impl CrateReport {
     /// # Errors
     ///
     /// When the directory or the file cannot be written.
-    pub fn write_json(&self, path: &Path) -> Result<(), JsonFileError> {
+    pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
         json::save(self, path)
+    }
+
+    /// Writes the document to `path` as JSON, creating its directory.
+    ///
+    /// # Errors
+    ///
+    /// When the directory or the file cannot be written.
+    pub fn write_json(&self, path: &Path) -> Result<(), JsonFileError> {
+        self.save_json(path)
     }
 }
 
@@ -323,8 +379,20 @@ impl WorkspaceReport {
     /// The report of `crates`.
     pub fn from_crates(crates: Vec<CrateReport>) -> Self {
         Self {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             crates,
+        }
+    }
+
+    /// Removes diagnostics excluded by `filter` (`--ignore-cold` / `--no-unknown`).
+    pub fn apply_filter(&mut self, filter: DiagnosticFilter) {
+        if !filter.ignore_cold && !filter.no_unknown {
+            return;
+        }
+        for crate_rep in &mut self.crates {
+            crate_rep
+                .diagnostics
+                .retain(|d| filter.allows(d.category, d.cold));
         }
     }
 
@@ -361,8 +429,17 @@ impl WorkspaceReport {
     /// # Errors
     ///
     /// When the directory or the file cannot be written.
-    pub fn write_json(&self, path: &Path) -> Result<(), JsonFileError> {
+    pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
         json::save(self, path)
+    }
+
+    /// Writes the document to `path` as JSON, creating its directory.
+    ///
+    /// # Errors
+    ///
+    /// When the directory or the file cannot be written.
+    pub fn write_json(&self, path: &Path) -> Result<(), JsonFileError> {
+        self.save_json(path)
     }
 }
 
@@ -430,7 +507,7 @@ impl WorkspaceChaIndex {
             .map(|(k, map)| (k.to_owned(), map.into_values().cloned().collect()))
             .collect();
         Self {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             trait_impls,
             open_traits,
         }
@@ -451,10 +528,8 @@ impl WorkspaceChaIndex {
         self.open_traits.iter().any(|pat| {
             let p = pat.trim();
             !p.is_empty()
-                && (trait_method_cache_key.starts_with(p)
-                    || trait_method_cache_key.contains(p)
-                    || trait_def_path.starts_with(p)
-                    || trait_def_path.contains(p))
+                && (path_matches_segment(trait_method_cache_key, p)
+                    || path_matches_segment(trait_def_path, p))
         })
     }
 
@@ -516,6 +591,22 @@ impl WorkspaceChaIndex {
     pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
         json::save(self, path)
     }
+}
+
+/// Returns true if `needle` matches one or more complete `::`-delimited segments inside `path`.
+fn path_matches_segment(path: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = path[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || path[..idx].ends_with("::");
+        let right_ok = end == path.len() || path[end..].starts_with("::");
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,12 +688,18 @@ impl CrateSummaryCache {
             }
         }
         Self {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             crate_name,
             summaries,
             trait_impls: BTreeMap::new(),
             unresolved_virtual_methods: Vec::new(),
         }
+    }
+
+    /// Loads every readable `*.json` summary cache in `dir`.
+    #[must_use]
+    pub fn load_dir(dir: &Path) -> Vec<Self> {
+        json::load_dir_best_effort(dir)
     }
 
     /// Reads the JSON file of `path`.

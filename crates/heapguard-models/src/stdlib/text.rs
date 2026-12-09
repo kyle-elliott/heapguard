@@ -1,8 +1,7 @@
 //! The models of `String`, `str` and the allocating calls of the I/O, path, environment and process modules.
 
 use super::{CollectionOp, Query, SemanticModelSummary};
-use crate::effects::{EffectSummary, HeapEffects};
-use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
+use crate::types::{AbstractPredicate, AbstractSize};
 
 impl Query<'_> {
     /// `String` constructors, growth and conversions.
@@ -11,51 +10,16 @@ impl Query<'_> {
             self.norm,
             "alloc::string::String::new" | "alloc::string::String::default"
         ) {
-            return Some(self.model(
-                CollectionOp::StringNew,
-                EffectSummary::bottom(),
-                AllocationKind::Direct,
-                AbstractSize::Zero,
-                AbstractPredicate::Never,
-                AbstractCount::Zero,
-            ));
+            return Some(self.free(CollectionOp::StringNew));
         }
 
         if self.norm == "alloc::string::String::with_capacity" {
-            if self.ctx.const_capacity_arg == Some(0) {
-                return Some(self.model(
-                    CollectionOp::StringWithCapacity,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
-            }
-            if let Some(cap) = self.ctx.const_capacity_arg {
-                return Some(
-                    self.model(
-                        CollectionOp::StringWithCapacity,
-                        EffectSummary::definite(HeapEffects::ALLOCATE),
-                        AllocationKind::Direct,
-                        AbstractSize::from_bytes(cap),
-                        AbstractPredicate::Always,
-                        AbstractCount::One,
-                    )
-                    .via(&["Vec::with_capacity", "allocator::allocate"]),
-                );
-            }
-            return Some(
-                self.model(
-                    CollectionOp::StringWithCapacity,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
-                    AbstractSize::Unknown,
-                    AbstractPredicate::NonZeroCapacity,
-                    AbstractCount::Bounded { min: 0, max: 1 },
-                )
-                .via(&["Vec::with_capacity", "allocator::allocate"]),
-            );
+            return Some(self.with_capacity(
+                CollectionOp::StringWithCapacity,
+                false,
+                Some(AbstractSize::Exact(1)),
+                &["Vec::with_capacity", "allocator::allocate"],
+            ));
         }
 
         if matches!(
@@ -68,13 +32,10 @@ impl Query<'_> {
                 CollectionOp::StringPush
             };
             return Some(
-                self.model(
+                self.conditional_grow(
                     op,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AllocationKind::Conditional,
                     AbstractSize::Unknown,
                     AbstractPredicate::CapacityExhausted,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .via(&["Vec::reserve", "RawVec::grow_one", "allocator::allocate"]),
             );
@@ -87,30 +48,18 @@ impl Query<'_> {
                 | "alloc::string::String::try_reserve"
                 | "alloc::string::String::try_reserve_exact"
         ) {
-            return Some(
-                self.model(
-                    CollectionOp::StringReserve,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AllocationKind::Conditional,
-                    AbstractSize::Unknown,
-                    AbstractPredicate::CapacityExhausted,
-                    AbstractCount::Bounded { min: 0, max: 1 },
-                )
-                .via(&["Vec::reserve", "allocator::allocate"]),
-            );
+            return Some(self.reserve(
+                CollectionOp::StringReserve,
+                false,
+                Some(AbstractSize::Unknown),
+                &["Vec::reserve", "allocator::allocate"],
+            ));
         }
 
         if self.norm == "alloc::string::String::clear"
             || self.norm == "alloc::string::String::truncate"
         {
-            return Some(self.model(
-                CollectionOp::StringClear,
-                EffectSummary::bottom(),
-                AllocationKind::Direct,
-                AbstractSize::Zero,
-                AbstractPredicate::Never,
-                AbstractCount::Zero,
-            ));
+            return Some(self.free(CollectionOp::StringClear));
         }
 
         if matches!(
@@ -118,13 +67,10 @@ impl Query<'_> {
             "alloc::str::repeat" | "str::repeat" | "alloc::str::replace" | "str::replace"
         ) {
             return Some(
-                self.model(
+                self.conditional_alloc(
                     CollectionOp::StringRepeat,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .via(&["String::with_capacity", "allocator::allocate"]),
             );
@@ -139,40 +85,24 @@ impl Query<'_> {
                 | "alloc::str::ToOwned::to_owned"
         ) {
             if self.norm == "alloc::string::String::from" && self.ctx.zero_alloc_buffer_move {
-                return Some(self.model(
-                    CollectionOp::StringClone,
-                    EffectSummary::bottom(),
-                    AllocationKind::Direct,
-                    AbstractSize::Zero,
-                    AbstractPredicate::Never,
-                    AbstractCount::Zero,
-                ));
+                return Some(self.free(CollectionOp::StringClone));
             }
             return Some(
-                self.model(
+                self.conditional_alloc(
                     CollectionOp::StringClone,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
                     AbstractSize::Unknown,
                     AbstractPredicate::NonEmptyInput,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .via(&["Vec::clone", "allocator::allocate"]),
             );
         }
 
-        if matches!(
-            self.norm,
-            "alloc::fmt::format" | "alloc::fmt::format_inner" | "std::fmt::format"
-        ) {
+        if matches!(self.norm, "alloc::fmt::format" | "alloc::fmt::format_inner") {
             return Some(
-                self.model(
+                self.conditional_alloc(
                     CollectionOp::Format,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .implementation_specific()
                 .via(&[
@@ -187,13 +117,10 @@ impl Query<'_> {
             && (self.norm.contains("ToString") || self.norm.contains("str::"))
         {
             return Some(
-                self.model(
+                self.conditional_alloc(
                     CollectionOp::ToString,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .implementation_specific()
                 .via(&["String::from", "allocator::allocate"]),
@@ -203,7 +130,8 @@ impl Query<'_> {
         None
     }
 
-    /// Allocating `str`, `String`, `Wtf8` and `CStr` transformations, and the allocating I/O, path, environment and process calls.
+    /// Allocating `str`, `String`, `Wtf8` and `CStr` transformations, and the allocating I/O,
+    /// path, environment and process calls.
     pub(super) fn text(&self) -> Option<SemanticModelSummary> {
         if matches!(
             self.norm,
@@ -211,9 +139,7 @@ impl Query<'_> {
                 | "alloc::str::to_uppercase"
                 | "alloc::str::to_ascii_lowercase"
                 | "alloc::str::to_ascii_uppercase"
-                | "alloc::str::replace"
                 | "alloc::str::replacen"
-                | "alloc::str::repeat"
                 | "alloc::string::String::from_utf8_lossy"
                 | "alloc::string::String::from_utf8_lossy_owned"
                 | "alloc::string::String::from_utf16"
@@ -224,18 +150,14 @@ impl Query<'_> {
                 | "alloc::wtf8::into_rc"
                 | "alloc::wtf8::clone_into"
                 | "alloc::ffi::c_str::to_string_lossy"
-                | "std::ffi::c_str::to_string_lossy"
                 | "std::ffi::OsStr::to_owned"
                 | "std::ffi::OsStr::to_string_lossy"
         ) {
             return Some(
-                self.model(
+                self.conditional_grow(
                     CollectionOp::ToString,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AllocationKind::Conditional,
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .via(&["String::with_capacity", "allocator::allocate"]),
             );
@@ -330,13 +252,10 @@ impl Query<'_> {
             || (self.norm == "alloc::boxed::convert::from" && self.def_path.contains("Box<dyn "))
         {
             return Some(
-                self.model(
+                self.conditional_grow(
                     CollectionOp::IoAlloc,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AllocationKind::Conditional,
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
-                    AbstractCount::Bounded { min: 0, max: 1 },
                 )
                 .implementation_specific()
                 .via(&["allocator::allocate"]),
@@ -350,14 +269,7 @@ impl Query<'_> {
                 | "std::ffi::OsString::new"
                 | "std::ffi::OsString::default"
         ) {
-            return Some(self.model(
-                CollectionOp::StringNew,
-                EffectSummary::bottom(),
-                AllocationKind::Direct,
-                AbstractSize::Zero,
-                AbstractPredicate::Never,
-                AbstractCount::Zero,
-            ));
+            return Some(self.free(CollectionOp::ZeroAllocMove));
         }
 
         None

@@ -2,9 +2,18 @@
 
 use crate::config::HeapGuardFileConfig;
 use crate::{AnalysisMode, DiffFormat, OutputFormat};
-use anyhow::{Result, bail};
 use clap::Args;
+use heapguard_report::{DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_FN_TARGETS};
 use std::path::PathBuf;
+
+/// Appends items from `items` into `dst` without introducing duplicates.
+pub(crate) fn extend_unique(dst: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
+    for item in items {
+        if !dst.contains(&item) {
+            dst.push(item);
+        }
+    }
+}
 
 #[derive(Args, Debug, Clone)]
 #[expect(
@@ -115,21 +124,16 @@ impl CommonArgs {
     }
 
     pub(crate) fn resolved_max_depth(&self) -> usize {
-        self.max_depth.unwrap_or(32)
+        self.max_depth.unwrap_or(DEFAULT_MAX_CALL_DEPTH)
     }
 
-    pub(crate) fn merge_file_config(&mut self, cfg: &HeapGuardFileConfig) -> Result<()> {
-        if self.mode.is_none()
-            && let Some(mode_str) = &cfg.mode
-        {
-            self.mode = Some(match mode_str.trim().to_ascii_lowercase().as_str() {
-                "fast" => AnalysisMode::Fast,
-                "cached" => AnalysisMode::Cached,
-                "deep" => AnalysisMode::Deep,
-                other => bail!(
-                    "invalid `mode` in heapguard.toml: `{other}` (expected fast, cached, or deep)"
-                ),
-            });
+    pub(crate) fn resolved_max_fn_targets(&self) -> usize {
+        self.max_fn_targets.unwrap_or(DEFAULT_MAX_FN_TARGETS)
+    }
+
+    pub(crate) fn merge_file_config(&mut self, cfg: &HeapGuardFileConfig) {
+        if self.mode.is_none() {
+            self.mode = cfg.mode;
         }
         if self.max_depth.is_none() {
             self.max_depth = cfg.max_depth;
@@ -142,27 +146,16 @@ impl CommonArgs {
         self.include_unwind |= cfg.include_unwind;
         self.all_features |= cfg.all_features;
         self.no_default_features |= cfg.no_default_features;
-        for f in &cfg.features {
-            if !self.features.contains(f) {
-                self.features.push(f.clone());
-            }
-        }
-        for alloc in &cfg.custom_allocators {
-            if !self.custom_allocators.contains(alloc) {
-                self.custom_allocators.push(alloc.clone());
-            }
-        }
-        for pure_fn in &cfg.assume_alloc_free {
-            if !self.assume_alloc_free.contains(pure_fn) {
-                self.assume_alloc_free.push(pure_fn.clone());
-            }
-        }
-        for tr in &cfg.open_traits {
-            if !self.open_traits.contains(tr) {
-                self.open_traits.push(tr.clone());
-            }
-        }
-        Ok(())
+        extend_unique(&mut self.features, cfg.features.iter().cloned());
+        extend_unique(
+            &mut self.custom_allocators,
+            cfg.custom_allocators.iter().cloned(),
+        );
+        extend_unique(
+            &mut self.assume_alloc_free,
+            cfg.assume_alloc_free.iter().cloned(),
+        );
+        extend_unique(&mut self.open_traits, cfg.open_traits.iter().cloned());
     }
 }
 

@@ -1,44 +1,23 @@
 //! The SARIF 2.1.0 form of a workspace report.
 
-use crate::diagnostic::LintCategory;
+use crate::diagnostic::{COLD_PATH_NOTE, LintCategory};
 use crate::report::WorkspaceReport;
 use serde_json::{Value, json};
 
 /// Serialize a `WorkspaceReport` into SARIF 2.1.0 JSON for CI / static-analysis pipelines.
 #[must_use]
 pub fn to_sarif(report: &WorkspaceReport) -> Value {
-    let rules = vec![
-        rule_desc(
-            LintCategory::HeapAllocation,
-            "Direct heap allocation",
-            "Expression performs a direct heap allocation.",
-        ),
-        rule_desc(
-            LintCategory::HeapReallocation,
-            "Heap reallocation",
-            "Expression may reallocate heap memory.",
-        ),
-        rule_desc(
-            LintCategory::HeapDeallocation,
-            "Heap deallocation",
-            "Expression or drop deallocates heap memory.",
-        ),
-        rule_desc(
-            LintCategory::HeapConditionalAllocation,
-            "Conditional heap allocation",
-            "Expression may conditionally allocate heap memory.",
-        ),
-        rule_desc(
-            LintCategory::HeapTransitiveAllocation,
-            "Transitive heap allocation",
-            "Expression transitively allocates heap memory through callees.",
-        ),
-        rule_desc(
-            LintCategory::HeapUnknownEffect,
-            "Unknown heap allocation effect",
-            "Expression calls an unresolved dynamic dispatch, function pointer, or opaque callee.",
-        ),
-    ];
+    let rules: Vec<Value> = LintCategory::ALL
+        .into_iter()
+        .map(|cat| {
+            json!({
+                "id": cat.lint_name(),
+                "name": cat.lint_name(),
+                "shortDescription": { "text": cat.short_description() },
+                "fullDescription": { "text": cat.full_description() }
+            })
+        })
+        .collect();
 
     let mut results = Vec::new();
     for crate_rep in &report.crates {
@@ -56,16 +35,15 @@ pub fn to_sarif(report: &WorkspaceReport) -> Value {
                 full_msg.push('\n');
                 full_msg.push_str(size);
             }
-
-            let level = match diag.category {
-                LintCategory::HeapDeallocation => "note",
-                _ => "warning",
-            };
+            if diag.cold {
+                full_msg.push('\n');
+                full_msg.push_str(COLD_PATH_NOTE);
+            }
 
             let uri = diag.span.file.replace('\\', "/");
             results.push(json!({
                 "ruleId": diag.category.lint_name(),
-                "level": level,
+                "level": diag.category.sarif_level(),
                 "message": { "text": full_msg },
                 "locations": [{
                     "physicalLocation": {
@@ -99,20 +77,11 @@ pub fn to_sarif(report: &WorkspaceReport) -> Value {
                 "driver": {
                     "name": "HeapGuard",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "informationUri": "https://github.com/heapguard/heapguard",
+                    "informationUri": env!("CARGO_PKG_REPOSITORY"),
                     "rules": rules
                 }
             },
             "results": results
         }]
-    })
-}
-
-fn rule_desc(cat: LintCategory, short: &str, full: &str) -> Value {
-    json!({
-        "id": cat.lint_name(),
-        "name": cat.lint_name(),
-        "shortDescription": { "text": short },
-        "fullDescription": { "text": full }
     })
 }

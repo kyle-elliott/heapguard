@@ -2,13 +2,14 @@
 //! its arguments, and their keys.
 
 use super::{
-    CrateIndirectIndex, LocalIndirectFacts, ParamSpec, SpecContext, instantiate_ty_local,
-    operand_const_fns, operand_unsize_ty,
+    CrateIndirectIndex, LocalIndirectFacts, ParamSpec, SpecContext, operand_const_fns,
+    operand_unsize_ty,
 };
+use crate::rustc_util::instantiate_ty;
 use rustc_hash::FxHashSet;
 use rustc_middle::mir::{self, Body, Operand};
 use rustc_middle::ty::{Instance, Ty, TyCtxt, TyKind, TypingEnv, Unnormalized};
-use rustc_span::{Span, Spanned, sym};
+use rustc_span::{Span, Spanned};
 
 /// One call whose callee the walk may specialize.
 #[derive(Clone, Copy)]
@@ -102,8 +103,8 @@ fn maybe_push_param_spec<'tcx>(
         ..
     } = *call;
     let raw_param_ty = callee_body.local_decls[mir::Local::from_usize(param_idx)].ty;
-    let param_ty = instantiate_ty_local(tcx, callee_inst, callee_typing_env, raw_param_ty)
-        .unwrap_or(raw_param_ty);
+    let param_ty =
+        instantiate_ty(tcx, callee_inst, callee_typing_env, raw_param_ty).unwrap_or(raw_param_ty);
 
     // 1. Check for `&dyn Trait` / `&mut dyn FnMut` / `Box<dyn Trait>` argument devirtualization
     if is_dyn_param(tcx, param_ty)
@@ -159,29 +160,7 @@ pub(crate) fn format_spec_suffix<'tcx>(
 }
 
 fn is_dyn_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    let inner = ty.peel_refs();
-    if matches!(inner.kind(), TyKind::Dynamic(..)) {
-        return true;
-    }
-    if let TyKind::Adt(adt, args) = inner.kind() {
-        if super::is_smart_ptr_adt(tcx, *adt)
-            && let Some(t) = args.types().next()
-        {
-            return matches!(t.kind(), TyKind::Dynamic(..));
-        }
-        if tcx.is_diagnostic_item(sym::Option, adt.did())
-            && let Some(t) = args.types().next()
-        {
-            return is_dyn_param(tcx, t);
-        }
-        if tcx
-            .opt_item_name(adt.did())
-            .is_some_and(|n| n.as_str() == "Formatter")
-        {
-            return true;
-        }
-    }
-    false
+    super::is_dyn_or_formatter_ty(tcx, ty)
 }
 
 /// Whether a value of `ty`, or the memory that it points to, may hold a function pointer: a

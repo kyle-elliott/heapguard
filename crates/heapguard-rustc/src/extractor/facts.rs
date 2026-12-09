@@ -3,21 +3,24 @@
 //! allocate.
 
 use super::names::Names;
-use heapguard_models::{CallTypeContext, CollectTarget};
+use crate::rustc_util::{
+    assoc_named, instantiated_fn_sig, is_alloc_or_std_crate, is_core_or_std_crate,
+    is_smart_ptr_adt, is_stdlib_crate, normalize_projection,
+};
+use heapguard_models::{
+    CallTypeContext, CollectTarget, CompanionKind, ElemCloneSource, is_stdlib_panic_path,
+};
 use rustc_hash::FxHashSet;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{
-    self, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind, TypingEnv, Unnormalized,
-};
+use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::sym;
 
 pub(super) fn peel_refs_and_box<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
     let mut cur = ty.peel_refs();
     while let TyKind::Adt(adt, args) = cur.kind() {
-        let is_smart_ptr = adt.is_box()
-            || tcx.is_diagnostic_item(sym::Arc, adt.did())
-            || tcx.is_diagnostic_item(sym::Rc, adt.did());
-        if is_smart_ptr && let Some(inner) = args.types().next() {
+        if is_smart_ptr_adt(tcx, *adt)
+            && let Some(inner) = args.types().next()
+        {
             cur = inner.peel_refs();
             continue;
         }
@@ -64,25 +67,22 @@ fn collect_custom_destructors_rec<'tcx>(
         TyKind::Adt(adt, args) => {
             if adt.is_manually_drop()
                 || adt.is_phantom_data()
-                || tcx.def_path_str(adt.did()).ends_with("::MaybeUninit")
+                || (is_core_or_std_crate(tcx, adt.did())
+                    && tcx
+                        .opt_item_name(adt.did())
+                        .is_some_and(|n| n.as_str() == "MaybeUninit"))
             {
                 return;
             }
             if let Some(dtor) = adt.destructor(tcx)
-                && !matches!(
-                    tcx.crate_name(dtor.did.krate).as_str(),
-                    "core" | "alloc" | "std"
-                )
+                && !is_stdlib_crate(tcx, dtor.did)
             {
                 out.push((dtor.did, *args, definite));
             }
             if adt.is_union() {
                 return;
             }
-            if matches!(
-                tcx.crate_name(adt.did().krate).as_str(),
-                "core" | "alloc" | "std"
-            ) {
+            if is_stdlib_crate(tcx, adt.did()) {
                 // Stdlib wrappers (`Box`, `Option`, `Result`, `Vec`, `Arc`, `Mutex`, ...)
                 // drop values of their generic type parameters; avoid walking private raw-pointer
                 // fields.
@@ -148,19 +148,17 @@ fn collect_custom_destructors_rec<'tcx>(
     }
 }
 
-pub(super) fn instantiate_ty<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    instance: Instance<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-    ty: Ty<'tcx>,
-) -> Option<Ty<'tcx>> {
-    instance
-        .try_instantiate_mir_and_normalize_erasing_regions(
-            tcx,
-            typing_env,
-            EarlyBinder::bind(tcx, ty),
-        )
-        .ok()
+/// Returns true when `ty` is concrete enough for `layout_of` and `needs_drop` queries without
+/// risking a delayed ICE on un-revealed async/RPIT opaque types or aliases.
+fn is_concrete_ty(ty: Ty<'_>) -> bool {
+    use ty::TypeVisitableExt;
+    !(ty.has_param()
+        || ty.has_escaping_bound_vars()
+        || ty.has_non_region_infer()
+        || ty.has_placeholders()
+        || ty.has_opaque_types()
+        || ty.has_aliases()
+        || ty.references_error())
 }
 
 /// Safely query `tcx.layout_of` only when the type contains no generic params,
@@ -173,15 +171,7 @@ pub(super) fn safe_layout_of<'tcx>(
     typing_env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
 ) -> Option<ty::layout::TyAndLayout<'tcx>> {
-    use ty::TypeVisitableExt;
-    if ty.has_param()
-        || ty.has_escaping_bound_vars()
-        || ty.has_non_region_infer()
-        || ty.has_placeholders()
-        || ty.has_opaque_types()
-        || ty.has_aliases()
-        || ty.references_error()
-    {
+    if !is_concrete_ty(ty) {
         return None;
     }
     tcx.layout_of(typing_env.as_query_input(ty)).ok()
@@ -230,7 +220,7 @@ pub(super) fn build_call_type_context<'tcx>(
                 return ctx;
             }
             TyKind::Adt(adt, _)
-                if matches!(tcx.crate_name(adt.did().krate).as_str(), "core" | "std")
+                if is_core_or_std_crate(tcx, adt.did())
                     && tcx
                         .opt_item_name(adt.did())
                         .is_some_and(|n| matches!(n.as_str(), "Path" | "OsStr" | "CStr")) => {}
@@ -268,12 +258,11 @@ fn is_string_adt(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
     if tcx.is_diagnostic_item(sym::String, adt_did) {
         return true;
     }
-    matches!(tcx.crate_name(adt_did.krate).as_str(), "alloc" | "std")
-        && tcx.opt_item_name(adt_did) == Some(sym::String)
+    is_alloc_or_std_crate(tcx, adt_did) && tcx.opt_item_name(adt_did) == Some(sym::String)
 }
 
 fn is_cow_to_owned_method(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    matches!(tcx.crate_name(def_id.krate).as_str(), "alloc" | "std")
+    is_alloc_or_std_crate(tcx, def_id)
         && tcx
             .opt_item_name(def_id)
             .is_some_and(|n| matches!(n.as_str(), "to_mut" | "into_owned"))
@@ -291,11 +280,7 @@ fn is_zero_alloc_string_from<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) 
     if tcx.opt_item_name(def_id) != Some(sym::from) {
         return false;
     }
-    let sig = tcx.instantiate_bound_regions_with_erased(
-        tcx.fn_sig(def_id)
-            .instantiate(tcx, instance.args)
-            .skip_normalization(),
-    );
+    let sig = instantiated_fn_sig(tcx, instance);
     let TyKind::Adt(out_adt, _) = sig.output().kind() else {
         return false;
     };
@@ -326,65 +311,47 @@ pub(super) struct CompanionCall<'tcx> {
 }
 
 /// The user-supplied iterator, closure, or element `Clone` calls that a modeled standard-library
-/// operation invokes internally.
+/// operation invokes internally, driven directly by [`CompanionKind`] from `heapguard-models`.
 pub(super) fn modeled_companion_callees<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     instance: Instance<'tcx>,
-    norm_path: &str,
+    companion: CompanionKind,
 ) -> Vec<CompanionCall<'tcx>> {
     let mut out = Vec::new();
-    let instantiated_sig = || {
-        tcx.instantiate_bound_regions_with_erased(
-            tcx.fn_sig(instance.def_id())
-                .instantiate(tcx, instance.args)
-                .skip_normalization(),
-        )
-    };
-
-    if norm_path == "core::iter::traits::iterator::Iterator::collect" {
-        if let Some(iter_ty) = instance.args.types().next()
-            && !is_pure_core_primitive_ty(tcx, iter_ty, 0)
-            && let Some(iter_trait) = tcx.get_diagnostic_item(sym::Iterator)
-            && let Some(next_fn) = assoc_named(tcx, iter_trait, "next")
-        {
-            out.push(CompanionCall {
-                def_id: next_fn,
-                args: tcx.mk_args(&[iter_ty.into()]),
-                receiver_arg: None,
-            });
-        }
-        return out;
-    }
-
-    if matches!(
-        norm_path,
-        "alloc::vec::Vec::from_iter"
-            | "alloc::string::String::from_iter"
-            | "std::collections::hash::map::HashMap::from_iter"
-            | "alloc::vec::Vec::extend"
-    ) {
-        let sig = instantiated_sig();
-        let input_idx = usize::from(norm_path == "alloc::vec::Vec::extend");
-        if let Some(&into_iter_ty) = sig.inputs().get(input_idx)
-            && !is_pure_core_primitive_ty(tcx, into_iter_ty, 0)
-            && let Some(into_iter_trait) = tcx.get_diagnostic_item(sym::IntoIterator)
-        {
-            if let Some(into_iter_fn) = assoc_named(tcx, into_iter_trait, "into_iter") {
-                out.push(CompanionCall {
-                    def_id: into_iter_fn,
-                    args: tcx.mk_args(&[into_iter_ty.into()]),
-                    receiver_arg: None,
-                });
-            }
-            if let Some(into_iter_assoc) = assoc_named(tcx, into_iter_trait, "IntoIter")
+    match companion {
+        CompanionKind::None => {}
+        CompanionKind::IteratorNext => {
+            if let Some(iter_ty) = instance.args.types().next()
+                && !is_pure_core_primitive_ty(tcx, iter_ty, 0)
                 && let Some(iter_trait) = tcx.get_diagnostic_item(sym::Iterator)
                 && let Some(next_fn) = assoc_named(tcx, iter_trait, "next")
             {
-                let proj = Ty::new_projection(tcx, IsRigid::No, into_iter_assoc, [into_iter_ty]);
-                if let Ok(iter_ty) =
-                    tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new(proj))
-                    && !matches!(iter_ty.kind(), TyKind::Alias(..))
+                out.push(CompanionCall {
+                    def_id: next_fn,
+                    args: tcx.mk_args(&[iter_ty.into()]),
+                    receiver_arg: None,
+                });
+            }
+        }
+        CompanionKind::IntoIterNext { arg_idx } => {
+            let sig = instantiated_fn_sig(tcx, instance);
+            if let Some(&into_iter_ty) = sig.inputs().get(arg_idx)
+                && !is_pure_core_primitive_ty(tcx, into_iter_ty, 0)
+                && let Some(into_iter_trait) = tcx.get_diagnostic_item(sym::IntoIterator)
+            {
+                if let Some(into_iter_fn) = assoc_named(tcx, into_iter_trait, "into_iter") {
+                    out.push(CompanionCall {
+                        def_id: into_iter_fn,
+                        args: tcx.mk_args(&[into_iter_ty.into()]),
+                        receiver_arg: None,
+                    });
+                }
+                if let Some(into_iter_assoc) = assoc_named(tcx, into_iter_trait, "IntoIter")
+                    && let Some(iter_trait) = tcx.get_diagnostic_item(sym::Iterator)
+                    && let Some(next_fn) = assoc_named(tcx, iter_trait, "next")
+                    && let Some(iter_ty) =
+                        normalize_projection(tcx, typing_env, into_iter_assoc, into_iter_ty)
                     && !is_pure_core_primitive_ty(tcx, iter_ty, 0)
                 {
                     out.push(CompanionCall {
@@ -395,71 +362,48 @@ pub(super) fn modeled_companion_callees<'tcx>(
                 }
             }
         }
-        return out;
-    }
-
-    if norm_path == "alloc::vec::Vec::resize_with" {
-        let sig = instantiated_sig();
-        if let Some(&f_ty) = sig.inputs().get(2)
-            && let Some(fn_mut_trait) = tcx.lang_items().fn_mut_trait()
-            && let Some(call_mut_fn) = assoc_named(tcx, fn_mut_trait, "call_mut")
-        {
-            out.push(CompanionCall {
-                def_id: call_mut_fn,
-                args: tcx.mk_args(&[f_ty.into(), tcx.types.unit.into()]),
-                receiver_arg: Some(2),
-            });
+        CompanionKind::FnMutArg { arg_idx, .. } => {
+            let sig = instantiated_fn_sig(tcx, instance);
+            if let Some(&f_ty) = sig.inputs().get(arg_idx)
+                && let Some(fn_mut_trait) = tcx.lang_items().fn_mut_trait()
+                && let Some(call_mut_fn) = assoc_named(tcx, fn_mut_trait, "call_mut")
+            {
+                out.push(CompanionCall {
+                    def_id: call_mut_fn,
+                    args: tcx.mk_args(&[f_ty.into(), tcx.types.unit.into()]),
+                    receiver_arg: Some(arg_idx),
+                });
+            }
         }
-        return out;
-    }
-
-    if matches!(
-        norm_path,
-        "alloc::vec::Vec::resize"
-            | "alloc::vec::Vec::extend_from_slice"
-            | "alloc::vec::Vec::clone"
-            | "alloc::boxed::Box::clone"
-            | "alloc::slice::to_vec"
-            | "alloc::slice::to_owned"
-            | "slice::to_vec"
-            | "alloc::vec::from_elem"
-            | "alloc::sync::Arc::make_mut"
-            | "alloc::rc::Rc::make_mut"
-    ) {
-        let elem_ty =
-            match norm_path {
-                "alloc::vec::Vec::resize" => instantiated_sig().inputs().get(2).copied(),
-                "alloc::vec::Vec::extend_from_slice" => instantiated_sig()
+        CompanionKind::ElemClone { source, .. } => {
+            let elem_ty = match source {
+                ElemCloneSource::FirstTypeArg => instance.args.types().next(),
+                ElemCloneSource::InputParam(idx) => instantiated_fn_sig(tcx, instance)
                     .inputs()
-                    .get(1)
+                    .get(idx)
+                    .copied(),
+                ElemCloneSource::InputSliceElem(idx) => instantiated_fn_sig(tcx, instance)
+                    .inputs()
+                    .get(idx)
                     .and_then(|ty| match ty.peel_refs().kind() {
                         TyKind::Slice(inner) => Some(*inner),
                         _ => None,
                     }),
-                "alloc::vec::from_elem" => instantiated_sig().inputs().first().copied(),
-                _ => instance.args.types().next(),
             };
-        if let Some(elem_ty) = elem_ty
-            && !is_pure_core_primitive_ty(tcx, elem_ty, 0)
-            && let Some(clone_trait) = tcx.get_diagnostic_item(sym::Clone)
-            && let Some(clone_fn) = assoc_named(tcx, clone_trait, "clone")
-        {
-            out.push(CompanionCall {
-                def_id: clone_fn,
-                args: tcx.mk_args(&[elem_ty.into()]),
-                receiver_arg: None,
-            });
+            if let Some(elem_ty) = elem_ty
+                && !is_pure_core_primitive_ty(tcx, elem_ty, 0)
+                && let Some(clone_trait) = tcx.get_diagnostic_item(sym::Clone)
+                && let Some(clone_fn) = assoc_named(tcx, clone_trait, "clone")
+            {
+                out.push(CompanionCall {
+                    def_id: clone_fn,
+                    args: tcx.mk_args(&[elem_ty.into()]),
+                    receiver_arg: None,
+                });
+            }
         }
     }
-
     out
-}
-
-fn assoc_named(tcx: TyCtxt<'_>, trait_def_id: DefId, name: &str) -> Option<DefId> {
-    tcx.associated_item_def_ids(trait_def_id)
-        .iter()
-        .copied()
-        .find(|&def_id| tcx.item_name(def_id).as_str() == name)
 }
 
 pub(super) fn has_alloc_free_marker(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
@@ -499,7 +443,7 @@ pub(super) fn is_heap_owning_drop_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> b
         return false;
     };
     let did = adt_def.did();
-    if !matches!(tcx.crate_name(did.krate).as_str(), "alloc" | "std") {
+    if !is_alloc_or_std_crate(tcx, did) {
         return false;
     }
     let is_vec_or_box = adt_def.is_box() || tcx.is_diagnostic_item(sym::Vec, did);
@@ -510,9 +454,12 @@ pub(super) fn is_heap_owning_drop_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> b
         || tcx.is_diagnostic_item(sym::HashMap, did)
         || tcx.is_diagnostic_item(sym::HashSet, did)
         || tcx.is_diagnostic_item(sym::BTreeMap, did)
-        || tcx
-            .opt_item_name(did)
-            .is_some_and(|s| matches!(s.as_str(), "VecDeque" | "BTreeSet"));
+        || tcx.opt_item_name(did).is_some_and(|s| {
+            matches!(
+                s.as_str(),
+                "VecDeque" | "BTreeSet" | "BinaryHeap" | "PathBuf" | "OsString" | "CString"
+            )
+        });
     if !is_heap_container {
         return false;
     }
@@ -535,14 +482,11 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
 ) -> bool {
     // Cold panic/abort helpers and OS synchronization wait/wake primitives do not heap-allocate.
     let krate = tcx.crate_name(def_id.krate);
-    if def_path.contains("::panicking::")
-        || def_path.starts_with("std::rt::panic")
-        || def_path.ends_with("::panic_fmt")
-        || def_path.ends_with("::handle_alloc_error")
+    if is_stdlib_panic_path(def_path)
         || def_path.starts_with("std::sys::sync::")
         || def_path.starts_with("std::sys::pal::")
         || def_path.starts_with("std::sys::io::error::")
-        || (matches!(krate.as_str(), "std" | "alloc" | "core")
+        || (is_stdlib_crate(tcx, def_id)
             && (def_path.contains("::panic_")
                 || def_path.ends_with("::assert_failed")
                 || def_path.ends_with("::unwrap_failed")
@@ -558,10 +502,7 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
         && def_path.contains("::thread::local_impl::EagerStorage::")
         && let Some(generic_args) = args
         && let Some(first_ty) = generic_args.types().next()
-        && !ty::TypeVisitableExt::has_param(&first_ty)
-        && !ty::TypeVisitableExt::has_escaping_bound_vars(&first_ty)
-        && !ty::TypeVisitableExt::has_opaque_types(&first_ty)
-        && !ty::TypeVisitableExt::has_aliases(&first_ty)
+        && is_concrete_ty(first_ty)
         && !first_ty.needs_drop(tcx, TypingEnv::fully_monomorphized())
     {
         return true;
@@ -609,7 +550,6 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
                     | "std::io::stdio::Stderr::lock"
                     | "std::io::stdio::Stdin::lock"
                     | "std::path::compare_components"
-                    | "std::path::Components::as_path"
                     | "std::path::PathBuf::pop"
                     | "std::sys::path::windows_prefix::parse_prefix"
                     | "std::process::id"

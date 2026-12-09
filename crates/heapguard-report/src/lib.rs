@@ -1,6 +1,7 @@
 //! Allocation witness rendering, diagnostic projection, structured JSON & SARIF 2.1.0
 //! reporting, terminal summary tables, and cross-crate summary caching for HeapGuard.
 
+mod config;
 mod diagnostic;
 mod diff;
 mod json;
@@ -9,7 +10,14 @@ mod sarif;
 mod summary;
 
 #[doc(inline)]
-pub use diagnostic::{LintCategory, ProjectedDiagnostic, project_site, render_witness_tree};
+pub use config::{
+    CONFIG_PATH_ENV, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_FN_TARGETS, DiagnosticFilter,
+    LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION, cache_file_name, report_file_name,
+};
+#[doc(inline)]
+pub use diagnostic::{
+    COLD_PATH_NOTE, LintCategory, ProjectedDiagnostic, project_site, render_witness_tree,
+};
 #[doc(inline)]
 pub use diff::{CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, diff_reports, render_diff};
 #[doc(inline)]
@@ -136,8 +144,9 @@ decode_instruction()
         assert!(card.contains("FFI:               None"));
 
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             crate_name: "decoder".into(),
+            is_bin: false,
             functions: vec![func],
             diagnostics: vec![ExprReportEntry {
                 function: "decode_instruction".into(),
@@ -224,13 +233,17 @@ decode_instruction()
         // Stdlib traits always remain open
         assert!(idx.is_trait_open("core::ops::FnMut::call_mut", "std::ops::FnMut::call_mut"));
 
-        // Explicit `--open-trait` keeps a workspace trait open
+        // Explicit `--open-trait` keeps a workspace trait open by segment, not substring.
         let idx_open = WorkspaceChaIndex::merge_from_caches(&[c1], vec!["core_lib::Codec".into()]);
         assert!(
             idx_open
                 .lookup("core_lib::Codec::encode", "core_lib::Codec::encode")
                 .is_none()
         );
+        assert!(!idx_open.is_trait_open(
+            "core_lib::CodecExtra::encode",
+            "core_lib::CodecExtra::encode"
+        ));
     }
 
     #[test]
@@ -272,8 +285,9 @@ decode_instruction()
         };
 
         let before = WorkspaceReport::from_crates(vec![CrateReport {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             crate_name: "demo".into(),
+            is_bin: false,
             functions: vec![
                 mk_fn("hot_path", true, false),
                 mk_fn("old_alloc", false, true),
@@ -281,8 +295,9 @@ decode_instruction()
             diagnostics: vec![mk_diag("old_alloc")],
         }]);
         let after = WorkspaceReport::from_crates(vec![CrateReport {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             crate_name: "demo".into(),
+            is_bin: false,
             functions: vec![
                 mk_fn("hot_path", false, true),
                 mk_fn("old_alloc", true, false),
@@ -324,8 +339,9 @@ decode_instruction()
             primary_witness_locations: None,
         };
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             crate_name: "x86_decoder".into(),
+            is_bin: false,
             functions: vec![
                 mk_fn("generated::instruction::Instruction::operand"),
                 mk_fn("generated::instruction::Instruction::operands_at_length"),
@@ -393,5 +409,124 @@ decode_instruction()
             names("Instruction::operand", FunctionMatch::Substring).len(),
             2
         );
+    }
+
+    #[test]
+    fn report_dedup_priority_and_diff_targets_and_dealloc() {
+        // 1. Span deduplication keeps HeapAllocation over HeapDeallocation regardless of edge order.
+        let mut graph = heapguard_analysis::CallGraph::new();
+        let caller = graph.get_or_insert_node("crate::f", "f", "f", true);
+        let dealloc =
+            graph.get_or_insert_node("alloc::dealloc", "dealloc", "alloc::dealloc", false);
+        let alloc = graph.get_or_insert_node("alloc::alloc", "alloc", "alloc::alloc", false);
+        graph.node_mut(caller).has_body = true;
+        {
+            let d = graph.node_mut(dealloc);
+            d.is_model_derived = true;
+            d.local_effects = EffectSummary::definite(HeapEffects::DEALLOCATE);
+            d.local_fact = Some(heapguard_analysis::LocalEffectFact {
+                kind: AllocationKind::Deallocation,
+                size: AbstractSize::Unknown,
+                predicate: AbstractPredicate::Always,
+                witness_tail: vec!["dealloc".into()],
+            });
+            let a = graph.node_mut(alloc);
+            a.is_model_derived = true;
+            a.local_effects = EffectSummary::definite(HeapEffects::ALLOCATE);
+            a.local_fact = Some(heapguard_analysis::LocalEffectFact {
+                kind: AllocationKind::Direct,
+                size: AbstractSize::Exact(16),
+                predicate: AbstractPredicate::Always,
+                witness_tail: vec!["alloc".into()],
+            });
+        }
+        let shared_span = SourceSpan {
+            file: "src/lib.rs".into(),
+            line: 10,
+            col: 5,
+            byte_start: 10,
+            byte_end: 20,
+        };
+        // Insert Deallocation BEFORE Direct at the identical span.
+        graph.add_edge(
+            caller,
+            heapguard_analysis::CallTarget::Direct(dealloc),
+            shared_span.clone(),
+            "dealloc",
+            false,
+            false,
+        );
+        graph.add_edge(
+            caller,
+            heapguard_analysis::CallTarget::Direct(alloc),
+            shared_span,
+            "alloc",
+            false,
+            false,
+        );
+        let solved =
+            heapguard_analysis::solve(&graph, &heapguard_analysis::SolverConfig::default());
+        let report = CrateReport::build("demo", &graph, &solved);
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].category, LintCategory::HeapAllocation);
+
+        // 2. diff_reports keeps lib + bin targets distinct and does not classify pure dealloc as Unknown.
+        let mk_entry = |name: &str, effects: EffectSummary| FunctionReportEntry {
+            key: name.into(),
+            display_name: name.into(),
+            is_local: true,
+            allocation_free: effects.is_allocation_free(),
+            hot_allocation_free: effects.is_allocation_free(),
+            effects,
+            extended_effects: ExtendedEffects::empty(),
+            asserted_alloc_free: false,
+            primary_witness: None,
+            primary_witness_locations: None,
+        };
+        let before = WorkspaceReport::from_crates(vec![
+            CrateReport {
+                schema_version: SCHEMA_VERSION,
+                crate_name: "demo".into(),
+                is_bin: false,
+                functions: vec![mk_entry("drop_only", EffectSummary::bottom())],
+                diagnostics: Vec::new(),
+            },
+            CrateReport {
+                schema_version: SCHEMA_VERSION,
+                crate_name: "demo".into(),
+                is_bin: true,
+                functions: vec![mk_entry("main", EffectSummary::bottom())],
+                diagnostics: Vec::new(),
+            },
+        ]);
+        let after = WorkspaceReport::from_crates(vec![
+            CrateReport {
+                schema_version: SCHEMA_VERSION,
+                crate_name: "demo".into(),
+                is_bin: false,
+                functions: vec![mk_entry(
+                    "drop_only",
+                    EffectSummary::definite(HeapEffects::DEALLOCATE),
+                )],
+                diagnostics: Vec::new(),
+            },
+            CrateReport {
+                schema_version: SCHEMA_VERSION,
+                crate_name: "demo".into(),
+                is_bin: true,
+                functions: vec![mk_entry(
+                    "main",
+                    EffectSummary::definite(HeapEffects::ALLOCATE),
+                )],
+                diagnostics: Vec::new(),
+            },
+        ]);
+        let diff = diff_reports(&before, &after);
+        assert_eq!(diff.crates.len(), 2);
+        assert_eq!(diff.crates[0].crate_name, "demo");
+        assert_eq!(diff.crates[1].crate_name, "demo (bin)");
+        assert_eq!(diff.regressions.len(), 1);
+        assert_eq!(diff.regressions[0].crate_name, "demo (bin)");
+        assert_eq!(diff.regressions[0].function, "main");
     }
 }

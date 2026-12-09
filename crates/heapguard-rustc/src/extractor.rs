@@ -18,20 +18,23 @@ use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_
 use crate::indirect::{
     CrateIndirectIndex, DEFAULT_MAX_FN_TARGETS, ParamSpec, SpecContext, format_spec_suffix,
 };
+use crate::rustc_util::{
+    apply_cached_summary, canonical_def_key, is_analyzable_body_owner, is_stdlib_crate,
+};
 use crate::span::to_source_span;
 use facts::{build_call_type_context, has_alloc_free_marker, is_known_pure_stdlib};
 use heapguard_analysis::{
     AnalysisResult, CallGraph, EdgeId, LocalEffectFact, NodeId, SolverConfig, solve,
 };
 use heapguard_models::{
-    AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ModelLookup, ModelRegistry,
-    classify_extended_effects,
+    AbstractPredicate, AbstractSize, AllocationKind, CollectionOp, CompanionKind, EffectSummary,
+    ModelLookup, ModelRegistry, classify_extended_effects,
 };
 use heapguard_report::{
     CachedFunctionSummary, CrateSummaryCache, TraitImplSummary, WorkspaceChaIndex,
 };
 use in_place::{InPlaceItems, is_vec_collect};
-use names::{Names, canonical_cache_key, strip_global_alloc_suffix};
+use names::{Names, strip_global_alloc_suffix};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
@@ -67,7 +70,7 @@ pub struct ExtractorConfig {
 impl Default for ExtractorConfig {
     fn default() -> Self {
         Self {
-            max_call_depth: 32,
+            max_call_depth: heapguard_report::DEFAULT_MAX_CALL_DEPTH,
             max_fn_targets: DEFAULT_MAX_FN_TARGETS,
             include_unwind_paths: false,
             include_drops: true,
@@ -155,6 +158,15 @@ struct WorkItem<'tcx> {
     spec_depth: usize,
 }
 
+/// Metadata cached per modeled `CallGraph` node so `finalize_resolved_instance` never repeats
+/// `build_call_type_context` or `models.lookup`.
+#[derive(Debug, Clone)]
+pub(super) struct ModeledCallMeta {
+    pub(super) op: CollectionOp,
+    pub(super) elem_size: AbstractSize,
+    pub(super) companion: CompanionKind,
+}
+
 /// The state of the walk of one crate.
 struct MirExtractor<'cfg, 'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -166,6 +178,7 @@ struct MirExtractor<'cfg, 'tcx> {
     max_call_depth: usize,
     include_drops: bool,
     graph: CallGraph,
+    modeled_meta: FxHashMap<NodeId, ModeledCallMeta>,
     visited: FxHashSet<NodeId>,
     worklist: VecDeque<WorkItem<'tcx>>,
     spec_counts: FxHashMap<String, usize>,
@@ -204,6 +217,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             max_call_depth: config.max_call_depth,
             include_drops: config.include_drops,
             graph: CallGraph::new(),
+            modeled_meta: FxHashMap::default(),
             visited: FxHashSet::default(),
             worklist: VecDeque::new(),
             spec_counts: FxHashMap::default(),
@@ -222,17 +236,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     fn discover_local_crate(&mut self) {
         for local_def_id in self.tcx.hir_body_owners() {
             let def_id = local_def_id.to_def_id();
-            if !self.tcx.is_mir_available(def_id) {
-                continue;
-            }
-            let def_kind = self.tcx.def_kind(def_id);
-            if !matches!(
-                def_kind,
-                rustc_hir::def::DefKind::Fn
-                    | rustc_hir::def::DefKind::AssocFn
-                    | rustc_hir::def::DefKind::Closure
-                    | rustc_hir::def::DefKind::SyntheticCoroutineBody
-            ) {
+            if !is_analyzable_body_owner(self.tcx, def_id) {
                 continue;
             }
 
@@ -324,7 +328,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             def_path.as_str(),
             effective_local,
         );
-        let cache_key = canonical_cache_key(self.tcx, def_id);
+        let cache_key = canonical_def_key(self.tcx, def_id);
         self.graph
             .node_mut(node_id)
             .cache_key
@@ -341,10 +345,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         // functions are the amortized growth of collections (`finish_grow`), which a hot path
         // pays; its panics are cold anyway, as diverging calls.
         let fn_attrs = self.tcx.codegen_fn_attrs(def_id);
-        let in_std = matches!(
-            self.tcx.crate_name(def_id.krate).as_str(),
-            "core" | "alloc" | "std"
-        );
+        let in_std = is_stdlib_crate(self.tcx, def_id);
         self.graph.node_mut(node_id).is_cold =
             !in_std && fn_attrs.flags.contains(CodegenFnAttrFlags::COLD);
 
@@ -400,6 +401,11 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                         });
                     }
                     ModelLookup::Semantic(sem) => {
+                        let elem_size = match (type_ctx.is_elem_zst, type_ctx.elem_size) {
+                            (Some(true), _) => AbstractSize::Zero,
+                            (_, Some(b)) => AbstractSize::from_bytes(b),
+                            _ => sem.size.clone(),
+                        };
                         node.local_effects = sem.effects;
                         if !sem.effects.is_allocation_free() {
                             node.local_fact = Some(LocalEffectFact {
@@ -409,6 +415,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                                 witness_tail: sem.witness_tail,
                             });
                         }
+                        self.modeled_meta.insert(
+                            node_id,
+                            ModeledCallMeta {
+                                op: sem.op,
+                                elem_size,
+                                companion: sem.companion,
+                            },
+                        );
                     }
                 }
                 return node_id;
@@ -435,27 +449,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             }
             .copied();
             if let Some(cached) = cached_opt {
-                let node = self.graph.node_mut(node_id);
-                node.is_model_derived = true;
-                node.local_effects = cached.effects;
-                node.local_extended |= cached.extended_effects;
-                // Calls into a function that allocates only on cold paths are cold.
-                node.is_cold |= !cached.effects.is_allocation_free()
-                    && cached
-                        .hot_effects
-                        .is_some_and(heapguard_models::EffectSummary::is_allocation_free);
-                if !cached.effects.is_allocation_free() {
-                    node.local_fact = Some(LocalEffectFact {
-                        kind: if cached.call_edges > 0 {
-                            AllocationKind::Transitive
-                        } else {
-                            AllocationKind::Conditional
-                        },
-                        size: AbstractSize::Unknown,
-                        predicate: AbstractPredicate::Unknown,
-                        witness_tail: cached.witness_frames.clone(),
-                    });
-                }
+                apply_cached_summary(self.graph.node_mut(node_id), cached);
                 return node_id;
             }
         }

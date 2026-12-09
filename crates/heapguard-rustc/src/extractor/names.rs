@@ -101,13 +101,6 @@ fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
     out
 }
 
-/// The cache key of `def_id`: its crate and its definition path, which re-exports do not change.
-pub(crate) fn canonical_cache_key(tcx: TyCtxt<'_>, def_id: DefId) -> String {
-    let krate = tcx.crate_name(def_id.krate);
-    let path = tcx.def_path(def_id).to_string_no_crate_verbose();
-    format!("{krate}{path}")
-}
-
 /// `def_path` of a standard library item by its own crate (`alloc::..`), not by a re-export.
 fn canonicalize_stdlib_reexport(tcx: TyCtxt<'_>, def_id: DefId, def_path: String) -> String {
     let krate = tcx.crate_name(def_id.krate);

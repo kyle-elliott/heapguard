@@ -120,6 +120,12 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
     for node in graph.nodes() {
         let mut primary_site = None;
         let mut allocations = Vec::new();
+        let node_hot = if node.is_cold {
+            EffectSummary::bottom()
+        } else {
+            node.local_effects
+        };
+        let node_cold = !node.local_effects.is_allocation_free() && node_hot.is_allocation_free();
 
         if let Some(fact) = &node.local_fact {
             if !node.local_effects.is_allocation_free() {
@@ -129,9 +135,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     node.span.clone(),
                 ));
                 for tail in &fact.witness_tail {
-                    if frames.last().is_none_or(|prev| prev.function_name != *tail) {
-                        frames.push(WitnessFrame::named(tail.clone()));
-                    }
+                    WitnessStore::push_frame_dedup(&mut frames, WitnessFrame::named(tail.clone()));
                 }
                 let w_id = witnesses.insert(frames, 0);
                 let site = AllocationSite {
@@ -146,8 +150,8 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     call_edges: 0,
                     is_unwind_path: false,
                     detail: None,
-                    hot_effects: node.local_effects,
-                    cold: false,
+                    hot_effects: node_hot,
+                    cold: node_cold,
                 };
                 primary_site = Some(site.clone());
                 allocations.push(site);
@@ -170,8 +174,8 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 call_edges: 0,
                 is_unwind_path: false,
                 detail: None,
-                hot_effects: node.local_effects,
-                cold: false,
+                hot_effects: node_hot,
+                cold: node_cold,
             };
             primary_site = Some(site.clone());
             allocations.push(site);
@@ -184,9 +188,8 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 key: node.key.clone(),
                 display_name: node.display_name.clone(),
                 effects: node.local_effects,
-                hot_effects: node.local_effects,
-                extended_effects: node.local_extended
-                    | ExtendedEffects::from(node.local_effects.may),
+                hot_effects: node_hot,
+                extended_effects: node.base_extended_effects(),
                 primary_site,
                 allocations,
                 is_model_derived: node.is_model_derived,
@@ -210,29 +213,22 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 }
 
                 let mut new_effects = node.local_effects;
-                let mut new_hot = node.local_effects;
-                let mut new_extended =
-                    node.local_extended | ExtendedEffects::from(node.local_effects.may);
+                let mut new_hot = if node.is_cold {
+                    EffectSummary::bottom()
+                } else {
+                    node.local_effects
+                };
+                let mut new_extended = node.base_extended_effects();
                 let mut best_site: Option<AllocationSite> =
                     summaries[&node_id].primary_site.clone();
 
                 for &edge_id in graph.outgoing_edges(node_id) {
                     let edge = graph.edge(edge_id);
                     new_extended |= edge.extended_effects;
-                    match &edge.callee {
-                        CallTarget::Direct(callee_id) => {
-                            if let Some(callee_sum) = summaries.get(callee_id) {
-                                new_extended |= callee_sum.extended_effects;
-                            }
+                    for callee_id in edge.callee.targets() {
+                        if let Some(callee_sum) = summaries.get(callee_id) {
+                            new_extended |= callee_sum.extended_effects;
                         }
-                        CallTarget::Indirect(targets) => {
-                            for callee_id in targets {
-                                if let Some(callee_sum) = summaries.get(callee_id) {
-                                    new_extended |= callee_sum.extended_effects;
-                                }
-                            }
-                        }
-                        CallTarget::Unresolved(_) => {}
                     }
                     if edge.is_unwind_path && !config.include_unwind_paths {
                         continue;
@@ -261,13 +257,15 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                         if edge.always_executed {
                             // Sequential accumulation on guaranteed-executed normal-path edges
                             new_effects = new_effects.seq(site.effects);
-                            new_hot = new_hot.seq(site.hot_effects);
+                            if !node.is_cold {
+                                new_hot = new_hot.seq(site.hot_effects);
+                            }
                         } else {
                             // Conditional/branch edge: `may` unions, `must` does NOT accumulate
-                            new_effects.may |= site.effects.may;
-                            new_effects.incomplete |= site.effects.incomplete;
-                            new_hot.may |= site.hot_effects.may;
-                            new_hot.incomplete |= site.hot_effects.incomplete;
+                            new_effects = new_effects.seq_conditional(site.effects);
+                            if !node.is_cold {
+                                new_hot = new_hot.seq_conditional(site.hot_effects);
+                            }
                         }
                         new_extended |= ExtendedEffects::from(site.effects.may);
                         edge_sites.insert(edge_id, site.clone());
@@ -376,112 +374,7 @@ fn evaluate_callee(
             })
         }
         CallTarget::Direct(callee_id) => {
-            let callee_sum = summaries.get(callee_id)?;
-            if callee_sum.effects.is_allocation_free() {
-                return None;
-            }
-            // If this is a pure deallocation on a drop edge, classify as Deallocation.
-            let callee_primary = callee_sum.primary_site.as_ref();
-            let base_witness = match callee_primary {
-                Some(ps) => witnesses.prepend_frame(
-                    WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone()),
-                    ps.witness,
-                    !callee_sum.is_model_derived,
-                    config.max_witness_depth,
-                ),
-                None => witnesses.insert(
-                    vec![
-                        WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone()),
-                        WitnessFrame::named(callee_sum.display_name.clone()),
-                    ],
-                    usize::from(!callee_sum.is_model_derived),
-                ),
-            };
-
-            let callee_edges = callee_primary.map_or(0, |p| p.call_edges);
-            let total_edges = if callee_sum.is_model_derived {
-                0
-            } else {
-                callee_edges + 1
-            };
-
-            let mut effects = callee_sum.effects;
-            let mut hot_effects = callee_sum.hot_effects;
-            let mut size = callee_primary.map_or(AbstractSize::Unknown, |p| p.size.clone());
-            let mut condition =
-                callee_primary.map_or(AbstractPredicate::Unknown, |p| p.condition.clone());
-            let mut detail = callee_primary.and_then(|p| p.detail.clone());
-
-            // Apply abstract interpretation refinement if present
-            let mut refined_kind_override = None;
-            match &edge.refined_effect {
-                Some(RefinedCallEffect::DefiniteAllocation {
-                    size: r_size,
-                    predicate: r_pred,
-                }) => {
-                    effects = EffectSummary::definite(HeapEffects::ALLOCATE);
-                    hot_effects = effects;
-                    size = r_size.clone();
-                    condition = r_pred.clone();
-                    refined_kind_override = Some(AllocationKind::Direct);
-                }
-                Some(RefinedCallEffect::ConditionalAllocation {
-                    size: r_size,
-                    predicate: r_pred,
-                    detail: r_detail,
-                }) => {
-                    size = r_size.clone();
-                    condition = r_pred.clone();
-                    detail.clone_from(r_detail);
-                    refined_kind_override = Some(AllocationKind::Conditional);
-                }
-                Some(RefinedCallEffect::ProvenAllocationFree { .. }) | None => {}
-            }
-
-            let kind = if let Some(override_kind) = refined_kind_override {
-                override_kind
-            } else if effects.may.is_empty() && effects.incomplete {
-                AllocationKind::Unknown
-            } else if edge.is_drop && effects.may == HeapEffects::DEALLOCATE && !effects.incomplete
-            {
-                AllocationKind::Deallocation
-            } else if !callee_sum.is_model_derived && total_edges >= 1 {
-                if effects.may == HeapEffects::DEALLOCATE && !effects.incomplete {
-                    AllocationKind::Deallocation
-                } else if effects.may == HeapEffects::DEALLOCATE && effects.incomplete {
-                    AllocationKind::Unknown
-                } else {
-                    AllocationKind::Transitive
-                }
-            } else if let Some(ps) = callee_primary {
-                ps.kind
-            } else if effects.may == HeapEffects::REALLOCATE {
-                AllocationKind::Reallocation
-            } else if effects.may == HeapEffects::DEALLOCATE && !effects.incomplete {
-                AllocationKind::Deallocation
-            } else if effects.incomplete && !effects.may_allocate() {
-                AllocationKind::Unknown
-            } else if effects.must_allocate() {
-                AllocationKind::Direct
-            } else {
-                AllocationKind::Conditional
-            };
-
-            Some(AllocationSite {
-                kind,
-                effects,
-                size,
-                condition,
-                multiplicity: callee_primary.map_or(AbstractCount::One, |p| p.multiplicity),
-                witness: base_witness,
-                span: edge.span.clone(),
-                target_name: callee_sum.display_name.clone(),
-                call_edges: total_edges,
-                is_unwind_path: edge.is_unwind_path,
-                detail,
-                hot_effects,
-                cold: false,
-            })
+            evaluate_direct_callee(edge, *callee_id, caller_name, summaries, witnesses, config)
         }
         CallTarget::Indirect(targets) => {
             if targets.is_empty() {
@@ -489,23 +382,16 @@ fn evaluate_callee(
             }
             let mut combined: Option<(EffectSummary, EffectSummary)> = None;
             let mut chosen: Option<AllocationSite> = None;
-            for target_id in targets {
-                let synthetic = CallEdge {
-                    id: edge.id,
-                    caller: edge.caller,
-                    callee: CallTarget::Direct(*target_id),
-                    span: edge.span.clone(),
-                    callee_display: edge.callee_display.clone(),
-                    is_drop: edge.is_drop,
-                    is_unwind_path: edge.is_unwind_path,
-                    always_executed: edge.always_executed,
-                    extended_effects: edge.extended_effects,
-                    refined_effect: edge.refined_effect.clone(),
-                    is_cold: edge.is_cold,
-                };
-                if let Some(site) =
-                    evaluate_edge(&synthetic, caller_name, summaries, witnesses, config)
-                {
+            for &target_id in targets {
+                if let Some(mut site) = evaluate_direct_callee(
+                    edge,
+                    target_id,
+                    caller_name,
+                    summaries,
+                    witnesses,
+                    config,
+                ) {
+                    site.cold = site.hot_effects.is_allocation_free();
                     combined = Some(match combined {
                         Some((effects, hot)) => {
                             (effects.join(site.effects), hot.join(site.hot_effects))
@@ -525,6 +411,9 @@ fn evaluate_callee(
                 if let Some((effects, hot)) = combined {
                     s.effects = effects;
                     s.hot_effects = hot;
+                    if s.kind == AllocationKind::Direct && !effects.must_allocate() {
+                        s.kind = effects.classify(s.call_edges >= 1);
+                    }
                 }
                 s
             })
@@ -532,18 +421,111 @@ fn evaluate_callee(
     }
 }
 
-fn site_priority(site: &AllocationSite) -> (bool, u8, usize) {
-    // Prefer hot sites over cold ones (the witness of a hot-path gate), concrete allocations over
-    // unknown effects, and shorter call chains over longer ones.
-    let rank = match site.kind {
-        AllocationKind::Direct => 0,
-        AllocationKind::Conditional => 1,
-        AllocationKind::Reallocation => 2,
-        AllocationKind::Transitive => 3,
-        AllocationKind::Unknown => 4,
-        AllocationKind::Deallocation => 5,
+fn evaluate_direct_callee(
+    edge: &CallEdge,
+    callee_id: NodeId,
+    caller_name: &str,
+    summaries: &FxHashMap<NodeId, FunctionSummary>,
+    witnesses: &mut WitnessStore,
+    config: &SolverConfig,
+) -> Option<AllocationSite> {
+    let callee_sum = summaries.get(&callee_id)?;
+    if callee_sum.effects.is_allocation_free() {
+        return None;
+    }
+    let callee_primary = callee_sum.primary_site.as_ref();
+    let base_witness = match callee_primary {
+        Some(ps) => witnesses.prepend_frame(
+            WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone()),
+            ps.witness,
+            !callee_sum.is_model_derived,
+            config.max_witness_depth,
+        ),
+        None => witnesses.insert(
+            vec![
+                WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone()),
+                WitnessFrame::named(callee_sum.display_name.clone()),
+            ],
+            usize::from(!callee_sum.is_model_derived),
+        ),
     };
-    (site.cold, rank, site.call_edges)
+
+    let callee_edges = callee_primary.map_or(0, |p| p.call_edges);
+    let total_edges = if callee_sum.is_model_derived {
+        0
+    } else {
+        callee_edges + 1
+    };
+
+    let mut effects = callee_sum.effects;
+    let mut hot_effects = callee_sum.hot_effects;
+    let mut size = callee_primary.map_or(AbstractSize::Unknown, |p| p.size.clone());
+    let mut condition = callee_primary.map_or(AbstractPredicate::Unknown, |p| p.condition.clone());
+    let mut detail = callee_primary.and_then(|p| p.detail.clone());
+
+    let mut refined_kind_override = None;
+    match &edge.refined_effect {
+        Some(RefinedCallEffect::DefiniteAllocation {
+            size: r_size,
+            predicate: r_pred,
+        }) => {
+            effects = EffectSummary::definite(HeapEffects::ALLOCATE);
+            hot_effects = if callee_sum.hot_effects.is_allocation_free() {
+                EffectSummary::bottom()
+            } else {
+                effects
+            };
+            size = r_size.clone();
+            condition = r_pred.clone();
+            refined_kind_override = Some(AllocationKind::Direct);
+        }
+        Some(RefinedCallEffect::ConditionalAllocation {
+            size: r_size,
+            predicate: r_pred,
+            detail: r_detail,
+        }) => {
+            effects.must = HeapEffects::empty();
+            hot_effects.must = HeapEffects::empty();
+            size = r_size.clone();
+            condition = r_pred.clone();
+            detail.clone_from(r_detail);
+            refined_kind_override = Some(AllocationKind::Conditional);
+        }
+        Some(RefinedCallEffect::ProvenAllocationFree { .. }) | None => {}
+    }
+
+    let is_transitive = !callee_sum.is_model_derived && total_edges >= 1;
+    let kind = if let Some(override_kind) = refined_kind_override {
+        override_kind
+    } else if !is_transitive && let Some(ps) = callee_primary {
+        ps.kind
+    } else {
+        effects.classify(is_transitive)
+    };
+
+    Some(AllocationSite {
+        kind,
+        effects,
+        size,
+        condition,
+        multiplicity: callee_primary.map_or(AbstractCount::One, |p| p.multiplicity),
+        witness: base_witness,
+        span: edge.span.clone(),
+        target_name: callee_sum.display_name.clone(),
+        call_edges: total_edges,
+        is_unwind_path: edge.is_unwind_path,
+        detail,
+        hot_effects,
+        cold: false,
+    })
+}
+
+/// Canonical priority ordering for selecting a representative allocation site at a span or
+/// function summary: lower tuple wins (hot before cold, `AllocationKind::priority_rank`, shorter
+/// witness chain).
+#[must_use]
+pub const fn site_priority(site: &AllocationSite) -> (bool, u8, usize) {
+    (site.cold, site.kind.priority_rank(), site.call_edges)
 }
 
 fn pick_better_site(current: Option<AllocationSite>, candidate: AllocationSite) -> AllocationSite {

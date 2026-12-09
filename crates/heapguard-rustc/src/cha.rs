@@ -8,6 +8,7 @@
 //!   into `CrateSummaryCache` and resolves cross-crate `Virtual` calls against a merged
 //!   `WorkspaceChaIndex` (excluding open stdlib traits and user `--open-trait` patterns).
 
+use crate::rustc_util::{canonical_def_key, is_smart_ptr_adt, is_stdlib_crate, resolve_env};
 use heapguard_analysis::{AnalysisResult, CallGraph, NodeId};
 use heapguard_models::{EffectSummary, ExtendedEffects};
 use heapguard_report::{CachedFunctionSummary, TraitImplSummary};
@@ -17,21 +18,12 @@ use rustc_middle::ty::{
     self, GenericArg, GenericArgKind, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind,
     TypeVisitableExt, TypingEnv,
 };
-use rustc_span::sym;
 use std::collections::BTreeMap;
 
 /// Maximum concrete impls for Layer 3A live-MIR CHA (keeps intra-crate graph bounded).
 pub const MAX_LOCAL_CHA_TARGETS: usize = 64;
 /// Maximum concrete impls for Layer 3B cached-summary workspace CHA.
 pub const MAX_WORKSPACE_CHA_TARGETS: usize = 256;
-
-/// Canonical cache key (`<crate><verbose_def_path>`) invariant across `pub use` re-exports.
-#[must_use]
-pub fn canonical_def_key(tcx: TyCtxt<'_>, def_id: DefId) -> String {
-    let krate = tcx.crate_name(def_id.krate);
-    let path = tcx.def_path(def_id).to_string_no_crate_verbose();
-    format!("{krate}{path}")
-}
 
 /// Returns true if `trait_def_id` is a local trait whose complete set of implementations
 /// is guaranteed by Rust's privacy/coherence rules to live in the current crate:
@@ -110,10 +102,7 @@ fn unwrap_delegating_wrapper_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Opt
             _ => None,
         },
         TyKind::Adt(adt, args) => {
-            let is_smart_ptr = adt.is_box()
-                || tcx.is_diagnostic_item(sym::Arc, adt.did())
-                || tcx.is_diagnostic_item(sym::Rc, adt.did());
-            if is_smart_ptr
+            if is_smart_ptr_adt(tcx, *adt)
                 && let Some(inner) = args.types().next()
                 && let TyKind::Param(p) = inner.kind()
             {
@@ -260,12 +249,7 @@ pub fn resolve_local_cha_targets<'tcx>(
         let new_args = tcx.mk_args_from_iter(
             std::iter::once(GenericArg::from(instantiated_self)).chain(callee_args.iter().skip(1)),
         );
-        let is_mono = !new_args.has_param() && !new_args.has_escaping_bound_vars();
-        let resolve_env = if is_mono {
-            TypingEnv::fully_monomorphized()
-        } else {
-            caller_typing_env
-        };
+        let (resolve_env, is_mono) = resolve_env(new_args, caller_typing_env);
 
         match Instance::try_resolve(tcx, resolve_env, callee_def_id, new_args) {
             Ok(Some(inst)) if !matches!(inst.def, InstanceKind::Virtual(_, _)) => {
@@ -295,8 +279,7 @@ pub fn discover_inherited_default_methods(
 ) -> Vec<(String, DefId, Instance<'_>, TypingEnv<'_>)> {
     let mut out = Vec::new();
     for (&trait_def_id, impl_ids) in tcx.all_local_trait_impls(()) {
-        let trait_krate = tcx.crate_name(trait_def_id.krate);
-        if matches!(trait_krate.as_str(), "core" | "alloc" | "std") {
+        if is_stdlib_crate(tcx, trait_def_id) {
             continue;
         }
         let trait_methods: Vec<_> = tcx
@@ -383,8 +366,7 @@ pub fn collect_local_trait_impl_summaries(
     let mut map: BTreeMap<String, Vec<TraitImplSummary>> = BTreeMap::new();
 
     for (&trait_def_id, impl_ids) in tcx.all_local_trait_impls(()) {
-        let trait_krate = tcx.crate_name(trait_def_id.krate);
-        if matches!(trait_krate.as_str(), "core" | "alloc" | "std") {
+        if is_stdlib_crate(tcx, trait_def_id) {
             continue;
         }
 

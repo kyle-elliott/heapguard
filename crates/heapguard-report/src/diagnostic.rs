@@ -4,6 +4,10 @@ use heapguard_analysis::{AllocationSite, Witness, WitnessStore};
 use heapguard_models::{AbstractPredicate, AbstractSize, AllocationKind};
 use serde::{Deserialize, Serialize};
 
+/// Explanatory note attached to diagnostics that execute only on cold paths.
+pub const COLD_PATH_NOTE: &str =
+    "cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function";
+
 /// The six Dylint lint categories proposed in Section 9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +27,16 @@ pub enum LintCategory {
 }
 
 impl LintCategory {
+    /// Every lint category in canonical declaration order.
+    pub const ALL: [Self; 6] = [
+        Self::HeapAllocation,
+        Self::HeapReallocation,
+        Self::HeapDeallocation,
+        Self::HeapConditionalAllocation,
+        Self::HeapTransitiveAllocation,
+        Self::HeapUnknownEffect,
+    ];
+
     #[must_use]
     /// The name of the lint.
     pub const fn lint_name(self) -> &'static str {
@@ -34,6 +48,92 @@ impl LintCategory {
             Self::HeapTransitiveAllocation => "heap_transitive_allocation",
             Self::HeapUnknownEffect => "heap_unknown_effect",
         }
+    }
+
+    #[must_use]
+    /// Short title for SARIF rule metadata and documentation.
+    pub const fn short_description(self) -> &'static str {
+        match self {
+            Self::HeapAllocation => "Direct heap allocation",
+            Self::HeapReallocation => "Heap reallocation",
+            Self::HeapDeallocation => "Heap deallocation",
+            Self::HeapConditionalAllocation => "Conditional heap allocation",
+            Self::HeapTransitiveAllocation => "Transitive heap allocation",
+            Self::HeapUnknownEffect => "Unknown heap allocation effect",
+        }
+    }
+
+    #[must_use]
+    /// Full description for SARIF rule metadata.
+    pub const fn full_description(self) -> &'static str {
+        match self {
+            Self::HeapAllocation => "Expression performs a direct heap allocation.",
+            Self::HeapReallocation => "Expression may reallocate heap memory.",
+            Self::HeapDeallocation => "Expression or drop deallocates heap memory.",
+            Self::HeapConditionalAllocation => "Expression may conditionally allocate heap memory.",
+            Self::HeapTransitiveAllocation => {
+                "Expression transitively allocates heap memory through callees."
+            }
+            Self::HeapUnknownEffect => {
+                "Expression calls an unresolved dynamic dispatch, function pointer, or opaque callee."
+            }
+        }
+    }
+
+    #[must_use]
+    /// SARIF severity level (`"note"` for deallocations, `"warning"` for all others).
+    pub const fn sarif_level(self) -> &'static str {
+        match self {
+            Self::HeapDeallocation => "note",
+            Self::HeapAllocation
+            | Self::HeapReallocation
+            | Self::HeapConditionalAllocation
+            | Self::HeapTransitiveAllocation
+            | Self::HeapUnknownEffect => "warning",
+        }
+    }
+
+    #[must_use]
+    /// True for concrete allocation/reallocation diagnostics (excludes deallocations and unknowns).
+    pub const fn is_allocation(self) -> bool {
+        match self {
+            Self::HeapAllocation
+            | Self::HeapReallocation
+            | Self::HeapConditionalAllocation
+            | Self::HeapTransitiveAllocation => true,
+            Self::HeapDeallocation | Self::HeapUnknownEffect => false,
+        }
+    }
+
+    #[must_use]
+    /// True for direct or conditional allocation sites originating in the current function.
+    pub const fn is_direct_or_conditional(self) -> bool {
+        match self {
+            Self::HeapAllocation | Self::HeapConditionalAllocation => true,
+            Self::HeapReallocation
+            | Self::HeapTransitiveAllocation
+            | Self::HeapDeallocation
+            | Self::HeapUnknownEffect => false,
+        }
+    }
+
+    #[must_use]
+    /// True for unresolved/unknown effect diagnostics.
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, Self::HeapUnknownEffect)
+    }
+
+    #[must_use]
+    /// True for deallocation-only diagnostics.
+    pub const fn is_deallocation(self) -> bool {
+        matches!(self, Self::HeapDeallocation)
+    }
+
+    #[must_use]
+    /// True if this diagnostic fails `--deny-alloc` (all allocation and unknown diagnostics;
+    /// `--no-unknown` is applied beforehand by [`crate::DiagnosticFilter`]).
+    pub const fn blocks_deny_alloc(self) -> bool {
+        self.is_allocation() || self.is_unknown()
     }
 }
 
@@ -58,6 +158,47 @@ pub struct ProjectedDiagnostic {
     pub cold: bool,
 }
 
+/// Format witness frames into `out` as an indented Unicode tree, shared by both
+/// [`render_witness_tree`] and [`crate::render_effect_card`].
+pub(crate) fn write_witness_tree_lines<'a>(
+    out: &mut String,
+    base_indent: usize,
+    trailing_newline: bool,
+    frames: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a str>)>,
+) {
+    for (idx, (name, note, location)) in frames.into_iter().enumerate() {
+        if idx > 0 {
+            if !trailing_newline {
+                out.push('\n');
+            }
+            for _ in 0..(base_indent + 2 + (idx - 1) * 5) {
+                out.push(' ');
+            }
+            out.push_str("└─ ");
+        } else {
+            for _ in 0..base_indent {
+                out.push(' ');
+            }
+        }
+        out.push_str(name);
+        if !name.ends_with(')') {
+            out.push_str("()");
+        }
+        if let Some(note) = note {
+            out.push_str(" [");
+            out.push_str(note);
+            out.push(']');
+        }
+        if let Some(loc) = location {
+            out.push_str("  at ");
+            out.push_str(loc);
+        }
+        if trailing_newline {
+            out.push('\n');
+        }
+    }
+}
+
 /// Format a witness as an indented Unicode tree matching Section 1:
 ///
 /// ```text
@@ -70,27 +211,15 @@ pub struct ProjectedDiagnostic {
 #[must_use]
 pub fn render_witness_tree(witness: &Witness) -> String {
     let mut out = String::with_capacity(witness.frames.len() * 32);
-    for (idx, frame) in witness.frames.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-            for _ in 0..(2 + (idx - 1) * 5) {
-                out.push(' ');
-            }
-            out.push_str("└─ ");
-        }
-        let name = &frame.function_name;
-        if name.ends_with(')') {
-            out.push_str(name);
-        } else {
-            out.push_str(name);
-            out.push_str("()");
-        }
-        if let Some(note) = &frame.note {
-            out.push_str(" [");
-            out.push_str(note);
-            out.push(']');
-        }
-    }
+    write_witness_tree_lines(
+        &mut out,
+        0,
+        false,
+        witness
+            .frames
+            .iter()
+            .map(|f| (f.function_name.as_str(), f.note.as_deref(), None)),
+    );
     out
 }
 

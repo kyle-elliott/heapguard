@@ -1,29 +1,29 @@
 //! The walk of one body: an edge for each call and heap-owning drop, the refinements of
 //! collection calls, and the call sites that `--assume-alloc-free` trusts.
 
-use super::facts::{
-    CompanionCall, collect_custom_destructors, instantiate_ty, is_heap_owning_drop_ty,
-};
+use super::facts::{CompanionCall, collect_custom_destructors, is_heap_owning_drop_ty};
 use super::resolve::{CallSite, Resolved};
 use super::{MirExtractor, WorkItem};
 use crate::assume::{CalleeNames, Site};
 use crate::cold::cold_call_blocks;
 use crate::indirect::LocalIndirectFacts;
 use crate::mir_lower::{
-    MirCollectionCallInfo, compute_must_execute_blocks, local_const_str_len, local_debug_name,
+    MirBlockCall, compute_must_execute_blocks, local_const_str_len, local_debug_name,
     lower_mir_to_cfg, operand_const_u64,
 };
+use crate::rustc_util::instantiate_ty;
 use crate::span::{project_to_user_span, to_source_span};
 use heapguard_analysis::{
     CallTarget, EdgeId, LocalEffectFact, RefinedCallEffect, SourceSpan, interpret_cfg,
 };
 use heapguard_models::{
-    AbstractPredicate, AbstractSize, AllocationKind, CollectionOp, EffectSummary, HeapEffects,
+    AbstractPredicate, AbstractSize, AllocationKind, CollectionOp, EffectSummary, ExtendedEffects,
+    HeapEffects,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::LocalDefId;
-use rustc_middle::mir::{self, BasicBlock, Body, Operand, Place, TerminatorKind};
-use rustc_middle::ty::{InstanceKind, TyKind};
+use rustc_middle::mir::{self, BasicBlock, Body, Operand, TerminatorKind};
+use rustc_middle::ty::{InstanceKind, Ty, TyKind};
 use rustc_span::{Span, Spanned};
 
 /// Companion callbacks deferred until abstract interpretation proves a modeled call's own
@@ -38,6 +38,20 @@ struct DeferredCompanion<'a, 'tcx> {
     is_unwind: bool,
 }
 
+/// Per-edge metadata shared by `walk_call`, `emit_companions`, `walk_custom_drop`, and `walk_drop`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the four independent boolean flags stored on `CallEdge`"
+)]
+#[derive(Clone, Copy)]
+struct EdgeFlags {
+    is_drop: bool,
+    is_unwind: bool,
+    always_executed: bool,
+    is_cold: bool,
+    extended: ExtendedEffects,
+}
+
 /// The facts of the body under walk that each terminator reads.
 struct BodyWalk<'a, 'tcx> {
     item: &'a WorkItem<'tcx>,
@@ -50,7 +64,7 @@ struct BodyWalk<'a, 'tcx> {
     /// For each block, whether its call runs only on the way to a panic or an `Err` return.
     cold_calls: Vec<bool>,
     /// The collection calls of the body, for the interpreter.
-    block_calls: FxHashMap<BasicBlock, MirCollectionCallInfo>,
+    block_calls: FxHashMap<BasicBlock, MirBlockCall>,
     /// The edges of the calls that a site rule trusts, with the rule.
     assumed: Vec<(EdgeId, String)>,
     /// Callbacks/clones to attach if abstract interpretation proves the buffer call free.
@@ -103,9 +117,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     self.walk_call(&mut walk, bb, func, args, term.source_info.span);
                 }
                 TerminatorKind::Drop { place, .. } if !bb_data.is_cleanup => {
-                    self.walk_custom_drop(&mut walk, bb, place, term.source_info.span);
-                    if self.include_drops {
-                        self.walk_drop(&walk, place, term.source_info.span);
+                    let place_ty = place.ty(walk.body, self.tcx).ty;
+                    if let Some(inst_ty) =
+                        instantiate_ty(self.tcx, item.instance, item.typing_env, place_ty)
+                    {
+                        self.walk_custom_drop(&mut walk, bb, inst_ty, term.source_info.span);
+                        if self.include_drops {
+                            self.walk_drop(&walk, bb, inst_ty, term.source_info.span);
+                        }
                     }
                 }
                 _ => {}
@@ -174,6 +193,46 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         body
     }
 
+    /// Whether every callee of `target` is marked cold.
+    fn target_is_cold(&self, target: &CallTarget) -> bool {
+        match target {
+            CallTarget::Direct(node) => self.graph.node(*node).is_cold,
+            CallTarget::Indirect(nodes) => nodes.iter().all(|node| self.graph.node(*node).is_cold),
+            CallTarget::Unresolved(_) => false,
+        }
+    }
+
+    /// Records a call or drop edge in the call graph along with its coldness, post-dominance,
+    /// auxiliary effects, and local diagnostic span/owner anchors.
+    fn record_edge(
+        &mut self,
+        walk: &BodyWalk<'_, 'tcx>,
+        target: CallTarget,
+        source_span: SourceSpan,
+        raw_span: Span,
+        display: String,
+        flags: EdgeFlags,
+    ) -> EdgeId {
+        let edge_id = self.graph.add_edge(
+            walk.item.node_id,
+            target,
+            source_span,
+            display,
+            flags.is_drop,
+            flags.is_unwind,
+        );
+        let edge = self.graph.edge_mut(edge_id);
+        edge.always_executed = flags.always_executed;
+        edge.extended_effects |= flags.extended;
+        edge.is_cold = flags.is_cold;
+        if let Some(owner) = walk.local_owner {
+            self.edge_spans
+                .insert(edge_id, project_to_user_span(raw_span));
+            self.edge_owners.insert(edge_id, owner);
+        }
+        edge_id
+    }
+
     /// The edge of the call of `func` in block `bb`.
     fn walk_call<'a>(
         &mut self,
@@ -202,14 +261,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
 
         let is_unwind = walk.body.basic_blocks[bb].is_cleanup;
-        let is_cold = walk.cold_calls[bb.as_usize()]
-            || match &resolved.target {
-                CallTarget::Direct(node) => self.graph.node(*node).is_cold,
-                CallTarget::Indirect(nodes) => {
-                    nodes.iter().all(|node| self.graph.node(*node).is_cold)
-                }
-                CallTarget::Unresolved(_) => false,
-            };
+        let is_cold = walk.cold_calls[bb.as_usize()] || self.target_is_cold(&resolved.target);
         let source_span = to_source_span(self.tcx, raw_span);
         let assumed_by = self.site_rule(walk, &resolved, &source_span, raw_span);
         let Resolved {
@@ -224,20 +276,22 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let has_companions = assumed_by.is_none()
             && (!immediate_companions.is_empty() || !deferred_companions.is_empty());
         let companion_span = has_companions.then(|| source_span.clone());
-        let edge_id =
-            self.graph
-                .add_edge(item.node_id, target, source_span, display, false, is_unwind);
-        let edge = self.graph.edge_mut(edge_id);
-        edge.always_executed = !is_unwind && walk.must_exec_blocks.contains(&bb);
-        edge.extended_effects |= extended;
-        edge.is_cold = is_cold;
+        let edge_id = self.record_edge(
+            walk,
+            target,
+            source_span,
+            raw_span,
+            display,
+            EdgeFlags {
+                is_drop: false,
+                is_unwind,
+                always_executed: !is_unwind && walk.must_exec_blocks.contains(&bb),
+                is_cold,
+                extended,
+            },
+        );
         if let Some(rule) = assumed_by {
             walk.assumed.push((edge_id, rule));
-        }
-        if let Some(owner) = walk.local_owner {
-            self.edge_spans
-                .insert(edge_id, project_to_user_span(raw_span));
-            self.edge_owners.insert(edge_id, owner);
         }
         if let Some(comp_span) = companion_span {
             if !immediate_companions.is_empty() {
@@ -267,12 +321,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if let Some(op) = op {
             walk.block_calls.insert(
                 bb,
-                MirCollectionCallInfo {
+                MirBlockCall::Collection {
                     edge_id,
                     op,
                     elem_size: elem_size.clone(),
-                    is_unknown_mutator: false,
-                    return_vec_state: None,
                 },
             );
             if let Some(refined) = self.refine_capacity_call(walk, op, &elem_size, args) {
@@ -287,16 +339,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             })
         {
             // An unknown call that takes `&mut`: the interpreter forgets what it changes.
-            walk.block_calls.insert(
-                bb,
-                MirCollectionCallInfo {
-                    edge_id,
-                    op: CollectionOp::VecNew,
-                    elem_size: AbstractSize::Unknown,
-                    is_unknown_mutator: true,
-                    return_vec_state: None,
-                },
-            );
+            walk.block_calls.insert(bb, MirBlockCall::UnknownMutator);
         }
     }
 
@@ -337,31 +380,21 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 }
                 continue;
             }
-            let comp_cold = is_cold
-                || match &resolved.target {
-                    CallTarget::Direct(node) => self.graph.node(*node).is_cold,
-                    CallTarget::Indirect(nodes) => {
-                        nodes.iter().all(|node| self.graph.node(*node).is_cold)
-                    }
-                    CallTarget::Unresolved(_) => false,
-                };
-            let edge_id = self.graph.add_edge(
-                item.node_id,
+            let comp_cold = is_cold || self.target_is_cold(&resolved.target);
+            self.record_edge(
+                walk,
                 resolved.target,
                 source_span.clone(),
+                raw_span,
                 resolved.display,
-                false,
-                is_unwind,
+                EdgeFlags {
+                    is_drop: false,
+                    is_unwind,
+                    always_executed: false,
+                    is_cold: comp_cold,
+                    extended: resolved.extended,
+                },
             );
-            let edge = self.graph.edge_mut(edge_id);
-            edge.always_executed = false;
-            edge.extended_effects |= resolved.extended;
-            edge.is_cold = comp_cold;
-            if let Some(owner) = walk.local_owner {
-                self.edge_spans
-                    .insert(edge_id, project_to_user_span(raw_span));
-                self.edge_owners.insert(edge_id, owner);
-            }
         }
     }
 
@@ -437,28 +470,25 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             }
             return None;
         }
-        if !matches!(
-            op,
-            CollectionOp::VecWithCapacity
-                | CollectionOp::StringWithCapacity
-                | CollectionOp::VecDequeWithCapacity
-                | CollectionOp::VecFromElem
-        ) {
-            return None;
-        }
-        let arg_idx = usize::from(op == CollectionOp::VecFromElem);
+        let arg_idx = op.capacity_arg_index()?;
         let arg = &args.get(arg_idx)?.node;
         if let Some(const_n) = operand_const_u64(self.tcx, walk.item.typing_env, arg) {
-            return Some(if const_n == 0 || *elem_size == AbstractSize::Zero {
-                RefinedCallEffect::ProvenAllocationFree {
-                    reason: "zero capacity or ZST".into(),
-                }
-            } else {
-                RefinedCallEffect::DefiniteAllocation {
-                    size: elem_size.mul_const(const_n),
-                    predicate: AbstractPredicate::Always,
-                }
-            });
+            return Some(
+                if const_n == 0 || (!op.is_hash_table() && *elem_size == AbstractSize::Zero) {
+                    RefinedCallEffect::ProvenAllocationFree {
+                        reason: "zero capacity or ZST".into(),
+                    }
+                } else {
+                    RefinedCallEffect::DefiniteAllocation {
+                        size: if op.is_hash_table() {
+                            AbstractSize::Unknown
+                        } else {
+                            elem_size.mul_const(const_n)
+                        },
+                        predicate: AbstractPredicate::Always,
+                    }
+                },
+            );
         }
         // A symbolic size when the capacity comes from a named parameter.
         let (Operand::Copy(p) | Operand::Move(p)) = arg else {
@@ -481,21 +511,16 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         })
     }
 
-    /// Edges for non-stdlib `Drop::drop` implementations reached by dropping `place`, so
+    /// Edges for non-stdlib `Drop::drop` implementations reached by dropping `inst_ty`, so
     /// allocations inside custom destructors are reported even when `include_drops` is false.
     fn walk_custom_drop(
         &mut self,
         walk: &mut BodyWalk<'_, 'tcx>,
         bb: BasicBlock,
-        place: &Place<'tcx>,
+        inst_ty: Ty<'tcx>,
         raw_span: Span,
     ) {
         let item = walk.item;
-        let place_ty = place.ty(walk.body, self.tcx).ty;
-        let Some(inst_ty) = instantiate_ty(self.tcx, item.instance, item.typing_env, place_ty)
-        else {
-            return;
-        };
         let dtors = collect_custom_destructors(self.tcx, item.typing_env, inst_ty);
         if dtors.is_empty() {
             return;
@@ -518,47 +543,37 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 }
                 continue;
             }
-            let is_cold = walk.cold_calls[bb.as_usize()]
-                || match &resolved.target {
-                    CallTarget::Direct(node) => self.graph.node(*node).is_cold,
-                    CallTarget::Indirect(nodes) => {
-                        nodes.iter().all(|node| self.graph.node(*node).is_cold)
-                    }
-                    CallTarget::Unresolved(_) => false,
-                };
+            let is_cold = walk.cold_calls[bb.as_usize()] || self.target_is_cold(&resolved.target);
             let assumed_by = self.site_rule(walk, &resolved, &source_span, raw_span);
-            let edge_id = self.graph.add_edge(
-                item.node_id,
+            let edge_id = self.record_edge(
+                walk,
                 resolved.target,
                 source_span.clone(),
+                raw_span,
                 resolved.display,
-                false,
-                false,
+                EdgeFlags {
+                    is_drop: false,
+                    is_unwind: false,
+                    always_executed: definite && walk.must_exec_blocks.contains(&bb),
+                    is_cold,
+                    extended: resolved.extended,
+                },
             );
-            let edge = self.graph.edge_mut(edge_id);
-            edge.always_executed = definite && walk.must_exec_blocks.contains(&bb);
-            edge.extended_effects |= resolved.extended;
-            edge.is_cold = is_cold;
             if let Some(rule) = assumed_by {
                 walk.assumed.push((edge_id, rule));
-            }
-            if let Some(owner) = walk.local_owner {
-                self.edge_spans
-                    .insert(edge_id, project_to_user_span(raw_span));
-                self.edge_owners.insert(edge_id, owner);
             }
         }
     }
 
-    /// The edge of the drop of `place` when its type owns heap memory.
-    fn walk_drop(&mut self, walk: &BodyWalk<'_, 'tcx>, place: &Place<'tcx>, raw_span: Span) {
-        let item = walk.item;
-        let place_ty = place.ty(walk.body, self.tcx).ty;
-        let Some(inst_ty) = instantiate_ty(self.tcx, item.instance, item.typing_env, place_ty)
-        else {
-            return;
-        };
-        if !inst_ty.needs_drop(self.tcx, item.typing_env)
+    /// The edge of the drop of `inst_ty` when its type owns heap memory.
+    fn walk_drop(
+        &mut self,
+        walk: &BodyWalk<'_, 'tcx>,
+        bb: BasicBlock,
+        inst_ty: Ty<'tcx>,
+        raw_span: Span,
+    ) {
+        if !inst_ty.needs_drop(self.tcx, walk.item.typing_env)
             || !is_heap_owning_drop_ty(self.tcx, inst_ty)
         {
             return;
@@ -579,18 +594,19 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             predicate: AbstractPredicate::Always,
             witness_tail: vec!["allocator::deallocate".into()],
         });
-        let edge_id = self.graph.add_edge(
-            item.node_id,
+        self.record_edge(
+            walk,
             CallTarget::Direct(drop_node),
             to_source_span(self.tcx, raw_span),
+            raw_span,
             format!("drop({type_name})"),
-            true,
-            false,
+            EdgeFlags {
+                is_drop: true,
+                is_unwind: false,
+                always_executed: walk.must_exec_blocks.contains(&bb),
+                is_cold: walk.cold_calls[bb.as_usize()],
+                extended: ExtendedEffects::empty(),
+            },
         );
-        if let Some(owner) = walk.local_owner {
-            self.edge_spans
-                .insert(edge_id, project_to_user_span(raw_span));
-            self.edge_owners.insert(edge_id, owner);
-        }
     }
 }

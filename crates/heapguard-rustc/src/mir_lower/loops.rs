@@ -1,13 +1,16 @@
 //! Counted-loop detection and bounded iterator-adapter trip-count analysis for MIR lowering.
 
-use super::{MirCollectionCallInfo, eval_const_u64, operand_const_u64, operand_local};
+use super::{MirBlockCall, eval_const_u64, operand_const_u64, operand_local};
+use crate::rustc_util::{
+    call_fn_def_id, call_func_def_path, const_array_len, is_core_or_std_crate,
+    is_plain_or_deref_place, is_stdlib_crate,
+};
 use heapguard_analysis::{Interval, LocalId};
-use heapguard_models::CollectionOp;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_middle::mir::{
     self, AggregateKind, BasicBlock, Body, Operand, Rvalue, StatementKind, TerminatorKind,
 };
-use rustc_middle::ty::{self, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{TyCtxt, TypingEnv};
 use rustc_span::Spanned;
 
 /// A natural loop driven by `Iterator::next` with a statically bounded trip count.
@@ -28,7 +31,7 @@ pub(super) struct DetectedLoop {
 pub(super) fn loop_safe_to_collapse(
     lp: &DetectedLoop,
     body: &Body<'_>,
-    block_calls: &FxHashMap<BasicBlock, MirCollectionCallInfo>,
+    block_calls: &FxHashMap<BasicBlock, MirBlockCall>,
 ) -> bool {
     if lp.has_inner_back_edge {
         return false;
@@ -46,19 +49,11 @@ pub(super) fn loop_safe_to_collapse(
     });
     if has_internal_branch {
         for &bb in &lp.body_blocks {
-            if let Some(info) = block_calls.get(&bb)
-                && (info.is_unknown_mutator
-                    || matches!(
-                        info.op,
-                        CollectionOp::VecClear
-                            | CollectionOp::StringClear
-                            | CollectionOp::VecPop
-                            | CollectionOp::VecTruncate
-                            | CollectionOp::VecResize
-                            | CollectionOp::VecReserve
-                            | CollectionOp::StringReserve
-                            | CollectionOp::HashMapReserve
-                    ))
+            if let Some(call) = block_calls.get(&bb)
+                && match call {
+                    MirBlockCall::UnknownMutator => true,
+                    MirBlockCall::Collection { op, .. } => op.prevents_branching_loop_collapse(),
+                }
             {
                 return false;
             }
@@ -169,10 +164,7 @@ fn step_range_assign<'tcx>(
             join_const_slot(const_ints, dest, cv);
             join_const_slot(ranges, dest, rv);
         }
-        Rvalue::Ref(_, _, target)
-            if target.projection.is_empty()
-                || matches!(target.projection.as_slice(), [mir::ProjectionElem::Deref]) =>
-        {
+        Rvalue::Ref(_, _, target) if is_plain_or_deref_place(target) => {
             let target_id = LocalId(target.local.as_u32());
             let rv = ranges.get(&target_id).copied().flatten();
             join_const_slot(ranges, dest, rv);
@@ -198,24 +190,25 @@ fn eval_aggregate_range<'tcx>(
     const_ints: &FxHashMap<LocalId, Option<u64>>,
 ) -> Option<Interval> {
     if let AggregateKind::Adt(adt_id, _, _, _, _) = kind {
-        let path = tcx.def_path_str(*adt_id);
-        if (path == "core::ops::range::Range" || path == "std::ops::Range") && fields.len() == 2 {
-            let mut it = fields.iter();
-            let f0 = it.next()?;
-            let f1 = it.next()?;
-            let start = resolve_op_u64(tcx, typing_env, f0, const_ints)?;
-            let end = resolve_op_u64(tcx, typing_env, f1, const_ints)?;
-            return Some(Interval::exact(end.saturating_sub(start)));
-        }
-        if (path == "core::ops::range::RangeInclusive" || path == "std::ops::RangeInclusive")
-            && fields.len() >= 2
+        if is_core_or_std_crate(tcx, *adt_id)
+            && let Some(name) = tcx.opt_item_name(*adt_id)
         {
-            let mut it = fields.iter();
-            let f0 = it.next()?;
-            let f1 = it.next()?;
-            let start = resolve_op_u64(tcx, typing_env, f0, const_ints)?;
-            let end = resolve_op_u64(tcx, typing_env, f1, const_ints)?;
-            return inclusive_trip_count(start, end).map(Interval::exact);
+            if name.as_str() == "Range" && fields.len() == 2 {
+                let mut it = fields.iter();
+                let f0 = it.next()?;
+                let f1 = it.next()?;
+                let start = resolve_op_u64(tcx, typing_env, f0, const_ints)?;
+                let end = resolve_op_u64(tcx, typing_env, f1, const_ints)?;
+                return Some(Interval::exact(end.saturating_sub(start)));
+            }
+            if name.as_str() == "RangeInclusive" && fields.len() >= 2 {
+                let mut it = fields.iter();
+                let f0 = it.next()?;
+                let f1 = it.next()?;
+                let start = resolve_op_u64(tcx, typing_env, f0, const_ints)?;
+                let end = resolve_op_u64(tcx, typing_env, f1, const_ints)?;
+                return inclusive_trip_count(start, end).map(Interval::exact);
+            }
         }
     } else if matches!(kind, AggregateKind::Array(_)) {
         return Some(Interval::exact(fields.len() as u64));
@@ -232,13 +225,11 @@ fn eval_iter_call_range<'tcx>(
     const_ints: &FxHashMap<LocalId, Option<u64>>,
     ranges: &FxHashMap<LocalId, Option<Interval>>,
 ) -> Option<Interval> {
-    let fn_path = call_func_def_path(tcx, func)?;
-    if !fn_path.starts_with("core::")
-        && !fn_path.starts_with("std::")
-        && !fn_path.starts_with("alloc::")
-    {
+    let callee_did = call_fn_def_id(func)?;
+    if !is_stdlib_crate(tcx, callee_did) {
         return None;
     }
+    let fn_path = tcx.def_path_str(callee_did);
     let first_range = args
         .first()
         .and_then(|a| operand_local(&a.node))
@@ -246,14 +237,7 @@ fn eval_iter_call_range<'tcx>(
     if fn_path.ends_with("::into_iter") || fn_path.ends_with("::iter") {
         return first_range.or_else(|| {
             let first = args.first()?;
-            let arg_ty = first.node.ty(body, tcx).peel_refs();
-            if let TyKind::Array(_, len_const) = arg_ty.kind()
-                && !ty::TypeVisitableExt::has_param(len_const)
-                && !ty::TypeVisitableExt::has_escaping_bound_vars(len_const)
-            {
-                return len_const.try_to_target_usize(tcx).map(Interval::exact);
-            }
-            None
+            const_array_len(tcx, first.node.ty(body, tcx)).map(Interval::exact)
         });
     }
     if fn_path.ends_with("::rev")
@@ -299,10 +283,7 @@ fn eval_iter_call_range<'tcx>(
             max: iv.max.map(|m| m.saturating_sub(k)),
         });
     }
-    if (fn_path == "core::ops::range::RangeInclusive::new"
-        || fn_path == "std::ops::RangeInclusive::new")
-        && args.len() == 2
-    {
+    if fn_path.ends_with("::RangeInclusive::new") && args.len() == 2 {
         let start = resolve_op_u64(tcx, typing_env, &args[0].node, const_ints)?;
         let end = resolve_op_u64(tcx, typing_env, &args[1].node, const_ints)?;
         return inclusive_trip_count(start, end).map(Interval::exact);
@@ -328,15 +309,6 @@ fn resolve_op_u64<'tcx>(
         return Some(v);
     }
     operand_local(op).and_then(|l| const_ints.get(&l).copied().flatten())
-}
-
-fn call_func_def_path<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> Option<String> {
-    if let Operand::Constant(c) = func
-        && let TyKind::FnDef(def_id, _) = c.const_.ty().kind()
-    {
-        return Some(tcx.def_path_str(*def_id));
-    }
-    None
 }
 
 /// Detect natural loops driven by `Iterator::next(&mut range)` with a known trip count.
@@ -384,8 +356,7 @@ pub(super) fn detect_counted_loops<'tcx>(
                     && let (place, Rvalue::Ref(_, _, target)) = &**assign
                     && place.projection.is_empty()
                     && LocalId(place.local.as_u32()) == iter_arg
-                    && (target.projection.is_empty()
-                        || matches!(target.projection.as_slice(), [mir::ProjectionElem::Deref]))
+                    && is_plain_or_deref_place(target)
                 {
                     return range_bounds.get(&LocalId(target.local.as_u32())).copied();
                 }

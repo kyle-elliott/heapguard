@@ -8,10 +8,9 @@ mod shared;
 mod text;
 mod vec;
 
-use crate::effects::EffectSummary;
+use crate::effects::{EffectSummary, HeapEffects};
 use crate::terminals::{
-    AllocatorTerminal, match_allocator_terminal_normalized, match_link_symbol, normalize_def_path,
-    normalize_def_path_cow,
+    AllocatorTerminal, match_terminal_or_normalize, normalize_def_path, normalize_def_path_cow,
 };
 use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
 use serde::{Deserialize, Serialize};
@@ -37,6 +36,8 @@ pub enum CollectionOp {
     VecWithCapacity,
     /// `Vec::push`: grows when the capacity is exhausted.
     VecPush,
+    /// `Vec::push_within_capacity`: never allocates or grows the buffer.
+    VecPushWithinCapacity,
     /// `Vec::extend_from_slice`: grows by the slice length.
     VecExtendFromSlice,
     /// `Vec::extend` and `Vec::append`: grows by an unknown iterator or source-vector length.
@@ -57,6 +58,9 @@ pub enum CollectionOp {
     VecShrink,
     /// `vec![elem; n]`: allocates `n` elements.
     VecFromElem,
+    /// Zero-allocation buffer transfer or empty non-byte container construction
+    /// (`Box<[T]>::into_vec`, `PathBuf::new`, `OsString::new`).
+    ZeroAllocMove,
     /// `String::new`: never allocates.
     StringNew,
     /// `String::with_capacity`: allocates unless the capacity is zero.
@@ -119,6 +123,163 @@ pub enum CollectionOp {
     SliceToVec,
     /// The growth of a `RawVec`, when the walk enters it.
     RawVecGrow,
+}
+
+impl CollectionOp {
+    /// Whether this operation can shrink length, clear elements, or alter capacity in a way that
+    /// is unsound to flatten unconditionally out of a branching counted loop.
+    #[must_use]
+    pub const fn prevents_branching_loop_collapse(self) -> bool {
+        match self {
+            Self::VecClear
+            | Self::StringClear
+            | Self::VecPop
+            | Self::VecTruncate
+            | Self::VecResize
+            | Self::VecShrink
+            | Self::VecReserve
+            | Self::StringReserve
+            | Self::HashMapReserve => true,
+            Self::VecNew
+            | Self::VecWithCapacity
+            | Self::VecPush
+            | Self::VecPushWithinCapacity
+            | Self::VecExtendFromSlice
+            | Self::VecExtend
+            | Self::VecClone
+            | Self::VecFromElem
+            | Self::ZeroAllocMove
+            | Self::StringNew
+            | Self::StringWithCapacity
+            | Self::StringPush
+            | Self::StringPushStr
+            | Self::StringClone
+            | Self::StringRepeat
+            | Self::BoxNew
+            | Self::ArcNew
+            | Self::ArcClone
+            | Self::ArcMakeMut
+            | Self::RcNew
+            | Self::RcClone
+            | Self::CowToMut
+            | Self::CowIntoOwned
+            | Self::HashMapNew
+            | Self::HashMapWithCapacity
+            | Self::HashMapInsert
+            | Self::VecDequeNew
+            | Self::VecDequeWithCapacity
+            | Self::VecDequePush
+            | Self::BTreeNew
+            | Self::BTreeInsert
+            | Self::IoAlloc
+            | Self::IterCollect
+            | Self::Format
+            | Self::ToString
+            | Self::SliceToVec
+            | Self::RawVecGrow => false,
+        }
+    }
+
+    /// Argument index carrying the initial capacity/length count for constructors that allocate
+    /// proportionally to a single integer argument (`with_capacity(n)` -> `0`, `from_elem(x, n)` -> `1`).
+    #[must_use]
+    pub const fn capacity_arg_index(self) -> Option<usize> {
+        match self {
+            Self::VecWithCapacity
+            | Self::StringWithCapacity
+            | Self::VecDequeWithCapacity
+            | Self::HashMapWithCapacity => Some(0),
+            Self::VecFromElem => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Returns true if this operation operates on a byte buffer (`String`) whose element size is 1.
+    #[must_use]
+    pub const fn is_byte_buffer(self) -> bool {
+        matches!(
+            self,
+            Self::StringNew
+                | Self::StringWithCapacity
+                | Self::StringPush
+                | Self::StringPushStr
+                | Self::StringReserve
+                | Self::StringClear
+        )
+    }
+
+    /// Returns true if this operation operates on a hash table (`HashMap`/`HashSet`) whose exact
+    /// backing table allocation size depends on load-factor / control bytes.
+    #[must_use]
+    pub const fn is_hash_table(self) -> bool {
+        matches!(
+            self,
+            Self::HashMapNew
+                | Self::HashMapWithCapacity
+                | Self::HashMapInsert
+                | Self::HashMapReserve
+        )
+    }
+}
+
+/// Where to extract the cloned element type `T` for [`CompanionKind::ElemClone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ElemCloneSource {
+    /// First generic type parameter (`Vec::clone`, `Box::clone`, `slice::to_vec`, `Arc::make_mut`).
+    FirstTypeArg,
+    /// Parameter `idx` of the instantiated call signature (`Vec::resize` = 2, `from_elem` = 0).
+    InputParam(usize),
+    /// Element type `T` of a `&[T]` parameter at `idx` (`Vec::extend_from_slice` = 1).
+    InputSliceElem(usize),
+}
+
+/// Describes the user-supplied iterator, closure, or `Clone` companion call invoked internally by
+/// a modeled standard-library operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CompanionKind {
+    /// No companion user callback or `Clone` call.
+    #[default]
+    None,
+    /// `Iterator::collect`: invokes `<Self as Iterator>::next`.
+    IteratorNext,
+    /// `FromIterator::from_iter` / `Vec::extend`: invokes `IntoIterator::into_iter` + `Iterator::next`.
+    IntoIterNext {
+        /// Signature parameter index of the `IntoIterator` input.
+        arg_idx: usize,
+    },
+    /// `Vec::resize_with`: invokes `FnMut::call_mut` on the closure parameter.
+    FnMutArg {
+        /// Signature parameter index of the `FnMut` closure.
+        arg_idx: usize,
+        /// Only emit when the outer call is proven allocation-free by abstract interpretation.
+        defer_if_allocating: bool,
+    },
+    /// Invokes `<T as Clone>::clone` on the element type.
+    ElemClone {
+        /// Where to extract `T` from the call instance / signature.
+        source: ElemCloneSource,
+        /// Only emit when the outer call is proven allocation-free by abstract interpretation.
+        defer_if_allocating: bool,
+    },
+}
+
+impl CompanionKind {
+    /// Whether this companion call should be deferred until abstract interpretation proves the
+    /// outer container call allocation-free.
+    #[must_use]
+    pub const fn defer_if_allocating(self) -> bool {
+        match self {
+            Self::FnMutArg {
+                defer_if_allocating,
+                ..
+            }
+            | Self::ElemClone {
+                defer_if_allocating,
+                ..
+            } => defer_if_allocating,
+            Self::None | Self::IteratorNext | Self::IntoIterNext { .. } => false,
+        }
+    }
 }
 
 /// Contextual type/argument facts provided by the compiler extractor (`heapguard-rustc`)
@@ -211,6 +372,9 @@ pub struct SemanticModelSummary {
     /// Synthetic internal witness frames appended to explain the underlying allocator path
     /// (e.g., `RawVec::grow_one` -> `allocator::allocate`).
     pub witness_tail: Vec<String>,
+    /// Companion user callback / iterator / `Clone` call invoked by this modeled operation.
+    #[serde(default)]
+    pub companion: CompanionKind,
 }
 
 /// Unified lookup result across Layer 1 (allocator terminals) and Layer 2 (semantic models).
@@ -262,21 +426,12 @@ impl ModelRegistry {
         link_symbol: Option<&str>,
         ctx: &CallTypeContext,
     ) -> Option<ModelLookup> {
-        if let Some(terminal) = link_symbol.and_then(match_link_symbol) {
-            return Some(ModelLookup::Terminal(terminal));
+        match match_terminal_or_normalize(def_path, link_symbol, &self.custom_allocators, true) {
+            Ok(terminal) => Some(ModelLookup::Terminal(terminal)),
+            Err(norm) => self
+                .model_of(def_path, &norm, ctx)
+                .map(ModelLookup::Semantic),
         }
-        if let Some(terminal) = match_link_symbol(def_path) {
-            return Some(ModelLookup::Terminal(terminal));
-        }
-
-        let norm = normalize_def_path_cow(def_path);
-        if let Some(terminal) = match_allocator_terminal_normalized(&norm, &self.custom_allocators)
-        {
-            return Some(ModelLookup::Terminal(terminal));
-        }
-
-        self.model_of(def_path, &norm, ctx)
-            .map(ModelLookup::Semantic)
     }
 
     /// Look up only Layer 2 semantic models.
@@ -368,7 +523,123 @@ impl Query<'_> {
             guarantee: ModelGuarantee::SemanticGuarantee,
             stdlib_version: self.stdlib_version.to_owned(),
             witness_tail: Vec::new(),
+            companion: CompanionKind::None,
         }
+    }
+
+    /// Provably allocation-free model (`EffectSummary::bottom()`).
+    fn free(&self, op: CollectionOp) -> SemanticModelSummary {
+        self.model(
+            op,
+            EffectSummary::bottom(),
+            AllocationKind::Direct,
+            AbstractSize::Zero,
+            AbstractPredicate::Never,
+            AbstractCount::Zero,
+        )
+    }
+
+    /// Definite single heap allocation.
+    fn definite_alloc(&self, op: CollectionOp, size: AbstractSize) -> SemanticModelSummary {
+        self.model(
+            op,
+            EffectSummary::definite(HeapEffects::ALLOCATE),
+            AllocationKind::Direct,
+            size,
+            AbstractPredicate::Always,
+            AbstractCount::One,
+        )
+    }
+
+    /// Conditional allocation (`ALLOCATE` only, at most once).
+    fn conditional_alloc(
+        &self,
+        op: CollectionOp,
+        size: AbstractSize,
+        predicate: AbstractPredicate,
+    ) -> SemanticModelSummary {
+        self.model(
+            op,
+            EffectSummary::conditional(HeapEffects::ALLOCATE),
+            AllocationKind::Conditional,
+            size,
+            predicate,
+            AbstractCount::Bounded { min: 0, max: 1 },
+        )
+    }
+
+    /// Conditional growth (`ALLOCATE | REALLOCATE`, at most once).
+    fn conditional_grow(
+        &self,
+        op: CollectionOp,
+        size: AbstractSize,
+        predicate: AbstractPredicate,
+    ) -> SemanticModelSummary {
+        self.model(
+            op,
+            EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
+            AllocationKind::Conditional,
+            size,
+            predicate,
+            AbstractCount::Bounded { min: 0, max: 1 },
+        )
+    }
+
+    /// Unified `with_capacity` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`.
+    fn with_capacity(
+        &self,
+        op: CollectionOp,
+        zst_free: bool,
+        fixed_elem_size: Option<AbstractSize>,
+        via: &[&str],
+    ) -> SemanticModelSummary {
+        if (zst_free && self.zst) || self.ctx.const_capacity_arg == Some(0) {
+            return self.free(op);
+        }
+        let elem_size = fixed_elem_size.unwrap_or_else(|| self.elem_size());
+        if let Some(cap) = self.ctx.const_capacity_arg {
+            let size = if op.is_hash_table() {
+                AbstractSize::Unknown
+            } else {
+                elem_size.mul_const(cap)
+            };
+            return self.definite_alloc(op, size).via(via);
+        }
+        self.conditional_alloc(op, elem_size, AbstractPredicate::NonZeroCapacity)
+            .via(via)
+    }
+
+    /// Unified `reserve` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`.
+    fn reserve(
+        &self,
+        op: CollectionOp,
+        zst_free: bool,
+        fixed_elem_size: Option<AbstractSize>,
+        via: &[&str],
+    ) -> SemanticModelSummary {
+        if (zst_free && self.zst) || self.ctx.const_capacity_arg == Some(0) {
+            return self.free(op);
+        }
+        let elem_size = fixed_elem_size.unwrap_or_else(|| self.elem_size());
+        self.conditional_grow(op, elem_size, AbstractPredicate::CapacityExhausted)
+            .via(via)
+    }
+
+    /// Unified `shrink_to_fit` / `shrink_to` model for `Vec` and `VecDeque`.
+    fn shrink(&self, op: CollectionOp) -> SemanticModelSummary {
+        if self.zst {
+            return self.free(op);
+        }
+        self.model(
+            op,
+            EffectSummary::conditional(HeapEffects::REALLOCATE | HeapEffects::DEALLOCATE),
+            AllocationKind::Reallocation,
+            AbstractSize::Unknown,
+            AbstractPredicate::CapacityExhausted,
+            AbstractCount::Bounded { min: 0, max: 1 },
+        )
+        .implementation_specific()
+        .via(&["RawVec::shrink", "allocator::reallocate"])
     }
 }
 
@@ -382,6 +653,12 @@ impl SemanticModelSummary {
     /// The internal frames that explain the allocator path, such as `RawVec::grow_one`.
     fn via(mut self, frames: &[&str]) -> Self {
         self.witness_tail = frames.iter().map(|frame| (*frame).to_owned()).collect();
+        self
+    }
+
+    /// Attach the companion user callback / iterator / `Clone` contract of this operation.
+    fn with_companion(mut self, companion: CompanionKind) -> Self {
+        self.companion = companion;
         self
     }
 }

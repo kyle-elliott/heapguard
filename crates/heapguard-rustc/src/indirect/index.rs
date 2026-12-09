@@ -3,11 +3,14 @@
 //! types that may hold a function pointer.
 
 use super::{
-    ConstProvenanceFacts, FnPtrLattice, LocalIndirectFacts, ParamSpec, SpecContext, UnsizeLattice,
-    call_func_def_path, extract_const_provenance_facts, instantiate_ty_local, is_direct_fn_ptr_ty,
+    FnPtrLattice, LocalIndirectFacts, ParamSpec, SpecContext, UnsizeLattice,
+    classify_static_cell_path, extract_const_provenance_facts, is_direct_fn_ptr_ty,
     is_dyn_value_ty, is_null_or_none_constant, join_fn_known, join_unsize_known,
     join_unsize_known_slice, operand_const_fns, operand_static_def_id, place_field_target,
-    resolve_fn_def_instance, spec, walk_allocs,
+    resolve_fn_def_instance, spec, walk_const_allocation,
+};
+use crate::rustc_util::{
+    call_func_def_path, instantiate_ty, is_analyzable_body_owner, is_lazy_cell_adt, resolve_env,
 };
 use rustc_hash::FxHashMap;
 use rustc_hir::def::DefKind;
@@ -17,9 +20,7 @@ use rustc_middle::mir::{
     self, AggregateKind, BasicBlockData, Body, Operand, Place, Rvalue, StatementKind,
     TerminatorKind,
 };
-use rustc_middle::ty::{
-    self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
-};
+use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::Span;
 use std::cell::RefCell;
 
@@ -149,10 +150,9 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
 
     /// The concrete types behind the `dyn` value of a closed struct field.
     pub(crate) fn get_field_unsize(&self, adt_did: DefId, field_idx: usize) -> Option<&[Ty<'tcx>]> {
-        match self.field_unsize.get(&(adt_did, field_idx)) {
-            Some(UnsizeLattice::Known(tys)) if !tys.is_empty() => Some(tys.as_slice()),
-            _ => None,
-        }
+        self.field_unsize
+            .get(&(adt_did, field_idx))
+            .and_then(UnsizeLattice::known)
     }
 }
 
@@ -216,14 +216,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                 }
                 continue;
             }
-            let mut facts = ConstProvenanceFacts::new();
-            let provenances = alloc.inner().provenance().ptrs().iter();
-            walk_allocs(
-                tcx,
-                provenances.map(|(_, prov)| prov.alloc_id()).collect(),
-                self.index.max_fn_targets,
-                &mut facts,
-            );
+            let facts = walk_const_allocation(tcx, alloc, self.index.max_fn_targets);
             match facts.known_fns() {
                 Some(fns) => join_fn_known(
                     &mut self.index.static_fns,
@@ -251,11 +244,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
         let TyKind::Adt(adt, args) = static_ty.kind() else {
             return None;
         };
-        if !matches!(tcx.crate_name(adt.did().krate).as_str(), "core" | "std")
-            || !tcx
-                .opt_item_name(adt.did())
-                .is_some_and(|n| matches!(n.as_str(), "LazyLock" | "LazyCell"))
-        {
+        if !is_lazy_cell_adt(tcx, adt.did()) {
             return None;
         }
         let val_ty = args.types().next()?;
@@ -274,14 +263,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
         }
 
         // Case 2: default `LazyLock<T, fn() -> T>` where the initializer fn ptr lives in memory.
-        let mut facts = ConstProvenanceFacts::new();
-        let provenances = alloc.inner().provenance().ptrs().iter();
-        walk_allocs(
-            tcx,
-            provenances.map(|(_, prov)| prov.alloc_id()).collect(),
-            self.index.max_fn_targets,
-            &mut facts,
-        );
+        let facts = walk_const_allocation(tcx, alloc, self.index.max_fn_targets);
         let Some(init_fns) = facts.known_fns() else {
             return Some(FnPtrLattice::Unknown);
         };
@@ -298,12 +280,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
     /// Records the writes of one function or closure into closed statics and fields.
     fn scan_body(&mut self, def_id: DefId) {
         let tcx = self.tcx;
-        if !tcx.is_mir_available(def_id)
-            || !matches!(
-                tcx.def_kind(def_id),
-                DefKind::Fn | DefKind::AssocFn | DefKind::Closure | DefKind::SyntheticCoroutineBody
-            )
-        {
+        if !is_analyzable_body_owner(tcx, def_id) {
             return;
         }
         // `#[derive(Clone)]` only copies existing fields from `&self` into a new `Self`
@@ -357,8 +334,8 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                     continue;
                 }
                 let fty = field_op.ty(scanned.body, tcx);
-                let fty = instantiate_ty_local(tcx, scanned.instance, scanned.typing_env, fty)
-                    .unwrap_or(fty);
+                let fty =
+                    instantiate_ty(tcx, scanned.instance, scanned.typing_env, fty).unwrap_or(fty);
                 self.record_field_write(scanned, (adt_did, fidx), fty, field_op, span);
             }
         }
@@ -379,8 +356,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
         let field = (adt_did, fidx);
         let source_ty = |op: &Operand<'tcx>| {
             let raw_ty = op.ty(scanned.body, tcx);
-            instantiate_ty_local(tcx, scanned.instance, scanned.typing_env, raw_ty)
-                .unwrap_or(raw_ty)
+            instantiate_ty(tcx, scanned.instance, scanned.typing_env, raw_ty).unwrap_or(raw_ty)
         };
         match rvalue {
             Rvalue::Use(op, _) => self.record_field_write(scanned, field, fty, op, span),
@@ -508,9 +484,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             return;
         };
         let span = bb_data.terminator.source_info.span;
-        let is_atomic_ptr =
-            callee_path.contains("AtomicPtr") || callee_path.contains("atomic::Atomic");
-        let is_once_cell = callee_path.contains("OnceLock") || callee_path.contains("OnceCell");
+        let (is_atomic_ptr, is_once_cell) = classify_static_cell_path(&callee_path);
         let store_arg_idx = if (is_atomic_ptr
             && (callee_path.ends_with("::store") || callee_path.ends_with("::swap")))
             || (is_once_cell && callee_path.ends_with("::set"))
@@ -567,7 +541,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             && let Some(static_did) = closed_static(self, &target_arg.node)
         {
             let init_ty = init_arg.node.ty(scanned.body, tcx);
-            let init_ty = instantiate_ty_local(tcx, scanned.instance, scanned.typing_env, init_ty)
+            let init_ty = instantiate_ty(tcx, scanned.instance, scanned.typing_env, init_ty)
                 .unwrap_or(init_ty);
             let ret_fns = resolve_fn_def_instance(tcx, scanned.typing_env, init_ty)
                 .and_then(|init_inst| self.return_fn_targets(init_inst));
@@ -605,11 +579,10 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             return None;
         }
         let body = tcx.optimized_mir(def_id);
-        let env = if resolved_inst.args.has_param() {
-            TypingEnv::non_body_analysis(tcx, def_id)
-        } else {
-            TypingEnv::fully_monomorphized()
-        };
+        let (env, _) = resolve_env(
+            resolved_inst.args,
+            TypingEnv::non_body_analysis(tcx, def_id),
+        );
         let facts = LocalIndirectFacts::compute(body, tcx, resolved_inst, env, &[], &self.empty);
         facts
             .fn_targets

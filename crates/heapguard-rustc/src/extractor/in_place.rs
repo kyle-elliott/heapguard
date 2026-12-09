@@ -6,11 +6,12 @@
 //! the private `InPlaceCollect` of `alloc`, and its `InPlaceIterable` constants give the steps.
 
 use super::facts::safe_layout_of;
+use crate::rustc_util::{assoc_named, instantiated_fn_sig, normalize_projection};
 use heapguard_models::{ElementLayout, InPlaceCollect};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_middle::mir::UnevaluatedConst;
-use rustc_middle::ty::{Instance, IsRigid, Ty, TyCtxt, TyKind, TypingEnv, Unnormalized};
+use rustc_middle::ty::{Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::{DUMMY_SP, sym};
 
 /// The items of the standard library that decide an in-place collect.
@@ -49,11 +50,7 @@ impl InPlaceItems {
         typing_env: TypingEnv<'tcx>,
         instance: Instance<'tcx>,
     ) -> Option<InPlaceCollect> {
-        let sig = tcx.instantiate_bound_regions_with_erased(
-            tcx.fn_sig(instance.def_id())
-                .instantiate(tcx, instance.args)
-                .skip_normalization(),
-        );
+        let sig = instantiated_fn_sig(tcx, instance);
         let [input] = sig.inputs() else {
             return None;
         };
@@ -63,8 +60,8 @@ impl InPlaceItems {
         if !tcx.is_diagnostic_item(sym::Vec, vec.did()) {
             return None;
         }
-        let iter = normalize(tcx, typing_env, projection(tcx, self.into_iter, *input))?;
-        let source = normalize(tcx, typing_env, projection(tcx, self.src, iter))?;
+        let iter = normalize_projection(tcx, typing_env, self.into_iter, *input)?;
+        let source = normalize_projection(tcx, typing_env, self.src, iter)?;
         Some(InPlaceCollect {
             source: element_layout(tcx, typing_env, source)?,
             dest: element_layout(tcx, typing_env, vec_args.type_at(0))?,
@@ -86,36 +83,12 @@ pub(super) fn is_vec_collect(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
                 .is_some_and(|tr| tcx.is_diagnostic_item(sym::FromIterator, tr)))
 }
 
-/// The associated type `item` of `self_ty`, to normalize.
-fn projection<'tcx>(tcx: TyCtxt<'tcx>, item: DefId, self_ty: Ty<'tcx>) -> Ty<'tcx> {
-    Ty::new_projection(tcx, IsRigid::No, item, [self_ty])
-}
-
 /// The trait of `krate` named `name`; private traits too.
 fn trait_named(tcx: TyCtxt<'_>, krate: CrateNum, name: &str) -> Option<DefId> {
     tcx.traits(krate)
         .iter()
         .copied()
         .find(|&def_id| tcx.item_name(def_id).as_str() == name)
-}
-
-/// The associated item of `trait_def_id` named `name`.
-fn assoc_named(tcx: TyCtxt<'_>, trait_def_id: DefId, name: &str) -> Option<DefId> {
-    tcx.associated_item_def_ids(trait_def_id)
-        .iter()
-        .copied()
-        .find(|&def_id| tcx.item_name(def_id).as_str() == name)
-}
-
-/// `ty` normalized, or `None` when no implementation gives the projection.
-fn normalize<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-    ty: Ty<'tcx>,
-) -> Option<Ty<'tcx>> {
-    tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new(ty))
-        .ok()
-        .filter(|normalized| !matches!(normalized.kind(), TyKind::Alias(..)))
 }
 
 /// The layout of a sized element type.
