@@ -233,6 +233,15 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             {
                 self.resolve_fn_pointer(site, &receiver.node, self_ty)
             }
+            // `<FnDef as FnOnce>::call_once`: unwrap concrete/polymorphic fn items (e.g.
+            // `Option::Some`, `Result::Ok`, `ManuallyDrop::new`) directly without synthesizing
+            // a `FnPtr` shim MIR.
+            Ok(Some(callee_inst))
+                if let InstanceKind::Shim(ty::ShimKind::FnPtr(_, self_ty)) = callee_inst.def
+                    && let TyKind::FnDef(inner_did, inner_args) = *self_ty.kind() =>
+            {
+                self.resolve_fn_def(site, inner_did, inner_args.skip_binder())
+            }
             Ok(Some(callee_inst)) => self.finalize_resolved_instance(
                 site,
                 callee_inst,

@@ -643,11 +643,71 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
     if !matches!(krate.as_str(), "alloc" | "std") {
         return false;
     }
+    if is_known_pure_stdlib_trait_impl(def_path) {
+        return true;
+    }
     let norm = heapguard_models::normalize_def_path_cow(def_path);
     is_known_pure_normalized_stdlib(&norm)
 }
 
+/// Pure trait-impl methods on concrete standard-library types (where normalizing `<T as Trait>::m`
+/// would erase `T`).
+fn is_known_pure_stdlib_trait_impl(def_path: &str) -> bool {
+    if (def_path.starts_with("<std::fs::File as ") || def_path.starts_with("<&std::fs::File as "))
+        && (def_path.ends_with("::write")
+            || def_path.ends_with("::write_all")
+            || def_path.ends_with("::write_vectored")
+            || def_path.ends_with("::flush")
+            || def_path.ends_with("::read")
+            || def_path.ends_with("::read_exact")
+            || def_path.ends_with("::read_vectored"))
+    {
+        return true;
+    }
+    if (def_path.starts_with("<std::net::TcpStream as ")
+        || def_path.starts_with("<&std::net::TcpStream as "))
+        && (def_path.ends_with("::read")
+            || def_path.ends_with("::read_exact")
+            || def_path.ends_with("::write")
+            || def_path.ends_with("::write_all")
+            || def_path.ends_with("::flush"))
+    {
+        return true;
+    }
+    if def_path.starts_with("<std::process::ChildStdin as ")
+        && (def_path.ends_with("::write")
+            || def_path.ends_with("::write_all")
+            || def_path.ends_with("::flush"))
+    {
+        return true;
+    }
+    if (def_path.starts_with("<std::process::ChildStdout as ")
+        || def_path.starts_with("<std::process::ChildStderr as "))
+        && (def_path.ends_with("::read") || def_path.ends_with("::read_exact"))
+    {
+        return true;
+    }
+    if (def_path.starts_with("<std::io::Stderr as ")
+        || def_path.starts_with("<std::io::StderrLock<")
+        || def_path.starts_with("<std::io::Stdout as ")
+        || def_path.starts_with("<std::io::StdoutLock<"))
+        && def_path.ends_with("::flush")
+    {
+        return true;
+    }
+    if (def_path.starts_with("<&std::string::String as ")
+        || def_path.starts_with("<&alloc::string::String as "))
+        && def_path.ends_with("::into_searcher")
+    {
+        return true;
+    }
+    false
+}
+
 fn is_known_pure_normalized_stdlib(norm: &str) -> bool {
+    if norm.starts_with("std::sys::cmath::") {
+        return true;
+    }
     matches!(
         norm,
         "alloc::vec::Vec::len"

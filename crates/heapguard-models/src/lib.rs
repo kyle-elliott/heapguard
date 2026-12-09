@@ -181,16 +181,34 @@ mod tests {
         assert!(vec_cap.effects.must_allocate());
         assert_eq!(vec_cap.size, AbstractSize::Exact(1024));
 
-        // Box<dyn Error> / Box<Path> / Box<str> `From` impls (including parenthesized `Box<(dyn ...)>`).
+        // Box<dyn Error> / Box<Path> / Box<str> / Vec / OsString / proc_macro models.
         for path in [
             "std::boxed::convert::<impl std::convert::From<&str> for std::boxed::Box<(dyn std::error::Error + 'static)>>::from",
             "std::path::<impl std::convert::From<&std::path::Path> for std::boxed::Box<std::path::Path>>::from",
             "std::string::<impl std::convert::From<std::string::String> for std::boxed::Box<str>>::from",
+            "<std::vec::Vec<u8> as std::convert::From<&str>>::from",
+            "<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide",
+            "<proc_macro::Ident as std::fmt::Display>::fmt",
         ] {
             let m = reg
                 .match_stdlib_model(path, &CallTypeContext::default())
                 .unwrap_or_else(|| panic!("expected model for {path}"));
             assert!(m.effects.may_allocate(), "{path} should may_allocate");
         }
+        assert!(
+            reg.match_stdlib_model("proc_macro::Punct::new", &CallTypeContext::default())
+                .expect("proc_macro::Punct::new modeled")
+                .effects
+                .is_allocation_free()
+        );
+        assert_eq!(
+            reg.match_stdlib_model(
+                "<proc_macro::bridge::client::TokenStream as std::ops::Drop>::drop",
+                &CallTypeContext::default()
+            )
+            .expect("proc_macro TokenStream::drop modeled")
+            .kind,
+            AllocationKind::Deallocation
+        );
     }
 }

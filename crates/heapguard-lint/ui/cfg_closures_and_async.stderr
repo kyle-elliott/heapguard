@@ -84,7 +84,7 @@ LL |     x.map(|v| Box::new(v))
    = note: allocation size: 8 bytes
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
-warning: Transitive allocation · 2 call edges
+warning: Transitive allocation · 1 call edge
   --> $DIR/cfg_closures_and_async.rs:44:5
    |
 LL |     x.map(Box::new)
@@ -93,10 +93,9 @@ LL |     x.map(Box::new)
    = note: allocation witness:
            fndef_combinator_allocates()
              └─ std::option::Option::<u64>::map::<std::boxed::Box<u64>, fn(u64) -> std::boxed::Box<u64> {std::boxed::Box::<u64>::new}>()
-                  └─ <fn(u64) -> std::boxed::Box<u64> {std::boxed::Box::<u64>::new} as std::ops::FnOnce<(u64,)>>::call_once()
-                       └─ std::boxed::Box::<u64>::new()
-                            └─ alloc::alloc::exchange_malloc()
-                                 └─ allocator::allocate()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
 warning: Transitive allocation · 1 call edge
@@ -158,7 +157,7 @@ LL |     let _ = option_map_allocates(Some(1));
                                       └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: Transitive allocation · 3 call edges
+warning: Transitive allocation · 2 call edges
   --> $DIR/cfg_closures_and_async.rs:58:13
    |
 LL |     let _ = fndef_combinator_allocates(Some(1));
@@ -168,10 +167,9 @@ LL |     let _ = fndef_combinator_allocates(Some(1));
            main()
              └─ fndef_combinator_allocates()
                   └─ std::option::Option::<u64>::map::<std::boxed::Box<u64>, fn(u64) -> std::boxed::Box<u64> {std::boxed::Box::<u64>::new}>()
-                       └─ <fn(u64) -> std::boxed::Box<u64> {std::boxed::Box::<u64>::new} as std::ops::FnOnce<(u64,)>>::call_once()
-                            └─ std::boxed::Box::<u64>::new()
-                                 └─ alloc::alloc::exchange_malloc()
-                                      └─ allocator::allocate()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
 warning: Heap allocation · 8 bytes

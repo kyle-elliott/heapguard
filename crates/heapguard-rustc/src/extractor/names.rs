@@ -114,6 +114,13 @@ fn canonicalize_stdlib_reexport(tcx: TyCtxt<'_>, def_id: DefId, def_path: String
     if def_path.starts_with(k) {
         return def_path;
     }
+    // Anonymous re-exports (`extern crate alloc as _;`) print `_::...` instead of `alloc::...`.
+    if let Some(rest) = def_path.strip_prefix("_::") {
+        return format!("{k}::{rest}");
+    }
+    if let Some(rest) = def_path.strip_prefix("<_::") {
+        return format!("<{k}::{rest}");
+    }
     if let Some(inner) = def_path.strip_prefix('<') {
         if let Some(pos) = inner.find(needle) {
             return format!("<{}", &inner[pos + 2..]);

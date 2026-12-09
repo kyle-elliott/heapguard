@@ -89,7 +89,7 @@ LL |     T::default()
    = note: condition: trait method of a type parameter
    = note: `#[warn(heap_unknown_effect)]` on by default
 
-warning: Transitive allocation · 2 call edges
+warning: Transitive allocation · 1 call edge
   --> $DIR/core_and_callback_soundness.rs:46:5
    |
 LL |     items.into_iter().map(Box::new).collect()
@@ -98,10 +98,9 @@ LL |     items.into_iter().map(Box::new).collect()
    = note: allocation witness:
            in_place_collect_alloc_map()
              └─ <std::iter::Map<std::vec::IntoIter<usize>, fn(usize) -> std::boxed::Box<usize> {std::boxed::Box::<usize>::new}> as std::iter::Iterator>::next()
-                  └─ <fn(usize) -> std::boxed::Box<usize> {std::boxed::Box::<usize>::new} as std::ops::FnMut<(usize,)>>::call_mut()
-                       └─ std::boxed::Box::<usize>::new()
-                            └─ alloc::alloc::exchange_malloc()
-                                 └─ allocator::allocate()
+                  └─ std::boxed::Box::<usize>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
 warning: Unknown · trait method of a type parameter

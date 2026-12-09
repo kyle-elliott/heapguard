@@ -346,8 +346,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         // pays; its panics are cold anyway, as diverging calls.
         let fn_attrs = self.tcx.codegen_fn_attrs(def_id);
         let in_std = is_stdlib_crate(self.tcx, def_id);
+        let is_proc_macro = self.tcx.crate_name(def_id.krate).as_str() == "proc_macro";
         self.graph.node_mut(node_id).is_cold =
-            !in_std && fn_attrs.flags.contains(CodegenFnAttrFlags::COLD);
+            !in_std && !is_proc_macro && fn_attrs.flags.contains(CodegenFnAttrFlags::COLD);
 
         // 1. Check Layer 1 allocator terminals & Layer 2 stdlib semantic models
         let link_sym = fn_attrs
@@ -369,6 +370,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
 
         if in_std
+            || is_proc_macro
             || is_foreign_ffi
             || link_sym.is_some()
             || !self.models.custom_allocators.is_empty()

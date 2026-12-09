@@ -468,6 +468,7 @@ impl ModelRegistry {
             .or_else(|| query.shared())
             .or_else(|| query.collections())
             .or_else(|| query.text())
+            .or_else(|| query.proc_macro())
             .or_else(|| query.cow())
             .or_else(|| query.hash_maps())
             .or_else(|| query.collect())

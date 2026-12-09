@@ -1,7 +1,8 @@
 //! The models of `String`, `str` and the allocating calls of the I/O, path, environment and process modules.
 
 use super::{CollectionOp, Query, SemanticModelSummary};
-use crate::types::{AbstractPredicate, AbstractSize};
+use crate::effects::{EffectSummary, HeapEffects};
+use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
 
 impl Query<'_> {
     /// `String` constructors, growth and conversions.
@@ -79,6 +80,7 @@ impl Query<'_> {
         if matches!(
             self.norm,
             "alloc::string::String::clone"
+                | "alloc::string::String::clone_from"
                 | "alloc::string::String::from"
                 | "str::to_owned"
                 | "alloc::str::to_owned"
@@ -150,6 +152,7 @@ impl Query<'_> {
                 | "alloc::wtf8::into_rc"
                 | "alloc::wtf8::clone_into"
                 | "alloc::ffi::c_str::to_string_lossy"
+                | "alloc::ffi::c_str::to_owned"
                 | "std::ffi::OsStr::to_owned"
                 | "std::ffi::OsStr::to_string_lossy"
         ) {
@@ -251,8 +254,32 @@ impl Query<'_> {
         ) || (self.def_path.starts_with("<std::fs::ReadDir as ")
             && self.def_path.ends_with("::next"))
             || ((self.def_path.starts_with("<std::io::Stdout as ")
-                || self.def_path.starts_with("<std::io::Stderr as "))
-                && self.def_path.ends_with("::write_fmt"))
+                || self.def_path.starts_with("<std::io::Stderr as ")
+                || self.def_path.starts_with("<std::io::StdoutLock<")
+                || self.def_path.starts_with("<std::io::StderrLock<")
+                || self
+                    .def_path
+                    .starts_with("<std::sys::stdio::windows::Stdout as ")
+                || self
+                    .def_path
+                    .starts_with("<std::sys::stdio::windows::Stderr as "))
+                && (self.def_path.ends_with("::write_fmt")
+                    || self.def_path.ends_with("::write")
+                    || self.def_path.ends_with("::write_all")))
+            || ((self.def_path.starts_with("<std::fs::File as ")
+                || self.def_path.starts_with("<&std::fs::File as "))
+                && (self.def_path.ends_with("::read_to_end")
+                    || self.def_path.ends_with("::read_to_string")))
+            || (self.def_path.starts_with("<std::ffi::OsString as ")
+                && self.def_path.ends_with("::from_wide"))
+            || ((self.def_path.starts_with("<std::env::Args as ")
+                || self.def_path.starts_with("<std::env::ArgsOs as "))
+                && self.def_path.ends_with("::next"))
+            || (self.def_path.contains("ToSocketAddrs>::to_socket_addrs"))
+            || (self.def_path.contains("CString::new::SpecNewImpl")
+                && self.def_path.ends_with("::spec_new_impl"))
+            || (self.norm == "alloc::vec::Vec::from"
+                && (self.def_path.contains("From<&str>") || self.def_path.contains("From<&[")))
             || (self.norm == "alloc::boxed::convert::from"
                 && (self.def_path.contains("Box<dyn ") || self.def_path.contains("Box<(dyn ")))
             || (matches!(self.norm, "std::path::from" | "alloc::string::from")
@@ -280,5 +307,64 @@ impl Query<'_> {
         }
 
         None
+    }
+
+    /// `proc_macro` compiler-bridge calls (the sysroot `proc_macro` crate ships without encoded
+    /// MIR; client-side value getters are pure, `TokenStream::drop` frees a bridge handle, and
+    /// RPC bridge operations allocate/reallocate on the client/server bridge).
+    pub(super) fn proc_macro(&self) -> Option<SemanticModelSummary> {
+        if !(self.norm.starts_with("proc_macro::")
+            || self.def_path.starts_with("proc_macro::")
+            || self.def_path.starts_with("<proc_macro::"))
+        {
+            return None;
+        }
+        if matches!(
+            self.norm,
+            "proc_macro::is_available"
+                | "proc_macro::Punct::new"
+                | "proc_macro::Punct::as_char"
+                | "proc_macro::Punct::spacing"
+                | "proc_macro::Punct::span"
+                | "proc_macro::Punct::set_span"
+                | "proc_macro::Group::delimiter"
+                | "proc_macro::Group::span"
+                | "proc_macro::Group::span_open"
+                | "proc_macro::Group::span_close"
+                | "proc_macro::Group::set_span"
+                | "proc_macro::Ident::span"
+                | "proc_macro::Ident::set_span"
+                | "proc_macro::Literal::span"
+                | "proc_macro::Literal::set_span"
+                | "proc_macro::TokenStream::new"
+                | "proc_macro::TokenStream::is_empty"
+        ) {
+            return Some(self.free(CollectionOp::ZeroAllocMove));
+        }
+        if self.norm == "proc_macro::bridge::client::TokenStream::drop"
+            || (self.def_path.starts_with("<proc_macro::") && self.def_path.ends_with("::drop"))
+        {
+            return Some(
+                self.model(
+                    CollectionOp::IoAlloc,
+                    EffectSummary::definite(HeapEffects::DEALLOCATE),
+                    AllocationKind::Deallocation,
+                    AbstractSize::Unknown,
+                    AbstractPredicate::Always,
+                    AbstractCount::One,
+                )
+                .implementation_specific()
+                .via(&["proc_macro::bridge", "allocator::deallocate"]),
+            );
+        }
+        Some(
+            self.conditional_grow(
+                CollectionOp::IoAlloc,
+                AbstractSize::Unknown,
+                AbstractPredicate::InputDependent,
+            )
+            .implementation_specific()
+            .via(&["proc_macro::bridge", "allocator::allocate"]),
+        )
     }
 }
