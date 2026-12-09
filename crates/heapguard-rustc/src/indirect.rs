@@ -9,6 +9,7 @@
 
 mod index;
 mod local;
+mod seed;
 mod spec;
 
 pub(crate) use index::CrateIndirectIndex;
@@ -355,6 +356,13 @@ pub fn filter_compatible_fn_targets<'tcx>(
         };
 
         let sig_match = if let Some(cargs) = closure_args_opt {
+            if !matches!(
+                cargs.as_closure().sig_as_fn_ptr_ty().kind(),
+                TyKind::FnPtr(..)
+            ) {
+                matched.push(cand);
+                continue;
+            }
             let csig = cargs.as_closure().sig().skip_binder();
             let inputs_match = match csig.inputs().first().map(|t| t.kind()) {
                 Some(TyKind::Tuple(elems)) => {

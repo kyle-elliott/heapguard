@@ -25,25 +25,32 @@ pub const MAX_LOCAL_CHA_TARGETS: usize = 64;
 /// Maximum concrete impls for Layer 3B cached-summary workspace CHA.
 pub const MAX_WORKSPACE_CHA_TARGETS: usize = 256;
 
-/// Returns true if `trait_def_id` is a local trait whose complete set of implementations
-/// is guaranteed by Rust's privacy/coherence rules to live in the current crate:
-/// 1. Binary crate (`entry_fn().is_some()`), OR
-/// 2. The trait itself is not publicly exported (`!effective_visibilities.is_exported`), OR
-/// 3. Any supertrait is a local trait that is not publicly exported (sealed-trait pattern).
+/// Returns true if `trait_def_id` is a trait whose complete set of implementations is guaranteed
+/// by Rust's privacy/coherence rules to live inside its defining crate:
+/// 1. Local trait in a binary crate (`entry_fn().is_some()`), OR
+/// 2. Local trait that is not publicly exported (`!effective_visibilities.is_exported`), or has a
+///    transitive non-exported local supertrait (sealed-trait pattern), OR
+/// 3. External non-stdlib trait that is non-public (`!tcx.visibility(did).is_public()`), or has a
+///    transitive non-public supertrait in its defining crate (sealed external trait).
 #[must_use]
 pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
-    let Some(local_trait_id) = trait_def_id.as_local() else {
+    if is_stdlib_crate(tcx, trait_def_id) {
         return false;
+    }
+    let def_krate = trait_def_id.krate;
+    let is_private_in_defining_crate = |did: DefId| -> bool {
+        if let Some(local_id) = did.as_local() {
+            tcx.entry_fn(()).is_some() || !tcx.effective_visibilities(()).is_exported(local_id)
+        } else {
+            !tcx.visibility(did).is_public()
+        }
     };
-    if tcx.entry_fn(()).is_some() {
+    if is_private_in_defining_crate(trait_def_id) {
         return true;
     }
-    let vis = tcx.effective_visibilities(());
-    if !vis.is_exported(local_trait_id) {
-        return true;
-    }
-    // Check sealed-trait pattern transitively: any reachable local supertrait that is not
-    // publicly exported seals the trait against external implementations.
+    // Check sealed-trait pattern transitively within the trait's defining crate: any reachable
+    // supertrait in the same crate that is non-public/non-exported seals the trait against
+    // external implementations.
     let mut visited = FxHashSet::default();
     let mut stack = vec![trait_def_id];
     while let Some(cur) = stack.pop() {
@@ -53,8 +60,8 @@ pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
         for (clause, _) in tcx.explicit_super_clauses_of(cur).skip_binder() {
             if let Some(trait_pred) = clause.as_trait_clause() {
                 let super_did = trait_pred.skip_binder().def_id();
-                if let Some(super_local) = super_did.as_local() {
-                    if !vis.is_exported(super_local) {
+                if super_did.krate == def_krate {
+                    if is_private_in_defining_crate(super_did) {
                         return true;
                     }
                     stack.push(super_did);

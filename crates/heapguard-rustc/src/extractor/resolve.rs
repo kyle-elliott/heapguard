@@ -25,7 +25,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Body, Operand};
 use rustc_middle::ty::{
-    self, GenericArgs, Instance, InstanceKind, Ty, TyKind, TypeVisitableExt, TypingEnv,
+    self, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
 };
 use rustc_span::{Span, Spanned};
 
@@ -107,9 +107,15 @@ impl Resolved<'_> {
 
 /// The typing environment of an instance: monomorphized when its arguments name no parameter.
 fn instance_env<'tcx>(
+    tcx: TyCtxt<'tcx>,
     inst: Instance<'tcx>,
     caller_env: TypingEnv<'tcx>,
 ) -> (TypingEnv<'tcx>, bool) {
+    // Whole-crate indirect-index entries normalize polymorphic fn items to their own identity
+    // `GenericArgs`, whose parameters belong to `inst`'s own `ParamEnv` rather than `caller_env`.
+    if inst.args.has_param() && inst.args == GenericArgs::identity_for_item(tcx, inst.def_id()) {
+        return (TypingEnv::non_body_analysis(tcx, inst.def_id()), false);
+    }
     resolve_env(inst.args, caller_env)
 }
 
@@ -179,15 +185,16 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
         match candidates.as_deref() {
             Some([inst]) => {
-                let (env, is_mono) = instance_env(*inst, site.typing_env);
+                let (env, is_mono) = instance_env(self.tcx, *inst, site.typing_env);
                 return self.finalize_resolved_instance(site, *inst, env, is_mono);
             }
             Some(matched @ [_, _, ..]) => {
+                let tcx = self.tcx;
                 let (targets, extended) = self.resolve_each(
                     site,
                     matched
                         .iter()
-                        .map(|&inst| (inst, instance_env(inst, site.typing_env))),
+                        .map(|&inst| (inst, instance_env(tcx, inst, site.typing_env))),
                 );
                 // A table of more than one entry stays indirect even when they share a node.
                 if !targets.is_empty() {

@@ -598,12 +598,12 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             self.typing_env,
             src,
         ) {
-            if let Some(field_fns) = self.crate_index.get_field_fns(adt_did, fidx) {
-                join_fn_known(&mut self.facts.fn_targets, local, field_fns, max_fns);
+            if let Some(field_fns) = self.crate_index.get_field_fns(self.tcx, adt_did, fidx) {
+                join_fn_known(&mut self.facts.fn_targets, local, &field_fns, max_fns);
                 resolved_fn_from_field = true;
             }
-            if let Some(field_tys) = self.crate_index.get_field_unsize(adt_did, fidx) {
-                join_unsize_known_slice(&mut self.facts.unsize_types, local, field_tys);
+            if let Some(field_tys) = self.crate_index.get_field_unsize(self.tcx, adt_did, fidx) {
+                join_unsize_known_slice(&mut self.facts.unsize_types, local, &field_tys);
                 resolved_unsize_from_field = true;
             }
             // Propagate specialized `Formatter` (or wrapper struct) `unsize_types`
@@ -786,9 +786,9 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 &self.facts.static_refs,
                 call_span,
             )
-            && let Some(sfns) = self.crate_index.get_static_fns(sdid)
+            && let Some(sfns) = self.crate_index.get_static_fns(self.tcx, sdid)
         {
-            join_fn_known(&mut self.facts.fn_targets, dest, sfns, max_fns);
+            join_fn_known(&mut self.facts.fn_targets, dest, &sfns, max_fns);
             propagated_fn = true;
         }
         // 2. `core::fmt::Formatter::new` (forwards concrete `&mut dyn fmt::Write`)

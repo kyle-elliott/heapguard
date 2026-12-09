@@ -51,19 +51,6 @@ LL |     (COUNTED.run)(x)
    = note: condition: unresolved function pointer
 
 warning: Unknown · unresolved function pointer
-  --> $DIR/static_fn_tables.rs:101:8
-   |
-LL |     if [x].iter().all(held) {
-   |        ^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: allocation witness:
-           walk()
-             └─ <std::slice::Iter<'_, u64> as std::iter::Iterator>::all::<{closure@$DIR/static_fn_tables.rs:100:16: 100:29}>()
-                  └─ walk::{closure#0}()
-                       └─ fn_ptr (unresolved function pointer)
-   = note: condition: unresolved function pointer
-
-warning: Unknown · unresolved function pointer
   --> $DIR/static_fn_tables.rs:103:20
    |
 LL |             return run(x);
@@ -136,16 +123,5 @@ LL |     let _ = rewritten(1);
                   └─ fn_ptr (unresolved function pointer)
    = note: condition: unresolved function pointer
 
-warning: Unknown · unresolved function pointer
-  --> $DIR/static_fn_tables.rs:100:30
-   |
-LL |     let held = |value: &u64| (walk.plan.cond)(*value);
-   |                              ^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: allocation witness:
-           walk::{closure#0}()
-             └─ fn_ptr (unresolved function pointer)
-   = note: condition: unresolved function pointer
-
-warning: 12 warnings emitted
+warning: 10 warnings emitted
 

@@ -436,3 +436,102 @@ pub fn walk(plan: &Plan, bytes: &[u8], at: usize) -> u64 { (plan.readers[at])(by
         "expected the unresolved call in the witness, got:\n{bounded_stderr}"
     );
 }
+
+/// Cross-crate closed-world resolution in `--mode deep`: upstream private `Vtable` statics,
+/// upstream closed `static AtomicPtr` dispatch, and upstream sealed `dyn Trait` CHA all resolve
+/// when invoked from a downstream crate.
+#[test]
+fn cli_upstream_closed_vtable_atomic_ptr_and_sealed_trait_resolve() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"upstream\", \"downstream\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (name, deps, lib) in [
+        (
+            "upstream",
+            "",
+            r"use std::sync::atomic::{AtomicPtr, Ordering};
+
+struct Vtable {
+    len_fn: fn(&[u8]) -> usize,
+}
+
+static STATIC_VTABLE: Vtable = Vtable { len_fn: slice_len };
+
+fn slice_len(b: &[u8]) -> usize { b.len() }
+fn twice_len(b: &[u8]) -> usize { b.len() * 2 }
+
+pub struct Handle {
+    vt: &'static Vtable,
+}
+
+impl Handle {
+    pub fn new() -> Self { Self { vt: &STATIC_VTABLE } }
+    pub fn measure(&self, b: &[u8]) -> usize { (self.vt.len_fn)(b) }
+}
+
+static DISPATCH: AtomicPtr<()> = AtomicPtr::new(slice_len as *mut ());
+
+pub fn install_fast() {
+    DISPATCH.store(twice_len as *mut (), Ordering::Relaxed);
+}
+
+pub fn dispatch(b: &[u8]) -> usize {
+    let raw = DISPATCH.load(Ordering::Relaxed);
+    let f: fn(&[u8]) -> usize = unsafe { std::mem::transmute(raw) };
+    f(b)
+}
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for super::Fast {}
+}
+
+pub trait Engine: private::Sealed {
+    fn score(&self, x: u32) -> u32;
+}
+
+pub struct Fast;
+
+impl Engine for Fast {
+    fn score(&self, x: u32) -> u32 { x + 1 }
+}
+
+pub fn run_engine(e: &dyn Engine, x: u32) -> u32 { e.score(x) }
+",
+        ),
+        (
+            "downstream",
+            "upstream = { path = \"../upstream\" }\n",
+            r"pub fn check_all(h: &upstream::Handle, e: &dyn upstream::Engine, b: &[u8]) -> usize {
+    h.measure(b) + upstream::dispatch(b) + upstream::run_engine(e, 1) as usize
+}
+",
+        ),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join(name).join("src/lib.rs"), lib).unwrap();
+    }
+    let manifest = root.join("downstream/Cargo.toml");
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "deep", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--format", "json", "--assert-alloc-free", "check_all"])
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "upstream closed vtable, AtomicPtr, and sealed trait should all resolve alloc-free:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
