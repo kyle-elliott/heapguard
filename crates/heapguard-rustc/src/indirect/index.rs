@@ -197,6 +197,25 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             let Ok(alloc) = tcx.eval_static_initializer(def_id) else {
                 continue;
             };
+            let static_ty = tcx
+                .type_of(def_id)
+                .instantiate_identity()
+                .skip_normalization();
+            if let Some(lazy_init) = self.lazy_lock_init_fns(def_id, static_ty, alloc) {
+                match lazy_init {
+                    FnPtrLattice::Known(fns) if !fns.is_empty() => join_fn_known(
+                        &mut self.index.static_fns,
+                        def_id,
+                        &fns,
+                        self.index.max_fn_targets,
+                    ),
+                    FnPtrLattice::Unknown => {
+                        self.index.static_fns.insert(def_id, FnPtrLattice::Unknown);
+                    }
+                    FnPtrLattice::Known(_) => {}
+                }
+                continue;
+            }
             let mut facts = ConstProvenanceFacts::new();
             let provenances = alloc.inner().provenance().ptrs().iter();
             walk_allocs(
@@ -218,6 +237,62 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                 None => {}
             }
         }
+    }
+
+    /// For a closed `static LazyLock<T, F>` / `LazyCell<T, F>`, resolves the function pointers
+    /// returned by its initializer `F` (rather than `F` itself).
+    fn lazy_lock_init_fns(
+        &self,
+        def_id: DefId,
+        static_ty: Ty<'tcx>,
+        alloc: rustc_middle::mir::interpret::ConstAllocation<'tcx>,
+    ) -> Option<FnPtrLattice<'tcx>> {
+        let tcx = self.tcx;
+        let TyKind::Adt(adt, args) = static_ty.kind() else {
+            return None;
+        };
+        if !matches!(tcx.crate_name(adt.did().krate).as_str(), "core" | "std")
+            || !tcx
+                .opt_item_name(adt.did())
+                .is_some_and(|n| matches!(n.as_str(), "LazyLock" | "LazyCell"))
+        {
+            return None;
+        }
+        let val_ty = args.types().next()?;
+        let init_ty = args.types().nth(1)?;
+        let env = TypingEnv::non_body_analysis(tcx, def_id);
+        if !self.index.may_hold_fn_ptr(tcx, env, val_ty) {
+            return Some(FnPtrLattice::Known(Vec::new()));
+        }
+
+        // Case 1: `LazyLock<T, ClosureOrFnDef>` where `F` is a concrete closure / fn item.
+        if let Some(init_inst) = resolve_fn_def_instance(tcx, env, init_ty) {
+            return Some(match self.return_fn_targets(init_inst) {
+                Some(fns) => FnPtrLattice::Known(fns),
+                None => FnPtrLattice::Unknown,
+            });
+        }
+
+        // Case 2: default `LazyLock<T, fn() -> T>` where the initializer fn ptr lives in memory.
+        let mut facts = ConstProvenanceFacts::new();
+        let provenances = alloc.inner().provenance().ptrs().iter();
+        walk_allocs(
+            tcx,
+            provenances.map(|(_, prov)| prov.alloc_id()).collect(),
+            self.index.max_fn_targets,
+            &mut facts,
+        );
+        let Some(init_fns) = facts.known_fns() else {
+            return Some(FnPtrLattice::Unknown);
+        };
+        let mut combined = FnPtrLattice::Known(Vec::new());
+        for &init_inst in init_fns {
+            match self.return_fn_targets(init_inst) {
+                Some(ret_fns) => combined.join_known(&ret_fns, self.index.max_fn_targets),
+                None => return Some(FnPtrLattice::Unknown),
+            }
+        }
+        Some(combined)
     }
 
     /// Records the writes of one function or closure into closed statics and fields.
@@ -486,7 +561,8 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                 }
             }
         } else if is_once_cell
-            && callee_path.ends_with("::get_or_init")
+            && (callee_path.ends_with("::get_or_init")
+                || callee_path.ends_with("::get_or_try_init"))
             && let (Some(target_arg), Some(init_arg)) = (args.first(), args.get(1))
             && let Some(static_did) = closed_static(self, &target_arg.node)
         {
@@ -513,17 +589,28 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
     /// The functions that `inst` returns, when they are known.
     fn return_fn_targets(&self, inst: Instance<'tcx>) -> Option<Vec<Instance<'tcx>>> {
         let tcx = self.tcx;
-        let def_id = inst.def_id();
+        // A non-capturing closure coerced to `fn() -> T` (e.g. `LazyLock::new(|| my_fn)`)
+        // is stored as a `ClosureOnceShim` whose `def_id()` is `FnOnce::call_once` (no MIR);
+        // unwrap to the underlying closure body.
+        let resolved_inst = if matches!(inst.def, ty::InstanceKind::Shim(..))
+            && let Some(first_ty) = inst.args.types().next()
+            && let TyKind::Closure(closure_did, closure_args) = first_ty.kind()
+        {
+            Instance::new_raw(*closure_did, *closure_args)
+        } else {
+            inst
+        };
+        let def_id = resolved_inst.def_id();
         if !tcx.is_mir_available(def_id) {
             return None;
         }
         let body = tcx.optimized_mir(def_id);
-        let env = if inst.args.has_param() {
+        let env = if resolved_inst.args.has_param() {
             TypingEnv::non_body_analysis(tcx, def_id)
         } else {
             TypingEnv::fully_monomorphized()
         };
-        let facts = LocalIndirectFacts::compute(body, tcx, inst, env, &[], &self.empty);
+        let facts = LocalIndirectFacts::compute(body, tcx, resolved_inst, env, &[], &self.empty);
         facts
             .fn_targets
             .get(&mir::RETURN_PLACE)

@@ -143,6 +143,10 @@ pub struct CallTypeContext {
     /// True when a conversion such as `String::from(Box<str>)` transfers ownership of an
     /// existing buffer without allocating.
     pub zero_alloc_buffer_move: bool,
+    /// True when `Cow<'_, B>::to_mut` or `into_owned` is instantiated with a borrowed type `B`
+    /// other than the heap-allocating stdlib unsized types (`str`, `[T]`, `Path`, `OsStr`, `CStr`),
+    /// so its MIR (`<B as ToOwned>::to_owned`) should be walked instead.
+    pub cow_borrowed_is_unmodeled: bool,
 }
 
 /// The target container family of an `Iterator::collect::<B>()` call.

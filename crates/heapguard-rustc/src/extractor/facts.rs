@@ -220,6 +220,26 @@ pub(super) fn build_call_type_context<'tcx>(
         ctx.zero_alloc_buffer_move = true;
     }
 
+    if is_cow_to_owned_method(tcx, def_id)
+        && let Some(borrowed_ty) = instance.args.types().next()
+    {
+        match borrowed_ty.kind() {
+            TyKind::Str => {}
+            TyKind::Slice(elem_ty) => {
+                populate_elem_layout(tcx, names, typing_env, *elem_ty, &mut ctx);
+                return ctx;
+            }
+            TyKind::Adt(adt, _)
+                if matches!(tcx.crate_name(adt.did().krate).as_str(), "core" | "std")
+                    && tcx
+                        .opt_item_name(adt.did())
+                        .is_some_and(|n| matches!(n.as_str(), "Path" | "OsStr" | "CStr")) => {}
+            _ => {
+                ctx.cow_borrowed_is_unmodeled = true;
+            }
+        }
+    }
+
     let Some(first_ty) = instance.args.types().next() else {
         return ctx;
     };
@@ -250,6 +270,14 @@ fn is_string_adt(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
     }
     matches!(tcx.crate_name(adt_did.krate).as_str(), "alloc" | "std")
         && tcx.opt_item_name(adt_did) == Some(sym::String)
+}
+
+fn is_cow_to_owned_method(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    matches!(tcx.crate_name(def_id.krate).as_str(), "alloc" | "std")
+        && tcx
+            .opt_item_name(def_id)
+            .is_some_and(|n| matches!(n.as_str(), "to_mut" | "into_owned"))
+        && tcx.def_path_str(def_id).contains("Cow::")
 }
 
 fn is_other_modeled_collect_target(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {

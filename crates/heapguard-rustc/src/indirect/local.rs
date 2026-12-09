@@ -782,6 +782,8 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                     | "swap"
                     | "get"
                     | "get_or_init"
+                    | "get_or_try_init"
+                    | "force"
                     | "new"
                     | "new_v1"
                     | "into_iter"
@@ -828,13 +830,27 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             _ => None,
         };
 
-        // 1. `AtomicPtr::load/swap`, `OnceLock::get/get_or_init`, `OnceCell::get`
+        // 1. `AtomicPtr::load/swap`, `OnceLock::get/get_or_init/get_or_try_init`, `OnceCell::get`,
+        //    `LazyLock::force/deref`, `LazyCell::force/deref`
         let is_atomic_ptr =
             callee_path.contains("AtomicPtr") || callee_path.contains("atomic::Atomic");
         let is_once_cell = callee_path.contains("OnceLock") || callee_path.contains("OnceCell");
+        let is_lazy_deref = (callee_path.ends_with("::deref") || callee_path.ends_with("::force"))
+            && matches!(
+                self.operand_ty(receiver).peel_refs().kind(),
+                TyKind::Adt(adt, _)
+                    if matches!(self.tcx.crate_name(adt.did().krate).as_str(), "core" | "std")
+                        && self
+                            .tcx
+                            .opt_item_name(adt.did())
+                            .is_some_and(|n| matches!(n.as_str(), "LazyLock" | "LazyCell"))
+            );
         if ((is_atomic_ptr && (callee_path.ends_with("::load") || callee_path.ends_with("::swap")))
             || (is_once_cell
-                && (callee_path.ends_with("::get") || callee_path.ends_with("::get_or_init"))))
+                && (callee_path.ends_with("::get")
+                    || callee_path.ends_with("::get_or_init")
+                    || callee_path.ends_with("::get_or_try_init")))
+            || is_lazy_deref)
             && let Some(sdid) = operand_static_def_id(
                 self.tcx,
                 self.caller_instance,

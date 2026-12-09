@@ -1,0 +1,189 @@
+warning: Heap allocation · 32 bytes
+  --> $DIR/loops_cow_lazy_and_sealed.rs:12:17
+   |
+LL |     let mut v = Vec::with_capacity(4);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           nested_loop_exceeds_capacity()
+             └─ std::vec::Vec::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 32 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/loops_cow_lazy_and_sealed.rs:15:13
+   |
+LL |             v.push(1);
+   |             ^^^^^^^^^
+   |
+   = note: allocation witness:
+           nested_loop_exceeds_capacity()
+             └─ std::vec::Vec::<u64>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Heap allocation · 32 bytes
+  --> $DIR/loops_cow_lazy_and_sealed.rs:23:17
+   |
+LL |     let mut v = Vec::with_capacity(4);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           conditional_clear_in_loop()
+             └─ std::vec::Vec::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 32 bytes
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/loops_cow_lazy_and_sealed.rs:28:9
+   |
+LL |         v.push(i);
+   |         ^^^^^^^^^
+   |
+   = note: allocation witness:
+           conditional_clear_in_loop()
+             └─ std::vec::Vec::<u64>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 32 bytes
+  --> $DIR/loops_cow_lazy_and_sealed.rs:36:17
+   |
+LL |     let mut v = Vec::with_capacity(4);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           branch_bound_loop()
+             └─ std::vec::Vec::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 32 bytes
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/loops_cow_lazy_and_sealed.rs:38:9
+   |
+LL |         v.push(i);
+   |         ^^^^^^^^^
+   |
+   = note: allocation witness:
+           branch_bound_loop()
+             └─ std::vec::Vec::<u64>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 64 bytes
+  --> $DIR/loops_cow_lazy_and_sealed.rs:45:17
+   |
+LL |     let mut v = Vec::with_capacity(8);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           bounded_loop_adapters_free()
+             └─ std::vec::Vec::<u64>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 64 bytes
+
+warning: Unknown · unresolved dynamic dispatch
+  --> $DIR/loops_cow_lazy_and_sealed.rs:60:5
+   |
+LL |     h.run();
+   |     ^^^^^^^
+   |
+   = note: allocation witness:
+           drops_box_and_calls_dyn()
+             └─ OpenHook::run (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Unknown · unresolved dynamic dispatch
+  --> $DIR/loops_cow_lazy_and_sealed.rs:66:5
+   |
+LL |     drops_box_and_calls_dyn(b, h);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           caller_of_drop_and_dyn()
+             └─ drops_box_and_calls_dyn()
+                  └─ OpenHook::run (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/loops_cow_lazy_and_sealed.rs:74:5
+   |
+LL |     Box::new(x)
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           make_box()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/loops_cow_lazy_and_sealed.rs:87:5
+   |
+LL |     (*LAZY_ALLOC)(x)
+   |     ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           call_lazy_alloc()
+             └─ make_box()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/loops_cow_lazy_and_sealed.rs:98:5
+   |
+LL |     TRY_ONCE.get().map_or(0, |f| f(x))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           call_try_once()
+             └─ std::option::Option::<&fn(u64) -> u64>::map_or::<u64, {closure@$DIR/loops_cow_lazy_and_sealed.rs:98:30: 98:33}>()
+                  └─ call_try_once::{closure#0}()
+                       └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/loops_cow_lazy_and_sealed.rs:115:5
+   |
+LL |     Cow::Borrowed(s).into_owned()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           cow_borrowed_string_allocates()
+             └─ std::borrow::Cow::<'_, std::string::String>::into_owned()
+                  └─ <std::string::String as std::borrow::ToOwned>::to_owned()
+                       └─ <std::string::String as std::clone::Clone>::clone()
+                            └─ Vec::clone()
+                                 └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/loops_cow_lazy_and_sealed.rs:98:34
+   |
+LL |     TRY_ONCE.get().map_or(0, |f| f(x))
+   |                                  ^^^^
+   |
+   = note: allocation witness:
+           call_try_once::{closure#0}()
+             └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: 14 warnings emitted
+

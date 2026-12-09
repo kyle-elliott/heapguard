@@ -10,8 +10,8 @@ use crate::assume::{CalleeNames, Site};
 use crate::cold::cold_call_blocks;
 use crate::indirect::LocalIndirectFacts;
 use crate::mir_lower::{
-    MirCollectionCallInfo, compute_must_execute_blocks, local_debug_name, lower_mir_to_cfg,
-    operand_const_str_len, operand_const_u64,
+    MirCollectionCallInfo, compute_must_execute_blocks, local_const_str_len, local_debug_name,
+    lower_mir_to_cfg, operand_const_u64,
 };
 use crate::span::{project_to_user_span, to_source_span};
 use heapguard_analysis::{
@@ -430,7 +430,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     ) -> Option<RefinedCallEffect> {
         if matches!(op, CollectionOp::StringClone | CollectionOp::ToString) {
             let arg = &args.first()?.node;
-            if self.arg_const_str_len(walk, arg) == Some(0) {
+            if local_const_str_len(self.tcx, walk.item.typing_env, walk.body, arg) == Some(0) {
                 return Some(RefinedCallEffect::ProvenAllocationFree {
                     reason: "empty string literal".into(),
                 });
@@ -479,64 +479,6 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             predicate: AbstractPredicate::NonZeroCapacity,
             detail: None,
         })
-    }
-
-    /// The exact byte length of a constant `&str` argument, following single-assignment local
-    /// temporaries and reborrows (`"".to_owned()`).
-    fn arg_const_str_len(&self, walk: &BodyWalk<'_, 'tcx>, arg: &Operand<'tcx>) -> Option<u64> {
-        if let Some(len) = operand_const_str_len(self.tcx, walk.item.typing_env, arg) {
-            return Some(len);
-        }
-        let (Operand::Copy(p) | Operand::Move(p)) = arg else {
-            return None;
-        };
-        if !p.projection.is_empty() {
-            return None;
-        }
-        let mut cur = p.local;
-        for _ in 0..4 {
-            let mut single_rhs = None;
-            let mut count = 0usize;
-            for bb_data in walk.body.basic_blocks.iter() {
-                for stmt in &bb_data.statements {
-                    if let mir::StatementKind::Assign(assign) = &stmt.kind
-                        && assign.0.local == cur
-                        && assign.0.projection.is_empty()
-                    {
-                        count += 1;
-                        single_rhs = Some(&assign.1);
-                    }
-                }
-            }
-            if count != 1 {
-                return None;
-            }
-            match single_rhs? {
-                mir::Rvalue::Use(op, _) => {
-                    if let Some(len) = operand_const_str_len(self.tcx, walk.item.typing_env, op) {
-                        return Some(len);
-                    }
-                    let (Operand::Copy(src) | Operand::Move(src)) = op else {
-                        return None;
-                    };
-                    if !src.projection.is_empty() || src.local == cur {
-                        return None;
-                    }
-                    cur = src.local;
-                }
-                mir::Rvalue::Ref(_, _, src)
-                    if src.projection.is_empty()
-                        || matches!(src.projection.as_slice(), [mir::ProjectionElem::Deref]) =>
-                {
-                    if src.local == cur {
-                        return None;
-                    }
-                    cur = src.local;
-                }
-                _ => return None,
-            }
-        }
-        None
     }
 
     /// Edges for non-stdlib `Drop::drop` implementations reached by dropping `place`, so

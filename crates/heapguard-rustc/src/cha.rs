@@ -11,7 +11,7 @@
 use heapguard_analysis::{AnalysisResult, CallGraph, NodeId};
 use heapguard_models::{EffectSummary, ExtendedEffects};
 use heapguard_report::{CachedFunctionSummary, TraitImplSummary};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{
     self, GenericArg, GenericArgKind, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind,
@@ -50,14 +50,23 @@ pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
     if !vis.is_exported(local_trait_id) {
         return true;
     }
-    // Check sealed-trait pattern: any direct supertrait that is local and non-exported
-    for (clause, _) in tcx.explicit_super_clauses_of(trait_def_id).skip_binder() {
-        if let Some(trait_pred) = clause.as_trait_clause() {
-            let super_did = trait_pred.skip_binder().def_id();
-            if let Some(super_local) = super_did.as_local()
-                && !vis.is_exported(super_local)
-            {
-                return true;
+    // Check sealed-trait pattern transitively: any reachable local supertrait that is not
+    // publicly exported seals the trait against external implementations.
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![trait_def_id];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        for (clause, _) in tcx.explicit_super_clauses_of(cur).skip_binder() {
+            if let Some(trait_pred) = clause.as_trait_clause() {
+                let super_did = trait_pred.skip_binder().def_id();
+                if let Some(super_local) = super_did.as_local() {
+                    if !vis.is_exported(super_local) {
+                        return true;
+                    }
+                    stack.push(super_did);
+                }
             }
         }
     }

@@ -446,8 +446,10 @@ fn evaluate_callee(
             {
                 AllocationKind::Deallocation
             } else if !callee_sum.is_model_derived && total_edges >= 1 {
-                if effects.may == HeapEffects::DEALLOCATE {
+                if effects.may == HeapEffects::DEALLOCATE && !effects.incomplete {
                     AllocationKind::Deallocation
+                } else if effects.may == HeapEffects::DEALLOCATE && effects.incomplete {
+                    AllocationKind::Unknown
                 } else {
                     AllocationKind::Transitive
                 }
@@ -455,8 +457,10 @@ fn evaluate_callee(
                 ps.kind
             } else if effects.may == HeapEffects::REALLOCATE {
                 AllocationKind::Reallocation
-            } else if effects.may == HeapEffects::DEALLOCATE {
+            } else if effects.may == HeapEffects::DEALLOCATE && !effects.incomplete {
                 AllocationKind::Deallocation
+            } else if effects.incomplete && !effects.may_allocate() {
+                AllocationKind::Unknown
             } else if effects.must_allocate() {
                 AllocationKind::Direct
             } else {

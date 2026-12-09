@@ -76,11 +76,24 @@ impl Query<'_> {
             self.norm,
             "alloc::borrow::Cow::to_mut" | "alloc::borrow::Cow::into_owned"
         ) {
+            if self.ctx.cow_borrowed_is_unmodeled {
+                return None;
+            }
             let op = if self.norm.ends_with("to_mut") {
                 CollectionOp::CowToMut
             } else {
                 CollectionOp::CowIntoOwned
             };
+            if self.zst {
+                return Some(self.model(
+                    op,
+                    EffectSummary::bottom(),
+                    AllocationKind::Direct,
+                    AbstractSize::Zero,
+                    AbstractPredicate::Never,
+                    AbstractCount::Zero,
+                ));
+            }
             return Some(
                 self.model(
                     op,

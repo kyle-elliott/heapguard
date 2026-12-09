@@ -1,9 +1,12 @@
 //! The lowering of MIR bodies to the control-flow graphs of the abstract interpreter, and the
 //! blocks that run on every normal path.
 
+mod loops;
+
+use self::loops::{DetectedLoop, detect_counted_loops, detect_range_locals, loop_safe_to_collapse};
 use heapguard_analysis::{
-    AbstractVec, BinArithOp, CowState, EdgeId, Interval, LocalId, LocalOrConst, MiniBlock,
-    MiniBlockId, MiniCfg, MiniOp,
+    AbstractVec, BinArithOp, CowState, EdgeId, LocalId, LocalOrConst, MiniBlock, MiniBlockId,
+    MiniCfg, MiniOp,
 };
 use heapguard_models::{AbstractSize, CollectionOp};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -201,6 +204,9 @@ pub fn lower_mir_to_cfg<'tcx>(
     let mut loop_body_blocks: FxHashSet<BasicBlock> = FxHashSet::default();
     let mut loop_by_header: FxHashMap<BasicBlock, &DetectedLoop> = FxHashMap::default();
     for lp in &loops {
+        if !loop_safe_to_collapse(lp, body, block_calls) {
+            continue;
+        }
         loop_by_header.insert(lp.header, lp);
         for &bb in &lp.body_blocks {
             loop_body_blocks.insert(bb);
@@ -373,7 +379,7 @@ fn lower_block_ops<'tcx>(
                         });
                     }
                 }
-                Rvalue::Aggregate(kind, _) => {
+                Rvalue::Aggregate(kind, fields) => {
                     if let AggregateKind::Adt(adt_def_id, variant_idx, _, _, _) = kind.as_ref()
                         && matches!(tcx.crate_name(adt_def_id.krate).as_str(), "alloc" | "std")
                         && tcx
@@ -383,7 +389,17 @@ fn lower_block_ops<'tcx>(
                         let adt = tcx.adt_def(*adt_def_id);
                         let variant_name = adt.variant(*variant_idx).name.as_str();
                         let state = match variant_name {
-                            "Borrowed" => CowState::Borrowed,
+                            "Borrowed" => {
+                                // `Cow::Borrowed("")` never allocates on `to_mut`/`into_owned`.
+                                let is_empty_str = fields.raw.first().is_some_and(|op| {
+                                    local_const_str_len(tcx, typing_env, body, op) == Some(0)
+                                });
+                                if is_empty_str {
+                                    CowState::Owned
+                                } else {
+                                    CowState::Borrowed
+                                }
+                            }
                             "Owned" => CowState::Owned,
                             _ => CowState::Unknown,
                         };
@@ -505,7 +521,7 @@ fn extract_collection_call_args<'tcx>(
     }
 }
 
-fn operand_local(op: &Operand<'_>) -> Option<LocalId> {
+pub(super) fn operand_local(op: &Operand<'_>) -> Option<LocalId> {
     match op {
         Operand::Copy(Place { local, projection }) | Operand::Move(Place { local, projection })
             if projection.is_empty() =>
@@ -541,6 +557,70 @@ pub fn operand_const_str_len<'tcx>(
     eval_const_str_len(tcx, typing_env, c.const_)
 }
 
+/// The exact byte length of a constant `&str` operand, following single-assignment local
+/// temporaries and reborrows (`"".to_owned()`, `Cow::Borrowed("")`).
+#[must_use]
+pub fn local_const_str_len<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    body: &Body<'tcx>,
+    op: &Operand<'tcx>,
+) -> Option<u64> {
+    if let Some(len) = operand_const_str_len(tcx, typing_env, op) {
+        return Some(len);
+    }
+    let (Operand::Copy(p) | Operand::Move(p)) = op else {
+        return None;
+    };
+    if !p.projection.is_empty() {
+        return None;
+    }
+    let mut cur = p.local;
+    for _ in 0..4 {
+        let mut single_rhs = None;
+        let mut count = 0usize;
+        for bb_data in body.basic_blocks.iter() {
+            for stmt in &bb_data.statements {
+                if let StatementKind::Assign(assign) = &stmt.kind
+                    && assign.0.local == cur
+                    && assign.0.projection.is_empty()
+                {
+                    count += 1;
+                    single_rhs = Some(&assign.1);
+                }
+            }
+        }
+        if count != 1 {
+            return None;
+        }
+        match single_rhs? {
+            Rvalue::Use(rhs_op, _) => {
+                if let Some(len) = operand_const_str_len(tcx, typing_env, rhs_op) {
+                    return Some(len);
+                }
+                let (Operand::Copy(src) | Operand::Move(src)) = rhs_op else {
+                    return None;
+                };
+                if !src.projection.is_empty() || src.local == cur {
+                    return None;
+                }
+                cur = src.local;
+            }
+            Rvalue::Ref(_, _, src)
+                if src.projection.is_empty()
+                    || matches!(src.projection.as_slice(), [mir::ProjectionElem::Deref]) =>
+            {
+                if src.local == cur {
+                    return None;
+                }
+                cur = src.local;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn eval_const_str_len<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -561,7 +641,7 @@ fn eval_const_str_len<'tcx>(
     }
 }
 
-fn eval_const_u64<'tcx>(
+pub(super) fn eval_const_u64<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     c: mir::Const<'tcx>,
@@ -580,259 +660,4 @@ fn eval_const_u64<'tcx>(
         }
         _ => None,
     }
-}
-
-#[derive(Debug, Clone)]
-struct DetectedLoop {
-    header: BasicBlock,
-    body_blocks: Vec<BasicBlock>,
-    trip_count: Interval,
-}
-
-/// Detect `Range { start, end }`, `RangeInclusive`, and fixed-size array iterators with known counts.
-fn detect_range_locals<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-    body: &Body<'tcx>,
-) -> FxHashMap<LocalId, Interval> {
-    let mut const_ints: FxHashMap<LocalId, u64> = FxHashMap::default();
-    let mut ranges: FxHashMap<LocalId, Interval> = FxHashMap::default();
-
-    for (_, bb_data) in mir::traversal::reverse_postorder(body) {
-        if bb_data.is_cleanup {
-            continue;
-        }
-        for stmt in &bb_data.statements {
-            if let StatementKind::Assign(assign) = &stmt.kind {
-                let (place, rvalue) = &**assign;
-                if !place.projection.is_empty() {
-                    continue;
-                }
-                let dest = LocalId(place.local.as_u32());
-                match rvalue {
-                    Rvalue::Use(Operand::Constant(c), _) => {
-                        if let Some(v) = eval_const_u64(tcx, typing_env, c.const_) {
-                            const_ints.insert(dest, v);
-                        }
-                    }
-                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
-                        if src.projection.is_empty() =>
-                    {
-                        let src_id = LocalId(src.local.as_u32());
-                        if let Some(&v) = const_ints.get(&src_id) {
-                            const_ints.insert(dest, v);
-                        }
-                        if let Some(&r) = ranges.get(&src_id) {
-                            ranges.insert(dest, r);
-                        }
-                    }
-                    Rvalue::Ref(_, _, target)
-                        if target.projection.is_empty()
-                            || matches!(
-                                target.projection.as_slice(),
-                                [mir::ProjectionElem::Deref]
-                            ) =>
-                    {
-                        let target_id = LocalId(target.local.as_u32());
-                        if let Some(&r) = ranges.get(&target_id) {
-                            ranges.insert(dest, r);
-                        }
-                    }
-                    Rvalue::Aggregate(kind, fields) => {
-                        if let AggregateKind::Adt(adt_id, _, _, _, _) = kind.as_ref() {
-                            let path = tcx.def_path_str(*adt_id);
-                            if (path == "core::ops::range::Range" || path == "std::ops::Range")
-                                && fields.len() == 2
-                            {
-                                let mut it = fields.iter();
-                                let f0 = it.next().unwrap();
-                                let f1 = it.next().unwrap();
-                                let start = resolve_op_u64(tcx, typing_env, f0, &const_ints);
-                                let end = resolve_op_u64(tcx, typing_env, f1, &const_ints);
-                                if let (Some(s), Some(e)) = (start, end) {
-                                    ranges.insert(dest, Interval::exact(e.saturating_sub(s)));
-                                }
-                            } else if (path == "core::ops::range::RangeInclusive"
-                                || path == "std::ops::RangeInclusive")
-                                && fields.len() >= 2
-                            {
-                                let mut it = fields.iter();
-                                let f0 = it.next().unwrap();
-                                let f1 = it.next().unwrap();
-                                let start = resolve_op_u64(tcx, typing_env, f0, &const_ints);
-                                let end = resolve_op_u64(tcx, typing_env, f1, &const_ints);
-                                if let (Some(s), Some(e)) = (start, end) {
-                                    let count = if e >= s { e - s + 1 } else { 0 };
-                                    ranges.insert(dest, Interval::exact(count));
-                                }
-                            }
-                        } else if matches!(kind.as_ref(), AggregateKind::Array(_)) {
-                            ranges.insert(dest, Interval::exact(fields.len() as u64));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let term = &bb_data.terminator;
-        if let TerminatorKind::Call {
-            func,
-            args,
-            destination,
-            ..
-        } = &term.kind
-            && let Some(fn_path) = call_func_def_path(tcx, func)
-        {
-            let dest = LocalId(destination.local.as_u32());
-            if fn_path.ends_with("::into_iter") {
-                if let Some(first) = args.first() {
-                    if let Some(arg_local) = operand_local(&first.node)
-                        && let Some(&r) = ranges.get(&arg_local)
-                    {
-                        ranges.insert(dest, r);
-                    }
-                    // Also handle `[T; N]::into_iter` by inspecting the array type directly
-                    let arg_ty = first.node.ty(body, tcx).peel_refs();
-                    if let TyKind::Array(_, len_const) = arg_ty.kind()
-                        && !ty::TypeVisitableExt::has_param(len_const)
-                        && !ty::TypeVisitableExt::has_escaping_bound_vars(len_const)
-                        && let Some(n) = len_const.try_to_target_usize(tcx)
-                    {
-                        ranges.insert(dest, Interval::exact(n));
-                    }
-                }
-            } else if (fn_path == "core::ops::range::RangeInclusive::new"
-                || fn_path == "std::ops::RangeInclusive::new")
-                && args.len() == 2
-            {
-                let start = resolve_op_u64(tcx, typing_env, &args[0].node, &const_ints);
-                let end = resolve_op_u64(tcx, typing_env, &args[1].node, &const_ints);
-                if let (Some(s), Some(e)) = (start, end) {
-                    let count = if e >= s { e - s + 1 } else { 0 };
-                    ranges.insert(dest, Interval::exact(count));
-                }
-            }
-        }
-    }
-
-    ranges
-}
-
-fn resolve_op_u64<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-    op: &Operand<'tcx>,
-    const_ints: &FxHashMap<LocalId, u64>,
-) -> Option<u64> {
-    if let Some(v) = operand_const_u64(tcx, typing_env, op) {
-        return Some(v);
-    }
-    operand_local(op).and_then(|l| const_ints.get(&l).copied())
-}
-
-fn call_func_def_path<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> Option<String> {
-    if let Operand::Constant(c) = func
-        && let TyKind::FnDef(def_id, _) = c.const_.ty().kind()
-    {
-        return Some(tcx.def_path_str(*def_id));
-    }
-    None
-}
-
-/// Detect natural loops driven by `Iterator::next(&mut range)` with a known trip count.
-fn detect_counted_loops<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    range_bounds: &FxHashMap<LocalId, Interval>,
-) -> Vec<DetectedLoop> {
-    let mut rpo_index: FxHashMap<BasicBlock, usize> = FxHashMap::default();
-    let mut preds: FxHashMap<BasicBlock, Vec<BasicBlock>> = FxHashMap::default();
-
-    for (idx, (bb, bb_data)) in mir::traversal::reverse_postorder(body).enumerate() {
-        if bb_data.is_cleanup {
-            continue;
-        }
-        rpo_index.insert(bb, idx);
-        for succ in bb_data.terminator.successors() {
-            if !body.basic_blocks[succ].is_cleanup {
-                preds.entry(succ).or_default().push(bb);
-            }
-        }
-    }
-
-    let mut result = Vec::new();
-    for (bb, bb_data) in mir::traversal::reverse_postorder(body) {
-        if bb_data.is_cleanup {
-            continue;
-        }
-        let TerminatorKind::Call { func, args, .. } = &bb_data.terminator.kind else {
-            continue;
-        };
-        let Some(fn_path) = call_func_def_path(tcx, func) else {
-            continue;
-        };
-        if !fn_path.ends_with("::Iterator::next") && !fn_path.ends_with("::next") {
-            continue;
-        }
-
-        let Some(iter_arg) = args.first().and_then(|a| operand_local(&a.node)) else {
-            continue;
-        };
-        let trip_count = range_bounds.get(&iter_arg).copied().or_else(|| {
-            for stmt in &bb_data.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind
-                    && let (place, Rvalue::Ref(_, _, target)) = &**assign
-                    && place.projection.is_empty()
-                    && LocalId(place.local.as_u32()) == iter_arg
-                    && (target.projection.is_empty()
-                        || matches!(target.projection.as_slice(), [mir::ProjectionElem::Deref]))
-                {
-                    return range_bounds.get(&LocalId(target.local.as_u32())).copied();
-                }
-            }
-            None
-        });
-        let Some(trip_count) = trip_count else {
-            continue;
-        };
-
-        let header_rpo = rpo_index[&bb];
-        let back_preds: Vec<BasicBlock> = preds
-            .get(&bb)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|p| rpo_index.get(p).is_some_and(|&pi| pi >= header_rpo))
-            .collect();
-        if back_preds.is_empty() {
-            continue;
-        }
-
-        let mut loop_set: FxHashSet<BasicBlock> = FxHashSet::default();
-        loop_set.insert(bb);
-        let mut worklist = back_preds;
-        while let Some(cur) = worklist.pop() {
-            if loop_set.insert(cur)
-                && let Some(ps) = preds.get(&cur)
-            {
-                for &p in ps {
-                    if !loop_set.contains(&p) {
-                        worklist.push(p);
-                    }
-                }
-            }
-        }
-
-        let mut body_blocks: Vec<BasicBlock> = loop_set.into_iter().filter(|&b| b != bb).collect();
-        body_blocks.sort_by_key(|b| rpo_index.get(b).copied().unwrap_or(usize::MAX));
-
-        result.push(DetectedLoop {
-            header: bb,
-            body_blocks,
-            trip_count,
-        });
-    }
-
-    result
 }
