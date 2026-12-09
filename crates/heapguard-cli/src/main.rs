@@ -136,7 +136,10 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     match args.format {
         OutputFormat::Terminal => {}
         OutputFormat::Summary => {
-            println!("\n{}", render_workspace_summary(&report));
+            println!(
+                "\n{}",
+                render_workspace_summary(&report, filter.ignore_cold)
+            );
         }
         OutputFormat::Json => {
             let json = serde_json::to_string_pretty(&report)?;
@@ -223,10 +226,17 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     })
 }
 
+fn run_quiet_analysis(
+    common: &mut args::CommonArgs,
+) -> Result<(DiagnosticFilter, WorkspaceReport)> {
+    let filter =
+        load_and_merge_config(common)?.map_or_else(DiagnosticFilter::default, |cfg| cfg.filter());
+    let report = execute_analysis(common, filter, true)?;
+    Ok((filter, report))
+}
+
 fn cmd_inspect(mut args: InspectArgs) -> Result<ExitCode> {
-    let filter = load_and_merge_config(&mut args.common)?
-        .map_or_else(DiagnosticFilter::default, |cfg| cfg.filter());
-    let report = execute_analysis(&args.common, filter, true)?;
+    let (_, report) = run_quiet_analysis(&mut args.common)?;
     let matches = report.find_functions(&args.query, FunctionMatch::Substring);
     if matches.is_empty() {
         eprintln!("No functions matched `{}`.", args.query);
@@ -254,17 +264,13 @@ fn cmd_inspect(mut args: InspectArgs) -> Result<ExitCode> {
 }
 
 fn cmd_summary(mut args: SummaryArgs) -> Result<ExitCode> {
-    let filter = load_and_merge_config(&mut args.common)?
-        .map_or_else(DiagnosticFilter::default, |cfg| cfg.filter());
-    let report = execute_analysis(&args.common, filter, true)?;
-    print!("{}", render_workspace_summary(&report));
+    let (filter, report) = run_quiet_analysis(&mut args.common)?;
+    print!("{}", render_workspace_summary(&report, filter.ignore_cold));
     Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_hotspots(mut args: HotspotsArgs) -> Result<ExitCode> {
-    let filter = load_and_merge_config(&mut args.common)?
-        .map_or_else(DiagnosticFilter::default, |cfg| cfg.filter());
-    let report = execute_analysis(&args.common, filter, true)?;
+    let (_, report) = run_quiet_analysis(&mut args.common)?;
     print!("{}", render_hotspots(&report, args.top));
     Ok(ExitCode::SUCCESS)
 }

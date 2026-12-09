@@ -14,23 +14,38 @@ pub const DEFAULT_MAX_FN_TARGETS: usize = 64;
 /// Environment variable pointing the lint pass to a serialized [`LintRunConfig`] JSON file.
 pub const CONFIG_PATH_ENV: &str = "HEAPGUARD_CONFIG_PATH";
 
+const ENV_MAX_DEPTH: &str = "HEAPGUARD_MAX_DEPTH";
+const ENV_MAX_FN_TARGETS: &str = "HEAPGUARD_MAX_FN_TARGETS";
+const ENV_INCLUDE_UNWIND: &str = "HEAPGUARD_INCLUDE_UNWIND";
+const ENV_INCLUDE_DERIVES: &str = "HEAPGUARD_INCLUDE_DERIVES";
+const ENV_IGNORE_COLD: &str = "HEAPGUARD_IGNORE_COLD";
+const ENV_NO_UNKNOWN: &str = "HEAPGUARD_NO_UNKNOWN";
+const ENV_QUIET: &str = "HEAPGUARD_QUIET";
+const ENV_CUSTOM_ALLOCATORS: &str = "HEAPGUARD_CUSTOM_ALLOCATORS";
+const ENV_ASSUME_ALLOC_FREE: &str = "HEAPGUARD_ASSUME_ALLOC_FREE";
+const ENV_REPORT_DIR: &str = "HEAPGUARD_REPORT_DIR";
+const ENV_REPORT_PATH: &str = "HEAPGUARD_REPORT_PATH";
+const ENV_CACHE_DIR: &str = "HEAPGUARD_CACHE_DIR";
+const ENV_CACHE_OUT: &str = "HEAPGUARD_CACHE_OUT";
+const ENV_CHA_INDEX: &str = "HEAPGUARD_CHA_INDEX";
+
 /// Legacy environment variable names recognized by the lint pass when invoked directly via Dylint
 /// (cleared by `cargo heapguard` so ambient variables cannot leak into a CLI run).
 pub const LEGACY_ENV_VARS: &[&str] = &[
-    "HEAPGUARD_MAX_DEPTH",
-    "HEAPGUARD_MAX_FN_TARGETS",
-    "HEAPGUARD_INCLUDE_UNWIND",
-    "HEAPGUARD_INCLUDE_DERIVES",
-    "HEAPGUARD_IGNORE_COLD",
-    "HEAPGUARD_NO_UNKNOWN",
-    "HEAPGUARD_QUIET",
-    "HEAPGUARD_CUSTOM_ALLOCATORS",
-    "HEAPGUARD_ASSUME_ALLOC_FREE",
-    "HEAPGUARD_REPORT_DIR",
-    "HEAPGUARD_REPORT_PATH",
-    "HEAPGUARD_CACHE_DIR",
-    "HEAPGUARD_CACHE_OUT",
-    "HEAPGUARD_CHA_INDEX",
+    ENV_MAX_DEPTH,
+    ENV_MAX_FN_TARGETS,
+    ENV_INCLUDE_UNWIND,
+    ENV_INCLUDE_DERIVES,
+    ENV_IGNORE_COLD,
+    ENV_NO_UNKNOWN,
+    ENV_QUIET,
+    ENV_CUSTOM_ALLOCATORS,
+    ENV_ASSUME_ALLOC_FREE,
+    ENV_REPORT_DIR,
+    ENV_REPORT_PATH,
+    ENV_CACHE_DIR,
+    ENV_CACHE_OUT,
+    ENV_CHA_INDEX,
 ];
 
 /// Filter controlling which diagnostics and cold effects are excluded from output and gates.
@@ -153,58 +168,58 @@ impl LintRunConfig {
         {
             *self = loaded;
         }
-        if let Ok(v) = std::env::var("HEAPGUARD_MAX_DEPTH")
+        if let Ok(v) = std::env::var(ENV_MAX_DEPTH)
             && let Ok(n) = v.parse::<usize>()
         {
             self.max_call_depth = n;
         }
-        if let Ok(v) = std::env::var("HEAPGUARD_MAX_FN_TARGETS")
+        if let Ok(v) = std::env::var(ENV_MAX_FN_TARGETS)
             && let Ok(n) = v.parse::<usize>()
         {
             self.max_fn_targets = n;
         }
-        if std::env::var_os("HEAPGUARD_INCLUDE_UNWIND").is_some_and(|v| v == "1") {
+        if std::env::var_os(ENV_INCLUDE_UNWIND).is_some_and(|v| v == "1") {
             self.include_unwind_paths = true;
         }
-        if std::env::var_os("HEAPGUARD_INCLUDE_DERIVES").is_some_and(|v| v == "1") {
+        if std::env::var_os(ENV_INCLUDE_DERIVES).is_some_and(|v| v == "1") {
             self.skip_derive_macros = false;
         }
-        if std::env::var_os("HEAPGUARD_IGNORE_COLD").is_some_and(|v| v == "1") {
+        if std::env::var_os(ENV_IGNORE_COLD).is_some_and(|v| v == "1") {
             self.ignore_cold = true;
         }
-        if std::env::var_os("HEAPGUARD_NO_UNKNOWN").is_some_and(|v| v == "1") {
+        if std::env::var_os(ENV_NO_UNKNOWN).is_some_and(|v| v == "1") {
             self.no_unknown = true;
         }
-        if std::env::var_os("HEAPGUARD_QUIET").is_some_and(|v| v == "1") {
+        if std::env::var_os(ENV_QUIET).is_some_and(|v| v == "1") {
             self.quiet = true;
         }
-        if let Ok(v) = std::env::var("HEAPGUARD_CUSTOM_ALLOCATORS") {
+        if let Ok(v) = std::env::var(ENV_CUSTOM_ALLOCATORS) {
             for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 self.custom_allocators.push(item.to_owned());
             }
         }
-        if let Ok(v) = std::env::var("HEAPGUARD_ASSUME_ALLOC_FREE") {
+        if let Ok(v) = std::env::var(ENV_ASSUME_ALLOC_FREE) {
             for item in v.lines().map(str::trim).filter(|s| !s.is_empty()) {
                 self.assume_alloc_free.push(item.to_owned());
             }
         }
-        if let Some(dir) = std::env::var_os("HEAPGUARD_REPORT_DIR") {
+        if let Some(dir) = std::env::var_os(ENV_REPORT_DIR) {
             self.report_dir = Some(PathBuf::from(dir));
         }
         if self.report_path.is_none()
-            && let Some(path) = std::env::var_os("HEAPGUARD_REPORT_PATH")
+            && let Some(path) = std::env::var_os(ENV_REPORT_PATH)
         {
             self.report_path = Some(PathBuf::from(path));
         }
-        if let Some(dir) = std::env::var_os("HEAPGUARD_CACHE_DIR") {
+        if let Some(dir) = std::env::var_os(ENV_CACHE_DIR) {
             self.cache_dir = Some(PathBuf::from(dir));
         }
         if self.cache_out_path.is_none()
-            && let Some(path) = std::env::var_os("HEAPGUARD_CACHE_OUT")
+            && let Some(path) = std::env::var_os(ENV_CACHE_OUT)
         {
             self.cache_out_path = Some(PathBuf::from(path));
         }
-        if let Some(path) = std::env::var_os("HEAPGUARD_CHA_INDEX") {
+        if let Some(path) = std::env::var_os(ENV_CHA_INDEX) {
             self.cha_index_path = Some(PathBuf::from(path));
         }
     }

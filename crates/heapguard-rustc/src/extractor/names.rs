@@ -74,7 +74,9 @@ impl<'tcx> Names<'tcx> {
     /// Replaces each module path of a local `extern crate` by the name of its crate.
     fn unalias(&self, mut name: String) -> String {
         for (alias, krate) in &self.aliases {
-            name = replace_path_prefix(&name, alias, krate);
+            if name.contains(alias.as_str()) {
+                name = replace_path_prefix(&name, alias, krate);
+            }
         }
         name
     }
@@ -101,32 +103,47 @@ fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
     out
 }
 
-/// `def_path` of a standard library item by its own crate (`alloc::..`), not by a re-export.
+/// `def_path` of a standard library or `proc_macro` item by its own crate (`alloc::..`), not by
+/// a re-export.
 fn canonicalize_stdlib_reexport(tcx: TyCtxt<'_>, def_id: DefId, def_path: String) -> String {
     let krate = tcx.crate_name(def_id.krate);
-    let k = krate.as_str();
+    canonicalize_stdlib_reexport_path(krate.as_str(), def_path)
+}
+
+fn canonicalize_stdlib_reexport_path(k: &str, def_path: String) -> String {
     let needle = match k {
         "core" => "::core::",
         "alloc" => "::alloc::",
         "std" => "::std::",
+        "proc_macro" => "::proc_macro::",
         _ => return def_path,
     };
-    if def_path.starts_with(k) {
+    let (prefix_angle, rest) = match def_path.strip_prefix('<') {
+        Some(inner) => (true, inner),
+        None => (false, def_path.as_str()),
+    };
+    // Already rooted at its own crate (`alloc::...` or `<alloc::...`).
+    if rest.starts_with(k) && rest[k.len()..].starts_with("::") {
         return def_path;
     }
-    // Anonymous re-exports (`extern crate alloc as _;`) print `_::...` instead of `alloc::...`.
-    if let Some(rest) = def_path.strip_prefix("_::") {
-        return format!("{k}::{rest}");
+    // Anonymous re-exports (`extern crate alloc as _;`) print `_::...` or `<_::...`.
+    if let Some(after) = rest.strip_prefix("_::") {
+        return if prefix_angle {
+            format!("<{k}::{after}")
+        } else {
+            format!("{k}::{after}")
+        };
     }
-    if let Some(rest) = def_path.strip_prefix("<_::") {
-        return format!("<{k}::{rest}");
-    }
-    if let Some(inner) = def_path.strip_prefix('<') {
-        if let Some(pos) = inner.find(needle) {
-            return format!("<{}", &inner[pos + 2..]);
-        }
-    } else if let Some(pos) = def_path.find(needle) {
-        return def_path[pos + 2..].to_owned();
+    // Strip a re-export prefix only within the leading path head (before any `<`, `>`, or ` `),
+    // so `::alloc::` inside generic arguments or `as ...` trait clauses is never truncated.
+    let head_end = rest.find(['<', '>', ' ']).unwrap_or(rest.len());
+    if let Some(pos) = rest[..head_end].find(needle) {
+        let stripped = &rest[pos + 2..];
+        return if prefix_angle {
+            format!("<{stripped}")
+        } else {
+            stripped.to_owned()
+        };
     }
     def_path
 }
@@ -143,7 +160,7 @@ pub(super) fn strip_global_alloc_suffix(s: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::replace_path_prefix;
+    use super::{canonicalize_stdlib_reexport_path, replace_path_prefix};
 
     #[test]
     fn a_module_path_of_an_extern_crate_becomes_the_crate_name() {
@@ -167,5 +184,53 @@ mod tests {
             replace_path_prefix("outer::block::alloc::f", "block::alloc::", "alloc::"),
             "outer::block::alloc::f"
         );
+    }
+
+    #[test]
+    fn canonicalize_stdlib_reexport_preserves_qualified_and_generic_paths() {
+        for (name, krate, input, expected) in [
+            (
+                "already rooted qualified alloc::alloc::Global",
+                "alloc",
+                "<alloc::alloc::Global as core::alloc::Allocator>::allocate",
+                "<alloc::alloc::Global as core::alloc::Allocator>::allocate",
+            ),
+            (
+                "generic arg containing ::alloc::",
+                "alloc",
+                "<alloc::boxed::Box<T, alloc::alloc::Global> as core::clone::Clone>::clone",
+                "<alloc::boxed::Box<T, alloc::alloc::Global> as core::clone::Clone>::clone",
+            ),
+            (
+                "re-exported qualified Vec",
+                "alloc",
+                "<schemars::_private::alloc::vec::Vec<T>>::push",
+                "<alloc::vec::Vec<T>>::push",
+            ),
+            (
+                "anonymous re-export qualified Vec",
+                "alloc",
+                "<_::vec::Vec<T>>::push",
+                "<alloc::vec::Vec<T>>::push",
+            ),
+            (
+                "anonymous proc_macro re-export",
+                "proc_macro",
+                "_::TokenStream::new",
+                "proc_macro::TokenStream::new",
+            ),
+            (
+                "crate name sharing std prefix",
+                "std",
+                "std_foo::std::io::stdout",
+                "std::io::stdout",
+            ),
+        ] {
+            assert_eq!(
+                canonicalize_stdlib_reexport_path(krate, input.to_owned()),
+                expected,
+                "case `{name}`"
+            );
+        }
     }
 }

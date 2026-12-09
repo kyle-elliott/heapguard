@@ -51,15 +51,6 @@ pub enum FunctionDiffKind {
 
 impl FunctionDiffKind {
     #[must_use]
-    /// The change makes the function worse.
-    pub const fn is_regression(self) -> bool {
-        matches!(
-            self,
-            Self::BecameAllocating | Self::BecameUnknown | Self::MoreAllocationSites
-        )
-    }
-
-    #[must_use]
     /// The phrase that the diff table shows.
     pub const fn label(self) -> &'static str {
         match self {
@@ -110,27 +101,8 @@ impl ReportDiff {
     }
 }
 
-fn crate_counts(cr: Option<&CrateReport>) -> (usize, usize, usize, usize, usize) {
-    let Some(c) = cr else {
-        return (0, 0, 0, 0, 0);
-    };
-    let funcs = c.functions.len();
-    let free = c.functions.iter().filter(|f| f.allocation_free).count();
-    let mut alloc_diags = 0usize;
-    let mut direct_cond = 0usize;
-    let mut unknown = 0usize;
-    for d in &c.diagnostics {
-        if d.category.is_allocation() {
-            alloc_diags += 1;
-        }
-        if d.category.is_direct_or_conditional() {
-            direct_cond += 1;
-        }
-        if d.category.is_unknown() {
-            unknown += 1;
-        }
-    }
-    (funcs, free, alloc_diags, direct_cond, unknown)
+fn crate_counts(cr: Option<&CrateReport>) -> crate::report::CrateCounts {
+    cr.map_or_else(crate::report::CrateCounts::default, |c| c.counts(false))
 }
 
 fn diag_counts_by_fn<'a>(cr: &'a CrateReport) -> FxHashMap<&'a str, usize> {
@@ -180,8 +152,22 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
     for &key @ (name, is_bin) in &all_keys {
         let b_cr = before_map.get(&key).copied();
         let a_cr = after_map.get(&key).copied();
-        let (fb, frb, adb, dcb, ub) = crate_counts(b_cr);
-        let (fa, fra, ada, dca, ua) = crate_counts(a_cr);
+        let cb = crate_counts(b_cr);
+        let ca = crate_counts(a_cr);
+        let (fb, frb, adb, dcb, ub) = (
+            cb.funcs,
+            cb.free,
+            cb.alloc_diags(),
+            cb.direct_cond(),
+            cb.unknown,
+        );
+        let (fa, fra, ada, dca, ua) = (
+            ca.funcs,
+            ca.free,
+            ca.alloc_diags(),
+            ca.direct_cond(),
+            ca.unknown,
+        );
 
         let has_both_targets =
             all_keys.contains(&(name, false)) && all_keys.contains(&(name, true));

@@ -100,7 +100,53 @@ pub struct CrateReport {
     pub diagnostics: Vec<ExprReportEntry>,
 }
 
+/// Per-crate diagnostic and function tallies shared by summary and diff reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CrateCounts {
+    pub(crate) funcs: usize,
+    pub(crate) free: usize,
+    pub(crate) direct: usize,
+    pub(crate) cond: usize,
+    pub(crate) trans: usize,
+    pub(crate) unknown: usize,
+}
+
+impl CrateCounts {
+    pub(crate) const fn alloc_diags(self) -> usize {
+        self.direct + self.cond + self.trans
+    }
+
+    pub(crate) const fn direct_cond(self) -> usize {
+        self.direct + self.cond
+    }
+}
+
 impl CrateReport {
+    /// Tallies functions and diagnostics for this crate (evaluating `free` against hot paths when
+    /// `ignore_cold` is set).
+    #[must_use]
+    pub(crate) fn counts(&self, ignore_cold: bool) -> CrateCounts {
+        let mut c = CrateCounts {
+            funcs: self.functions.len(),
+            free: self
+                .functions
+                .iter()
+                .filter(|f| f.is_allocation_free(ignore_cold))
+                .count(),
+            ..CrateCounts::default()
+        };
+        for d in &self.diagnostics {
+            match d.category {
+                LintCategory::HeapAllocation | LintCategory::HeapReallocation => c.direct += 1,
+                LintCategory::HeapConditionalAllocation => c.cond += 1,
+                LintCategory::HeapTransitiveAllocation => c.trans += 1,
+                LintCategory::HeapUnknownEffect => c.unknown += 1,
+                LintCategory::HeapDeallocation => {}
+            }
+        }
+        c
+    }
+
     #[must_use]
     /// The report of every local function of `graph`.
     pub fn build(
@@ -108,35 +154,28 @@ impl CrateReport {
         graph: &CallGraph,
         result: &AnalysisResult,
     ) -> Self {
-        Self::build_filtered(crate_name, graph, result, &rustc_hash::FxHashSet::default())
-    }
-
-    #[must_use]
-    /// The report of the local functions of `graph` except `skip_nodes`.
-    pub fn build_filtered(
-        crate_name: impl Into<String>,
-        graph: &CallGraph,
-        result: &AnalysisResult,
-        skip_nodes: &rustc_hash::FxHashSet<heapguard_analysis::NodeId>,
-    ) -> Self {
+        let empty = rustc_hash::FxHashSet::default();
         Self::build_with_options(
             crate_name,
             graph,
             result,
-            skip_nodes,
-            &rustc_hash::FxHashSet::default(),
+            &empty,
+            &empty,
+            DiagnosticFilter::default(),
         )
     }
 
     #[must_use]
     /// The report of the local functions of `graph` except `skip_nodes`, marking those of
-    /// `asserted_alloc_free_nodes`.
+    /// `asserted_alloc_free_nodes` and applying `filter` before span deduplication so JSON/SARIF
+    /// diagnostics match terminal emission identically.
     pub fn build_with_options(
         crate_name: impl Into<String>,
         graph: &CallGraph,
         result: &AnalysisResult,
         skip_nodes: &rustc_hash::FxHashSet<heapguard_analysis::NodeId>,
         asserted_alloc_free_nodes: &rustc_hash::FxHashSet<heapguard_analysis::NodeId>,
+        filter: DiagnosticFilter,
     ) -> Self {
         let mut functions = Vec::new();
         for node in graph.nodes() {
@@ -180,6 +219,9 @@ impl CrateReport {
             let Some(site) = result.edge_sites.get(&edge.id) else {
                 continue;
             };
+            if !filter.allows(LintCategory::from_allocation_kind(site.kind), site.cold) {
+                continue;
+            }
             if site.span.is_dummy() {
                 selected.push((edge, site));
                 continue;
@@ -260,15 +302,6 @@ impl CrateReport {
     /// When the directory or the file cannot be written.
     pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
         json::save(self, path)
-    }
-
-    /// Writes the document to `path` as JSON, creating its directory.
-    ///
-    /// # Errors
-    ///
-    /// When the directory or the file cannot be written.
-    pub fn write_json(&self, path: &Path) -> Result<(), JsonFileError> {
-        self.save_json(path)
     }
 }
 
@@ -432,15 +465,6 @@ impl WorkspaceReport {
     pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
         json::save(self, path)
     }
-
-    /// Writes the document to `path` as JSON, creating its directory.
-    ///
-    /// # Errors
-    ///
-    /// When the directory or the file cannot be written.
-    pub fn write_json(&self, path: &Path) -> Result<(), JsonFileError> {
-        self.save_json(path)
-    }
 }
 
 /// Serializable cross-crate summary cache used by `--mode cached` and `--closed-world`.
@@ -553,9 +577,22 @@ impl WorkspaceChaIndex {
 
     /// Effect-only fingerprint used to detect fixed-point convergence across Pass 2 iterations.
     #[must_use]
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal fixed-point comparison tuple over impl cache key, effects, hot effects, extended effects, and predicate"
+    )]
     pub fn effect_fingerprint(
         &self,
-    ) -> BTreeMap<String, Vec<(String, EffectSummary, ExtendedEffects)>> {
+    ) -> BTreeMap<
+        String,
+        Vec<(
+            String,
+            EffectSummary,
+            Option<EffectSummary>,
+            ExtendedEffects,
+            AbstractPredicate,
+        )>,
+    > {
         self.trait_impls
             .iter()
             .map(|(k, entries)| {
@@ -565,7 +602,9 @@ impl WorkspaceChaIndex {
                         (
                             e.impl_cache_key.clone(),
                             e.summary.effects,
+                            e.summary.hot_effects,
                             e.summary.extended_effects,
+                            e.summary.predicate.clone(),
                         )
                     })
                     .collect();

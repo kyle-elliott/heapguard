@@ -15,11 +15,10 @@ mod resolve;
 
 use crate::assume::{AssumeRules, CalleeNames};
 use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_methods};
-use crate::indirect::{
-    CrateIndirectIndex, DEFAULT_MAX_FN_TARGETS, ParamSpec, SpecContext, format_spec_suffix,
-};
+use crate::indirect::{CrateIndirectIndex, ParamSpec, SpecContext, format_spec_suffix};
 use crate::rustc_util::{
-    apply_cached_summary, canonical_def_key, is_analyzable_body_owner, is_stdlib_crate,
+    apply_cached_summary, canonical_def_key, is_analyzable_body_owner, is_proc_macro_crate,
+    is_stdlib_crate,
 };
 use crate::span::to_source_span;
 use facts::{build_call_type_context, has_alloc_free_marker, is_known_pure_stdlib};
@@ -27,11 +26,12 @@ use heapguard_analysis::{
     AnalysisResult, CallGraph, EdgeId, LocalEffectFact, NodeId, SolverConfig, solve,
 };
 use heapguard_models::{
-    AbstractPredicate, AbstractSize, AllocationKind, CollectionOp, CompanionKind, EffectSummary,
-    ModelLookup, ModelRegistry, classify_extended_effects,
+    AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
+    EffectSummary, ModelLookup, ModelRegistry, classify_extended_effects,
 };
 use heapguard_report::{
-    CachedFunctionSummary, CrateSummaryCache, TraitImplSummary, WorkspaceChaIndex,
+    CachedFunctionSummary, CrateSummaryCache, DEFAULT_MAX_FN_TARGETS, TraitImplSummary,
+    WorkspaceChaIndex,
 };
 use in_place::{InPlaceItems, is_vec_collect};
 use names::{Names, strip_global_alloc_suffix};
@@ -178,6 +178,8 @@ struct MirExtractor<'cfg, 'tcx> {
     max_call_depth: usize,
     include_drops: bool,
     graph: CallGraph,
+    /// Fast lookup from unspecialized `Instance` to `NodeId` (avoids formatting keys on repeated calls).
+    instance_nodes: FxHashMap<Instance<'tcx>, NodeId>,
     modeled_meta: FxHashMap<NodeId, ModeledCallMeta>,
     visited: FxHashSet<NodeId>,
     worklist: VecDeque<WorkItem<'tcx>>,
@@ -217,6 +219,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             max_call_depth: config.max_call_depth,
             include_drops: config.include_drops,
             graph: CallGraph::new(),
+            instance_nodes: FxHashMap::default(),
             modeled_meta: FxHashMap::default(),
             visited: FxHashSet::default(),
             worklist: VecDeque::new(),
@@ -299,6 +302,60 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
     }
 
+    /// Applies a Layer 1/2 [`ModelLookup`] result to `node_id` and records [`ModeledCallMeta`]
+    /// for semantic collection models. Shared by `register_instance` and `resolve_without_instance`.
+    pub(super) fn apply_model_lookup(
+        &mut self,
+        node_id: NodeId,
+        lookup: ModelLookup,
+        type_ctx: &CallTypeContext,
+    ) -> Option<(CollectionOp, AbstractSize)> {
+        let node = self.graph.node_mut(node_id);
+        node.is_model_derived = true;
+        match lookup {
+            ModelLookup::Terminal(term) => {
+                node.local_effects = term.effects;
+                node.local_fact = Some(LocalEffectFact {
+                    kind: term.allocation_kind,
+                    size: term.size,
+                    predicate: term.predicate,
+                    witness_tail: vec![term.canonical_name],
+                });
+                None
+            }
+            ModelLookup::Semantic(sem) => {
+                let op = sem.op;
+                let elem_size = if op.is_hash_table() {
+                    AbstractSize::Unknown
+                } else {
+                    match (type_ctx.is_elem_zst, type_ctx.elem_size) {
+                        (Some(true), _) => AbstractSize::Zero,
+                        (_, Some(b)) => AbstractSize::from_bytes(b),
+                        _ => sem.size.clone(),
+                    }
+                };
+                node.local_effects = sem.effects;
+                if !sem.effects.is_allocation_free() {
+                    node.local_fact = Some(LocalEffectFact {
+                        kind: sem.kind,
+                        size: sem.size,
+                        predicate: sem.predicate,
+                        witness_tail: sem.witness_tail,
+                    });
+                }
+                self.modeled_meta.insert(
+                    node_id,
+                    ModeledCallMeta {
+                        op,
+                        elem_size: elem_size.clone(),
+                        companion: sem.companion,
+                    },
+                );
+                Some((op, elem_size))
+            }
+        }
+    }
+
     fn register_instance(
         &mut self,
         instance: Instance<'tcx>,
@@ -306,12 +363,20 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         is_local: bool,
         spec_ctx: &[(usize, ParamSpec<'tcx>)],
     ) -> NodeId {
+        if spec_ctx.is_empty()
+            && let Some(&existing) = self.instance_nodes.get(&instance)
+        {
+            return existing;
+        }
         let base_key = self.names.instance_key(instance);
         let spec_key = (!spec_ctx.is_empty())
             .then(|| format!("{base_key}{}", format_spec_suffix(self.tcx, spec_ctx)));
         let key: &str = spec_key.as_deref().unwrap_or(&base_key);
 
         if let Some(existing) = self.graph.get_node_by_key(key) {
+            if spec_ctx.is_empty() {
+                self.instance_nodes.insert(instance, existing);
+            }
             return existing;
         }
 
@@ -328,27 +393,27 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             def_path.as_str(),
             effective_local,
         );
+        if spec_ctx.is_empty() {
+            self.instance_nodes.insert(instance, node_id);
+        }
         let cache_key = canonical_def_key(self.tcx, def_id);
-        self.graph
-            .node_mut(node_id)
-            .cache_key
-            .clone_from(&cache_key);
         let span = self.tcx.def_span(def_id);
-        self.graph.node_mut(node_id).span = to_source_span(self.tcx, span);
-
-        // Classify auxiliary non-heap effects (atomics, locks, blocking, panics, I/O, FFI)
         let is_foreign_ffi = self.tcx.is_foreign_item(def_id);
-        self.graph.node_mut(node_id).local_extended =
-            classify_extended_effects(&def_path, is_foreign_ffi);
-
-        // Calls into a `#[cold]` function are cold. Not those of the standard library: its cold
-        // functions are the amortized growth of collections (`finish_grow`), which a hot path
-        // pays; its panics are cold anyway, as diverging calls.
         let fn_attrs = self.tcx.codegen_fn_attrs(def_id);
         let in_std = is_stdlib_crate(self.tcx, def_id);
-        let is_proc_macro = self.tcx.crate_name(def_id.krate).as_str() == "proc_macro";
-        self.graph.node_mut(node_id).is_cold =
-            !in_std && !is_proc_macro && fn_attrs.flags.contains(CodegenFnAttrFlags::COLD);
+        let is_proc_macro = is_proc_macro_crate(self.tcx, def_id);
+
+        {
+            let node = self.graph.node_mut(node_id);
+            node.span = to_source_span(self.tcx, span);
+            // Classify auxiliary non-heap effects (atomics, locks, blocking, panics, I/O, FFI)
+            node.local_extended = classify_extended_effects(&def_path, is_foreign_ffi);
+            // Calls into a `#[cold]` function are cold. Not those of the standard library: its cold
+            // functions are the amortized growth of collections (`finish_grow`), which a hot path
+            // pays; its panics are cold anyway, as diverging calls.
+            node.is_cold =
+                !in_std && !is_proc_macro && fn_attrs.flags.contains(CodegenFnAttrFlags::COLD);
+        }
 
         // 1. Check Layer 1 allocator terminals & Layer 2 stdlib semantic models
         let link_sym = fn_attrs
@@ -364,6 +429,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             link_symbol: link_sym,
         }) {
             let node = self.graph.node_mut(node_id);
+            node.cache_key = cache_key;
             node.is_model_derived = true;
             node.local_effects = EffectSummary::bottom();
             return node_id;
@@ -376,9 +442,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             || !self.models.custom_allocators.is_empty()
         {
             let mut type_ctx = if in_std {
-                build_call_type_context(self.tcx, &self.names, typing_env, instance)
+                build_call_type_context(self.tcx, &self.names, typing_env, instance, &def_path)
             } else {
-                heapguard_models::CallTypeContext::default()
+                CallTypeContext::default()
             };
             if in_std
                 && is_vec_collect(self.tcx, def_id)
@@ -390,43 +456,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             }
 
             if let Some(lookup) = self.models.lookup(&def_path, link_sym, &type_ctx) {
-                let node = self.graph.node_mut(node_id);
-                node.is_model_derived = true;
-                match lookup {
-                    ModelLookup::Terminal(term) => {
-                        node.local_effects = term.effects;
-                        node.local_fact = Some(LocalEffectFact {
-                            kind: term.allocation_kind,
-                            size: term.size,
-                            predicate: term.predicate,
-                            witness_tail: vec![term.canonical_name],
-                        });
-                    }
-                    ModelLookup::Semantic(sem) => {
-                        let elem_size = match (type_ctx.is_elem_zst, type_ctx.elem_size) {
-                            (Some(true), _) => AbstractSize::Zero,
-                            (_, Some(b)) => AbstractSize::from_bytes(b),
-                            _ => sem.size.clone(),
-                        };
-                        node.local_effects = sem.effects;
-                        if !sem.effects.is_allocation_free() {
-                            node.local_fact = Some(LocalEffectFact {
-                                kind: sem.kind,
-                                size: sem.size,
-                                predicate: sem.predicate,
-                                witness_tail: sem.witness_tail,
-                            });
-                        }
-                        self.modeled_meta.insert(
-                            node_id,
-                            ModeledCallMeta {
-                                op: sem.op,
-                                elem_size,
-                                companion: sem.companion,
-                            },
-                        );
-                    }
-                }
+                self.graph.node_mut(node_id).cache_key = cache_key;
+                self.apply_model_lookup(node_id, lookup, &type_ctx);
                 return node_id;
             }
         }
@@ -451,10 +482,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             }
             .copied();
             if let Some(cached) = cached_opt {
-                apply_cached_summary(self.graph.node_mut(node_id), cached);
+                let node = self.graph.node_mut(node_id);
+                node.cache_key = cache_key;
+                apply_cached_summary(node, cached);
                 return node_id;
             }
         }
+
+        self.graph.node_mut(node_id).cache_key = cache_key;
 
         // 3. Check compiler intrinsics, tuple-struct/enum variant constructors, and known pure
         //    stdlib primitives

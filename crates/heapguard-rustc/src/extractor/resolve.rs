@@ -6,6 +6,7 @@ use super::MirExtractor;
 use super::facts::{
     CompanionCall, is_known_pure_stdlib, modeled_companion_callees, peel_refs_and_box,
 };
+use super::names::strip_global_alloc_suffix;
 use crate::assume::CalleeNames;
 use crate::cha::{MAX_WORKSPACE_CHA_TARGETS, resolve_local_cha_targets};
 use crate::indirect::{
@@ -14,9 +15,10 @@ use crate::indirect::{
     format_spec_suffix,
 };
 use crate::rustc_util::{
-    apply_cached_summary, canonical_def_key, instantiate_ty, operand_plain_local, resolve_env,
+    apply_cached_summary, canonical_def_key, instantiate_ty, is_concrete_monomorphic,
+    operand_plain_local, resolve_env,
 };
-use heapguard_analysis::{CallTarget, LocalEffectFact, NodeId};
+use heapguard_analysis::{CallTarget, NodeId};
 use heapguard_models::{
     AbstractSize, CallTypeContext, CollectionOp, CompanionKind, ExtendedEffects, UnresolvedReason,
     classify_extended_effects,
@@ -105,18 +107,18 @@ impl Resolved<'_> {
     }
 }
 
-/// The typing environment of an instance: monomorphized when its arguments name no parameter.
+/// The typing environment of an instance: monomorphized when its arguments are concrete.
 fn instance_env<'tcx>(
     tcx: TyCtxt<'tcx>,
     inst: Instance<'tcx>,
     caller_env: TypingEnv<'tcx>,
-) -> (TypingEnv<'tcx>, bool) {
+) -> TypingEnv<'tcx> {
     // Whole-crate indirect-index entries normalize polymorphic fn items to their own identity
     // `GenericArgs`, whose parameters belong to `inst`'s own `ParamEnv` rather than `caller_env`.
     if inst.args.has_param() && inst.args == GenericArgs::identity_for_item(tcx, inst.def_id()) {
-        return (TypingEnv::non_body_analysis(tcx, inst.def_id()), false);
+        return TypingEnv::non_body_analysis(tcx, inst.def_id());
     }
-    resolve_env(inst.args, caller_env)
+    resolve_env(inst.args, caller_env).0
 }
 
 impl<'tcx> MirExtractor<'_, 'tcx> {
@@ -185,8 +187,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
         match candidates.as_deref() {
             Some([inst]) => {
-                let (env, is_mono) = instance_env(self.tcx, *inst, site.typing_env);
-                return self.finalize_resolved_instance(site, *inst, env, is_mono);
+                let env = instance_env(self.tcx, *inst, site.typing_env);
+                return self.finalize_resolved_instance(site, *inst, env);
             }
             Some(matched @ [_, _, ..]) => {
                 let tcx = self.tcx;
@@ -226,19 +228,25 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         callee_def_id: DefId,
         callee_args: GenericArgs<'tcx>,
     ) -> Resolved<'tcx> {
-        let (resolve_env, callee_is_monomorphic) = resolve_env(callee_args, site.typing_env);
+        let (callee_env, _) = resolve_env(callee_args, site.typing_env);
 
-        match Instance::try_resolve(self.tcx, resolve_env, callee_def_id, callee_args) {
+        match Instance::try_resolve(self.tcx, callee_env, callee_def_id, callee_args) {
             Ok(Some(callee_inst)) if matches!(callee_inst.def, InstanceKind::Virtual(..)) => {
                 self.resolve_virtual(site, callee_def_id, callee_args)
             }
             // `<fn(..) as FnOnce>::call_once(f, args)`: a call through the pointer `f`.
+            // Clear `args` and `op` because `site.args` holds `[f, args_tuple]`, not the
+            // unwrapped callee's positional parameters.
             Ok(Some(callee_inst))
                 if let InstanceKind::Shim(ty::ShimKind::FnPtr(_, self_ty)) = callee_inst.def
                     && self_ty.is_fn_ptr()
                     && let Some(receiver) = site.args.first() =>
             {
-                self.resolve_fn_pointer(site, &receiver.node, self_ty)
+                let unwrapped_site = CallSite { args: &[], ..*site };
+                let mut resolved =
+                    self.resolve_fn_pointer(&unwrapped_site, &receiver.node, self_ty);
+                resolved.op = None;
+                resolved
             }
             // `<FnDef as FnOnce>::call_once`: unwrap concrete/polymorphic fn items (e.g.
             // `Option::Some`, `Result::Ok`, `ManuallyDrop::new`) directly without synthesizing
@@ -247,14 +255,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 if let InstanceKind::Shim(ty::ShimKind::FnPtr(_, self_ty)) = callee_inst.def
                     && let TyKind::FnDef(inner_did, inner_args) = *self_ty.kind() =>
             {
-                self.resolve_fn_def(site, inner_did, inner_args.skip_binder())
+                let unwrapped_site = CallSite { args: &[], ..*site };
+                let mut resolved =
+                    self.resolve_fn_def(&unwrapped_site, inner_did, inner_args.skip_binder());
+                resolved.op = None;
+                resolved
             }
-            Ok(Some(callee_inst)) => self.finalize_resolved_instance(
-                site,
-                callee_inst,
-                resolve_env,
-                callee_is_monomorphic,
-            ),
+            Ok(Some(callee_inst)) => self.finalize_resolved_instance(site, callee_inst, callee_env),
             Ok(None) => self.resolve_without_instance(site, callee_def_id, callee_args),
             Err(_) => Resolved::unresolved(
                 UnresolvedReason::MissingMir,
@@ -325,43 +332,29 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let mut resolved_insts = Vec::with_capacity(concrete_tys.len());
         for &cty in concrete_tys {
             let concrete_inner = peel_refs_and_box(self.tcx, cty);
-            if concrete_inner.has_param() {
+            if !is_concrete_monomorphic(concrete_inner) {
                 return None;
             }
             let new_args = self.tcx.mk_args_from_iter(
                 std::iter::once(ty::GenericArg::from(concrete_inner))
                     .chain(callee_args.iter().skip(1)),
             );
-            match Instance::try_resolve(
-                self.tcx,
-                TypingEnv::fully_monomorphized(),
-                callee_def_id,
-                new_args,
-            ) {
+            let (devirt_env, _) = resolve_env(new_args, site.typing_env);
+            match Instance::try_resolve(self.tcx, devirt_env, callee_def_id, new_args) {
                 Ok(Some(devirt_inst)) if !matches!(devirt_inst.def, InstanceKind::Virtual(..)) => {
-                    if !resolved_insts.contains(&devirt_inst) {
-                        resolved_insts.push(devirt_inst);
+                    if !resolved_insts.iter().any(|(prev, _)| *prev == devirt_inst) {
+                        resolved_insts.push((devirt_inst, devirt_env));
                     }
                 }
                 _ => return None,
             }
         }
-        if let [devirt_inst] = resolved_insts.as_slice()
+        if let [(devirt_inst, devirt_env)] = resolved_insts.as_slice()
             && concrete_tys.len() == 1
         {
-            return Some(self.finalize_resolved_instance(
-                site,
-                *devirt_inst,
-                TypingEnv::fully_monomorphized(),
-                true,
-            ));
+            return Some(self.finalize_resolved_instance(site, *devirt_inst, *devirt_env));
         }
-        let (targets, extended) = self.resolve_each(
-            site,
-            resolved_insts
-                .into_iter()
-                .map(|inst| (inst, (TypingEnv::fully_monomorphized(), true))),
-        );
+        let (targets, extended) = self.resolve_each(site, resolved_insts);
         Resolved::of_targets(targets, virt_path, extended)
     }
 
@@ -377,7 +370,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let def_path = self.names.model_path(callee_def_id);
         let ext = classify_extended_effects(&def_path, self.tcx.is_foreign_item(callee_def_id));
         let cache_key = canonical_def_key(self.tcx, callee_def_id);
-        let display_with_args = self.names.with_args(callee_def_id, callee_args);
+        let display_with_args =
+            strip_global_alloc_suffix(self.names.with_args(callee_def_id, callee_args));
         if self.assume.trusts_callee(&CalleeNames {
             def_path: &def_path,
             cache_key: &cache_key,
@@ -386,10 +380,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }) {
             return Resolved::omitted(ext);
         }
-        if let Some(sem) = self
-            .models
-            .match_stdlib_model(&def_path, &CallTypeContext::default())
-        {
+        let default_ctx = CallTypeContext::default();
+        if let Some(lookup) = self.models.lookup(&def_path, None, &default_ctx) {
             let node_id = self.graph.get_or_insert_node(
                 display_with_args,
                 def_path.clone(),
@@ -398,22 +390,16 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             );
             let node = self.graph.node_mut(node_id);
             node.cache_key = cache_key;
-            node.is_model_derived = true;
-            node.local_effects = sem.effects;
             node.local_extended |= ext;
-            if !sem.effects.is_allocation_free() {
-                node.local_fact = Some(LocalEffectFact {
-                    kind: sem.kind,
-                    size: sem.size.clone(),
-                    predicate: sem.predicate,
-                    witness_tail: sem.witness_tail,
-                });
-            }
+            let (op, elem_size) = match self.apply_model_lookup(node_id, lookup, &default_ctx) {
+                Some((op, elem_size)) => (Some(op), elem_size),
+                None => (None, AbstractSize::Unknown),
+            };
             return Resolved {
                 target: CallTarget::Direct(node_id),
                 display: def_path,
-                op: Some(sem.op),
-                elem_size: sem.size,
+                op,
+                elem_size,
                 extended: ext,
                 immediate_companions: Vec::new(),
                 deferred_companions: Vec::new(),
@@ -444,13 +430,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         {
             return resolved_cha;
         }
-        self.unresolved_virtual_methods
-            .insert(canonical_def_key(self.tcx, callee_def_id));
-        let display = if is_dyn {
-            def_path
-        } else {
-            self.names.with_args(callee_def_id, callee_args)
-        };
+        self.unresolved_virtual_methods.insert(cache_key);
+        let display = if is_dyn { def_path } else { display_with_args };
         Resolved::unresolved(reason, display, ext)
     }
 
@@ -459,12 +440,12 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     fn resolve_each(
         &mut self,
         site: &CallSite<'_, 'tcx>,
-        instances: impl IntoIterator<Item = (Instance<'tcx>, (TypingEnv<'tcx>, bool))>,
+        instances: impl IntoIterator<Item = (Instance<'tcx>, TypingEnv<'tcx>)>,
     ) -> (Vec<NodeId>, ExtendedEffects) {
         let mut targets = Vec::new();
         let mut extended = ExtendedEffects::empty();
-        for (inst, (env, is_mono)) in instances {
-            let resolved = self.finalize_resolved_instance(site, inst, env, is_mono);
+        for (inst, env) in instances {
+            let resolved = self.finalize_resolved_instance(site, inst, env);
             extended |= resolved.extended;
             if let CallTarget::Direct(node) = resolved.target
                 && !targets.contains(&node)
@@ -490,9 +471,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         {
             let (targets, extended) = self.resolve_each(
                 site,
-                cha_targets
-                    .into_iter()
-                    .map(|(inst, env, is_mono)| (inst, (env, is_mono))),
+                cha_targets.into_iter().map(|(inst, env, _)| (inst, env)),
             );
             if let Some(resolved) = Resolved::of_targets(targets, virt_path, extended) {
                 return Some(resolved);
@@ -539,8 +518,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         &mut self,
         site: &CallSite<'_, 'tcx>,
         callee_inst: Instance<'tcx>,
-        resolve_env: TypingEnv<'tcx>,
-        callee_is_monomorphic: bool,
+        callee_env: TypingEnv<'tcx>,
     ) -> Resolved<'tcx> {
         if matches!(
             callee_inst.def,
@@ -554,24 +532,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             return Resolved::omitted(ext);
         }
 
-        let def_id = callee_inst.def_id();
-        let def_path = self.names.model_path(def_id);
-        let ext = classify_extended_effects(&def_path, self.tcx.is_foreign_item(def_id));
-
-        // Keep `callee_inst.args` paired with the exact `ParamEnv` its generic/const
-        // parameters belong to (`fully_monomorphized` if monomorphic, otherwise `resolve_env`
-        // from the caller — never the callee's own ParamEnv which would have mismatched
-        // `BoundConst`/param indices!).
-        let callee_env = if callee_is_monomorphic {
-            TypingEnv::fully_monomorphized()
-        } else {
-            resolve_env
-        };
-
         let (spec_ctx, next_spec_depth) = self.specialize(site, callee_inst, callee_env);
         let is_local = callee_inst.def_id().is_local();
-        let callee_node = self.register_instance(callee_inst, resolve_env, is_local, &spec_ctx);
-        let display = self.graph.node(callee_node).display_name.clone();
+        let callee_node = self.register_instance(callee_inst, callee_env, is_local, &spec_ctx);
+        let node = self.graph.node(callee_node);
+        let display = node.display_name.clone();
+        let ext = node.local_extended;
+        let is_model_derived = node.is_model_derived;
+        let local_effects = node.local_effects;
         let (op, elem_size, companion) = self
             .modeled_meta
             .get(&callee_node)
@@ -582,15 +550,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let mut immediate_companions = Vec::new();
         let mut deferred_companions = Vec::new();
         let mut target = CallTarget::Direct(callee_node);
-        if self.graph.node(callee_node).is_model_derived {
+        if is_model_derived {
             if companion != CompanionKind::None {
-                let effects = self.graph.node(callee_node).local_effects;
-                if effects.is_allocation_free() || !effects.may_allocate() {
+                if local_effects.is_allocation_free() || !local_effects.may_allocate() {
                     immediate_companions =
-                        modeled_companion_callees(self.tcx, resolve_env, callee_inst, companion);
+                        modeled_companion_callees(self.tcx, callee_env, callee_inst, companion);
                 } else if companion.defer_if_allocating() {
                     deferred_companions =
-                        modeled_companion_callees(self.tcx, resolve_env, callee_inst, companion);
+                        modeled_companion_callees(self.tcx, callee_env, callee_inst, companion);
                 }
             }
         } else if site.depth < self.max_call_depth {

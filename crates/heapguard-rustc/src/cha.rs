@@ -8,7 +8,10 @@
 //!   into `CrateSummaryCache` and resolves cross-crate `Virtual` calls against a merged
 //!   `WorkspaceChaIndex` (excluding open stdlib traits and user `--open-trait` patterns).
 
-use crate::rustc_util::{canonical_def_key, is_smart_ptr_adt, is_stdlib_crate, resolve_env};
+use crate::rustc_util::{
+    canonical_def_key, is_private_in_defining_crate, is_smart_ptr_adt, is_sysroot_crate,
+    resolve_env,
+};
 use heapguard_analysis::{AnalysisResult, CallGraph, NodeId};
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use heapguard_report::{CachedFunctionSummary, TraitImplSummary};
@@ -34,18 +37,11 @@ pub const MAX_WORKSPACE_CHA_TARGETS: usize = 256;
 ///    transitive non-public supertrait in its defining crate (sealed external trait).
 #[must_use]
 pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
-    if is_stdlib_crate(tcx, trait_def_id) {
+    if is_sysroot_crate(tcx, trait_def_id.krate) {
         return false;
     }
     let def_krate = trait_def_id.krate;
-    let is_private_in_defining_crate = |did: DefId| -> bool {
-        if let Some(local_id) = did.as_local() {
-            tcx.entry_fn(()).is_some() || !tcx.effective_visibilities(()).is_exported(local_id)
-        } else {
-            !tcx.visibility(did).is_public()
-        }
-    };
-    if is_private_in_defining_crate(trait_def_id) {
+    if is_private_in_defining_crate(tcx, trait_def_id) {
         return true;
     }
     // Check sealed-trait pattern transitively within the trait's defining crate: any reachable
@@ -61,7 +57,7 @@ pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
             if let Some(trait_pred) = clause.as_trait_clause() {
                 let super_did = trait_pred.skip_binder().def_id();
                 if super_did.krate == def_krate {
-                    if is_private_in_defining_crate(super_did) {
+                    if is_private_in_defining_crate(tcx, super_did) {
                         return true;
                     }
                     stack.push(super_did);
@@ -70,6 +66,27 @@ pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
         }
     }
     false
+}
+
+/// Returns true if `item_did`'s `clauses_of` requires `Param(param_idx): required_trait`.
+fn has_param_trait_bound(
+    tcx: TyCtxt<'_>,
+    item_did: DefId,
+    required_trait: DefId,
+    param_idx: u32,
+) -> bool {
+    tcx.clauses_of(item_did).clauses.iter().any(|(pred, _)| {
+        pred.as_trait_clause().is_some_and(|trait_pred| {
+            let tpred = trait_pred.skip_binder();
+            tpred.def_id() == required_trait
+                && matches!(tpred.self_ty().kind(), TyKind::Param(p) if p.index == param_idx)
+        })
+    })
+}
+
+/// Returns true if `self_ty` is a blanket-impl target (`T` or an associated-type projection).
+fn is_blanket_self_ty(self_ty: Ty<'_>) -> bool {
+    matches!(self_ty.kind(), TyKind::Param(_) | TyKind::Alias(..))
 }
 
 /// Returns true if `impl_def_id` is a pure delegating blanket impl such as
@@ -82,24 +99,10 @@ pub fn is_delegating_blanket_impl(
     impl_def_id: DefId,
 ) -> bool {
     let self_ty = tcx.impl_trait_ref(impl_def_id).skip_binder().self_ty();
-    let wrapped_param = unwrap_delegating_wrapper_param(tcx, self_ty);
-    let Some(param_idx) = wrapped_param else {
+    let Some(param_idx) = unwrap_delegating_wrapper_param(tcx, self_ty) else {
         return false;
     };
-
-    // Verify the impl requires `T: Trait` where `T` is that wrapped parameter.
-    for (pred, _) in tcx.clauses_of(impl_def_id).clauses {
-        if let Some(trait_pred) = pred.as_trait_clause() {
-            let tpred = trait_pred.skip_binder();
-            if tpred.def_id() == trait_def_id
-                && let TyKind::Param(p) = tpred.self_ty().kind()
-                && p.index == param_idx
-            {
-                return true;
-            }
-        }
-    }
-    false
+    has_param_trait_bound(tcx, impl_def_id, trait_def_id, param_idx)
 }
 
 fn unwrap_delegating_wrapper_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<u32> {
@@ -218,18 +221,16 @@ pub fn resolve_local_cha_targets<'tcx>(
         }
 
         let impl_args_list = tcx.mk_args(&impl_subst);
-        let instantiated_self = tcx.erase_and_anonymize_regions(
-            ty::EarlyBinder::bind(tcx, impl_trait_ref.self_ty())
-                .instantiate(tcx, impl_args_list)
-                .skip_normalization(),
-        );
-        // If `impl_trait_ref` has concrete trait args (e.g. `impl Kind<Core> for Foo`),
-        // skip impls whose concrete trait args clearly don't match the callsite's concrete trait args!
+        // Instantiate once and erase regions; both `self_ty` and the trait args come from the same
+        // `instantiated_trait_ref`.
         let instantiated_trait_ref = tcx.erase_and_anonymize_regions(
             ty::EarlyBinder::bind(tcx, impl_trait_ref)
                 .instantiate(tcx, impl_args_list)
                 .skip_normalization(),
         );
+        let instantiated_self = instantiated_trait_ref.self_ty();
+        // If `impl_trait_ref` has concrete trait args (e.g. `impl Kind<Core> for Foo`),
+        // skip impls whose concrete trait args clearly don't match the callsite's concrete trait args!
         let trait_args_compatible = instantiated_trait_ref
             .args
             .iter()
@@ -242,10 +243,7 @@ pub fn resolve_local_cha_targets<'tcx>(
             )
             .all(|(ia, ca)| match (ia.kind(), ca.kind()) {
                 (GenericArgKind::Type(t1), GenericArgKind::Type(t2)) => {
-                    t1.has_param()
-                        || t2.has_param()
-                        || tcx.erase_and_anonymize_regions(t1)
-                            == tcx.erase_and_anonymize_regions(t2)
+                    t1.has_param() || t2.has_param() || t1 == tcx.erase_and_anonymize_regions(t2)
                 }
                 _ => true,
             });
@@ -286,7 +284,7 @@ pub fn discover_inherited_default_methods(
 ) -> Vec<(String, DefId, Instance<'_>, TypingEnv<'_>)> {
     let mut out = Vec::new();
     for (&trait_def_id, impl_ids) in tcx.all_local_trait_impls(()) {
-        if is_stdlib_crate(tcx, trait_def_id) {
+        if is_sysroot_crate(tcx, trait_def_id.krate) {
             continue;
         }
         let trait_methods: Vec<_> = tcx
@@ -305,7 +303,7 @@ pub fn discover_inherited_default_methods(
         for &impl_local_id in impl_ids {
             let impl_def_id = impl_local_id.to_def_id();
             let impl_trait_ref = tcx.impl_trait_ref(impl_def_id).skip_binder();
-            if matches!(impl_trait_ref.self_ty().kind(), TyKind::Param(_))
+            if is_blanket_self_ty(impl_trait_ref.self_ty())
                 || is_delegating_blanket_impl(tcx, trait_def_id, impl_def_id)
             {
                 continue;
@@ -373,7 +371,7 @@ pub fn collect_local_trait_impl_summaries(
     let mut map: BTreeMap<String, Vec<TraitImplSummary>> = BTreeMap::new();
 
     for (&trait_def_id, impl_ids) in tcx.all_local_trait_impls(()) {
-        if is_stdlib_crate(tcx, trait_def_id) {
+        if is_sysroot_crate(tcx, trait_def_id.krate) {
             continue;
         }
 
@@ -386,7 +384,7 @@ pub fn collect_local_trait_impl_summaries(
             }
 
             // Record non-delegating blanket impls so `--closed-world` conservatively stays open.
-            if matches!(impl_trait_ref.self_ty().kind(), TyKind::Param(_)) {
+            if is_blanket_self_ty(impl_trait_ref.self_ty()) {
                 let impl_key = canonical_def_key(tcx, impl_def_id);
                 let impl_disp = tcx.def_path_str(impl_def_id);
                 for tm in tcx
@@ -470,21 +468,9 @@ pub fn collect_local_trait_impl_summaries(
 }
 
 fn method_requires_sized_self(tcx: TyCtxt<'_>, method_def_id: DefId) -> bool {
-    let Some(sized_did) = tcx.lang_items().sized_trait() else {
-        return false;
-    };
-    for (clause, _) in tcx.clauses_of(method_def_id).clauses {
-        if let Some(trait_pred) = clause.as_trait_clause() {
-            let tpred = trait_pred.skip_binder();
-            if tpred.def_id() == sized_did
-                && let TyKind::Param(p) = tpred.self_ty().kind()
-                && p.index == 0
-            {
-                return true;
-            }
-        }
-    }
-    false
+    tcx.lang_items()
+        .sized_trait()
+        .is_some_and(|sized_did| has_param_trait_bound(tcx, method_def_id, sized_did, 0))
 }
 
 fn build_cached_summary(

@@ -11,10 +11,10 @@ use crate::mir_lower::{
     MirBlockCall, compute_must_execute_blocks, local_const_str_len, local_debug_name,
     lower_mir_to_cfg, operand_const_u64,
 };
-use crate::rustc_util::instantiate_ty;
+use crate::rustc_util::{instantiate_ty, is_concrete_monomorphic, operand_plain_local};
 use crate::span::{project_to_user_span, to_source_span};
 use heapguard_analysis::{
-    CallTarget, EdgeId, LocalEffectFact, RefinedCallEffect, SourceSpan, interpret_cfg,
+    CallTarget, EdgeId, LocalEffectFact, NodeId, RefinedCallEffect, SourceSpan, interpret_cfg,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CollectionOp, EffectSummary, ExtendedEffects,
@@ -23,7 +23,7 @@ use heapguard_models::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::mir::{self, BasicBlock, Body, Operand, TerminatorKind};
-use rustc_middle::ty::{InstanceKind, Ty, TyKind, TypeVisitableExt};
+use rustc_middle::ty::{InstanceKind, Ty, TyKind};
 use rustc_span::{Span, Spanned};
 
 /// Companion callbacks deferred until abstract interpretation proves a modeled call's own
@@ -177,25 +177,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 self.graph.node_mut(item.node_id).local_effects = EffectSummary::unknown();
                 return None;
             }
-            InstanceKind::Intrinsic(_) | InstanceKind::LlvmIntrinsic(_) => {
-                let node = self.graph.node_mut(item.node_id);
-                node.is_model_derived = true;
-                node.local_effects = EffectSummary::bottom();
-                return None;
-            }
+            InstanceKind::Intrinsic(_) | InstanceKind::LlvmIntrinsic(_) => return None,
             InstanceKind::Shim(_) => {
                 // `tcx.instance_mir` synthesizes shim MIR (e.g. `build_drop_shim`) under the
                 // shim's own `ParamEnv`, which ICEs if the instance carries polymorphic type or
                 // const parameters (e.g. `drop_in_place<[T; N]>` in `rkyv`).
-                if item.instance.has_param()
-                    || item.instance.has_infer()
-                    || item.instance.has_placeholders()
-                    || item.instance.has_escaping_bound_vars()
-                {
-                    None
-                } else {
-                    Some(self.tcx.instance_mir(item.instance.def))
-                }
+                is_concrete_monomorphic(item.instance)
+                    .then(|| self.tcx.instance_mir(item.instance.def))
             }
         };
         if body.is_none() {
@@ -246,6 +234,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         edge_id
     }
 
+    /// Merges auxiliary effects of an omitted (allocation-free) call into its caller node.
+    fn merge_omitted_extended(&mut self, node_id: NodeId, extended: ExtendedEffects) {
+        if !extended.is_empty() {
+            self.graph.node_mut(node_id).local_extended |= extended;
+        }
+    }
+
     /// The edge of the call of `func` in block `bb`.
     fn walk_call<'a>(
         &mut self,
@@ -267,9 +262,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         };
         let resolved = self.resolve_call_target(&site, walk.body, func);
         if resolved.display.is_empty() {
-            if !resolved.extended.is_empty() {
-                self.graph.node_mut(item.node_id).local_extended |= resolved.extended;
-            }
+            self.merge_omitted_extended(item.node_id, resolved.extended);
             return;
         }
 
@@ -388,9 +381,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             };
             let resolved = self.resolve_fn_def(&comp_site, comp.def_id, comp.args);
             if resolved.display.is_empty() {
-                if !resolved.extended.is_empty() {
-                    self.graph.node_mut(item.node_id).local_extended |= resolved.extended;
-                }
+                self.merge_omitted_extended(item.node_id, resolved.extended);
                 continue;
             }
             let comp_cold = is_cold || self.target_is_cold(&resolved.target);
@@ -454,9 +445,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     display: &target.display_name,
                     link_symbol: None,
                 };
-                self.assume
-                    .site_rule(&names, &site)
-                    .or_else(|| self.assume.site_rule(&by_display, &site))
+                self.assume.site_rule(&names, &site).or_else(|| {
+                    (target.display_name != resolved.display)
+                        .then(|| self.assume.site_rule(&by_display, &site))
+                        .flatten()
+                })
             }
             CallTarget::Indirect(_) | CallTarget::Unresolved(_) => {
                 self.assume.site_rule(&by_display, &site)
@@ -504,18 +497,19 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             );
         }
         // A symbolic size when the capacity comes from a named parameter.
-        let (Operand::Copy(p) | Operand::Move(p)) = arg else {
-            return None;
-        };
-        if !p.projection.is_empty() {
-            return None;
-        }
-        let param_name = local_debug_name(walk.body, p.local)?;
-        let size = match elem_size {
-            AbstractSize::Exact(1) => AbstractSize::Symbolic(format!("{param_name} bytes")),
-            AbstractSize::Exact(b) => AbstractSize::Symbolic(format!("{param_name} * {b} bytes")),
-            AbstractSize::Symbolic(s) => AbstractSize::Symbolic(format!("{param_name} * {s}")),
-            _ => AbstractSize::Symbolic(param_name),
+        let param_local = operand_plain_local(arg)?;
+        let param_name = local_debug_name(walk.body, param_local)?;
+        let size = if op.is_hash_table() {
+            AbstractSize::Unknown
+        } else {
+            match elem_size {
+                AbstractSize::Exact(1) => AbstractSize::Symbolic(format!("{param_name} bytes")),
+                AbstractSize::Exact(b) => {
+                    AbstractSize::Symbolic(format!("{param_name} * {b} bytes"))
+                }
+                AbstractSize::Symbolic(s) => AbstractSize::Symbolic(format!("{param_name} * {s}")),
+                _ => AbstractSize::Symbolic(param_name),
+            }
         };
         Some(RefinedCallEffect::ConditionalAllocation {
             size,
@@ -551,9 +545,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         for (dtor_def_id, dtor_args, definite) in dtors {
             let resolved = self.resolve_fn_def(&site, dtor_def_id, dtor_args);
             if resolved.display.is_empty() {
-                if !resolved.extended.is_empty() {
-                    self.graph.node_mut(item.node_id).local_extended |= resolved.extended;
-                }
+                self.merge_omitted_extended(item.node_id, resolved.extended);
                 continue;
             }
             let is_cold = walk.cold_calls[bb.as_usize()] || self.target_is_cold(&resolved.target);
@@ -587,7 +579,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         raw_span: Span,
     ) {
         if !inst_ty.needs_drop(self.tcx, walk.item.typing_env)
-            || !is_heap_owning_drop_ty(self.tcx, inst_ty)
+            || !is_heap_owning_drop_ty(self.tcx, walk.item.typing_env, inst_ty)
         {
             return;
         }
@@ -599,14 +591,16 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             false,
         );
         let node = self.graph.node_mut(drop_node);
-        node.is_model_derived = true;
-        node.local_effects = EffectSummary::definite(HeapEffects::DEALLOCATE);
-        node.local_fact = Some(LocalEffectFact {
-            kind: AllocationKind::Deallocation,
-            size: AbstractSize::Unknown,
-            predicate: AbstractPredicate::Always,
-            witness_tail: vec!["allocator::deallocate".into()],
-        });
+        if !node.is_model_derived {
+            node.is_model_derived = true;
+            node.local_effects = EffectSummary::definite(HeapEffects::DEALLOCATE);
+            node.local_fact = Some(LocalEffectFact {
+                kind: AllocationKind::Deallocation,
+                size: AbstractSize::Unknown,
+                predicate: AbstractPredicate::Always,
+                witness_tail: vec!["allocator::deallocate".into()],
+            });
+        }
         self.record_edge(
             walk,
             CallTarget::Direct(drop_node),

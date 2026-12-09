@@ -7,14 +7,40 @@ use super::{
     FnPtrLattice, LocalIndirectFacts, UnsizeLattice, is_direct_fn_ptr_ty, is_dyn_value_ty,
     resolve_fn_def_instance, walk_const_allocation,
 };
-use crate::rustc_util::{is_lazy_cell_adt, resolve_env};
+use crate::rustc_util::{
+    is_concrete_monomorphic, is_lazy_cell_adt, resolve_env, unwrap_closure_shim,
+};
+use rustc_hir::Mutability;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir;
 use rustc_middle::mir::interpret::{ConstAllocation, GlobalAlloc, GlobalId};
-use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyKind, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyKind, TypingEnv};
 
-impl<'tcx> IndexBuilder<'_, 'tcx> {
+impl<'tcx> IndexBuilder<'tcx> {
+    /// Returns the unnormalized type and non-body `TypingEnv` of a `static` item.
+    pub(super) fn static_type_and_env(&self, def_id: DefId) -> (Ty<'tcx>, TypingEnv<'tcx>) {
+        let tcx = self.tcx;
+        let static_ty = tcx
+            .type_of(def_id)
+            .instantiate_identity()
+            .skip_normalization();
+        (static_ty, TypingEnv::non_body_analysis(tcx, def_id))
+    }
+
+    /// Returns true if a `static` has immutable, non-thread-local, `Freeze` storage.
+    pub(super) fn is_frozen_static(
+        &self,
+        def_id: DefId,
+        mutability: Mutability,
+        static_ty: Ty<'tcx>,
+    ) -> bool {
+        let tcx = self.tcx;
+        !mutability.is_mut()
+            && !tcx.is_thread_local_static(def_id)
+            && static_ty.is_freeze(tcx, TypingEnv::non_body_analysis(tcx, def_id))
+    }
+
     /// Seeds the local closed statics from their initializers.
     pub(super) fn seed_local_statics(&mut self) {
         for local_def_id in self.tcx.hir_body_owners() {
@@ -31,7 +57,9 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
     /// Seeds one closed static from its evaluated initializer (e.g.,
     /// `static FN: AtomicPtr<()> = AtomicPtr::new(detect as *mut ());` or
     /// `static SHARED_VTABLE: Vtable = Vtable { ... };`).
-    pub(super) fn seed_static(&mut self, def_id: DefId) {
+    ///
+    /// Returns whether the static has immutable (`Freeze`, non-`mut`, non-thread-local) storage.
+    pub(super) fn seed_static(&mut self, def_id: DefId) -> bool {
         let tcx = self.tcx;
         let DefKind::Static {
             mutability,
@@ -39,31 +67,29 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             ..
         } = tcx.def_kind(def_id)
         else {
-            return;
+            return false;
         };
-        let static_ty = tcx
-            .type_of(def_id)
-            .instantiate_identity()
-            .skip_normalization();
-        let env = TypingEnv::non_body_analysis(tcx, def_id);
-        let frozen = !mutability.is_mut() && static_ty.is_freeze(tcx, env);
+        let (static_ty, env) = self.static_type_and_env(def_id);
+        let frozen = !mutability.is_mut()
+            && !tcx.is_thread_local_static(def_id)
+            && static_ty.is_freeze(tcx, env);
 
         if !frozen {
             self.poison_struct_fields(static_ty);
         }
 
         let Ok(alloc) = tcx.eval_static_initializer(def_id) else {
-            return;
+            return frozen;
         };
 
-        if frozen {
+        if frozen && self.adt_has_closed_fn_field(static_ty) {
             self.seed_adt_fields_from_alloc(static_ty, alloc);
         }
 
         if !self.is_closed_static(def_id) {
-            return;
+            return frozen;
         }
-        if let Some(lazy_init) = self.lazy_lock_init_fns(def_id, static_ty, alloc) {
+        if let Some(lazy_init) = self.lazy_lock_init_fns(env, static_ty, alloc) {
             match lazy_init {
                 FnPtrLattice::Known(fns) if !fns.is_empty() => Self::join_table_fns(
                     tcx,
@@ -77,7 +103,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                 }
                 FnPtrLattice::Known(_) => {}
             }
-            return;
+            return frozen;
         }
         let facts = walk_const_allocation(tcx, alloc, self.max_fn_targets);
         match facts.known_fns() {
@@ -93,9 +119,11 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             }
             None => {}
         }
+        frozen
     }
 
-    /// Seeds closed struct fn-pointer fields from a non-generic evaluated `const` item.
+    /// Seeds closed struct fn-pointer fields from a non-generic evaluated `const` item whose type
+    /// has already passed [`Self::adt_has_closed_fn_field`].
     pub(super) fn seed_const(&mut self, def_id: DefId, const_ty: Ty<'tcx>) {
         let tcx = self.tcx;
         let args = GenericArgs::for_item(tcx, def_id, |_, _| tcx.lifetimes.re_erased.into());
@@ -133,7 +161,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
 
     /// Extracts fn-pointer provenance at each closed field offset of a frozen struct allocation.
     fn seed_adt_fields_from_alloc(&mut self, ty: Ty<'tcx>, alloc: ConstAllocation<'tcx>) {
-        if ty.has_param() || !self.adt_has_closed_fn_field(ty) {
+        if !is_concrete_monomorphic(ty) {
             return;
         }
         let tcx = self.tcx;
@@ -209,7 +237,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
     /// returned by its initializer `F` (rather than `F` itself).
     fn lazy_lock_init_fns(
         &self,
-        def_id: DefId,
+        env: TypingEnv<'tcx>,
         static_ty: Ty<'tcx>,
         alloc: ConstAllocation<'tcx>,
     ) -> Option<FnPtrLattice<'tcx>> {
@@ -222,14 +250,13 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
         }
         let val_ty = args.types().next()?;
         let init_ty = args.types().nth(1)?;
-        let env = TypingEnv::non_body_analysis(tcx, def_id);
         if !self.empty.may_hold_fn_ptr(tcx, env, val_ty) {
             return Some(FnPtrLattice::Known(Vec::new()));
         }
 
         // Case 1: `LazyLock<T, ClosureOrFnDef>` where `F` is a concrete closure / fn item.
         if let Some(init_inst) = resolve_fn_def_instance(tcx, env, init_ty) {
-            return Some(match self.return_fn_targets(init_inst) {
+            return Some(match self.return_fn_targets(init_inst, env) {
                 Some(fns) => FnPtrLattice::Known(fns),
                 None => FnPtrLattice::Unknown,
             });
@@ -242,7 +269,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
         };
         let mut combined = FnPtrLattice::Known(Vec::new());
         for &init_inst in init_fns {
-            match self.return_fn_targets(init_inst) {
+            match self.return_fn_targets(init_inst, env) {
                 Some(ret_fns) => combined.join_known(&ret_fns, self.max_fn_targets),
                 None => return Some(FnPtrLattice::Unknown),
             }
@@ -251,33 +278,26 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
     }
 
     /// The functions that `inst` returns, when they are known.
-    pub(super) fn return_fn_targets(&self, inst: Instance<'tcx>) -> Option<Vec<Instance<'tcx>>> {
+    pub(super) fn return_fn_targets(
+        &self,
+        inst: Instance<'tcx>,
+        caller_env: TypingEnv<'tcx>,
+    ) -> Option<Vec<Instance<'tcx>>> {
         let tcx = self.tcx;
-        // A non-capturing closure coerced to `fn() -> T` (e.g. `LazyLock::new(|| my_fn)`)
-        // is stored as a `ClosureOnceShim` whose `def_id()` is `FnOnce::call_once` (no MIR);
-        // unwrap to the underlying closure body.
-        let resolved_inst = if matches!(inst.def, ty::InstanceKind::Shim(..))
-            && let Some(first_ty) = inst.args.types().next()
-            && let TyKind::Closure(closure_did, closure_args) = first_ty.kind()
-        {
-            Instance::new_raw(*closure_did, *closure_args)
-        } else {
-            inst
+        let resolved_inst = unwrap_closure_shim(inst);
+        let ty::InstanceKind::Item(def_id) = resolved_inst.def else {
+            return None;
         };
-        let def_id = resolved_inst.def_id();
-        if !tcx.is_mir_available(def_id) {
+        if !tcx.is_mir_available(def_id) || tcx.is_foreign_item(def_id) {
             return None;
         }
         let body = tcx.optimized_mir(def_id);
-        let (env, _) = resolve_env(
-            resolved_inst.args,
-            TypingEnv::non_body_analysis(tcx, def_id),
-        );
-        let facts = LocalIndirectFacts::compute(body, tcx, resolved_inst, env, &[], &self.empty);
-        facts
-            .fn_targets
-            .get(&mir::RETURN_PLACE)
-            .and_then(FnPtrLattice::known)
-            .map(<[_]>::to_vec)
+        let (env, _) = resolve_env(resolved_inst.args, caller_env);
+        let mut facts =
+            LocalIndirectFacts::compute(body, tcx, resolved_inst, env, &[], &self.empty);
+        match facts.fn_targets.remove(&mir::RETURN_PLACE) {
+            Some(FnPtrLattice::Known(fns)) if !fns.is_empty() => Some(fns),
+            _ => None,
+        }
     }
 }

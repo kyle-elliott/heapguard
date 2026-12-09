@@ -292,8 +292,6 @@ pub struct CallTypeContext {
     pub is_elem_zst: Option<bool>,
     /// Known constant capacity / length argument (e.g. `128` in `Vec::with_capacity(128)`).
     pub const_capacity_arg: Option<u64>,
-    /// True if a custom (non-`Global`) allocator type parameter is in use.
-    pub has_custom_allocator: bool,
     /// Pretty element type name for symbolic size display (e.g. `Operand`).
     pub elem_type_name: Option<String>,
     /// A `collect` into a `Vec` from an iterator that the in-place iteration of the standard

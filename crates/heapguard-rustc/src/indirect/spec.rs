@@ -2,10 +2,10 @@
 //! its arguments, and their keys.
 
 use super::{
-    CrateIndirectIndex, LocalIndirectFacts, ParamSpec, SpecContext, operand_const_fns,
-    operand_unsize_ty,
+    CrateIndirectIndex, LocalIndirectFacts, ParamSpec, SpecContext, is_dyn_value_ty,
+    operand_const_fns, operand_unsize_ty,
 };
-use crate::rustc_util::instantiate_ty;
+use crate::rustc_util::{instantiate_ty, is_formatter_adt, operand_plain_local};
 use rustc_hash::FxHashSet;
 use rustc_middle::mir::{self, Body, Operand};
 use rustc_middle::ty::{Instance, Ty, TyCtxt, TyKind, TypingEnv, Unnormalized};
@@ -59,9 +59,8 @@ pub(crate) fn build_call_spec_context<'tcx>(
         // Closure invocation via `Fn::call(&c, (a, b, ...))`: the closure's captures on param 1,
         // the tuple elements unpacked onto params 2..=N.
         maybe_push_param_spec(tcx, call, 1, &args[0].node, &mut specs);
-        if let Operand::Copy(p) | Operand::Move(p) = &args[1].node
-            && p.projection.is_empty()
-            && let Some(tuple_elems) = facts.tuple_args.get(&p.local)
+        if let Some(tuple_local) = operand_plain_local(&args[1].node)
+            && let Some(tuple_elems) = facts.tuple_args.get(&tuple_local)
         {
             for (idx, elem_op) in tuple_elems.iter().enumerate() {
                 let param_idx = idx + 2;
@@ -120,7 +119,7 @@ fn maybe_push_param_spec<'tcx>(
         && let Some(fns) =
             operand_const_fns(tcx, caller_instance, caller_env, arg_op, facts, call_span)
     {
-        specs.push((param_idx, ParamSpec::ConstFns(fns)));
+        specs.push((param_idx, ParamSpec::ConstFns(fns.into_owned())));
     }
 }
 
@@ -160,7 +159,11 @@ pub(crate) fn format_spec_suffix<'tcx>(
 }
 
 fn is_dyn_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    super::is_dyn_or_formatter_ty(tcx, ty)
+    is_dyn_value_ty(tcx, ty)
+        || matches!(
+            ty.peel_refs().kind(),
+            TyKind::Adt(adt, _) if is_formatter_adt(tcx, adt.did())
+        )
 }
 
 /// Whether a value of `ty`, or the memory that it points to, may hold a function pointer: a

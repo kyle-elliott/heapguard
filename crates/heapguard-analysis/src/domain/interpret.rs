@@ -216,6 +216,22 @@ fn join_refinements(a: &RefinedCallEffect, b: &RefinedCallEffect) -> RefinedCall
         },
         (
             RefinedCallEffect::ConditionalAllocation {
+                size: s1,
+                predicate: p1,
+                detail: d1,
+            },
+            RefinedCallEffect::ConditionalAllocation {
+                size: s2,
+                detail: d2,
+                ..
+            },
+        ) => RefinedCallEffect::ConditionalAllocation {
+            size: s1.join(s2),
+            predicate: p1.clone(),
+            detail: (d1 == d2).then(|| d1.clone()).flatten(),
+        },
+        (
+            RefinedCallEffect::ConditionalAllocation {
                 size,
                 predicate,
                 detail,

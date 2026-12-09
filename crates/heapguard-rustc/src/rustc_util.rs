@@ -1,14 +1,14 @@
 //! Shared compiler-query and MIR helpers internal to `heapguard-rustc`.
 
 use heapguard_analysis::{FunctionNode, LocalEffectFact};
-use heapguard_models::{AbstractSize, EffectSummary};
+use heapguard_models::AbstractSize;
 use heapguard_report::CachedFunctionSummary;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::DefId;
+use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_middle::mir::{self, Operand, Place};
 use rustc_middle::ty::{
-    self, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind, TypeVisitableExt,
-    TypingEnv, Unnormalized,
+    self, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind, TypeVisitable,
+    TypeVisitableExt, TypingEnv, Unnormalized,
 };
 use rustc_span::sym;
 
@@ -20,6 +20,20 @@ pub(crate) fn is_stdlib_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     )
 }
 
+/// Returns true if `def_id` belongs to `proc_macro`.
+pub(crate) fn is_proc_macro_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    tcx.crate_name(def_id.krate).as_str() == "proc_macro"
+}
+
+/// Returns true if `krate` is one of the compiler sysroot crates (`core`, `alloc`, `std`, or
+/// `proc_macro`).
+pub(crate) fn is_sysroot_crate(tcx: TyCtxt<'_>, krate: CrateNum) -> bool {
+    matches!(
+        tcx.crate_name(krate).as_str(),
+        "core" | "alloc" | "std" | "proc_macro"
+    )
+}
+
 /// Returns true if `def_id` belongs to `core` or `std`.
 pub(crate) fn is_core_or_std_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     matches!(tcx.crate_name(def_id.krate).as_str(), "core" | "std")
@@ -28,6 +42,16 @@ pub(crate) fn is_core_or_std_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
 /// Returns true if `def_id` belongs to `alloc` or `std`.
 pub(crate) fn is_alloc_or_std_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     matches!(tcx.crate_name(def_id.krate).as_str(), "alloc" | "std")
+}
+
+/// Returns true if `def_id` cannot be named or written from outside its defining crate
+/// (any item of a local binary, a non-exported local library item, or a non-public external item).
+pub(crate) fn is_private_in_defining_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    if let Some(local_id) = def_id.as_local() {
+        tcx.entry_fn(()).is_some() || !tcx.effective_visibilities(()).is_exported(local_id)
+    } else {
+        !tcx.visibility(def_id).is_public()
+    }
 }
 
 /// Returns true if `adt` is `Box`, `Arc`, or `Rc`.
@@ -60,13 +84,41 @@ pub(crate) fn canonical_def_key(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     format!("{krate}{path}")
 }
 
+/// Returns true if `kind` is a function/method/closure/coroutine that owns an analyzable MIR body.
+pub(crate) fn is_analyzable_body_kind(kind: DefKind) -> bool {
+    matches!(
+        kind,
+        DefKind::Fn | DefKind::AssocFn | DefKind::Closure | DefKind::SyntheticCoroutineBody
+    )
+}
+
 /// Returns true if `def_id` is a function/method/closure/coroutine with available MIR.
 pub(crate) fn is_analyzable_body_owner(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    tcx.is_mir_available(def_id)
-        && matches!(
-            tcx.def_kind(def_id),
-            DefKind::Fn | DefKind::AssocFn | DefKind::Closure | DefKind::SyntheticCoroutineBody
-        )
+    tcx.is_mir_available(def_id) && is_analyzable_body_kind(tcx.def_kind(def_id))
+}
+
+/// Returns true if `value` contains no generic parameters, inference variables, placeholders,
+/// escaping bound variables, or type errors — so it is safe to evaluate or query under
+/// `TypingEnv::fully_monomorphized()`.
+pub(crate) fn is_concrete_monomorphic<'tcx, T: TypeVisitable<TyCtxt<'tcx>>>(value: T) -> bool {
+    !value.has_param()
+        && !value.has_infer()
+        && !value.has_placeholders()
+        && !value.has_escaping_bound_vars()
+        && !value.references_error()
+}
+
+/// Unwraps a closure-to-fn-ptr shim (`InstanceKind::Shim` with first type argument
+/// `TyKind::Closure(did, cargs)`) into its underlying closure `Instance`.
+pub(crate) fn unwrap_closure_shim(inst: Instance<'_>) -> Instance<'_> {
+    if matches!(inst.def, ty::InstanceKind::Shim(..))
+        && let Some(first_ty) = inst.args.types().next()
+        && let TyKind::Closure(closure_did, closure_args) = first_ty.kind()
+    {
+        Instance::new_raw(*closure_did, *closure_args)
+    } else {
+        inst
+    }
 }
 
 /// Instantiate and normalize a MIR type inside `instance`.
@@ -85,13 +137,13 @@ pub(crate) fn instantiate_ty<'tcx>(
         .ok()
 }
 
-/// Selects `TypingEnv::fully_monomorphized()` when `args` has no type/const parameters or
-/// escaping bound variables, otherwise `fallback_env`. Also returns whether `args` is monomorphic.
+/// Selects `TypingEnv::fully_monomorphized()` when `args` is concrete/monomorphic, otherwise
+/// `fallback_env`. Also returns whether `args` is monomorphic.
 pub(crate) fn resolve_env<'tcx>(
     args: GenericArgs<'tcx>,
     fallback_env: TypingEnv<'tcx>,
 ) -> (TypingEnv<'tcx>, bool) {
-    let is_mono = !args.has_param() && !args.has_escaping_bound_vars();
+    let is_mono = is_concrete_monomorphic(args);
     let env = if is_mono {
         TypingEnv::fully_monomorphized()
     } else {
@@ -170,8 +222,7 @@ pub(crate) fn is_plain_or_deref_place(place: &Place<'_>) -> bool {
 /// Extracts the constant length `N` of a fixed-size array type (`[T; N]` or `&[T; N]`).
 pub(crate) fn const_array_len<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<u64> {
     if let TyKind::Array(_, len_const) = ty.peel_refs().kind()
-        && !len_const.has_param()
-        && !len_const.has_escaping_bound_vars()
+        && is_concrete_monomorphic(*len_const)
     {
         return len_const.try_to_target_usize(tcx);
     }
@@ -179,15 +230,13 @@ pub(crate) fn const_array_len<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<u
 }
 
 /// Hydrates a `CallGraph` `FunctionNode` from a cross-crate or workspace-CHA cached summary,
-/// preserving both coldness (`hot_effects`) and `AllocationKind::Unknown` classification.
+/// preserving exact hot/cold effects, transitive call-edge depth, and `AllocationKind::Unknown`.
 pub(crate) fn apply_cached_summary(node: &mut FunctionNode, cached: &CachedFunctionSummary) {
     node.is_model_derived = true;
     node.local_effects = cached.effects;
+    node.local_hot_effects = cached.hot_effects;
+    node.cached_call_edges = Some(cached.call_edges);
     node.local_extended |= cached.extended_effects;
-    node.is_cold |= !cached.effects.is_allocation_free()
-        && cached
-            .hot_effects
-            .is_some_and(EffectSummary::is_allocation_free);
     if !cached.effects.is_allocation_free() {
         node.local_fact = Some(LocalEffectFact {
             kind: cached.effects.classify(cached.call_edges > 0),

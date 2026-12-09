@@ -17,22 +17,18 @@ pub(crate) use local::LocalIndirectFacts;
 pub(crate) use spec::{SpecCall, build_call_spec_context, format_spec_suffix};
 
 use crate::rustc_util::{
-    call_fn_def_id, instantiate_ty, is_formatter_adt, is_lazy_cell_adt, is_smart_ptr_adt,
-    resolve_env,
+    call_fn_def_id, instantiate_ty, is_concrete_monomorphic, is_lazy_cell_adt, is_smart_ptr_adt,
+    operand_plain_local, resolve_env, unwrap_closure_shim,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::interpret::{AllocId, ConstAllocation, GlobalAlloc, Scalar};
 use rustc_middle::mir::{self, Body, ConstValue, Operand, Place, ProjectionElem};
-use rustc_middle::ty::{
-    self, EarlyBinder, Instance, PolyFnSig, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
-};
+use rustc_middle::ty::{self, EarlyBinder, Instance, PolyFnSig, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::{Span, sym};
+use std::borrow::Cow;
 
-/// The number of functions that one value may point to, unless the configuration sets another:
-/// a table of more functions resolves to none.
-pub const DEFAULT_MAX_FN_TARGETS: usize = 64;
 /// Maximum number of concrete unsized types tracked for a single private struct field or local.
 const MAX_UNSIZE_TARGETS: usize = 16;
 /// Maximum 1-CFA specialization nesting depth.
@@ -134,6 +130,11 @@ impl<'tcx> ConstProvenanceFacts<'tcx> {
         (self.complete && !self.fn_targets.is_empty()).then_some(self.fn_targets.as_slice())
     }
 
+    /// The concrete vtable types of a complete walk that found any.
+    fn known_vtables(&self) -> Option<&[Ty<'tcx>]> {
+        (self.complete && !self.vtable_tys.is_empty()).then_some(self.vtable_tys.as_slice())
+    }
+
     /// The one type of a complete walk that found one vtable.
     fn known_vtable(&self) -> Option<Ty<'tcx>> {
         match self.vtable_tys.as_slice() {
@@ -164,6 +165,16 @@ pub fn extract_const_provenance_facts<'tcx>(
     max_fns: usize,
 ) -> ConstProvenanceFacts<'tcx> {
     let mut facts = ConstProvenanceFacts::new();
+    // Fast path: plain integer/ZST constants never carry function or vtable provenance.
+    if matches!(
+        raw_const,
+        mir::Const::Val(
+            ConstValue::Scalar(Scalar::Int(_)) | ConstValue::ZeroSized,
+            _
+        )
+    ) {
+        return facts;
+    }
     let instantiated = caller_instance
         .try_instantiate_mir_and_normalize_erasing_regions(
             tcx,
@@ -172,11 +183,7 @@ pub fn extract_const_provenance_facts<'tcx>(
         )
         .unwrap_or(raw_const);
 
-    if instantiated.has_param()
-        || instantiated.has_escaping_bound_vars()
-        || instantiated.has_placeholders()
-        || instantiated.references_error()
-    {
+    if !is_concrete_monomorphic(instantiated) {
         facts.complete = false;
         return facts;
     }
@@ -309,53 +316,14 @@ pub fn filter_compatible_fn_targets<'tcx>(
         if matches!(cand.def, ty::InstanceKind::Virtual(_, _)) {
             continue;
         }
-        // `Instance::ty(tcx, TypingEnv::fully_monomorphized())` calls panicking
-        // `normalize_erasing_regions` and ICEs if `cand` still carries generic/const parameters
-        // (e.g. polymorphic closures in `sqlx-core`). Extract the unnormalized closure/fn type
-        // directly in that case.
-        let (cand_ty_opt, closure_args_opt) = if cand.args.has_param()
-            || cand.args.has_infer()
-            || cand.args.has_placeholders()
-            || cand.args.has_escaping_bound_vars()
-        {
-            if tcx.is_closure_like(cand.def_id()) {
-                (None, Some(cand.args))
-            } else if let Some(cargs) = cand.args.types().next().and_then(|t| match t.kind() {
-                TyKind::Closure(_, cargs) => Some(*cargs),
-                _ => None,
-            }) {
-                (None, Some(cargs))
-            } else if cand.args.len() == tcx.generics_of(cand.def_id()).count() {
-                (
-                    Some(
-                        tcx.type_of(cand.def_id())
-                            .instantiate(tcx, cand.args)
-                            .skip_normalization(),
-                    ),
-                    None,
-                )
-            } else {
-                // Polymorphic shim whose args cannot be safely instantiated: keep conservatively.
-                matched.push(cand);
-                continue;
-            }
-        } else {
-            let cand_ty = cand.ty(tcx, TypingEnv::fully_monomorphized());
-            // Closure-to-fn-ptr coercions are represented in `GlobalAlloc::Function` as
-            // `Shim(ClosureOnce { call_once, closure })` whose `cand_ty` is `FnOnce::call_once`
-            // with `args[0] = TyKind::Closure(_, cargs)`. Check the closure's own unpacked signature!
-            let closure_args = match cand_ty.kind() {
-                TyKind::Closure(_, cargs) => Some(*cargs),
-                TyKind::FnDef(_, _) => cand.args.types().next().and_then(|t| match t.kind() {
-                    TyKind::Closure(_, cargs) => Some(*cargs),
-                    _ => None,
-                }),
-                _ => None,
-            };
-            (Some(cand_ty), closure_args)
-        };
+        // Unwrap closure-to-fn-ptr shims (`Shim(ClosureOnce)`) to the underlying closure so we
+        // check the closure's signature rather than `FnOnce::call_once`, while leaving ordinary
+        // generic functions taking a closure type param untouched.
+        let effective = unwrap_closure_shim(cand);
+        let is_closure = matches!(tcx.def_kind(effective.def_id()), DefKind::Closure);
 
-        let sig_match = if let Some(cargs) = closure_args_opt {
+        let sig_match = if is_closure {
+            let cargs = effective.args;
             if !matches!(
                 cargs.as_closure().sig_as_fn_ptr_ty().kind(),
                 TyKind::FnPtr(..)
@@ -372,29 +340,28 @@ pub fn filter_compatible_fn_targets<'tcx>(
                             .zip(expected_inputs.iter())
                             .all(|(a, &b)| types_structurally_compatible(a, b))
                 }
-                _ => {
-                    csig.inputs().len() == expected_inputs.len()
-                        && csig
-                            .inputs()
-                            .iter()
-                            .zip(expected_inputs.iter())
-                            .all(|(&a, &b)| types_structurally_compatible(a, b))
-                }
+                _ => inputs_structurally_compatible(csig.inputs(), expected_inputs),
             };
             inputs_match && types_structurally_compatible(csig.output(), expected_output)
-        } else if let Some(cand_ty) = cand_ty_opt
-            && cand_ty.is_fn()
-        {
-            let cand_sig = cand_ty.fn_sig(tcx).skip_binder();
-            cand_sig.inputs().len() == expected_inputs.len()
-                && cand_sig
-                    .inputs()
-                    .iter()
-                    .zip(expected_inputs.iter())
-                    .all(|(&a, &b)| types_structurally_compatible(a, b))
-                && types_structurally_compatible(cand_sig.output(), expected_output)
         } else {
-            false
+            let cand_ty = if is_concrete_monomorphic(effective.args) {
+                effective.ty(tcx, TypingEnv::fully_monomorphized())
+            } else if effective.args.len() == tcx.generics_of(effective.def_id()).count() {
+                tcx.type_of(effective.def_id())
+                    .instantiate(tcx, effective.args)
+                    .skip_normalization()
+            } else {
+                // Polymorphic shim whose args cannot be safely instantiated: keep conservatively.
+                matched.push(cand);
+                continue;
+            };
+            if cand_ty.is_fn() {
+                let cand_sig = cand_ty.fn_sig(tcx).skip_binder();
+                inputs_structurally_compatible(cand_sig.inputs(), expected_inputs)
+                    && types_structurally_compatible(cand_sig.output(), expected_output)
+            } else {
+                false
+            }
         };
 
         if sig_match {
@@ -402,6 +369,14 @@ pub fn filter_compatible_fn_targets<'tcx>(
         }
     }
     matched
+}
+
+fn inputs_structurally_compatible<'tcx>(actual: &[Ty<'tcx>], expected: &[Ty<'tcx>]) -> bool {
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(&a, &b)| types_structurally_compatible(a, b))
 }
 
 fn types_structurally_compatible<'tcx>(a: Ty<'tcx>, b: Ty<'tcx>) -> bool {
@@ -448,9 +423,11 @@ fn operand_unsize_ty<'tcx>(
     facts: &LocalIndirectFacts<'tcx>,
     span: Span,
 ) -> Option<Ty<'tcx>> {
-    match op {
-        Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => facts.get_unsize(p.local),
-        Operand::Constant(c) => extract_const_provenance_facts(
+    if let Some(local) = operand_plain_local(op) {
+        return facts.get_unsize(local);
+    }
+    if let Operand::Constant(c) = op {
+        return extract_const_provenance_facts(
             tcx,
             caller_instance,
             caller_env,
@@ -458,36 +435,34 @@ fn operand_unsize_ty<'tcx>(
             span,
             facts.max_fn_targets,
         )
-        .known_vtable(),
-        _ => None,
+        .known_vtable();
     }
+    None
 }
 
 /// The functions that `op` may point to, when they are known and there are any.
-fn operand_const_fns<'tcx>(
+fn operand_const_fns<'a, 'tcx>(
     tcx: TyCtxt<'tcx>,
     caller_instance: Instance<'tcx>,
     caller_env: TypingEnv<'tcx>,
     op: &Operand<'tcx>,
-    facts: &LocalIndirectFacts<'tcx>,
+    facts: &'a LocalIndirectFacts<'tcx>,
     span: Span,
-) -> Option<Vec<Instance<'tcx>>> {
+) -> Option<Cow<'a, [Instance<'tcx>]>> {
     match op {
-        Operand::Copy(p) | Operand::Move(p) => facts
-            .fn_targets
-            .get(&p.local)
-            .and_then(FnPtrLattice::known)
-            .map(<[_]>::to_vec),
-        Operand::Constant(c) => extract_const_provenance_facts(
-            tcx,
-            caller_instance,
-            caller_env,
-            c.const_,
-            span,
-            facts.max_fn_targets,
-        )
-        .known_fns()
-        .map(<[_]>::to_vec),
+        Operand::Copy(p) | Operand::Move(p) => facts.get_fn_targets(p).map(Cow::Borrowed),
+        Operand::Constant(c) => {
+            let mut extracted = extract_const_provenance_facts(
+                tcx,
+                caller_instance,
+                caller_env,
+                c.const_,
+                span,
+                facts.max_fn_targets,
+            );
+            (extracted.complete && !extracted.fn_targets.is_empty())
+                .then(|| Cow::Owned(std::mem::take(&mut extracted.fn_targets)))
+        }
         Operand::RuntimeChecks(_) => None,
     }
 }
@@ -541,19 +516,13 @@ fn classify_static_cell_path(callee_path: &str) -> (bool, bool) {
 }
 
 /// Flags describing which provenance-forwarding rules apply to a direct call.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "four independent provenance-forwarding channels on one direct call"
-)]
 #[derive(Default, Clone, Copy)]
 struct ForwardingFlags {
     /// Load from a closed `static AtomicPtr` / `OnceLock` / `OnceCell` / `LazyLock` / `LazyCell`.
     static_cell_load: bool,
-    /// `core::fmt::Formatter::new` / `new_v1` forwarding `&mut dyn fmt::Write`.
-    formatter_ctor: bool,
     /// Slice/array/Option accessor or `transmute` forwarding constant fn-pointer provenance.
     const_table_fn: bool,
-    /// Reference/Option/smart-pointer forwarding of `dyn` concrete receiver types.
+    /// Reference/Option/smart-pointer/`Formatter::new` forwarding of `dyn` concrete receiver types.
     unsize_forward: bool,
 }
 
@@ -624,7 +593,7 @@ fn classify_forwarding_call<'tcx>(
         }
         "new" | "new_v1" => {
             let path = tcx.def_path_str(def_id);
-            flags.formatter_ctor = (path.ends_with("::Formatter::new")
+            flags.unsize_forward = (path.ends_with("::Formatter::new")
                 || path.ends_with("::Formatter::new_v1"))
                 && crate::rustc_util::is_core_or_std_crate(tcx, def_id);
         }
@@ -666,6 +635,36 @@ fn join_map_lattice<K: Eq + std::hash::Hash, T: PartialEq + Copy>(
         .join_lattice(other, limit);
 }
 
+/// Joins `map[src]` into `map[dst]` without cloning when `dst == src`, `src` is `Unknown`,
+/// or `dst` is already `Unknown`. Returns `true` if `src` was present in `map`.
+fn join_map_from_key<K: Eq + std::hash::Hash + Copy, T: PartialEq + Copy>(
+    map: &mut FxHashMap<K, BoundedSetLattice<T>>,
+    dst: K,
+    src: K,
+    limit: usize,
+    only_if_known: bool,
+) -> bool {
+    let Some(src_val) = map.get(&src) else {
+        return false;
+    };
+    if only_if_known && !matches!(src_val, BoundedSetLattice::Known(_)) {
+        return false;
+    }
+    if dst == src || matches!(map.get(&dst), Some(BoundedSetLattice::Unknown)) {
+        return true;
+    }
+    match src_val {
+        BoundedSetLattice::Unknown => {
+            map.insert(dst, BoundedSetLattice::Unknown);
+        }
+        BoundedSetLattice::Known(items) => {
+            let items = items.clone();
+            join_map_slice(map, dst, &items, limit);
+        }
+    }
+    true
+}
+
 fn join_fn_known<'tcx, K: Eq + std::hash::Hash>(
     map: &mut FxHashMap<K, FnPtrLattice<'tcx>>,
     key: K,
@@ -700,14 +699,6 @@ fn join_unsize_known_slice<'tcx, K: Eq + std::hash::Hash>(
     join_map_slice(map, key, tys, MAX_UNSIZE_TARGETS);
 }
 
-fn join_unsize_lattice<'tcx, K: Eq + std::hash::Hash>(
-    map: &mut FxHashMap<K, UnsizeLattice<'tcx>>,
-    key: K,
-    other: &UnsizeLattice<'tcx>,
-) {
-    join_map_lattice(map, key, other, MAX_UNSIZE_TARGETS);
-}
-
 fn is_direct_fn_ptr_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     let inner = ty.peel_refs();
     match inner.kind() {
@@ -738,16 +729,6 @@ fn is_dyn_value_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         }
         _ => false,
     }
-}
-
-fn is_dyn_or_formatter_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    if is_dyn_value_ty(tcx, ty) {
-        return true;
-    }
-    matches!(
-        ty.peel_refs().kind(),
-        TyKind::Adt(adt, _) if is_formatter_adt(tcx, adt.did())
-    )
 }
 
 fn is_null_or_none_constant(op: &Operand<'_>) -> bool {
@@ -805,6 +786,15 @@ fn extract_static_def_id<'tcx>(
     raw_const: mir::Const<'tcx>,
     span: Span,
 ) -> Option<DefId> {
+    if matches!(
+        raw_const,
+        mir::Const::Val(
+            ConstValue::Scalar(Scalar::Int(_)) | ConstValue::ZeroSized,
+            _
+        )
+    ) {
+        return None;
+    }
     if let mir::Const::Unevaluated(uv, _) = raw_const
         && matches!(tcx.def_kind(uv.def), DefKind::Static { .. })
     {
@@ -823,7 +813,7 @@ fn extract_static_def_id<'tcx>(
             if matches!(tcx.def_kind(uv.def), DefKind::Static { .. }) {
                 return Some(uv.def);
             }
-            if uv.args.has_param() || uv.args.has_escaping_bound_vars() {
+            if !is_concrete_monomorphic(uv.args) {
                 return None;
             }
             tcx.const_eval_resolve(typing_env, uv, span).ok()?

@@ -1,6 +1,6 @@
 //! The terminal tables of a workspace report: the summary, the hotspots and the effect card.
 
-use crate::diagnostic::{LintCategory, write_witness_tree_lines};
+use crate::diagnostic::{COLD_PATH_NOTE, write_witness_tree_lines};
 use crate::report::{FunctionReportEntry, WorkspaceReport};
 use heapguard_models::ExtendedEffects;
 use std::fmt::Write;
@@ -90,10 +90,7 @@ pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> Strin
         flag_label(ExtendedEffects::FFI)
     );
     if !func.allocation_free && func.hot_allocation_free {
-        let _ = writeln!(
-            out,
-            "    Cold paths only:   its effects run only on the way to a panic, an `Err` return or a `#[cold]` function"
-        );
+        let _ = writeln!(out, "    Cold paths only:   {COLD_PATH_NOTE}");
     }
 
     if let Some(witness) = &func.primary_witness
@@ -120,8 +117,11 @@ pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> Strin
 }
 
 /// Render a concise terminal summary table across all analyzed crates in a workspace.
+///
+/// When `ignore_cold` is true, the `Free` column counts functions whose hot paths are
+/// allocation-free.
 #[must_use]
-pub fn render_workspace_summary(report: &WorkspaceReport) -> String {
+pub fn render_workspace_summary(report: &WorkspaceReport, ignore_cold: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "HeapGuard Analysis Summary");
     let _ = writeln!(
@@ -146,31 +146,32 @@ pub fn render_workspace_summary(report: &WorkspaceReport) -> String {
     let mut tot_unk = 0usize;
 
     for c in &report.crates {
-        let funcs = c.functions.len();
-        let free = c.functions.iter().filter(|f| f.allocation_free).count();
-        let mut direct = 0usize;
-        let mut cond = 0usize;
-        let mut trans = 0usize;
-        let mut unk = 0usize;
-        for d in &c.diagnostics {
-            match d.category {
-                LintCategory::HeapAllocation | LintCategory::HeapReallocation => direct += 1,
-                LintCategory::HeapConditionalAllocation => cond += 1,
-                LintCategory::HeapTransitiveAllocation => trans += 1,
-                LintCategory::HeapUnknownEffect => unk += 1,
-                LintCategory::HeapDeallocation => {}
-            }
-        }
-        tot_funcs += funcs;
-        tot_free += free;
-        tot_direct += direct;
-        tot_cond += cond;
-        tot_trans += trans;
-        tot_unk += unk;
+        let has_both_targets = report
+            .crates
+            .iter()
+            .any(|other| other.crate_name == c.crate_name && other.is_bin != c.is_bin);
+        let label = if c.is_bin && has_both_targets {
+            format!("{} (bin)", c.crate_name)
+        } else {
+            c.crate_name.clone()
+        };
+        let counts = c.counts(ignore_cold);
+        tot_funcs += counts.funcs;
+        tot_free += counts.free;
+        tot_direct += counts.direct;
+        tot_cond += counts.cond;
+        tot_trans += counts.trans;
+        tot_unk += counts.unknown;
         let _ = writeln!(
             out,
             "{:<24} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
-            c.crate_name, funcs, free, direct, cond, trans, unk
+            label,
+            counts.funcs,
+            counts.free,
+            counts.direct,
+            counts.cond,
+            counts.trans,
+            counts.unknown
         );
     }
 
@@ -189,13 +190,13 @@ pub fn render_workspace_summary(report: &WorkspaceReport) -> String {
 /// Render the top allocating functions across a workspace ranked by allocation site count.
 #[must_use]
 pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
-    let mut counts: rustc_hash::FxHashMap<(&str, &str), (usize, usize, usize)> =
+    let mut counts: rustc_hash::FxHashMap<(&str, bool, &str), (usize, usize, usize)> =
         rustc_hash::FxHashMap::default();
     for c in &report.crates {
         for d in &c.diagnostics {
             if d.category.is_allocation() {
                 let entry = counts
-                    .entry((c.crate_name.as_str(), d.function.as_str()))
+                    .entry((c.crate_name.as_str(), c.is_bin, d.function.as_str()))
                     .or_insert((0, 0, 0));
                 entry.0 += 1;
                 if d.category.is_direct_or_conditional() {
@@ -229,7 +230,7 @@ pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
         out,
         "--------------------------------------------------------------------------------"
     );
-    for ((krate, func), (total, direct, max_depth)) in ranked.into_iter().take(top_n) {
+    for ((krate, _, func), (total, direct, max_depth)) in ranked.into_iter().take(top_n) {
         let _ = writeln!(
             out,
             "{total:>5}  {direct:>6}  {max_depth:>5}  {krate}::{func}"

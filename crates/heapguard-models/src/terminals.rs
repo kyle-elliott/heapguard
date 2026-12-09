@@ -311,7 +311,7 @@ pub(crate) fn match_terminal_or_normalize<'a>(
         }
     }
 
-    match match_allocator_terminal_normalized(&norm, &[]) {
+    match match_allocator_terminal_normalized(&norm) {
         Some(term) => Ok(term),
         None => Err(norm),
     }
@@ -336,19 +336,9 @@ fn allocator_trait_kind(norm: &str) -> AllocatorTerminalKind {
     }
 }
 
-/// Match a pre-normalized def-path against Layer 1 allocator terminals and pre-normalized
-/// custom allocator paths without re-normalizing.
-#[must_use]
-pub fn match_allocator_terminal_normalized(
-    norm: &str,
-    normalized_custom_allocators: &[String],
-) -> Option<AllocatorTerminal> {
-    for custom_norm in normalized_custom_allocators {
-        if path_ends_with(norm, custom_norm) {
-            return Some(build_custom_terminal(norm.to_owned()));
-        }
-    }
-
+/// Match a pre-normalized def-path against built-in Layer 1 allocator terminals without
+/// re-normalizing.
+fn match_allocator_terminal_normalized(norm: &str) -> Option<AllocatorTerminal> {
     // 3. Standard `alloc::alloc` & `core::alloc` primitives
     match norm {
         "alloc::alloc::alloc"

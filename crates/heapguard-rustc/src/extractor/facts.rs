@@ -4,8 +4,8 @@
 
 use super::names::Names;
 use crate::rustc_util::{
-    assoc_named, instantiated_fn_sig, is_alloc_or_std_crate, is_core_or_std_crate,
-    is_smart_ptr_adt, is_stdlib_crate, normalize_projection,
+    assoc_named, instantiated_fn_sig, is_alloc_or_std_crate, is_concrete_monomorphic,
+    is_core_or_std_crate, is_smart_ptr_adt, normalize_projection,
 };
 use heapguard_models::{
     CallTypeContext, CollectTarget, CompanionKind, ElemCloneSource, is_stdlib_panic_path,
@@ -42,22 +42,43 @@ pub(super) fn collect_custom_destructors<'tcx>(
     if !ty.needs_drop(tcx, typing_env) {
         return Vec::new();
     }
+    let drop_method = tcx
+        .lang_items()
+        .drop_trait()
+        .and_then(|drop_trait| assoc_named(tcx, drop_trait, "drop"));
+    let Some(drop_method) = drop_method else {
+        return Vec::new();
+    };
     let mut visited = None;
     let mut out = Vec::new();
-    collect_custom_destructors_rec(tcx, typing_env, ty, true, 0, &mut visited, &mut out);
+    collect_custom_destructors_rec(
+        tcx,
+        typing_env,
+        drop_method,
+        ty,
+        true,
+        0,
+        &mut visited,
+        &mut out,
+    );
     out
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive walk threads tcx, env, cached drop_method, depth, visited set, and output vec"
+)]
 fn collect_custom_destructors_rec<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
+    drop_method: DefId,
     ty: Ty<'tcx>,
     definite: bool,
     depth: usize,
     visited: &mut Option<FxHashSet<Ty<'tcx>>>,
     out: &mut Vec<(DefId, GenericArgs<'tcx>, bool)>,
 ) {
-    if depth > 16 || !ty.needs_drop(tcx, typing_env) {
+    if depth > 16 || (depth > 0 && !ty.needs_drop(tcx, typing_env)) {
         return;
     }
     if depth > 0 && !visited.get_or_insert_with(FxHashSet::default).insert(ty) {
@@ -75,9 +96,7 @@ fn collect_custom_destructors_rec<'tcx>(
                 return;
             }
             if let Some(dtor) = adt.destructor(tcx)
-                && !is_stdlib_crate(tcx, dtor.did)
-                && let Some(drop_trait) = tcx.lang_items().drop_trait()
-                && let Some(drop_method) = assoc_named(tcx, drop_trait, "drop")
+                && !crate::rustc_util::is_stdlib_crate(tcx, dtor.did)
             {
                 let drop_args = tcx.mk_args(&[ty::GenericArg::from(ty)]);
                 out.push((drop_method, drop_args, definite));
@@ -85,7 +104,7 @@ fn collect_custom_destructors_rec<'tcx>(
             if adt.is_union() {
                 return;
             }
-            if is_stdlib_crate(tcx, adt.did()) {
+            if crate::rustc_util::is_stdlib_crate(tcx, adt.did()) {
                 // Stdlib wrappers (`Box`, `Option`, `Result`, `Vec`, `Arc`, `Mutex`, ...)
                 // drop values of their generic type parameters; avoid walking private raw-pointer
                 // fields.
@@ -94,6 +113,7 @@ fn collect_custom_destructors_rec<'tcx>(
                     collect_custom_destructors_rec(
                         tcx,
                         typing_env,
+                        drop_method,
                         inner_ty,
                         child_definite,
                         depth + 1,
@@ -111,6 +131,7 @@ fn collect_custom_destructors_rec<'tcx>(
                     collect_custom_destructors_rec(
                         tcx,
                         typing_env,
+                        drop_method,
                         fty,
                         child_definite,
                         depth + 1,
@@ -125,6 +146,7 @@ fn collect_custom_destructors_rec<'tcx>(
                 collect_custom_destructors_rec(
                     tcx,
                     typing_env,
+                    drop_method,
                     elem,
                     definite,
                     depth + 1,
@@ -134,12 +156,22 @@ fn collect_custom_destructors_rec<'tcx>(
             }
         }
         TyKind::Array(elem, _) | TyKind::Slice(elem) => {
-            collect_custom_destructors_rec(tcx, typing_env, *elem, false, depth + 1, visited, out);
+            collect_custom_destructors_rec(
+                tcx,
+                typing_env,
+                drop_method,
+                *elem,
+                false,
+                depth + 1,
+                visited,
+                out,
+            );
         }
         TyKind::Closure(_, args) => {
             collect_custom_destructors_rec(
                 tcx,
                 typing_env,
+                drop_method,
                 args.as_closure().tupled_upvars_ty(),
                 definite,
                 depth + 1,
@@ -155,13 +187,7 @@ fn collect_custom_destructors_rec<'tcx>(
 /// risking a delayed ICE on un-revealed async/RPIT opaque types or aliases.
 fn is_concrete_ty(ty: Ty<'_>) -> bool {
     use ty::TypeVisitableExt;
-    !(ty.has_param()
-        || ty.has_escaping_bound_vars()
-        || ty.has_non_region_infer()
-        || ty.has_placeholders()
-        || ty.has_opaque_types()
-        || ty.has_aliases()
-        || ty.references_error())
+    is_concrete_monomorphic(ty) && !ty.has_opaque_types() && !ty.has_aliases()
 }
 
 /// Safely query `tcx.layout_of` only when the type contains no generic params,
@@ -185,6 +211,7 @@ pub(super) fn build_call_type_context<'tcx>(
     names: &Names<'tcx>,
     typing_env: TypingEnv<'tcx>,
     instance: Instance<'tcx>,
+    def_path: &str,
 ) -> CallTypeContext {
     let mut ctx = CallTypeContext::default();
     let def_id = instance.def_id();
@@ -213,7 +240,7 @@ pub(super) fn build_call_type_context<'tcx>(
         ctx.zero_alloc_buffer_move = true;
     }
 
-    if is_cow_to_owned_method(tcx, def_id)
+    if is_cow_to_owned_method(tcx, def_id, def_path)
         && let Some(borrowed_ty) = instance.args.types().next()
     {
         match borrowed_ty.kind() {
@@ -247,13 +274,14 @@ fn populate_elem_layout<'tcx>(
     elem_ty: Ty<'tcx>,
     ctx: &mut CallTypeContext,
 ) {
-    ctx.elem_type_name = Some(names.ty(elem_ty));
     if let Some(layout) = safe_layout_of(tcx, typing_env, elem_ty)
         && layout.is_sized()
     {
-        let bytes = layout.size.bytes();
-        ctx.elem_size = Some(bytes);
+        ctx.elem_size = Some(layout.size.bytes());
         ctx.is_elem_zst = Some(layout.is_zst());
+    } else {
+        // `elem_type_name` is only formatted for symbolic sizes when the byte size is unknown.
+        ctx.elem_type_name = Some(names.ty(elem_ty));
     }
 }
 
@@ -264,12 +292,12 @@ fn is_string_adt(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
     is_alloc_or_std_crate(tcx, adt_did) && tcx.opt_item_name(adt_did) == Some(sym::String)
 }
 
-fn is_cow_to_owned_method(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+fn is_cow_to_owned_method(tcx: TyCtxt<'_>, def_id: DefId, def_path: &str) -> bool {
     is_alloc_or_std_crate(tcx, def_id)
         && tcx
             .opt_item_name(def_id)
             .is_some_and(|n| matches!(n.as_str(), "to_mut" | "into_owned"))
-        && tcx.def_path_str(def_id).contains("Cow::")
+        && def_path.contains("Cow::")
 }
 
 fn is_other_modeled_collect_target(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
@@ -441,7 +469,11 @@ pub(super) fn has_alloc_free_marker(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     false
 }
 
-pub(super) fn is_heap_owning_drop_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+pub(super) fn is_heap_owning_drop_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
     let TyKind::Adt(adt_def, args) = ty.kind() else {
         return false;
     };
@@ -468,7 +500,7 @@ pub(super) fn is_heap_owning_drop_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> b
     }
     if is_vec_or_box
         && let Some(elem_ty) = args.types().next()
-        && let Some(layout) = safe_layout_of(tcx, TypingEnv::fully_monomorphized(), elem_ty)
+        && let Some(layout) = safe_layout_of(tcx, typing_env, elem_ty)
         && layout.is_sized()
         && layout.is_zst()
     {
@@ -485,16 +517,11 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
 ) -> bool {
     // Cold panic/abort helpers and OS synchronization wait/wake primitives do not heap-allocate.
     let krate = tcx.crate_name(def_id.krate);
-    if is_stdlib_panic_path(def_path)
+    let k = krate.as_str();
+    if (matches!(k, "core" | "alloc" | "std") && is_stdlib_panic_path(def_path))
         || def_path.starts_with("std::sys::sync::")
         || def_path.starts_with("std::sys::pal::")
         || def_path.starts_with("std::sys::io::error::")
-        || (is_stdlib_crate(tcx, def_id)
-            && (def_path.contains("::panic_")
-                || def_path.ends_with("::assert_failed")
-                || def_path.ends_with("::unwrap_failed")
-                || def_path.ends_with("::expect_failed")
-                || def_path == "std::panic::resume_unwind"))
     {
         return true;
     }
@@ -754,7 +781,6 @@ fn is_known_pure_normalized_stdlib(norm: &str) -> bool {
             | "std::process::Child::kill"
             | "std::process::Child::try_wait"
             | "std::sync::Barrier::wait"
-            | "std::path::Components::as_path"
             | "std::io::BufWriter::flush_buf::BufGuard::remaining"
             | "std::hint::black_box"
             | "std::thread::park"
@@ -788,7 +814,8 @@ fn is_known_pure_normalized_stdlib(norm: &str) -> bool {
 }
 
 /// Pure leaf `core` modules whose functions never invoke user trait methods on generic types
-/// (excluding `mem::take`, which calls `Default::default`, and drop helpers).
+/// (excluding `mem::take`, which calls `Default::default`, and drop helpers — `drop_in_place` is
+/// already filtered out by the caller).
 fn is_always_pure_core_leaf(def_path: &str) -> bool {
     if def_path.starts_with("core::hint::")
         || def_path.starts_with("core::marker::")
@@ -799,7 +826,7 @@ fn is_always_pure_core_leaf(def_path: &str) -> bool {
         || def_path.starts_with("core::pin::")
         || def_path.starts_with("core::ptr::")
     {
-        return !def_path.ends_with("::drop_in_place");
+        return true;
     }
     if def_path.starts_with("core::mem::") {
         return !matches!(

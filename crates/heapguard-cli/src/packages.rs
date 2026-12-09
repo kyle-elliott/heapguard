@@ -21,29 +21,29 @@ pub(crate) struct SelectedPkg {
     pub(crate) spec: String,
 }
 
+/// Returns true if `crate_name` equals `pkg_name` after normalizing `-` in `pkg_name` to `_`.
+fn pkg_matches_crate_bytes(pkg_name: &str, crate_name: &str) -> bool {
+    pkg_name.len() == crate_name.len()
+        && pkg_name
+            .bytes()
+            .zip(crate_name.bytes())
+            .all(|(p, c)| p == c || (p == b'-' && c == b'_'))
+}
+
 impl SelectedPkg {
     /// Returns true if `crate_name` matches this package name (allowing `-` vs `_`).
     pub(crate) fn matches_crate_name(&self, crate_name: &str) -> bool {
-        self.name.len() == crate_name.len()
-            && self
-                .name
-                .bytes()
-                .zip(crate_name.bytes())
-                .all(|(a, b)| a == b || (a == b'-' && b == b'_'))
+        pkg_matches_crate_bytes(&self.name, crate_name)
     }
 }
 
 pub(crate) fn matches_pkg_fingerprint_prefix(entry_name: &str, pkg_name: &str) -> bool {
-    let Some(rest) = entry_name.get(pkg_name.len()..) else {
-        return false;
-    };
-    if !rest.starts_with('-') {
-        return false;
-    }
     entry_name
-        .bytes()
-        .zip(pkg_name.bytes())
-        .all(|(a, b)| a == b || (b == b'-' && a == b'_'))
+        .get(pkg_name.len()..)
+        .is_some_and(|rest| rest.starts_with('-'))
+        && entry_name
+            .get(..pkg_name.len())
+            .is_some_and(|prefix| pkg_matches_crate_bytes(pkg_name, prefix))
 }
 
 pub(crate) fn invalidate_package_fingerprints(target_dir: &Path, packages: &[SelectedPkg]) {
@@ -165,11 +165,13 @@ pub(crate) fn topological_order(
         }
     }
 
-    let mut queue: VecDeque<&PackageId> = in_degree
+    let mut ready: Vec<&PackageId> = in_degree
         .iter()
         .filter(|&(_, &deg)| deg == 0)
         .map(|(&id, _)| id)
         .collect();
+    ready.sort_by(|a, b| id_to_pkg[a].name.cmp(&id_to_pkg[b].name));
+    let mut queue: VecDeque<&PackageId> = ready.into();
     let mut result = Vec::new();
     while let Some(id) = queue.pop_front() {
         result.push(id_to_pkg[id].clone());

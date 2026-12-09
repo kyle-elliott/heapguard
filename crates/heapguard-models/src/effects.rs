@@ -250,13 +250,18 @@ impl From<HeapEffects> for ExtendedEffects {
     }
 }
 
-/// Returns true if `def_path` is a standard-library panic or OOM abort entry point.
+/// Returns true if `def_path` is a standard-library panic, assertion, or OOM abort entry point.
 #[must_use]
 pub fn is_stdlib_panic_path(def_path: &str) -> bool {
     def_path.contains("::panicking::")
         || def_path.starts_with("std::rt::panic")
         || def_path.ends_with("::panic_fmt")
         || def_path.ends_with("::handle_alloc_error")
+        || def_path.contains("::panic_")
+        || def_path.contains("::assert_failed")
+        || def_path.contains("::unwrap_failed")
+        || def_path.contains("::expect_failed")
+        || def_path == "std::panic::resume_unwind"
 }
 
 /// Classify auxiliary non-heap effects (atomics, locks, blocking, panics, I/O, FFI) from a def-path.

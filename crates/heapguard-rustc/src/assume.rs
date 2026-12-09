@@ -13,7 +13,8 @@
 //! - `callee@file.rs:LINE` trusts the calls of `callee` whose expression spans line `LINE` of a
 //!   file whose path ends with `file.rs`.
 
-use heapguard_models::{normalize_def_path, path_ends_with};
+use heapguard_models::{normalize_def_path, normalize_def_path_cow, path_ends_with};
+use std::borrow::Cow;
 
 /// The rules of one analysis.
 #[derive(Debug, Default)]
@@ -118,15 +119,108 @@ impl AssumeRules {
 
     /// A rule without a site trusts every call of the callee.
     pub(crate) fn trusts_callee(&self, callee: &CalleeNames<'_>) -> bool {
-        self.callees.iter().any(|rule| rule.matches(callee))
+        if self.callees.is_empty() {
+            return false;
+        }
+        let mut prepared = PreparedCallee::new(callee);
+        self.callees.iter().any(|rule| rule.matches(&mut prepared))
     }
 
     /// The first site rule that trusts the call of `callee` at `site`.
     pub(crate) fn site_rule(&self, callee: &CalleeNames<'_>, site: &Site<'_>) -> Option<&str> {
+        if self.sites.is_empty() {
+            return None;
+        }
+        let mut prepared_callee = PreparedCallee::new(callee);
+        let mut prepared_site = PreparedSite::new(site);
         self.sites
             .iter()
-            .find(|rule| rule.callee.matches(callee) && rule.site.matches(site))
+            .find(|rule| {
+                rule.callee.matches(&mut prepared_callee) && rule.site.matches(&mut prepared_site)
+            })
             .map(|rule| rule.text.as_str())
+    }
+}
+
+/// Lazily normalized callee names reused across all rules for one call.
+struct PreparedCallee<'a> {
+    raw: &'a CalleeNames<'a>,
+    norm_def_path: Option<Cow<'a, str>>,
+    norm_cache_key: Option<Cow<'a, str>>,
+    compact_display: Option<String>,
+}
+
+impl<'a> PreparedCallee<'a> {
+    fn new(raw: &'a CalleeNames<'a>) -> Self {
+        Self {
+            raw,
+            norm_def_path: None,
+            norm_cache_key: None,
+            compact_display: None,
+        }
+    }
+
+    fn matches_path(&mut self, path: &str) -> bool {
+        let def_path = self
+            .norm_def_path
+            .get_or_insert_with(|| normalize_def_path_cow(self.raw.def_path));
+        if path_ends_with(def_path, path) {
+            return true;
+        }
+        let cache_key = self
+            .norm_cache_key
+            .get_or_insert_with(|| normalize_def_path_cow(self.raw.cache_key));
+        path_ends_with(cache_key, path) || self.raw.link_symbol == Some(path)
+    }
+
+    fn matches_instance(&mut self, name: &str) -> bool {
+        let display = self
+            .compact_display
+            .get_or_insert_with(|| compact(self.raw.display));
+        path_ends_with(display, name)
+    }
+}
+
+/// Lazily normalized call-site strings reused across all site rules for one call.
+struct PreparedSite<'a> {
+    raw: &'a Site<'a>,
+    norm_caller_path: Option<Cow<'a, str>>,
+    norm_caller_display: Option<Cow<'a, str>>,
+    slash_file: Option<Cow<'a, str>>,
+}
+
+impl<'a> PreparedSite<'a> {
+    fn new(raw: &'a Site<'a>) -> Self {
+        Self {
+            raw,
+            norm_caller_path: None,
+            norm_caller_display: None,
+            slash_file: None,
+        }
+    }
+
+    fn matches_caller(&mut self, path: &str) -> bool {
+        let caller_path = self
+            .norm_caller_path
+            .get_or_insert_with(|| normalize_def_path_cow(self.raw.caller_path));
+        if path_ends_with(caller_path, path) {
+            return true;
+        }
+        let caller_display = self
+            .norm_caller_display
+            .get_or_insert_with(|| normalize_def_path_cow(self.raw.caller_display));
+        path_ends_with(caller_display, path)
+    }
+
+    fn matches_file(&mut self, file: &str) -> bool {
+        let path = self.slash_file.get_or_insert_with(|| {
+            if self.raw.file.contains('\\') {
+                Cow::Owned(self.raw.file.replace('\\', "/"))
+            } else {
+                Cow::Borrowed(self.raw.file)
+            }
+        });
+        ends_with_file(path, file)
     }
 }
 
@@ -140,14 +234,10 @@ impl Callee {
         }
     }
 
-    fn matches(&self, callee: &CalleeNames<'_>) -> bool {
+    fn matches(&self, callee: &mut PreparedCallee<'_>) -> bool {
         match self {
-            Self::Path(path) => {
-                path_ends_with(&normalize_def_path(callee.def_path), path)
-                    || path_ends_with(&normalize_def_path(callee.cache_key), path)
-                    || callee.link_symbol == Some(path.as_str())
-            }
-            Self::Instance(name) => path_ends_with(&compact(callee.display), name),
+            Self::Path(path) => callee.matches_path(path),
+            Self::Instance(name) => callee.matches_instance(name),
         }
     }
 }
@@ -167,15 +257,11 @@ impl SiteFilter {
         Self::Caller(normalize_def_path(text))
     }
 
-    fn matches(&self, site: &Site<'_>) -> bool {
+    fn matches(&self, site: &mut PreparedSite<'_>) -> bool {
         match self {
-            Self::Caller(path) => {
-                path_ends_with(&normalize_def_path(site.caller_path), path)
-                    || path_ends_with(&normalize_def_path(site.caller_display), path)
-            }
+            Self::Caller(path) => site.matches_caller(path),
             Self::Line { file, line } => {
-                (site.lines.0..=site.lines.1).contains(line)
-                    && ends_with_file(&site.file.replace('\\', "/"), file)
+                (site.raw.lines.0..=site.raw.lines.1).contains(line) && site.matches_file(file)
             }
         }
     }

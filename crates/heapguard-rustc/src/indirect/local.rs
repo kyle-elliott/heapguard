@@ -7,15 +7,15 @@
 //! local, and so does a cast that makes a function pointer of a value that holds none.
 
 use super::{
-    CrateIndirectIndex, FnPtrLattice, ForwardingFlags, MAX_RETURN_DEPTH, ParamSpec, SpecCall,
-    UnsizeLattice, build_call_spec_context, classify_forwarding_call,
+    CrateIndirectIndex, FnPtrLattice, ForwardingFlags, MAX_RETURN_DEPTH, MAX_UNSIZE_TARGETS,
+    ParamSpec, SpecCall, UnsizeLattice, build_call_spec_context, classify_forwarding_call,
     extract_const_provenance_facts, extract_static_def_id, is_const_table_method_name,
-    join_fn_known, join_fn_lattice, join_unsize_known, join_unsize_known_slice,
-    join_unsize_lattice, operand_const_fns, operand_static_def_id, place_field_target,
-    resolve_fn_def_instance,
+    join_fn_known, join_fn_lattice, join_map_from_key, join_unsize_known, join_unsize_known_slice,
+    operand_static_def_id, place_field_target, resolve_fn_def_instance,
 };
 use crate::rustc_util::{
-    instantiate_ty, is_formatter_adt, is_plain_or_deref_place, is_stdlib_crate, resolve_env,
+    instantiate_ty, is_formatter_adt, is_plain_or_deref_place, is_stdlib_crate,
+    operand_plain_local, resolve_env, unwrap_closure_shim,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
@@ -144,6 +144,14 @@ impl<'tcx> LocalIndirectFacts<'tcx> {
         self.unsize_types.get(&local).and_then(UnsizeLattice::known)
     }
 
+    /// The concrete unsized types of `place`, only when `place` is a plain local or `*local`
+    /// (preventing field projections from inheriting a parent wrapper's `dyn` type).
+    pub(super) fn place_unsize(&self, place: &Place<'tcx>) -> Option<&UnsizeLattice<'tcx>> {
+        is_plain_or_deref_place(place)
+            .then(|| self.unsize_types.get(&place.local))
+            .flatten()
+    }
+
     /// Look up known closed set of concrete callable instances for a place (local or projected field).
     pub(crate) fn get_fn_targets(&self, place: &Place<'tcx>) -> Option<&[Instance<'tcx>]> {
         self.fn_targets
@@ -178,17 +186,23 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 continue;
             };
             for (index, arg) in args.iter().enumerate() {
-                let (Operand::Copy(borrow) | Operand::Move(borrow)) = &arg.node else {
+                let Some(local) = operand_plain_local(&arg.node) else {
                     continue;
                 };
-                // Its one assignment and this use.
-                if borrow.projection.is_empty()
-                    && uses.0[borrow.local.as_usize()] == 2
+                // Only references/pointers can be receiver borrows; check use count before resolving.
+                if uses.0[local.as_usize()] == 2
+                    && matches!(
+                        self.body.local_decls[local].ty.kind(),
+                        TyKind::Ref(..) | TyKind::RawPtr(..)
+                    )
                     && self.keeps_argument_fns(func, args, index)
                 {
-                    receivers.insert(borrow.local);
+                    receivers.insert(local);
                 }
             }
+        }
+        if receivers.is_empty() {
+            return receivers;
         }
         // `_11 = &mut _6; _10 = &mut (*_11); next(move _10)`: the reborrow of a borrow whose
         // one use it is keeps what that borrow keeps.
@@ -350,14 +364,13 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
 
     /// `local` takes the function pointers of `src`.
     fn fns_of_local(&mut self, local: mir::Local, src: mir::Local) {
-        if let Some(src_lat) = self.facts.fn_targets.get(&src).cloned() {
-            join_fn_lattice(
-                &mut self.facts.fn_targets,
-                local,
-                &src_lat,
-                self.facts.max_fn_targets,
-            );
-        } else {
+        if !join_map_from_key(
+            &mut self.facts.fn_targets,
+            local,
+            src,
+            self.facts.max_fn_targets,
+            false,
+        ) {
             self.forget_fns(local);
         }
     }
@@ -546,8 +559,14 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 if let Some(&sdid) = self.facts.static_refs.get(&src.local) {
                     self.facts.static_refs.insert(local, sdid);
                 }
-                if let Some(src_unsize) = self.facts.unsize_types.get(&src.local).cloned() {
-                    join_unsize_lattice(&mut self.facts.unsize_types, local, &src_unsize);
+                if is_plain_or_deref_place(src) {
+                    join_map_from_key(
+                        &mut self.facts.unsize_types,
+                        local,
+                        src.local,
+                        MAX_UNSIZE_TARGETS,
+                        false,
+                    );
                 }
             }
             Operand::Constant(c) => {
@@ -610,26 +629,35 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             // into its `&mut dyn fmt::Write` / `&dyn Trait` field!
             if !resolved_unsize_from_field
                 && super::is_dyn_value_ty(self.tcx, fty)
-                && let Some(src_unsize) = self.facts.unsize_types.get(&src.local).cloned()
+                && join_map_from_key(
+                    &mut self.facts.unsize_types,
+                    local,
+                    src.local,
+                    MAX_UNSIZE_TARGETS,
+                    false,
+                )
             {
-                join_unsize_lattice(&mut self.facts.unsize_types, local, &src_unsize);
                 resolved_unsize_from_field = true;
             }
         }
 
-        if !resolved_fn_from_field
-            && let Some(src_lat) = self.facts.fn_targets.get(&src.local).cloned()
-        {
-            join_fn_lattice(&mut self.facts.fn_targets, local, &src_lat, max_fns);
+        if !resolved_fn_from_field {
+            join_map_from_key(&mut self.facts.fn_targets, local, src.local, max_fns, false);
         }
 
         if !resolved_unsize_from_field {
-            if !is_plain_or_deref_place(src) {
+            if is_plain_or_deref_place(src) {
+                join_map_from_key(
+                    &mut self.facts.unsize_types,
+                    local,
+                    src.local,
+                    MAX_UNSIZE_TARGETS,
+                    false,
+                );
+            } else {
                 self.facts
                     .unsize_types
                     .insert(local, UnsizeLattice::Unknown);
-            } else if let Some(src_unsize) = self.facts.unsize_types.get(&src.local).cloned() {
-                join_unsize_lattice(&mut self.facts.unsize_types, local, &src_unsize);
             }
         }
     }
@@ -644,10 +672,15 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 let (Operand::Copy(p) | Operand::Move(p)) = field_op else {
                     continue;
                 };
-                if let Some(u) = self.facts.unsize_types.get(&p.local).cloned()
-                    && matches!(u, UnsizeLattice::Known(_))
+                if is_plain_or_deref_place(p)
+                    && join_map_from_key(
+                        &mut self.facts.unsize_types,
+                        local,
+                        p.local,
+                        MAX_UNSIZE_TARGETS,
+                        true,
+                    )
                 {
-                    join_unsize_lattice(&mut self.facts.unsize_types, local, &u);
                     got_unsize = true;
                 }
             }
@@ -708,7 +741,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             return None;
         }
         let (def_id, fn_args) = self.fn_def(func)?;
-        let callee = self.resolve(def_id, fn_args)?;
+        let callee = unwrap_closure_shim(self.resolve(def_id, fn_args)?);
         let InstanceKind::Item(callee_def) = callee.def else {
             return None;
         };
@@ -759,21 +792,16 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         };
         let ForwardingFlags {
             static_cell_load,
-            formatter_ctor,
             const_table_fn,
             unsize_forward,
         } = classify_forwarding_call(self.tcx, func, || self.operand_ty(receiver));
-        if !(static_cell_load || formatter_ctor || const_table_fn || unsize_forward) {
+        if !(static_cell_load || const_table_fn || unsize_forward) {
             return (false, false);
         }
 
         let max_fns = self.facts.max_fn_targets;
         let mut propagated_fn = false;
         let mut propagated_unsize = false;
-        let arg0_local = match receiver {
-            Operand::Copy(p) | Operand::Move(p) => Some(p.local),
-            _ => None,
-        };
 
         // 1. `AtomicPtr::load/swap`, `OnceLock::get/get_or_init/get_or_try_init`, `OnceCell::get`,
         //    `LazyLock::force/deref`, `LazyCell::force/deref`
@@ -791,47 +819,37 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             join_fn_known(&mut self.facts.fn_targets, dest, &sfns, max_fns);
             propagated_fn = true;
         }
-        // 2. `core::fmt::Formatter::new` (forwards concrete `&mut dyn fmt::Write`)
-        if formatter_ctor
-            && let Some(src_local) = arg0_local
-            && let Some(u) = self
-                .facts
-                .unsize_types
-                .get(&src_local)
-                .filter(|u| matches!(u, UnsizeLattice::Known(_)))
-                .cloned()
-        {
-            join_unsize_lattice(&mut self.facts.unsize_types, dest, &u);
-            propagated_unsize = true;
+        // 2. Slice/array/Option iterators, accessors & `transmute`
+        if !propagated_fn && const_table_fn {
+            match receiver {
+                Operand::Copy(p) | Operand::Move(p) => {
+                    if self.facts.get_fn_targets(p).is_some() {
+                        join_map_from_key(&mut self.facts.fn_targets, dest, p.local, max_fns, true);
+                        propagated_fn = true;
+                    }
+                }
+                Operand::Constant(c) => {
+                    if let Some(fns) = self.const_facts(c.const_, call_span).known_fns() {
+                        join_fn_known(&mut self.facts.fn_targets, dest, fns, max_fns);
+                        propagated_fn = true;
+                    }
+                }
+                Operand::RuntimeChecks(_) => {}
+            }
         }
-        // 3. Slice/array/Option iterators, accessors & `transmute`
-        if !propagated_fn
-            && const_table_fn
-            && let Some(fns) = operand_const_fns(
-                self.tcx,
-                self.caller_instance,
-                self.typing_env,
-                receiver,
-                &self.facts,
-                call_span,
+        // 3. `Formatter::new`, `Option::unwrap` / `expect` / `as_ref` / `as_deref` / `deref` /
+        //    `Arc::clone` / `Rc::clone` forwarding `dyn` concrete receiver types
+        if unsize_forward
+            && let Operand::Copy(src) | Operand::Move(src) = receiver
+            && is_plain_or_deref_place(src)
+            && join_map_from_key(
+                &mut self.facts.unsize_types,
+                dest,
+                src.local,
+                MAX_UNSIZE_TARGETS,
+                true,
             )
         {
-            join_fn_known(&mut self.facts.fn_targets, dest, &fns, max_fns);
-            propagated_fn = true;
-        }
-        // 4. `Option::unwrap` / `expect` / `as_ref` / `as_deref` / `deref` / `Arc::clone` / `Rc::clone`
-        //    forwarding unsize
-        if !propagated_unsize
-            && unsize_forward
-            && let Some(src_local) = arg0_local
-            && let Some(u) = self
-                .facts
-                .unsize_types
-                .get(&src_local)
-                .filter(|u| matches!(u, UnsizeLattice::Known(_)))
-                .cloned()
-        {
-            join_unsize_lattice(&mut self.facts.unsize_types, dest, &u);
             propagated_unsize = true;
         }
         (propagated_fn, propagated_unsize)

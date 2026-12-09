@@ -75,7 +75,8 @@ impl InPlaceItems {
 /// result may be a `Vec` that std collects in place.
 pub(super) fn is_vec_collect(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     tcx.is_diagnostic_item(sym::iterator_collect_fn, def_id)
-        || (tcx.def_kind(def_id) == DefKind::AssocFn
+        || (tcx.opt_item_name(def_id) == Some(sym::from_iter)
+            && tcx.def_kind(def_id) == DefKind::AssocFn
             && tcx
                 .associated_item(def_id)
                 .trait_item_def_id()

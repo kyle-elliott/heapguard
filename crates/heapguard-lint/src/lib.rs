@@ -230,10 +230,10 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 if span.is_dummy() {
                     continue;
                 }
-                let projected = project_site(site, &analysis.result.witnesses);
-                if !filter.allows(projected.category, projected.cold) {
+                if !filter.allows(LintCategory::from_allocation_kind(site.kind), site.cold) {
                     continue;
                 }
+                let projected = project_site(site, &analysis.result.witnesses);
                 let key = AnchorKey {
                     lo: span.lo(),
                     hi: span.hi(),
@@ -289,9 +289,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 let Some(summary) = analysis.result.summaries.get(&node_id) else {
                     continue;
                 };
-                let passes = summary.effects.is_allocation_free()
-                    || (filter.ignore_cold && summary.hot_effects.is_allocation_free());
-                if !passes {
+                if !summary.is_allocation_free(filter.ignore_cold) {
                     let span = tcx.def_span(owner.to_def_id());
                     let projected = if let Some(site) = &summary.primary_site {
                         let mut p = project_site(site, &analysis.result.witnesses);
@@ -326,6 +324,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 &analysis.result,
                 &skip_nodes,
                 &alloc_free_nodes,
+                filter,
             );
             report.is_bin = tcx.entry_fn(()).is_some();
             self.report = Some(report);
@@ -362,24 +361,11 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
 
     fn check_crate_post(&mut self, cx: &LateContext<'tcx>) {
         if !self.config.quiet {
-            let mut emitted_spans: FxHashSet<(BytePos, BytePos)> = FxHashSet::default();
+            // `self.order` contains unique `AnchorKey { lo, hi }` entries inserted into `pending`.
             for key in &self.order {
                 if let Some(entry) = self.pending.get_mut(key)
-                    && entry.emitted
+                    && !entry.emitted
                 {
-                    emitted_spans.insert((entry.span.lo(), entry.span.hi()));
-                }
-            }
-
-            for key in &self.order {
-                if let Some(entry) = self.pending.get_mut(key) {
-                    if entry.emitted {
-                        continue;
-                    }
-                    if !emitted_spans.insert((entry.span.lo(), entry.span.hi())) {
-                        entry.emitted = true;
-                        continue;
-                    }
                     entry.emitted = true;
                     let owner_hir_id = cx.tcx.local_def_id_to_hir_id(entry.owner);
                     emit_diagnostic(cx, owner_hir_id, entry.span, &entry.projected);
@@ -401,10 +387,12 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
             return;
         }
 
-        // Write optional structured JSON report
         let crate_sym = cx.tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
         let crate_name = crate_sym.as_str();
-        let is_bin = cx.tcx.entry_fn(()).is_some();
+        let is_bin = self
+            .report
+            .as_ref()
+            .map_or_else(|| cx.tcx.entry_fn(()).is_some(), |r| r.is_bin);
 
         if let Some(report) = &self.report {
             let report_path = self.config.report_path.clone().or_else(|| {

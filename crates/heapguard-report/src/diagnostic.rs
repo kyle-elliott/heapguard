@@ -27,6 +27,19 @@ pub enum LintCategory {
 }
 
 impl LintCategory {
+    /// Maps a solver [`AllocationKind`] to its corresponding [`LintCategory`] without formatting
+    /// a diagnostic or witness tree.
+    #[must_use]
+    pub const fn from_allocation_kind(kind: AllocationKind) -> Self {
+        match kind {
+            AllocationKind::Direct => Self::HeapAllocation,
+            AllocationKind::Conditional => Self::HeapConditionalAllocation,
+            AllocationKind::Transitive => Self::HeapTransitiveAllocation,
+            AllocationKind::Reallocation => Self::HeapReallocation,
+            AllocationKind::Deallocation => Self::HeapDeallocation,
+            AllocationKind::Unknown => Self::HeapUnknownEffect,
+        }
+    }
     /// Every lint category in canonical declaration order.
     pub const ALL: [Self; 6] = [
         Self::HeapAllocation,
@@ -106,14 +119,14 @@ impl LintCategory {
     }
 
     #[must_use]
-    /// True for direct or conditional allocation sites originating in the current function.
+    /// True for direct, reallocation, or conditional allocation sites originating in the current
+    /// function.
     pub const fn is_direct_or_conditional(self) -> bool {
         match self {
-            Self::HeapAllocation | Self::HeapConditionalAllocation => true,
-            Self::HeapReallocation
-            | Self::HeapTransitiveAllocation
-            | Self::HeapDeallocation
-            | Self::HeapUnknownEffect => false,
+            Self::HeapAllocation | Self::HeapReallocation | Self::HeapConditionalAllocation => true,
+            Self::HeapTransitiveAllocation | Self::HeapDeallocation | Self::HeapUnknownEffect => {
+                false
+            }
         }
     }
 
@@ -121,12 +134,6 @@ impl LintCategory {
     /// True for unresolved/unknown effect diagnostics.
     pub const fn is_unknown(self) -> bool {
         matches!(self, Self::HeapUnknownEffect)
-    }
-
-    #[must_use]
-    /// True for deallocation-only diagnostics.
-    pub const fn is_deallocation(self) -> bool {
-        matches!(self, Self::HeapDeallocation)
     }
 
     #[must_use]
@@ -230,65 +237,42 @@ pub fn project_site(site: &AllocationSite, witnesses: &WitnessStore) -> Projecte
     let witness = witnesses.get(site.witness);
     let witness_tree = render_witness_tree(witness);
 
-    let (category, headline) = match site.kind {
-        AllocationKind::Direct => {
-            let msg = match &site.size {
-                AbstractSize::Exact(_) | AbstractSize::Interval { .. } => {
-                    format!("Heap allocation · {}", site.size)
-                }
-                AbstractSize::Symbolic(expr) => format!("Heap allocation · {expr}"),
-                AbstractSize::Zero => "Allocation-free".to_owned(),
-                AbstractSize::Unknown => "Heap allocation".to_owned(),
-            };
-            (LintCategory::HeapAllocation, msg)
-        }
+    let category = LintCategory::from_allocation_kind(site.kind);
+    let headline = match site.kind {
+        AllocationKind::Direct => match &site.size {
+            AbstractSize::Exact(_) | AbstractSize::Interval { .. } => {
+                format!("Heap allocation · {}", site.size)
+            }
+            AbstractSize::Symbolic(expr) => format!("Heap allocation · {expr}"),
+            AbstractSize::Zero => "Allocation-free".to_owned(),
+            AbstractSize::Unknown => "Heap allocation".to_owned(),
+        },
         AllocationKind::Conditional => {
-            let msg = match &site.condition {
-                AbstractPredicate::CapacityExhausted => match &site.detail {
-                    Some(detail) => format!("Conditional allocation · {detail}"),
-                    None => "Conditional allocation · capacity exhausted".to_owned(),
-                },
-                AbstractPredicate::IteratorDependent => {
-                    "Potential allocation · iterator-dependent".to_owned()
-                }
-                AbstractPredicate::InputDependent | AbstractPredicate::NonEmptyInput => {
-                    "Potential allocation · input-dependent".to_owned()
-                }
-                AbstractPredicate::BorrowedVariant => {
-                    "Conditional allocation · borrowed variant".to_owned()
-                }
-                AbstractPredicate::NonZeroCapacity => {
-                    "Conditional allocation · capacity > 0".to_owned()
-                }
-                other => format!("Conditional allocation · {}", other.short_label()),
+            let prefix = match &site.condition {
+                AbstractPredicate::IteratorDependent
+                | AbstractPredicate::InputDependent
+                | AbstractPredicate::NonEmptyInput => "Potential allocation",
+                _ => "Conditional allocation",
             };
-            (LintCategory::HeapConditionalAllocation, msg)
+            let label = match (&site.condition, site.detail.as_deref()) {
+                (AbstractPredicate::CapacityExhausted, Some(detail)) => detail,
+                (pred, _) => pred.short_label(),
+            };
+            format!("{prefix} · {label}")
         }
         AllocationKind::Transitive => {
             let edges = site.call_edges.max(1);
             let plural = if edges == 1 { "edge" } else { "edges" };
-            (
-                LintCategory::HeapTransitiveAllocation,
-                format!("Transitive allocation · {edges} call {plural}"),
-            )
+            format!("Transitive allocation · {edges} call {plural}")
         }
-        AllocationKind::Reallocation => {
-            let msg = match &site.condition {
-                AbstractPredicate::CapacityExhausted => {
-                    "Heap reallocation · capacity exhausted".to_owned()
-                }
-                _ => "Heap reallocation".to_owned(),
-            };
-            (LintCategory::HeapReallocation, msg)
-        }
-        AllocationKind::Deallocation => (
-            LintCategory::HeapDeallocation,
-            format!("Heap deallocation · {}", site.target_name),
-        ),
-        AllocationKind::Unknown => (
-            LintCategory::HeapUnknownEffect,
-            format!("Unknown · {}", site.condition.short_label()),
-        ),
+        AllocationKind::Reallocation => match &site.condition {
+            AbstractPredicate::CapacityExhausted => {
+                format!("Heap reallocation · {}", site.condition.short_label())
+            }
+            _ => "Heap reallocation".to_owned(),
+        },
+        AllocationKind::Deallocation => format!("Heap deallocation · {}", site.target_name),
+        AllocationKind::Unknown => format!("Unknown · {}", site.condition.short_label()),
     };
 
     let condition_note = match &site.condition {

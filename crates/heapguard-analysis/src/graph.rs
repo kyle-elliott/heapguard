@@ -179,6 +179,14 @@ pub struct FunctionNode {
     pub is_cold: bool,
     /// The effects of the function itself, without its calls.
     pub local_effects: EffectSummary,
+    /// Explicit hot-path subset of `local_effects` for cached cross-crate summaries (preserves
+    /// mixed hot + cold effects without flattening into `is_cold`).
+    #[serde(default)]
+    pub local_hot_effects: Option<EffectSummary>,
+    /// Call-edge depth recorded in a hydrated cross-crate summary (`Some` iff hydrated from cache,
+    /// so downstream callers still increment `call_edges` and classify as transitive).
+    #[serde(default)]
+    pub cached_call_edges: Option<usize>,
     /// The auxiliary effects of the function itself.
     pub local_extended: ExtendedEffects,
     /// The allocation of the function itself, when it has one.
@@ -192,6 +200,17 @@ impl FunctionNode {
     #[must_use]
     pub fn base_extended_effects(&self) -> ExtendedEffects {
         self.local_extended | ExtendedEffects::from(self.local_effects.may)
+    }
+
+    /// Hot-path local heap effects of this node (none when `is_cold`, else `local_hot_effects`
+    /// when hydrated from a summary cache, else `local_effects`).
+    #[must_use]
+    pub fn local_hot_effects(&self) -> EffectSummary {
+        if self.is_cold {
+            EffectSummary::bottom()
+        } else {
+            self.local_hot_effects.unwrap_or(self.local_effects)
+        }
     }
 }
 
@@ -287,6 +306,8 @@ impl CallGraph {
             is_model_derived: false,
             is_cold: false,
             local_effects: EffectSummary::bottom(),
+            local_hot_effects: None,
+            cached_call_edges: None,
             local_extended: ExtendedEffects::empty(),
             local_fact: None,
             span: SourceSpan::default(),

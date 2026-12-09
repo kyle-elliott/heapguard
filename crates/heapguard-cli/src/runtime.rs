@@ -40,17 +40,24 @@ pub(crate) fn requested_toolchain() -> String {
     }
     let prefix = lint_lib_prefix();
     let installed = env::current_exe().ok().and_then(|exe| {
-        fs::read_dir(exe.parent()?)
+        let mut toolchains: Vec<(std::time::SystemTime, String)> = fs::read_dir(exe.parent()?)
             .ok()?
             .flatten()
-            .find_map(|entry| {
+            .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
-                Some(
-                    name.strip_prefix(&prefix)?
-                        .strip_suffix(env::consts::DLL_SUFFIX)?
-                        .to_owned(),
-                )
+                let tc = name
+                    .strip_prefix(&prefix)?
+                    .strip_suffix(env::consts::DLL_SUFFIX)?
+                    .to_owned();
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, tc))
             })
+            .collect();
+        toolchains.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        toolchains.pop().map(|(_, tc)| tc)
     });
     installed.unwrap_or_else(|| "nightly".to_owned())
 }
@@ -95,6 +102,32 @@ pub(crate) fn discover_runtime(common: &CommonArgs) -> Result<RuntimeEnv> {
     })
 }
 
+/// Candidate build/install directories shared by [`find_lint_library`] and [`find_driver`].
+fn candidate_build_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            dirs.push(parent.join("release"));
+            dirs.push(parent.join("debug"));
+        }
+    }
+    if let Some(ws_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+    {
+        dirs.push(ws_root.join("target").join("release"));
+        dirs.push(ws_root.join("target").join("debug"));
+    }
+    if let Ok(cwd) = env::current_dir() {
+        dirs.push(cwd.join("target").join("release"));
+        dirs.push(cwd.join("target").join("debug"));
+    }
+    dirs
+}
+
 pub(crate) fn find_lint_library(toolchain: &str) -> Result<PathBuf> {
     if let Some(env_path) = env::var_os("HEAPGUARD_LINT_LIB") {
         let p = PathBuf::from(env_path);
@@ -104,28 +137,10 @@ pub(crate) fn find_lint_library(toolchain: &str) -> Result<PathBuf> {
     }
 
     let file_name = lint_lib_file_name(toolchain);
-
-    let mut candidates = Vec::new();
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join(&file_name));
-        if let Some(parent) = dir.parent() {
-            candidates.push(parent.join("release").join(&file_name));
-            candidates.push(parent.join("debug").join(&file_name));
-        }
-    }
-    if let Some(ws_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-    {
-        candidates.push(ws_root.join("target").join("release").join(&file_name));
-        candidates.push(ws_root.join("target").join("debug").join(&file_name));
-    }
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("target").join("release").join(&file_name));
-        candidates.push(cwd.join("target").join("debug").join(&file_name));
-    }
+    let candidates: Vec<PathBuf> = candidate_build_dirs()
+        .into_iter()
+        .map(|d| d.join(&file_name))
+        .collect();
 
     for c in &candidates {
         if c.is_file() {
@@ -143,16 +158,26 @@ pub(crate) fn find_lint_library(toolchain: &str) -> Result<PathBuf> {
     );
 }
 
-/// The Dylint driver: the `dylint-driver` built beside this executable (a workspace build of
-/// heapguard, whose `heapguard-driver` package builds it for the same toolchain), else the one that
-/// `install.ps1`/`install.sh` install in `~/.dylint_drivers/<toolchain>/`.
+/// The Dylint driver: the `dylint-driver` built beside this executable or in the workspace target
+/// directories, else under `$DYLINT_HOME/drivers/<toolchain>/`, else `~/.dylint_drivers/<toolchain>/`.
 pub(crate) fn find_driver(toolchain: &str) -> Result<PathBuf> {
     let driver_name = format!("dylint-driver{}", env::consts::EXE_SUFFIX);
-    let sibling = env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join(&driver_name)));
-    if let Some(sibling) = sibling.filter(|p| p.is_file()) {
-        return Ok(sibling);
+    for dir in candidate_build_dirs() {
+        let candidate = dir.join(&driver_name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    if let Some(dylint_home) = env::var_os("DYLINT_HOME") {
+        let driver_dir = PathBuf::from(dylint_home).join("drivers").join(toolchain);
+        let with_exe = driver_dir.join(&driver_name);
+        if with_exe.is_file() {
+            return Ok(with_exe);
+        }
+        let plain = driver_dir.join("dylint-driver");
+        if plain.is_file() {
+            return Ok(plain);
+        }
     }
     let home = env::var_os("USERPROFILE")
         .or_else(|| env::var_os("HOME"))

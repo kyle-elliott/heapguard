@@ -10,20 +10,18 @@ use super::{
     resolve_fn_def_instance, spec,
 };
 use crate::rustc_util::{
-    call_func_def_path, instantiate_ty, is_analyzable_body_owner, is_stdlib_crate,
+    call_fn_def_id, instantiate_ty, is_analyzable_body_kind, is_analyzable_body_owner,
+    is_concrete_monomorphic, is_private_in_defining_crate, is_sysroot_crate,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE};
-use rustc_middle::middle::privacy::EffectiveVisibilities;
 use rustc_middle::mir::{
     self, AggregateKind, BasicBlockData, Body, Operand, Place, Rvalue, StatementKind,
     TerminatorKind,
 };
-use rustc_middle::ty::{
-    self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
-};
-use rustc_span::Span;
+use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
+use rustc_span::{Span, sym};
 use std::cell::RefCell;
 
 /// Mutable flow tables populated for `LOCAL_CRATE` at startup and extended lazily for upstream
@@ -59,14 +57,10 @@ pub(crate) struct CrateIndirectIndex<'tcx> {
 }
 
 /// The state of [`CrateIndirectIndex::build`] or an on-demand upstream crate scan.
-pub(super) struct IndexBuilder<'a, 'tcx> {
+pub(super) struct IndexBuilder<'tcx> {
     pub(super) tcx: TyCtxt<'tcx>,
     /// The crate currently being scanned (`LOCAL_CRATE` or an upstream dependency).
     pub(super) target_crate: CrateNum,
-    /// The crate is a local binary, so none of its items is exported.
-    pub(super) is_bin: bool,
-    /// Export visibility table for `LOCAL_CRATE` (`None` when scanning an external crate).
-    pub(super) vis: Option<&'a EffectiveVisibilities>,
     /// The index without facts, for the bodies that the scan reads on its own.
     pub(super) empty: CrateIndirectIndex<'tcx>,
     pub(super) tables: IndexTables<'tcx>,
@@ -99,8 +93,6 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
         let mut builder = IndexBuilder {
             tcx,
             target_crate: LOCAL_CRATE,
-            is_bin: tcx.entry_fn(()).is_some(),
-            vis: Some(tcx.effective_visibilities(())),
             empty: Self::new(max_fn_targets, false),
             tables: IndexTables::default(),
             max_fn_targets,
@@ -108,7 +100,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
         builder.tables.indexed_crates.insert(LOCAL_CRATE);
         builder.seed_local_statics();
         for local_def_id in tcx.hir_body_owners() {
-            builder.scan_item(local_def_id.to_def_id());
+            builder.scan_local_item(local_def_id.to_def_id());
         }
         Self {
             tables: RefCell::new(builder.tables),
@@ -164,7 +156,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
     ) -> Option<Vec<Instance<'tcx>>> {
         if !static_did.is_local()
             && self.allow_external
-            && is_closed_external_static(tcx, static_did)
+            && is_private_in_defining_crate(tcx, static_did)
         {
             self.ensure_external_crate_indexed(tcx, static_did.krate);
         }
@@ -185,7 +177,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
     ) -> Option<Vec<Instance<'tcx>>> {
         if !adt_did.is_local()
             && self.allow_external
-            && is_closed_external_adt_field(tcx, adt_did, field_idx)
+            && is_closed_adt_field(tcx, adt_did, field_idx)
         {
             self.ensure_external_crate_indexed(tcx, adt_did.krate);
         }
@@ -206,7 +198,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
     ) -> Option<Vec<Ty<'tcx>>> {
         if !adt_did.is_local()
             && self.allow_external
-            && is_closed_external_adt_field(tcx, adt_did, field_idx)
+            && is_closed_adt_field(tcx, adt_did, field_idx)
         {
             self.ensure_external_crate_indexed(tcx, adt_did.krate);
         }
@@ -225,51 +217,48 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
             return;
         }
         self.tables.borrow_mut().indexed_crates.insert(cnum);
-        let root_did = cnum.as_def_id();
-        if is_stdlib_crate(tcx, root_did) || tcx.crate_name(cnum).as_str() == "proc_macro" {
+        if is_sysroot_crate(tcx, cnum) {
             return;
         }
 
         let mut builder = IndexBuilder {
             tcx,
             target_crate: cnum,
-            is_bin: false,
-            vis: None,
             empty: Self::new(self.max_fn_targets, false),
             tables: IndexTables::default(),
             max_fn_targets: self.max_fn_targets,
         };
 
         let def_count = tcx.num_extern_def_ids(cnum);
-        let mut body_items = Vec::new();
+        let mut mir_items: Vec<(DefId, bool)> = Vec::new();
         for idx in 0..def_count {
             let def_id = DefId {
                 krate: cnum,
                 index: DefIndex::from_usize(idx),
             };
             let kind = tcx.def_kind(def_id);
-            match kind {
-                DefKind::Fn | DefKind::AssocFn | DefKind::Closure => {
-                    if tcx.is_foreign_item(def_id)
-                        || (matches!(kind, DefKind::AssocFn)
-                            && is_bodyless_trait_assoc(tcx, def_id))
-                    {
-                        continue;
-                    }
-                    // Soundness guard: if any body in the upstream crate lacks encoded MIR (e.g.
-                    // `--mode fast`), we cannot know all writes to its private statics/fields.
-                    if !tcx.is_mir_available(def_id) {
-                        return;
-                    }
-                    body_items.push(def_id);
+            if is_analyzable_body_kind(kind) {
+                if tcx.is_foreign_item(def_id)
+                    || (matches!(kind, DefKind::AssocFn) && is_bodyless_trait_assoc(tcx, def_id))
+                {
+                    continue;
                 }
+                // Soundness guard: if any body in the upstream crate lacks encoded MIR (e.g.
+                // `--mode fast`), we cannot know all writes to its private statics/fields.
+                if !tcx.is_mir_available(def_id) {
+                    return;
+                }
+                mir_items.push((def_id, false));
+                continue;
+            }
+            match kind {
                 DefKind::Static { nested: false, .. } => {
                     if tcx.is_foreign_item(def_id) {
                         continue;
                     }
-                    builder.seed_static(def_id);
-                    if tcx.is_mir_available(def_id) {
-                        body_items.push(def_id);
+                    let frozen = builder.seed_static(def_id);
+                    if frozen && tcx.is_mir_available(def_id) {
+                        mir_items.push((def_id, true));
                     }
                 }
                 DefKind::Const | DefKind::AssocConst => {
@@ -285,7 +274,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
                     }
                     if has_type_or_const_params(tcx, def_id) {
                         if tcx.trivial_const(def_id).is_none() {
-                            body_items.push(def_id);
+                            mir_items.push((def_id, true));
                         }
                     } else {
                         builder.seed_const(def_id, const_ty);
@@ -295,8 +284,13 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
             }
         }
 
-        for def_id in body_items {
-            builder.scan_item(def_id);
+        for (def_id, is_const_like) in mir_items {
+            let body = if is_const_like {
+                tcx.mir_for_ctfe(def_id)
+            } else {
+                tcx.optimized_mir(def_id)
+            };
+            builder.scan_mir_body(def_id, body, is_const_like);
         }
 
         let mut dst = self.tables.borrow_mut();
@@ -320,65 +314,28 @@ fn is_bodyless_trait_assoc(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
         && !tcx.defaultness(def_id).has_value()
 }
 
-/// Returns true if an external `static` is non-public (`pub(crate)` or private), so no crate
-/// outside its defining crate can write to it.
-fn is_closed_external_static(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    !def_id.is_local() && !tcx.visibility(def_id).is_public()
-}
-
-/// Returns true if an external struct field belongs to a non-public struct or is itself non-public,
-/// so no crate outside its defining crate can construct or assign that field.
-fn is_closed_external_adt_field(tcx: TyCtxt<'_>, adt_did: DefId, field_idx: usize) -> bool {
-    if adt_did.is_local() {
+/// Returns true if a struct field belongs to a struct private to its defining crate or is itself
+/// private to its defining crate, so no outside crate can construct or assign that field.
+fn is_closed_adt_field(tcx: TyCtxt<'_>, adt_did: DefId, field_idx: usize) -> bool {
+    let adt_def = tcx.adt_def(adt_did);
+    if !adt_def.is_struct() {
         return false;
     }
-    if !tcx.visibility(adt_did).is_public() {
-        return true;
-    }
-    let adt_def = tcx.adt_def(adt_did);
-    adt_def.is_struct()
-        && adt_def
-            .non_enum_variant()
-            .fields
-            .iter()
-            .nth(field_idx)
-            .is_some_and(|f| !tcx.visibility(f.did).is_public())
+    let Some(field) = adt_def.non_enum_variant().fields.iter().nth(field_idx) else {
+        return false;
+    };
+    is_private_in_defining_crate(tcx, adt_did) || is_private_in_defining_crate(tcx, field.did)
 }
 
-impl<'tcx> IndexBuilder<'_, 'tcx> {
+impl<'tcx> IndexBuilder<'tcx> {
     /// No crate outside `self.target_crate` can write the static.
     pub(super) fn is_closed_static(&self, def_id: DefId) -> bool {
-        if def_id.krate != self.target_crate {
-            return false;
-        }
-        if let Some(local_id) = def_id.as_local() {
-            self.is_bin || self.vis.is_some_and(|v| !v.is_exported(local_id))
-        } else {
-            is_closed_external_static(self.tcx, def_id)
-        }
+        def_id.krate == self.target_crate && is_private_in_defining_crate(self.tcx, def_id)
     }
 
     /// No crate outside `self.target_crate` can write the field.
     pub(super) fn is_closed_adt_field(&self, adt_did: DefId, field_idx: usize) -> bool {
-        if adt_did.krate != self.target_crate {
-            return false;
-        }
-        if let Some(local_adt) = adt_did.as_local() {
-            if self.is_bin || self.vis.is_some_and(|v| !v.is_exported(local_adt)) {
-                return true;
-            }
-            let adt_def = self.tcx.adt_def(adt_did);
-            adt_def.is_struct()
-                && adt_def
-                    .non_enum_variant()
-                    .fields
-                    .iter()
-                    .nth(field_idx)
-                    .and_then(|f| f.did.as_local())
-                    .is_some_and(|f_local| self.vis.is_some_and(|v| !v.is_exported(f_local)))
-        } else {
-            is_closed_external_adt_field(self.tcx, adt_did, field_idx)
-        }
+        adt_did.krate == self.target_crate && is_closed_adt_field(self.tcx, adt_did, field_idx)
     }
 
     /// Normalizes fn instances stored in whole-crate tables so polymorphic non-closure items
@@ -393,78 +350,63 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
     ) {
         let mut normalized = Vec::with_capacity(fns.len());
         for &inst in fns {
-            if inst.args.has_param()
-                || inst.args.has_infer()
-                || inst.args.has_placeholders()
-                || inst.args.has_escaping_bound_vars()
+            if is_concrete_monomorphic(inst.args) {
+                normalized.push(inst);
+            } else if let ty::InstanceKind::Item(def_id) = inst.def
+                && !tcx.is_closure_like(def_id)
             {
                 // `GenericArgs::identity_for_item` on a closure replaces its signature slot with
                 // a raw `TyKind::Param`, so never normalize closure instances that way.
-                if let ty::InstanceKind::Item(def_id) = inst.def
-                    && !tcx.is_closure_like(def_id)
-                {
-                    normalized.push(Instance::new_raw(
-                        def_id,
-                        GenericArgs::identity_for_item(tcx, def_id),
-                    ));
-                } else {
-                    map.insert(key, FnPtrLattice::Unknown);
-                    return;
-                }
+                normalized.push(Instance::new_raw(
+                    def_id,
+                    GenericArgs::identity_for_item(tcx, def_id),
+                ));
             } else {
-                normalized.push(inst);
+                map.insert(key, FnPtrLattice::Unknown);
+                return;
             }
         }
         join_fn_known(map, key, &normalized, max_fn_targets);
     }
 
-    /// Records the writes of one function, closure, `static`, or `const` into closed statics and
-    /// struct fields (including hand-rolled vtables like `bytes::Vtable`).
-    fn scan_item(&mut self, def_id: DefId) {
+    /// Records the writes of one local function, closure, `static`, or `const` into closed
+    /// statics and struct fields (including hand-rolled vtables like `bytes::Vtable`).
+    fn scan_local_item(&mut self, def_id: DefId) {
         let tcx = self.tcx;
         let kind = tcx.def_kind(def_id);
-        let (body, is_const_like) = if is_analyzable_body_owner(tcx, def_id) {
+        if is_analyzable_body_owner(tcx, def_id) {
             // `#[derive(Clone)]` only copies existing fields from `&self` into a new `Self`
             // without introducing any new `fn_ptr` or `dyn` concrete types; scanning it with
             // an empty index would spuriously self-poison `#[derive(Clone)]` structs!
-            if def_id.is_local()
+            if tcx.opt_item_name(def_id) == Some(sym::clone)
                 && crate::span::is_from_derive_macro(tcx.def_span(def_id))
-                && tcx.def_path_str(def_id).ends_with("::clone")
             {
                 return;
             }
-            (tcx.optimized_mir(def_id), false)
-        } else if matches!(
+            self.scan_mir_body(def_id, tcx.optimized_mir(def_id), false);
+            return;
+        }
+        if matches!(
             kind,
             DefKind::Static { nested: false, .. } | DefKind::Const | DefKind::AssocConst
-        ) && (!matches!(kind, DefKind::AssocConst)
-            || !is_bodyless_trait_assoc(tcx, def_id))
+        ) && (!matches!(kind, DefKind::AssocConst) || !is_bodyless_trait_assoc(tcx, def_id))
             && !tcx.is_foreign_item(def_id)
-            && (def_id.is_local()
-                || (matches!(kind, DefKind::Const | DefKind::AssocConst)
-                    && has_type_or_const_params(tcx, def_id)
-                    && tcx.trivial_const(def_id).is_none())
-                || tcx.is_mir_available(def_id))
         {
-            // A `static mut` or a `static` with interior mutability (`!Freeze`, e.g. containing
-            // `AtomicUsize` / `UnsafeCell`) has writable memory: never trust its initializer as
-            // immutable struct-field provenance, and poison the struct's closed fields instead.
             if let DefKind::Static { mutability, .. } = kind {
-                let env = TypingEnv::non_body_analysis(tcx, def_id);
-                let static_ty = tcx
-                    .type_of(def_id)
-                    .instantiate_identity()
-                    .skip_normalization();
-                if mutability.is_mut() || !static_ty.is_freeze(tcx, env) {
-                    self.poison_struct_fields(static_ty);
+                let (static_ty, _) = self.static_type_and_env(def_id);
+                if !self.is_frozen_static(def_id, mutability, static_ty) {
+                    // Already poisoned by `seed_local_statics`; never trust non-frozen MIR.
                     return;
                 }
             }
-            (tcx.mir_for_ctfe(def_id), true)
-        } else {
-            return;
-        };
+            self.scan_mir_body(def_id, tcx.mir_for_ctfe(def_id), true);
+        }
+    }
 
+    /// Scans one MIR body (`optimized_mir` or `mir_for_ctfe`) for writes into closed statics and
+    /// closed struct fields.
+    fn scan_mir_body(&mut self, def_id: DefId, body: &Body<'tcx>, is_const_like: bool) {
+        let tcx = self.tcx;
         let instance = Instance::new_raw(def_id, GenericArgs::identity_for_item(tcx, def_id));
         let typing_env = TypingEnv::non_body_analysis(tcx, def_id);
         let scanned = ScannedBody {
@@ -562,13 +504,15 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                 op,
                 _,
             ) => {
-                let src_ty = source_ty(op);
-                if matches!(src_ty.peel_refs().kind(), TyKind::Dynamic(..)) {
-                    self.tables
-                        .field_unsize
-                        .insert(field, UnsizeLattice::Unknown);
-                } else {
-                    join_unsize_known(&mut self.tables.field_unsize, field, src_ty);
+                if is_dyn_value_ty(tcx, fty) {
+                    let src_ty = source_ty(op);
+                    if matches!(src_ty.peel_refs().kind(), TyKind::Dynamic(..)) {
+                        self.tables
+                            .field_unsize
+                            .insert(field, UnsizeLattice::Unknown);
+                    } else {
+                        join_unsize_known(&mut self.tables.field_unsize, field, src_ty);
+                    }
                 }
             }
             _ => {
@@ -618,7 +562,8 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             let mut resolved = false;
             match op {
                 Operand::Copy(p) | Operand::Move(p) => {
-                    if let Some(tys) = scanned.facts.get_unsize_set(p.local) {
+                    if let Some(tys) = scanned.facts.place_unsize(p).and_then(UnsizeLattice::known)
+                    {
                         join_unsize_known_slice(&mut self.tables.field_unsize, field, tys);
                         resolved = true;
                     }
@@ -632,12 +577,8 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                         span,
                         self.max_fn_targets,
                     );
-                    if f.complete && !f.vtable_tys.is_empty() {
-                        join_unsize_known_slice(
-                            &mut self.tables.field_unsize,
-                            field,
-                            &f.vtable_tys,
-                        );
+                    if let Some(vtables) = f.known_vtables() {
+                        join_unsize_known_slice(&mut self.tables.field_unsize, field, vtables);
                         resolved = true;
                     }
                 }
@@ -661,20 +602,34 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
         let TerminatorKind::Call { func, args, .. } = &bb_data.terminator.kind else {
             return;
         };
-        let Some(callee_path) = call_func_def_path(tcx, func) else {
+        let Some(callee_did) = call_fn_def_id(func) else {
             return;
         };
+        let Some(method_name) = tcx.opt_item_name(callee_did) else {
+            return;
+        };
+        let name = method_name.as_str();
+        // Fast path: check method name before formatting `def_path_str` on every call in the crate.
+        if !matches!(
+            name,
+            "store"
+                | "swap"
+                | "set"
+                | "compare_exchange"
+                | "compare_exchange_weak"
+                | "get_or_init"
+                | "get_or_try_init"
+        ) {
+            return;
+        }
+        let callee_path = tcx.def_path_str(callee_did);
         let span = bb_data.terminator.source_info.span;
         let (is_atomic_ptr, is_once_cell) = classify_static_cell_path(&callee_path);
-        let store_arg_idx = if (is_atomic_ptr
-            && (callee_path.ends_with("::store") || callee_path.ends_with("::swap")))
-            || (is_once_cell && callee_path.ends_with("::set"))
+        let store_arg_idx = if (is_atomic_ptr && matches!(name, "store" | "swap"))
+            || (is_once_cell && name == "set")
         {
             Some(1usize)
-        } else if is_atomic_ptr
-            && (callee_path.ends_with("::compare_exchange")
-                || callee_path.ends_with("::compare_exchange_weak"))
-        {
+        } else if is_atomic_ptr && matches!(name, "compare_exchange" | "compare_exchange_weak") {
             Some(2usize)
         } else {
             None
@@ -717,8 +672,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
                 }
             }
         } else if is_once_cell
-            && (callee_path.ends_with("::get_or_init")
-                || callee_path.ends_with("::get_or_try_init"))
+            && matches!(name, "get_or_init" | "get_or_try_init")
             && let (Some(target_arg), Some(init_arg)) = (args.first(), args.get(1))
             && let Some(static_did) = closed_static(self, &target_arg.node)
         {
@@ -726,7 +680,7 @@ impl<'tcx> IndexBuilder<'_, 'tcx> {
             let init_ty = instantiate_ty(tcx, scanned.instance, scanned.typing_env, init_ty)
                 .unwrap_or(init_ty);
             let ret_fns = resolve_fn_def_instance(tcx, scanned.typing_env, init_ty)
-                .and_then(|init_inst| self.return_fn_targets(init_inst));
+                .and_then(|init_inst| self.return_fn_targets(init_inst, scanned.typing_env));
             if let Some(ret_fns) = ret_fns {
                 Self::join_table_fns(
                     tcx,
