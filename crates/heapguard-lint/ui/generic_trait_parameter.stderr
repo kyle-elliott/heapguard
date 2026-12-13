@@ -40,5 +40,87 @@ LL |     generic_size(&Heap)
    = note: allocation size: 3 bytes
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
-warning: 3 warnings emitted
+warning: Unknown · trait method of a type parameter
+  --> $DIR/generic_trait_parameter.rs:43:5
+   |
+LL |     o.map(|x| f(x))
+   |     ^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           apply::<F>()
+             └─ std::option::Option::<u32>::map::<u32, {closure@$DIR/generic_trait_parameter.rs:43:11: 43:14}>()
+                  └─ apply::<F>::{closure#0}()
+                       └─ <F as std::ops::Fn<(u32,)>>::call (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+
+warning: Transitive allocation · 4 call edges
+  --> $DIR/generic_trait_parameter.rs:53:5
+   |
+LL |     apply(o, |x| *Box::new(x))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           apply_alloc()
+             └─ apply::<{closure@$DIR/generic_trait_parameter.rs:53:14: 53:17}>()
+                  └─ std::option::Option::<u32>::map::<u32, {closure@$DIR/generic_trait_parameter.rs:43:11: 43:14}>()
+                       └─ apply::<{closure@$DIR/generic_trait_parameter.rs:53:14: 53:17}>::{closure#0}()
+                            └─ apply_alloc::{closure#0}()
+                                 └─ std::boxed::Box::<u32>::new()
+                                      └─ alloc::alloc::exchange_malloc()
+                                           └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/generic_trait_parameter.rs:70:5
+   |
+LL |     add_in_closure!(o, *Box::new(1))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           add_alloc()
+             └─ std::option::Option::<u32>::map::<u32, {closure@$DIR/generic_trait_parameter.rs:59:16: 59:19}>()
+                  └─ add_alloc::{closure#0}()
+                       └─ std::boxed::Box::<u32>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
+warning: Unknown · trait method of a type parameter
+  --> $DIR/generic_trait_parameter.rs:43:15
+   |
+LL |     o.map(|x| f(x))
+   |               ^^^^
+   |
+   = note: allocation witness:
+           apply::<F>::{closure#0}()
+             └─ <F as std::ops::Fn<(u32,)>>::call (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+
+warning: Heap allocation · 4 bytes
+  --> $DIR/generic_trait_parameter.rs:53:19
+   |
+LL |     apply(o, |x| *Box::new(x))
+   |                   ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           apply_alloc::{closure#0}()
+             └─ std::boxed::Box::<u32>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
+warning: Heap allocation · 4 bytes
+  --> $DIR/generic_trait_parameter.rs:70:25
+   |
+LL |     add_in_closure!(o, *Box::new(1))
+   |                         ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           add_alloc::{closure#0}()
+             └─ std::boxed::Box::<u32>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
+warning: 9 warnings emitted
 

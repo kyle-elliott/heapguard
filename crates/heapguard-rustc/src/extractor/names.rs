@@ -5,9 +5,28 @@
 //! module, so the compiler prints `block::alloc::vec::Vec::push`; [`Names`] prints
 //! `alloc::vec::Vec::push` (napbat/heapguard#6).
 
+use crate::rustc_util::append_unprinted_identity;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
 use rustc_middle::ty::{GenericArgs, Instance, Ty, TyCtxt};
+
+/// The key of an instance in the call graph and its name.
+#[derive(Debug)]
+pub(crate) struct InstanceKey {
+    /// The path of the instance with its generic arguments, then `#` and a hash of the
+    /// arguments whose identity the path leaves out, when it leaves out any: each instance has a
+    /// key of its own.
+    pub(crate) key: String,
+    /// The length of the path at the start of `key`.
+    name_len: usize,
+}
+
+impl InstanceKey {
+    /// The path of the instance with its generic arguments: its name in witnesses.
+    pub(crate) fn name(&self) -> &str {
+        &self.key[..self.name_len]
+    }
+}
 
 /// The printer of the names of one crate.
 pub(crate) struct Names<'tcx> {
@@ -55,9 +74,13 @@ impl<'tcx> Names<'tcx> {
         }
     }
 
-    /// The key of an instance in the call graph: its path with its generic arguments.
-    pub(crate) fn instance_key(&self, instance: Instance<'tcx>) -> String {
-        self.with_args(instance.def_id(), instance.args)
+    /// The key of an instance in the call graph: its path with its generic arguments, and a hash
+    /// of the arguments that the path does not tell apart.
+    pub(crate) fn instance_key(&self, instance: Instance<'tcx>) -> InstanceKey {
+        let mut key = self.with_args(instance.def_id(), instance.args);
+        let name_len = key.len();
+        append_unprinted_identity(self.tcx, &mut key, instance.def_id(), instance.args);
+        InstanceKey { key, name_len }
     }
 
     /// The name of a type in witnesses, without the global allocator argument.

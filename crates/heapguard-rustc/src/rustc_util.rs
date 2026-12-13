@@ -3,14 +3,17 @@
 use heapguard_analysis::{FunctionNode, LocalEffectFact};
 use heapguard_models::AbstractSize;
 use heapguard_report::CachedFunctionSummary;
+use rustc_hash::FxHasher;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_middle::mir::{self, Operand, Place};
 use rustc_middle::ty::{
-    self, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind, TypeVisitable,
-    TypeVisitableExt, TypingEnv, Unnormalized,
+    self, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind, TypeSuperVisitable,
+    TypeVisitable, TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
 };
 use rustc_span::sym;
+use std::fmt::Write;
+use std::hash::Hasher;
 
 /// Returns true if `def_id` belongs to `core`, `alloc`, or `std`.
 pub(crate) fn is_stdlib_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
@@ -106,6 +109,123 @@ pub(crate) fn is_concrete_monomorphic<'tcx, T: TypeVisitable<TyCtxt<'tcx>>>(valu
         && !value.has_placeholders()
         && !value.has_escaping_bound_vars()
         && !value.references_error()
+}
+
+/// Appends `#` and a hash to `name`, the printed path of `def_id` with `args`, when the path
+/// does not tell monomorphic `args` apart (napbat/heapguard#14). The compiler prints a local
+/// closure, coroutine or coroutine closure by its span alone, without the generic arguments of
+/// its parent, and a closure that a macro expands by the span in the macro: two instances whose
+/// arguments differ only in such types print alike. Appends nothing to any other path, nor to
+/// the path of a polymorphic instance: those keep sharing a node, whose calls through type
+/// parameters stay unknown, while each monomorphic instance gets one of its own.
+pub(crate) fn append_unprinted_identity<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    name: &mut String,
+    def_id: DefId,
+    args: GenericArgs<'tcx>,
+) {
+    // Every closure-like type prints with `@`: most paths need no walk.
+    if !name.contains('@') || args.has_param() {
+        return;
+    }
+    // The path of a closure shows the arguments of its parent, which determine the others.
+    let printed = if tcx.is_closure_like(def_id) {
+        &args.as_slice()[..tcx.generics_of(def_id).parent_count]
+    } else {
+        args.as_slice()
+    };
+    let mut visitor = UnprintedIdentity { tcx, hasher: None };
+    visitor.visit_args(printed);
+    visitor.append_hash(name);
+}
+
+/// Appends `#` and a hash to `name`, which ends in the printed `ty`, when the printed `ty` does
+/// not tell it apart; see [`append_unprinted_identity`].
+pub(crate) fn append_unprinted_ty_identity<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    name: &mut String,
+    ty: Ty<'tcx>,
+) {
+    if !name.contains('@') || ty.has_param() {
+        return;
+    }
+    let mut visitor = UnprintedIdentity { tcx, hasher: None };
+    ty.visit_with(&mut visitor);
+    visitor.append_hash(name);
+}
+
+/// The visitor of [`append_unprinted_identity`].
+struct UnprintedIdentity<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    /// The hash of the types found so far; `None` before the first.
+    hasher: Option<FxHasher>,
+}
+
+impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for UnprintedIdentity<'tcx> {
+    fn visit_ty(&mut self, ty: Ty<'tcx>) {
+        match *ty.kind() {
+            TyKind::Closure(did, args) => {
+                self.visit_closure_like(ty, did, args.as_closure().parent_args());
+            }
+            TyKind::Coroutine(did, args) => {
+                self.visit_closure_like(ty, did, args.as_coroutine().parent_args());
+            }
+            TyKind::CoroutineClosure(did, args) => {
+                self.visit_closure_like(ty, did, args.as_coroutine_closure().parent_args());
+            }
+            // The arguments of a witness are those of the parent of its coroutine.
+            TyKind::CoroutineWitness(did, args) => {
+                self.visit_closure_like(ty, did, args.as_slice());
+            }
+            _ => ty.super_visit_with(self),
+        }
+    }
+}
+
+impl<'tcx> UnprintedIdentity<'tcx> {
+    fn visit_args(&mut self, args: &[ty::GenericArg<'tcx>]) {
+        for arg in args {
+            arg.visit_with(self);
+        }
+    }
+
+    /// Visits the closure-like type `ty` of `did` with the arguments of its parent, which
+    /// determine its signature and captures. The compiler prints an upstream one with those
+    /// arguments, and a local one by its span alone.
+    fn visit_closure_like(
+        &mut self,
+        ty: Ty<'tcx>,
+        did: DefId,
+        parent_args: &[ty::GenericArg<'tcx>],
+    ) {
+        if !did.is_local() {
+            self.visit_args(parent_args);
+        } else if self.span_prints_alike(did, parent_args) {
+            // The stable hash of the whole type covers the types inside it.
+            self.hasher
+                .get_or_insert_default()
+                .write_u128(self.tcx.type_id_hash(ty).as_u128());
+        }
+    }
+
+    /// Whether the span of the local closure-like `did` may name more than one type: when the
+    /// arguments of its parent hold a type or a constant, or when a macro expanded it (each
+    /// expansion prints the span in the macro; an `async` desugaring keeps the span of its
+    /// source).
+    fn span_prints_alike(&self, did: DefId, parent_args: &[ty::GenericArg<'tcx>]) -> bool {
+        if parent_args.iter().any(|arg| arg.as_region().is_none()) {
+            return true;
+        }
+        let span = self.tcx.def_span(did);
+        span.from_expansion() && span.desugaring_kind().is_none()
+    }
+
+    /// Appends `#` and the hash of the types found to `name`, when any was found.
+    fn append_hash(self, name: &mut String) {
+        if let Some(hasher) = self.hasher {
+            let _ = write!(name, "#{:016x}", hasher.finish());
+        }
+    }
 }
 
 /// Unwraps a closure-to-fn-ptr shim (`InstanceKind::Shim` with first type argument

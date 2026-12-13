@@ -428,10 +428,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         {
             return existing;
         }
-        let base_key = self.names.instance_key(instance);
+        let base = self.names.instance_key(instance);
         let spec_key = (!spec_ctx.is_empty())
-            .then(|| format!("{base_key}{}", format_spec_suffix(self.tcx, spec_ctx)));
-        let key: &str = spec_key.as_deref().unwrap_or(&base_key);
+            .then(|| format!("{}{}", base.key, format_spec_suffix(self.tcx, spec_ctx)));
+        let key: &str = spec_key.as_deref().unwrap_or(&base.key);
 
         if let Some(existing) = self.graph.get_node_by_key(key) {
             if spec_ctx.is_empty() {
@@ -442,7 +442,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
 
         let def_id = instance.def_id();
         let def_path = self.names.model_path(def_id);
-        let display_name = strip_global_alloc_suffix(base_key.clone());
+        let display_name = strip_global_alloc_suffix(base.name().to_owned());
         // Never mark 1-CFA specialized clones as local roots so `CrateReport.functions`
         // counts each local function exactly once.
         let effective_local = is_local && spec_ctx.is_empty();

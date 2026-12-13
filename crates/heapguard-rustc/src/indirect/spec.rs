@@ -5,7 +5,10 @@ use super::{
     CrateIndirectIndex, LocalIndirectFacts, ParamSpec, SpecContext, is_dyn_value_ty,
     operand_const_fns, operand_unsize_ty,
 };
-use crate::rustc_util::{instantiate_ty, is_formatter_adt, operand_plain_local};
+use crate::rustc_util::{
+    append_unprinted_identity, append_unprinted_ty_identity, instantiate_ty, is_formatter_adt,
+    operand_plain_local,
+};
 use rustc_hash::FxHashSet;
 use rustc_middle::mir::{self, Body, Operand};
 use rustc_middle::ty::{Instance, Ty, TyCtxt, TyKind, TypingEnv, Unnormalized};
@@ -141,13 +144,18 @@ pub(crate) fn format_spec_suffix<'tcx>(
         match spec {
             ParamSpec::UnsizeConcrete(ty) => {
                 let _ = write!(out, "p{idx}=dyn:{ty}");
+                append_unprinted_ty_identity(tcx, &mut out, *ty);
             }
             ParamSpec::ConstFns(fns) => {
                 // Every function, in one order: two sets that print alike share one node, and
                 // one set reached in two orders keeps one.
                 let mut names: Vec<String> = fns
                     .iter()
-                    .map(|inst| tcx.def_path_str_with_args(inst.def_id(), inst.args))
+                    .map(|inst| {
+                        let mut name = tcx.def_path_str_with_args(inst.def_id(), inst.args);
+                        append_unprinted_identity(tcx, &mut name, inst.def_id(), inst.args);
+                        name
+                    })
                     .collect();
                 names.sort_unstable();
                 let _ = write!(out, "p{idx}=fn:[{}]", names.join(","));

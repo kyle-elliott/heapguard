@@ -36,3 +36,36 @@ pub fn heap_size() -> usize {
 pub fn stack_size() -> usize {
     generic_size(&Stack)
 }
+
+/// Passes `f` on in a closure (napbat/heapguard#14): each instance calls the instance of
+/// `Option::map` with its own closure, which the compiler prints alike for every `F`.
+pub fn apply<F: Fn(u32) -> u32>(o: Option<u32>, f: F) -> Option<u32> {
+    o.map(|x| f(x))
+}
+
+/// Resolves to a closure that does not allocate.
+pub fn apply_free(o: Option<u32>) -> Option<u32> {
+    apply(o, |x| x + 1)
+}
+
+/// Resolves to a closure that allocates.
+pub fn apply_alloc(o: Option<u32>) -> Option<u32> {
+    apply(o, |x| *Box::new(x))
+}
+
+/// Adds `$e` in a closure: the closure of each expansion prints with its span in the macro.
+macro_rules! add_in_closure {
+    ($o:expr, $e:expr) => {
+        $o.map(|x| x + $e)
+    };
+}
+
+/// Expands a closure that does not allocate.
+pub fn add_free(o: Option<u32>) -> Option<u32> {
+    add_in_closure!(o, 1)
+}
+
+/// Expands a closure that allocates, which prints like the closure of `add_free`.
+pub fn add_alloc(o: Option<u32>) -> Option<u32> {
+    add_in_closure!(o, *Box::new(1))
+}

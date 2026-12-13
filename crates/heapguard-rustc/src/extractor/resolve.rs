@@ -693,7 +693,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if candidate_spec.is_empty() {
             return none;
         }
-        let base_key = self.names.instance_key(callee_inst);
+        let base_key = self.names.instance_key(callee_inst).key;
         let full_key = format!(
             "{base_key}{}",
             format_spec_suffix(self.tcx, &candidate_spec)
