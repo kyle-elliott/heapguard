@@ -30,7 +30,18 @@ $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 New-Item -ItemType Directory -Force -Path $cargoBin | Out-Null
 Copy-Item -Force (Join-Path $targetDir "cargo-heapguard.exe") (Join-Path $cargoBin "cargo-heapguard.exe")
 
-$lintDll = Join-Path $targetDir "heapguard_lint@$toolchain.dll"
+# `dylint-link` writes the library beside the intermediates: under a configured `build.build-dir`
+# that is `<build-dir>\release`, and a copy in `target\release` may be stale.
+Push-Location $PSScriptRoot
+try {
+    $buildDir = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).build_directory
+} finally {
+    Pop-Location
+}
+if (-not $buildDir) {
+    $buildDir = Join-Path $PSScriptRoot "target"
+}
+$lintDll = Join-Path $buildDir "release\heapguard_lint@$toolchain.dll"
 if (-not (Test-Path $lintDll)) {
     throw "$lintDll was not built (is dylint-link the linker?)"
 }

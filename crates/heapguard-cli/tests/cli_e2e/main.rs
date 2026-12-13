@@ -23,7 +23,7 @@ fn cli_bin() -> PathBuf {
             .expect("profile directory");
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let mut cmd = Command::new(cargo);
+        let mut cmd = Command::new(&cargo);
         cmd.args([
             "build",
             "-p",
@@ -44,8 +44,47 @@ fn cli_bin() -> PathBuf {
             status.success(),
             "`cargo build -p heapguard_lint -p heapguard-driver` failed"
         );
+        copy_lint_library_beside(&cargo, &workspace, target, profile);
     });
     bin
+}
+
+/// Copies the lint library of this build (`heapguard_lint@<toolchain>`) to `<target>/<profile>`,
+/// where `cargo-heapguard` looks for it. `dylint-link` writes it beside the intermediates: under a
+/// configured `build.build-dir` that is `<build-dir>/<profile>`, and an older copy beside the
+/// binary would win.
+fn copy_lint_library_beside(
+    cargo: &std::ffi::OsStr,
+    workspace: &Path,
+    target: &Path,
+    profile: &std::ffi::OsStr,
+) {
+    let out = Command::new(cargo)
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(workspace)
+        .output()
+        .expect("run `cargo metadata`");
+    assert!(out.status.success(), "`cargo metadata` failed");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("`cargo metadata` output");
+    let Some(build_dir) = metadata["build_directory"].as_str() else {
+        return;
+    };
+    let built = Path::new(build_dir).join(profile);
+    let beside = target.join(profile);
+    if built == beside {
+        return;
+    }
+    let prefix = format!("{}heapguard_lint@", std::env::consts::DLL_PREFIX);
+    for entry in fs::read_dir(&built)
+        .expect("read the build directory")
+        .flatten()
+    {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            fs::copy(entry.path(), beside.join(&name)).expect("copy the lint library");
+        }
+    }
 }
 
 fn create_fixture_workspace() -> tempfile::TempDir {

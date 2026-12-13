@@ -31,7 +31,10 @@ cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 mkdir -p "$cargo_bin"
 cp -f "$root/target/release/cargo-heapguard" "$cargo_bin/cargo-heapguard"
 
-lint_lib="$root/target/release/libheapguard_lint@$toolchain$dll_suffix"
+# `dylint-link` writes the library beside the intermediates: under a configured `build.build-dir`
+# that is `<build-dir>/release`, and a copy in `target/release` may be stale.
+build_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"build_directory":"\([^"]*\)".*/\1/p')
+lint_lib="${build_dir:-$root/target}/release/libheapguard_lint@$toolchain$dll_suffix"
 if [ ! -f "$lint_lib" ]; then
     echo "$lint_lib was not built (is dylint-link the linker?)" >&2
     exit 1
