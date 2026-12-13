@@ -20,6 +20,12 @@ pub(crate) fn is_stdlib_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     )
 }
 
+/// Returns true if `def_id` belongs to `hashbrown`, the hash table behind the `HashMap` of the
+/// standard library and behind `indexmap`: the models describe its probes.
+pub(crate) fn is_hashbrown_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    tcx.crate_name(def_id.krate).as_str() == "hashbrown"
+}
+
 /// Returns true if `def_id` belongs to `proc_macro`.
 pub(crate) fn is_proc_macro_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     tcx.crate_name(def_id.krate).as_str() == "proc_macro"

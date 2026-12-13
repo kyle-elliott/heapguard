@@ -18,8 +18,8 @@ use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_
 use crate::cold::mark_cold_only_closures;
 use crate::indirect::{CrateIndirectIndex, ParamSpec, SpecContext, format_spec_suffix};
 use crate::rustc_util::{
-    apply_cached_summary, canonical_def_key, is_analyzable_body_owner, is_proc_macro_crate,
-    is_stdlib_crate,
+    apply_cached_summary, canonical_def_key, is_analyzable_body_owner, is_hashbrown_crate,
+    is_proc_macro_crate, is_stdlib_crate,
 };
 use crate::span::to_source_span;
 use facts::{build_call_type_context, has_alloc_free_marker, is_known_pure_stdlib};
@@ -458,6 +458,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             || is_foreign_ffi
             || link_sym.is_some()
             || !self.models.custom_allocators.is_empty()
+            || is_hashbrown_crate(self.tcx, def_id)
         {
             let mut type_ctx = if in_std {
                 build_call_type_context(self.tcx, &self.names, typing_env, instance, &def_path)

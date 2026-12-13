@@ -101,6 +101,9 @@ pub enum CollectionOp {
     HashMapInsert,
     /// `HashMap::reserve`: grows when the spare capacity is short.
     HashMapReserve,
+    /// A probe of a hash table for a key (hashbrown's `RawTableInner::find_inner`): never
+    /// allocates and keeps the table.
+    HashTableProbe,
     /// `VecDeque::new`: never allocates.
     VecDequeNew,
     /// `VecDeque::with_capacity`: allocates unless the capacity is zero.
@@ -166,6 +169,7 @@ impl CollectionOp {
             | Self::HashMapNew
             | Self::HashMapWithCapacity
             | Self::HashMapInsert
+            | Self::HashTableProbe
             | Self::VecDequeNew
             | Self::VecDequeWithCapacity
             | Self::VecDequePush
@@ -247,7 +251,9 @@ pub enum CompanionKind {
         /// Signature parameter index of the `IntoIterator` input.
         arg_idx: usize,
     },
-    /// `Vec::resize_with`: invokes `FnMut::call_mut` on the closure parameter.
+    /// `Vec::resize_with`: invokes `FnMut::call_mut` on the closure parameter. A
+    /// `&mut dyn FnMut` parameter (hashbrown's `RawTableInner::find_inner`) is called through the
+    /// trait object, which resolves to the closure that the call site passes.
     FnMutArg {
         /// Signature parameter index of the `FnMut` closure.
         arg_idx: usize,

@@ -150,7 +150,8 @@ impl Query<'_> {
         None
     }
 
-    /// `HashMap<K, V>` and `HashSet<T>` construction and growth.
+    /// `HashMap<K, V>` and `HashSet<T>` construction and growth, and the probes of hashbrown's
+    /// table for a key.
     pub(super) fn hash_maps(&self) -> Option<SemanticModelSummary> {
         if matches!(
             self.norm,
@@ -220,6 +221,26 @@ impl Query<'_> {
                 | "std::collections::hash::set::HashSet::clear"
         ) {
             return Some(self.free(CollectionOp::VecClear));
+        }
+
+        // The probe loops of every lookup and insertion: `(&self, hash, eq: &mut dyn FnMut(usize)
+        // -> bool)`. They read the control bytes and call `eq` for each candidate bucket. A model
+        // calls `eq` at the call site, where the closure that compares the keys is known; a walk
+        // of the body would need a specialization for each closure.
+        if matches!(
+            self.norm,
+            "hashbrown::raw::RawTableInner::find_inner"
+                | "hashbrown::raw::RawTableInner::find_or_find_insert_index_inner"
+                | "hashbrown::raw::RawTableInner::find_or_find_insert_slot_inner"
+        ) {
+            return Some(
+                self.free(CollectionOp::HashTableProbe)
+                    .implementation_specific()
+                    .with_companion(CompanionKind::FnMutArg {
+                        arg_idx: 2,
+                        defer_if_allocating: false,
+                    }),
+            );
         }
 
         None

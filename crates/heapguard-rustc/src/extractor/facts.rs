@@ -423,9 +423,11 @@ pub(super) fn modeled_companion_callees<'tcx>(
                 && let Some(fn_mut_trait) = tcx.lang_items().fn_mut_trait()
                 && let Some(call_mut_fn) = assoc_named(tcx, fn_mut_trait, "call_mut")
             {
+                let (self_ty, args_ty) =
+                    dyn_fn_mut_call(tcx, fn_mut_trait, f_ty).unwrap_or((f_ty, tcx.types.unit));
                 out.push(CompanionCall {
                     def_id: call_mut_fn,
-                    args: tcx.mk_args(&[f_ty.into(), tcx.types.unit.into()]),
+                    args: tcx.mk_args(&[self_ty.into(), args_ty.into()]),
                     receiver_arg: Some(arg_idx),
                 });
             }
@@ -459,6 +461,24 @@ pub(super) fn modeled_companion_callees<'tcx>(
         }
     }
     out
+}
+
+/// The trait object and the argument tuple of the `FnMut::call_mut` of a `&mut dyn FnMut(A..)`
+/// parameter `f_ty`. The call is virtual: its resolution devirtualizes it to the type that the
+/// call site unsized to the trait object.
+fn dyn_fn_mut_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    fn_mut_trait: DefId,
+    f_ty: Ty<'tcx>,
+) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
+    let TyKind::Ref(_, object_ty, _) = *f_ty.kind() else {
+        return None;
+    };
+    let TyKind::Dynamic(predicates, _) = object_ty.kind() else {
+        return None;
+    };
+    let principal = tcx.instantiate_bound_regions_with_erased(predicates.principal()?);
+    (principal.def_id == fn_mut_trait).then(|| (object_ty, principal.args.type_at(0)))
 }
 
 pub(super) fn has_alloc_free_marker(tcx: TyCtxt<'_>, def_id: DefId) -> bool {

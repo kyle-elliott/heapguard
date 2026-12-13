@@ -560,7 +560,8 @@ fn handle_collection_call(
         | CollectionOp::Format
         | CollectionOp::ToString
         | CollectionOp::SliceToVec
-        | CollectionOp::RawVecGrow => {}
+        | CollectionOp::RawVecGrow
+        | CollectionOp::HashTableProbe => {}
     }
 }
 

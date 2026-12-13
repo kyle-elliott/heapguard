@@ -53,3 +53,49 @@ pub fn err_through_temp_with_drop(b: u8) -> Result<u8, String> {
         return err;
     }
 }
+
+/// One module for each key type, so that each `HashMap` lookup compares its keys in a closure
+/// of its own, which hashbrown's `RawTableInner::find_inner` calls through
+/// `&mut dyn FnMut(usize) -> bool`. The crate has more of these closures than the 1-CFA
+/// specializations of one function (`MAX_SPECS_PER_NODE`, 32), and each lookup stays
+/// allocation-free.
+macro_rules! key_lookups {
+    ($($key:ident)*) => {
+        $(
+            pub mod $key {
+                use std::collections::HashMap;
+
+                #[derive(Hash, PartialEq, Eq)]
+                pub struct Key(pub u64);
+
+                pub fn get(map: &HashMap<Key, u64>, key: u64) -> Option<u64> {
+                    map.get(&Key(key)).copied()
+                }
+
+                pub fn contains_key(map: &HashMap<Key, u64>, key: u64) -> bool {
+                    map.contains_key(&Key(key))
+                }
+            }
+        )*
+    };
+}
+
+key_lookups!(
+    k00 k01 k02 k03 k04 k05 k06 k07 k08 k09 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19
+    k20 k21 k22 k23 k24 k25 k26 k27 k28 k29 k30 k31 k32 k33 k34 k35 k36 k37 k38 k39
+);
+
+/// A key whose comparison allocates.
+#[derive(Hash, Eq)]
+pub struct BoxedKey(pub u64);
+
+impl PartialEq for BoxedKey {
+    fn eq(&self, other: &Self) -> bool {
+        Box::new(self.0) == Box::new(other.0)
+    }
+}
+
+/// A lookup reports the allocation of the key comparison that hashbrown calls back.
+pub fn get_boxed_key(map: &std::collections::HashMap<BoxedKey, u64>, key: u64) -> Option<u64> {
+    map.get(&BoxedKey(key)).copied()
+}

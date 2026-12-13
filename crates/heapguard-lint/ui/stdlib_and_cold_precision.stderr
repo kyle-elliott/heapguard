@@ -54,6 +54,52 @@ LL |         let err = Err(format!("bad: {b}"));
    = note: `#[warn(heap_conditional_allocation)]` on by default
 
 warning: Heap allocation · 8 bytes
+  --> $DIR/stdlib_and_cold_precision.rs:94:9
+   |
+LL |         Box::new(self.0) == Box::new(other.0)
+   |         ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <BoxedKey as std::cmp::PartialEq>::eq()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/stdlib_and_cold_precision.rs:94:29
+   |
+LL |         Box::new(self.0) == Box::new(other.0)
+   |                             ^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <BoxedKey as std::cmp::PartialEq>::eq()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 7 call edges
+  --> $DIR/stdlib_and_cold_precision.rs:100:5
+   |
+LL |     map.get(&BoxedKey(key)).copied()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           get_boxed_key()
+             └─ std::collections::HashMap::<BoxedKey, u64>::get::<BoxedKey>()
+                  └─ hashbrown::map::HashMap::<BoxedKey, u64, std::hash::RandomState>::get::<BoxedKey>()
+                       └─ hashbrown::raw::RawTable::<(BoxedKey, u64)>::find::<{closure@hashbrown::map::eq$DIRvalent_key<BoxedKey, BoxedKey, u64>::{closure#0}}>()
+                            └─ hashbrown::raw::RawTable::<(BoxedKey, u64)>::find::<{closure@hashbrown::map::eq$DIRvalent_key<BoxedKey, BoxedKey, u64>::{closure#0}}>::{closure#0}()
+                                 └─ hashbrown::map::eq$DIRvalent_key::<BoxedKey, BoxedKey, u64>::{closure#0}()
+                                      └─ <BoxedKey as hashbrown::Eq$DIRvalent<BoxedKey>>::eq$DIRvalent()
+                                           └─ <BoxedKey as std::cmp::PartialEq>::eq()
+                                                └─ std::boxed::Box::<u64>::new()
+                                                     └─ alloc::alloc::exchange_malloc()
+                                                          └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 8 bytes
   --> $DIR/stdlib_and_cold_precision.rs:19:21
    |
 LL |             let _ = Box::new(x);
@@ -66,5 +112,5 @@ LL |             let _ = Box::new(x);
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: 4 warnings emitted
+warning: 7 warnings emitted
 
