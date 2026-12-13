@@ -1,6 +1,6 @@
 //! Soundness of generic `core` calls (`Into`, `Default`, `mem::take`, `Iterator::count`,
-//! `FromResidual`, `fmt::Write`) and modeled stdlib callbacks/clones (`in_place_collect`,
-//! ZST `Vec<()>` ops, preallocated `Vec::resize` / `resize_with` / `extend_from_slice`).
+//! `FromResidual`, `fmt::Write`) and modeled stdlib callbacks/clones (`in_place_collect`, ZST
+//! `Vec<()>` ops, preallocated `resize` / `resize_with` / `extend_from_slice`, `Arc::make_mut`).
 #![crate_type = "lib"]
 
 use core::fmt::Write as _;
@@ -92,4 +92,10 @@ pub fn preallocated_extend_from_slice_clones_string(xs: &[String; 2]) -> Vec<Str
 /// `write!(&mut s, ...)` writes into a growable `String`.
 pub fn write_into_string(s: &mut String, x: u32) {
     let _ = write!(s, "{x}");
+}
+
+/// `Arc::make_mut` of a shared `Arc` clones the payload: the clone of the `Vec<String>` joins
+/// the call.
+pub fn make_mut_clones_shared_payload(a: &mut std::sync::Arc<Vec<String>>) -> usize {
+    std::sync::Arc::make_mut(a).len()
 }

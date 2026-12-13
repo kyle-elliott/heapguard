@@ -1,7 +1,8 @@
 //! The models of the other collections, `collect` and `to_vec`.
 
 use super::{
-    CollectionOp, CompanionKind, ElemCloneSource, InPlaceCollect, Query, SemanticModelSummary,
+    CollectionOp, CompanionKind, CompanionTiming, ElemCloneSource, InPlaceCollect, Query,
+    SemanticModelSummary,
 };
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
@@ -238,7 +239,7 @@ impl Query<'_> {
                     .implementation_specific()
                     .with_companion(CompanionKind::FnMutArg {
                         arg_idx: 2,
-                        defer_if_allocating: false,
+                        timing: CompanionTiming::IfModelFree,
                     }),
             );
         }
@@ -340,7 +341,7 @@ impl Query<'_> {
         ) {
             let companion = CompanionKind::ElemClone {
                 source: ElemCloneSource::FirstTypeArg,
-                defer_if_allocating: false,
+                timing: CompanionTiming::IfModelFree,
             };
             if self.zst {
                 return Some(

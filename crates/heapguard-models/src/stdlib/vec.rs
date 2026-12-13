@@ -1,6 +1,8 @@
 //! The models of `Vec<T>`, its `RawVec` and `Box<T>`.
 
-use super::{CollectionOp, CompanionKind, ElemCloneSource, Query, SemanticModelSummary};
+use super::{
+    CollectionOp, CompanionKind, CompanionTiming, ElemCloneSource, Query, SemanticModelSummary,
+};
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::{AbstractCount, AbstractPredicate, AllocationKind};
 
@@ -92,7 +94,7 @@ impl Query<'_> {
                     CollectionOp::VecExtendFromSlice,
                     CompanionKind::ElemClone {
                         source: ElemCloneSource::InputSliceElem(1),
-                        defer_if_allocating: true,
+                        timing: CompanionTiming::IfProvenFree,
                     },
                 ),
                 "alloc::vec::Vec::extend" => (
@@ -118,12 +120,12 @@ impl Query<'_> {
             let companion = if self.norm == "alloc::vec::Vec::resize" {
                 CompanionKind::ElemClone {
                     source: ElemCloneSource::InputParam(2),
-                    defer_if_allocating: true,
+                    timing: CompanionTiming::IfProvenFree,
                 }
             } else {
                 CompanionKind::FnMutArg {
                     arg_idx: 2,
-                    defer_if_allocating: true,
+                    timing: CompanionTiming::IfProvenFree,
                 }
             };
             if self.zst {
@@ -150,7 +152,7 @@ impl Query<'_> {
         if self.norm == "alloc::vec::Vec::clone" {
             let companion = CompanionKind::ElemClone {
                 source: ElemCloneSource::FirstTypeArg,
-                defer_if_allocating: false,
+                timing: CompanionTiming::IfModelFree,
             };
             if self.zst {
                 return Some(self.free(CollectionOp::VecClone).with_companion(companion));
@@ -178,7 +180,7 @@ impl Query<'_> {
         if self.norm == "alloc::vec::from_elem" {
             let companion = CompanionKind::ElemClone {
                 source: ElemCloneSource::InputParam(0),
-                defer_if_allocating: false,
+                timing: CompanionTiming::IfModelFree,
             };
             if self.zst || self.ctx.const_capacity_arg == Some(0) {
                 return Some(
@@ -277,7 +279,7 @@ impl Query<'_> {
         if self.norm == "alloc::boxed::Box::clone" {
             let companion = CompanionKind::ElemClone {
                 source: ElemCloneSource::FirstTypeArg,
-                defer_if_allocating: false,
+                timing: CompanionTiming::IfModelFree,
             };
             if self.zst {
                 return Some(self.free(CollectionOp::BoxNew).with_companion(companion));

@@ -242,6 +242,19 @@ pub enum ElemCloneSource {
     InputSliceElem(usize),
 }
 
+/// When the walk adds the companion call of a modeled call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CompanionTiming {
+    /// When the model is allocation-free; otherwise the allocation of the model stands for the
+    /// call.
+    IfModelFree,
+    /// Also when abstract interpretation proves the outer call allocation-free (`Vec::resize`).
+    IfProvenFree,
+    /// Always: the companion runs on the path where the model allocates (`Arc::make_mut` clones
+    /// the shared payload into the block that it allocates).
+    Always,
+}
+
 /// Describes the user-supplied iterator, closure, or `Clone` companion call invoked internally by
 /// a modeled standard-library operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -262,8 +275,8 @@ pub enum CompanionKind {
     FnMutArg {
         /// Signature parameter index of the `FnMut` closure.
         arg_idx: usize,
-        /// Only emit when the outer call is proven allocation-free by abstract interpretation.
-        defer_if_allocating: bool,
+        /// When the walk adds the call.
+        timing: CompanionTiming,
     },
     /// `Once::call_once` and `Once::call_once_force`: invoke `FnOnce::call_once` on the closure
     /// parameter, with the argument tuple of its `FnOnce` bound.
@@ -279,30 +292,22 @@ pub enum CompanionKind {
     ElemClone {
         /// Where to extract `T` from the call instance / signature.
         source: ElemCloneSource,
-        /// Only emit when the outer call is proven allocation-free by abstract interpretation.
-        defer_if_allocating: bool,
+        /// When the walk adds the call.
+        timing: CompanionTiming,
     },
 }
 
 impl CompanionKind {
-    /// Whether this companion call should be deferred until abstract interpretation proves the
-    /// outer container call allocation-free.
+    /// When the walk adds this companion call.
     #[must_use]
-    pub const fn defer_if_allocating(self) -> bool {
+    pub const fn timing(self) -> CompanionTiming {
         match self {
-            Self::FnMutArg {
-                defer_if_allocating,
-                ..
-            }
-            | Self::ElemClone {
-                defer_if_allocating,
-                ..
-            } => defer_if_allocating,
+            Self::FnMutArg { timing, .. } | Self::ElemClone { timing, .. } => timing,
             Self::None
             | Self::IteratorNext
             | Self::IntoIterNext { .. }
             | Self::FnOnceArg { .. }
-            | Self::LazyInit => false,
+            | Self::LazyInit => CompanionTiming::IfModelFree,
         }
     }
 }

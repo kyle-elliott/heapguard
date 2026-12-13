@@ -282,6 +282,22 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let has_companions = assumed_by.is_none()
             && (!immediate_companions.is_empty() || !deferred_companions.is_empty());
         let companion_span = has_companions.then(|| source_span.clone());
+        // The companions go first: of two sites of one span with the same priority, the first
+        // is reported, and the companion shows the work that the allocation of the model stands
+        // for (the clone of the payload of `Arc::make_mut`).
+        if let Some(comp_span) = &companion_span
+            && !immediate_companions.is_empty()
+        {
+            self.emit_companions(
+                walk,
+                &immediate_companions,
+                args,
+                raw_span,
+                comp_span,
+                is_cold,
+                is_unwind,
+            );
+        }
         let edge_id = self.record_edge(
             walk,
             target,
@@ -299,29 +315,18 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if let Some(rule) = assumed_by {
             walk.assumed.push((edge_id, rule));
         }
-        if let Some(comp_span) = companion_span {
-            if !immediate_companions.is_empty() {
-                self.emit_companions(
-                    walk,
-                    &immediate_companions,
-                    args,
-                    raw_span,
-                    &comp_span,
-                    is_cold,
-                    is_unwind,
-                );
-            }
-            if !deferred_companions.is_empty() {
-                walk.deferred_companions.push(DeferredCompanion {
-                    edge_id,
-                    companions: deferred_companions,
-                    args,
-                    raw_span,
-                    source_span: comp_span,
-                    is_cold,
-                    is_unwind,
-                });
-            }
+        if let Some(comp_span) = companion_span
+            && !deferred_companions.is_empty()
+        {
+            walk.deferred_companions.push(DeferredCompanion {
+                edge_id,
+                companions: deferred_companions,
+                args,
+                raw_span,
+                source_span: comp_span,
+                is_cold,
+                is_unwind,
+            });
         }
 
         if let Some(op) = op {

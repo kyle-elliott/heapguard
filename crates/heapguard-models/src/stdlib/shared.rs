@@ -1,6 +1,8 @@
 //! The models of the shared and borrowed owners: `Arc<T>`, `Rc<T>` and `Cow<B>`.
 
-use super::{CollectionOp, CompanionKind, ElemCloneSource, Query, SemanticModelSummary};
+use super::{
+    CollectionOp, CompanionKind, CompanionTiming, ElemCloneSource, Query, SemanticModelSummary,
+};
 use crate::types::{AbstractPredicate, AbstractSize};
 
 impl Query<'_> {
@@ -35,6 +37,8 @@ impl Query<'_> {
             );
         }
 
+        // A shared payload is cloned into a new block: the clone of `T` runs when the block is
+        // allocated, so its effects join the call.
         if matches!(
             self.norm,
             "alloc::sync::Arc::make_mut" | "alloc::rc::Rc::make_mut"
@@ -48,7 +52,7 @@ impl Query<'_> {
                 .via(&["alloc::boxed::Box::new", "allocator::allocate"])
                 .with_companion(CompanionKind::ElemClone {
                     source: ElemCloneSource::FirstTypeArg,
-                    defer_if_allocating: false,
+                    timing: CompanionTiming::Always,
                 }),
             );
         }

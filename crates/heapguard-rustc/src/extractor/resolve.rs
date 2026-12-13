@@ -23,8 +23,8 @@ use crate::rustc_util::{
 };
 use heapguard_analysis::{CallTarget, NodeId};
 use heapguard_models::{
-    AbstractSize, CallTypeContext, CollectionOp, CompanionKind, ExtendedEffects, UnresolvedReason,
-    classify_extended_effects,
+    AbstractSize, CallTypeContext, CollectionOp, CompanionKind, CompanionTiming, ExtendedEffects,
+    UnresolvedReason, classify_extended_effects,
 };
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -623,10 +623,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let mut target = CallTarget::Direct(callee_node);
         if is_model_derived {
             if companion != CompanionKind::None {
-                if local_effects.is_allocation_free() || !local_effects.may_allocate() {
+                let model_free =
+                    local_effects.is_allocation_free() || !local_effects.may_allocate();
+                let timing = companion.timing();
+                if model_free || timing == CompanionTiming::Always {
                     immediate_companions =
                         modeled_companion_callees(self.tcx, callee_env, callee_inst, companion);
-                } else if companion.defer_if_allocating() {
+                } else if timing == CompanionTiming::IfProvenFree {
                     deferred_companions =
                         modeled_companion_callees(self.tcx, callee_env, callee_inst, companion);
                 }

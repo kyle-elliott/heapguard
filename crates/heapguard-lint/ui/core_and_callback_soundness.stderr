@@ -249,6 +249,20 @@ LL |     let _ = write!(s, "{x}");
                                            └─ allocator::allocate()
    = note: condition: capacity exhausted
 
+warning: Potential allocation · input-dependent
+  --> $DIR/core_and_callback_soundness.rs:100:5
+   |
+LL |     std::sync::Arc::make_mut(a).len()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           make_mut_clones_shared_payload()
+             └─ <std::vec::Vec<std::string::String> as std::clone::Clone>::clone()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: allocation size: 24 bytes
+
 warning: Heap allocation · 8 bytes
   --> $DIR/core_and_callback_soundness.rs:30:24
    |
@@ -301,5 +315,5 @@ LL |     v.resize_with(4, || Box::new(1u64));
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: 21 warnings emitted
+warning: 22 warnings emitted
 
