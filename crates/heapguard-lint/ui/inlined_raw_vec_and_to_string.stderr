@@ -1,0 +1,30 @@
+warning: Transitive allocation · 1 call edge
+  --> $DIR/inlined_raw_vec_and_to_string.rs:10:5
+   |
+LL |     v.split_off(1)
+   |     ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           split_off_allocates()
+             └─ std::vec::Vec::<u64>::split_off()
+                  └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Potential allocation · input-dependent
+  --> $DIR/inlined_raw_vec_and_to_string.rs:15:5
+   |
+LL |     s.to_string()
+   |     ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           str_to_string_allocates()
+             └─ <str as std::string::ToString>::to_string()
+                  └─ String::from()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: 2 warnings emitted
+

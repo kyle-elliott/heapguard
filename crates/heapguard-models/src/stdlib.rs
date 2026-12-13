@@ -339,6 +339,9 @@ pub struct CallTypeContext {
     /// other than the heap-allocating stdlib unsized types (`str`, `[T]`, `Path`, `OsStr`, `CStr`),
     /// so its MIR (`<B as ToOwned>::to_owned`) should be walked instead.
     pub cow_borrowed_is_unmodeled: bool,
+    /// True when the call is `<str as ToString>::to_string`, whose path is the one of the blanket
+    /// `impl<T: Display> ToString for T`: a copy of the string.
+    pub str_to_string: bool,
 }
 
 /// The target container family of an `Iterator::collect::<B>()` call.

@@ -198,7 +198,7 @@ LL |     Box::new(42u64)
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: Transitive allocation · 5 call edges
+warning: Transitive allocation · 2 call edges
   --> $DIR/cfg_closures_and_async.rs:65:5
    |
 LL |     vec![0u8; n].len()
@@ -208,13 +208,11 @@ LL |     vec![0u8; n].len()
            marked_async_alloc::{closure#0}()
              └─ std::vec::from_elem_global::<u8>()
                   └─ <u8 as std::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
-                       └─ alloc::raw_vec::RawVecInner::try_allocate_in()
-                            └─ <std::alloc::Global as std::alloc::Allocator>::allocate_zeroed()
-                                 └─ std::alloc::Global::alloc_impl_runtime()
-                                      └─ alloc::alloc::__rust_alloc_zeroed()
-                                           └─ __rust_alloc_zeroed()
+                       └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: condition: capacity exhausted
 
-error: Allocation-free violation in `marked_async_alloc` · Transitive allocation · 5 call edges
+error: Allocation-free violation in `marked_async_alloc` · Transitive allocation · 2 call edges
   --> $DIR/cfg_closures_and_async.rs:64:1
    |
 LL | async fn marked_async_alloc(n: usize) -> usize {
@@ -224,11 +222,9 @@ LL | async fn marked_async_alloc(n: usize) -> usize {
            marked_async_alloc::{closure#0}()
              └─ std::vec::from_elem_global::<u8>()
                   └─ <u8 as std::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
-                       └─ alloc::raw_vec::RawVecInner::try_allocate_in()
-                            └─ <std::alloc::Global as std::alloc::Allocator>::allocate_zeroed()
-                                 └─ std::alloc::Global::alloc_impl_runtime()
-                                      └─ alloc::alloc::__rust_alloc_zeroed()
-                                           └─ __rust_alloc_zeroed()
+                       └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: condition: capacity exhausted
    = note: `#[deny(heap_alloc_free_violation)]` on by default
 
 error: aborting due to 1 previous error; 15 warnings emitted

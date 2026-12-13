@@ -115,8 +115,9 @@ impl Query<'_> {
             );
         }
 
-        if self.norm.ends_with("::to_string")
-            && (self.norm.contains("ToString") || self.norm.contains("str::"))
+        if self.ctx.str_to_string
+            || (self.norm.ends_with("::to_string")
+                && (self.norm.contains("ToString") || self.norm.contains("str::")))
         {
             return Some(
                 self.conditional_alloc(

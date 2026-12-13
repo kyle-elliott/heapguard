@@ -86,6 +86,11 @@ pub(super) fn build_call_type_context<'tcx>(
         ctx.zero_alloc_buffer_move = true;
     }
 
+    if is_str_to_string(tcx, instance) {
+        ctx.str_to_string = true;
+        return ctx;
+    }
+
     if is_cow_to_owned_method(tcx, def_id, def_path)
         && let Some(borrowed_ty) = instance.args.types().next()
     {
@@ -106,6 +111,11 @@ pub(super) fn build_call_type_context<'tcx>(
         }
     }
 
+    // The one type argument of `RawVecInner<A>`, which optimized MIR calls once it inlines
+    // `RawVec<T, A>`, is the allocator: the layout of the element is an argument of the call.
+    if def_path.starts_with("alloc::raw_vec::RawVecInner") {
+        return ctx;
+    }
     let Some(first_ty) = instance.args.types().next() else {
         return ctx;
     };
@@ -148,6 +158,28 @@ fn is_cow_to_owned_method(tcx: TyCtxt<'_>, def_id: DefId, def_path: &str) -> boo
 
 fn is_other_modeled_collect_target(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
     is_string_adt(tcx, adt_did) || tcx.is_diagnostic_item(sym::HashMap, adt_did)
+}
+
+/// Whether `instance` is `<str as ToString>::to_string`: the blanket `impl<T: Display + ?Sized>
+/// ToString for T` with `T = str`.
+fn is_str_to_string<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
+    let def_id = instance.def_id();
+    tcx.opt_item_name(def_id) == Some(sym::to_string)
+        && instance
+            .args
+            .types()
+            .next()
+            .is_some_and(|self_ty| matches!(self_ty.kind(), TyKind::Str))
+        && tcx
+            .opt_associated_item(def_id)
+            .and_then(|item| item.trait_item_def_id())
+            .and_then(|trait_item| tcx.trait_of_assoc(trait_item))
+            .is_some_and(|trait_id| {
+                is_alloc_or_std_crate(tcx, trait_id)
+                    && tcx
+                        .opt_item_name(trait_id)
+                        .is_some_and(|name| name.as_str() == "ToString")
+            })
 }
 
 /// Whether `instance` is `<String as From<Box<str>>>::from` or `<String as From<String>>::from`,
