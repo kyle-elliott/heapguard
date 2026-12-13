@@ -53,6 +53,7 @@ pub(super) fn loop_safe_to_collapse(
                 && match call {
                     MirBlockCall::UnknownMutator => true,
                     MirBlockCall::Collection { op, .. } => op.prevents_branching_loop_collapse(),
+                    MirBlockCall::Drop { .. } => false,
                 }
             {
                 return false;

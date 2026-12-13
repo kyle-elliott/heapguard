@@ -1,6 +1,6 @@
-//! Soundness of custom `Drop::drop` implementations and collection capacity tracking
-//! (`Vec::insert`, `VecDeque::reserve`, dynamic `push_str`, `shrink_to_fit`), plus precision
-//! for `VecDeque::clear` and no-op `shrink_to_fit`.
+//! Soundness of custom `Drop::drop` and collection capacity tracking (`Vec::insert`, `reserve`,
+//! dynamic `push_str`, `shrink_to_fit`, runtime bounds: `with_capacity(n)` before `n` pushes),
+//! plus precision for `VecDeque::clear`, no-op `shrink_to_fit` and drops of empty buffers.
 #![crate_type = "lib"]
 
 use std::collections::VecDeque;
@@ -137,4 +137,90 @@ pub fn peek_other_guards(
 /// The last `Arc` of a value drops it.
 pub fn drop_shared(shared: std::sync::Arc<Big>) -> usize {
     shared.0.len()
+}
+
+/// `with_capacity(n)` covers the pushes of a loop over `0..n`.
+pub fn capacity_covers_range_loop(n: usize) -> Vec<u32> {
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        v.push(i as u32);
+    }
+    v
+}
+
+/// `with_capacity(xs.len())` covers the pushes of a loop over `xs`.
+pub fn capacity_covers_slice_loop(xs: &[u32]) -> Vec<u32> {
+    let mut v = Vec::with_capacity(xs.len());
+    for x in xs {
+        v.push(*x);
+    }
+    v
+}
+
+/// `reserve(xs.len())` on a borrowed buffer covers the pushes of a loop over `xs`.
+pub fn reserve_covers_slice_loop(buf: &mut Vec<u32>, xs: &[u32]) {
+    buf.clear();
+    buf.reserve(xs.len());
+    for x in xs {
+        buf.push(*x);
+    }
+}
+
+/// The push after `n` pushes into `with_capacity(n)` may grow, and so may a loop over `0..n + 1`.
+pub fn capacity_exceeded_by_one(n: usize) -> (Vec<u32>, Vec<u32>) {
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        v.push(i as u32);
+    }
+    v.push(0);
+    let mut w = Vec::with_capacity(n);
+    for i in 0..n + 1 {
+        w.push(i as u32);
+    }
+    (v, w)
+}
+
+/// `n` grows between `with_capacity(n)` and the loop over `0..n`, so the pushes may grow.
+pub fn capacity_count_reassigned_before_loop(mut n: usize) -> Vec<u32> {
+    let mut v = Vec::with_capacity(n);
+    n += 1;
+    for i in 0..n {
+        v.push(i as u32);
+    }
+    v
+}
+
+/// Two pushes for each item of `xs` exceed `with_capacity(xs.len())`.
+pub fn capacity_exceeded_by_two_pushes_per_item(xs: &[u32]) -> Vec<u32> {
+    let mut v = Vec::with_capacity(xs.len());
+    for x in xs {
+        v.push(*x);
+        v.push(*x);
+    }
+    v
+}
+
+/// A `Vec::new()` that never grew has no buffer, so its drop frees nothing.
+#[warn(heap_deallocation)]
+pub fn never_pushed_drop_is_free() -> usize {
+    let v: Vec<u32> = Vec::new();
+    v.len()
+}
+
+/// A counted loop that replaces the buffer frees the previous one from its second iteration on.
+#[warn(heap_deallocation)]
+pub fn reassigned_in_counted_loop_drop_deallocates() -> usize {
+    let mut v: Vec<u32> = Vec::new();
+    for _ in 0..3 {
+        v = Vec::with_capacity(10);
+    }
+    v.len()
+}
+
+/// After a push, the drop frees the buffer.
+#[warn(heap_deallocation)]
+pub fn pushed_drop_deallocates() -> usize {
+    let mut v: Vec<u32> = Vec::new();
+    v.push(1);
+    v.len()
 }

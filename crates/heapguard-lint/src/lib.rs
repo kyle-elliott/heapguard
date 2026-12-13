@@ -563,7 +563,7 @@ mod tests {
 
         fs::write(
             ui_dir.join("sample.rs"),
-            r"//! A function that allocates and one that does not.
+            r"//! A function that allocates, one that does not, and one that only frees.
 
 fn alloc_u64() -> Box<u64> {
     Box::new(42u64)
@@ -573,9 +573,14 @@ fn free_fn(x: u64) -> u64 {
     x + 1
 }
 
+fn drop_vec(v: Vec<u64>) -> usize {
+    v.len()
+}
+
 fn main() {
     let _ = alloc_u64();
     let _ = free_fn(1);
+    let _ = drop_vec(Vec::new());
 }
 ",
         )
@@ -598,7 +603,7 @@ LL |     Box::new(42u64)
    = note: `#[warn(heap_allocation)]` on by default
 
 warning: Transitive allocation · 1 call edge
-  --> $DIR/sample.rs:12:13
+  --> $DIR/sample.rs:16:13
    |
 LL |     let _ = alloc_u64();
    |             ^^^^^^^^^^^
@@ -644,6 +649,10 @@ warning: 2 warnings emitted
                 .iter()
                 .any(|f| f.display_name == "free_fn" && f.allocation_free)
         );
+        // A deallocation does not make a function allocating, as for `--deny-alloc`.
+        assert!(report.functions.iter().any(|f| f.display_name == "drop_vec"
+            && f.effects.may_deallocate()
+            && f.allocation_free));
         assert!(
             report
                 .diagnostics

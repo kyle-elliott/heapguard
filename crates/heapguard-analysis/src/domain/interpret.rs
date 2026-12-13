@@ -4,6 +4,7 @@
 use super::{
     AbstractEnv, AbstractValue, AbstractVec, BinArithOp, CfgInterpretOutput,
     CollectionEffectOutcome, CowState, Interval, LocalId, MiniBlockId, MiniCfg, MiniOp,
+    SpareCapacity, SymFact,
 };
 use crate::graph::{EdgeId, RefinedCallEffect};
 use heapguard_models::{AbstractPredicate, AbstractSize, CollectionOp};
@@ -301,6 +302,45 @@ fn exec_ops(
                 let root = env.resolve_target(*local);
                 env.values.insert(root, AbstractValue::Unknown);
             }
+            MiniOp::Forget { local } => {
+                env.values.remove(local);
+            }
+            MiniOp::SymDef { local, fresh } => {
+                env.define_symbol(*local, fresh.then_some(SymFact::Equal(*local)));
+            }
+            MiniOp::SymDerive { dest, src, kind } => {
+                let fact = env.derived_fact(*dest, *src, *kind);
+                env.define_symbol(*dest, fact);
+            }
+            MiniOp::LoopEntry { iter } => {
+                let bound = env.iter_bound(*iter);
+                for value in env.values.values_mut() {
+                    if let AbstractValue::Vec(vec_state) = value {
+                        vec_state.enter_loop(*iter, bound);
+                    }
+                }
+            }
+            MiniOp::IterYielded { iter } => {
+                for value in env.values.values_mut() {
+                    if let AbstractValue::Vec(vec_state) = value {
+                        vec_state.iter_yielded(*iter);
+                    }
+                }
+            }
+            MiniOp::Drop { edge_id, local } => {
+                // A collapsed loop body runs once from the state of the loop entry, but a drop in
+                // it may free a buffer that an earlier iteration made.
+                if enclosing_loop_trips.is_none()
+                    && let Some(AbstractValue::Vec(vec_state)) = env.values.get(local)
+                    && vec_state.holds_no_buffer()
+                {
+                    prove_free(
+                        refinements.as_deref_mut(),
+                        *edge_id,
+                        "the buffer never allocated",
+                    );
+                }
+            }
             MiniOp::CollectionCall {
                 edge_id,
                 op: col_op,
@@ -437,17 +477,19 @@ fn handle_collection_call(
         | CollectionOp::StringPush
         | CollectionOp::VecDequePush
         | CollectionOp::HashMapInsert => {
+            // A `char` takes up to four bytes of a `String`.
+            let one_slot = op != CollectionOp::StringPush;
             if let Some(vec_state) = env.vec_mut(receiver) {
                 if refinements.is_some() {
                     let outcome = match loop_trips {
                         Some(trips) => vec_state.push_loop(trips),
-                        None => vec_state.push(),
+                        None => vec_state.push(one_slot),
                     };
                     record_outcome(refinements, edge_id, outcome);
                 } else {
                     match loop_trips {
                         Some(trips) => vec_state.step_push_loop(trips),
-                        None => vec_state.step_push(),
+                        None => vec_state.step_push(one_slot),
                     }
                 }
             }
@@ -456,26 +498,26 @@ fn handle_collection_call(
             let byte_len = env
                 .resolve_int(arg_int, const_arg)
                 .unwrap_or(Interval::top());
-            let total_len = match loop_trips {
-                Some(trips) => byte_len.mul(trips),
-                None => byte_len,
+            let (total_len, counted_by) = match loop_trips {
+                Some(trips) => (byte_len.mul(trips), None),
+                None => (byte_len, env.sym_count(arg_int)),
             };
             if let Some(vec_state) = env.vec_mut(receiver) {
                 if refinements.is_some() {
-                    let outcome = vec_state.push_bulk(total_len);
+                    let outcome = vec_state.push_bulk(total_len, counted_by);
                     record_outcome(refinements, edge_id, outcome);
                 } else {
-                    vec_state.step_push_bulk(total_len);
+                    vec_state.step_push_bulk(total_len, counted_by);
                 }
             }
         }
         CollectionOp::VecExtend => {
             if let Some(vec_state) = env.vec_mut(receiver) {
                 if refinements.is_some() {
-                    let outcome = vec_state.push_bulk(Interval::top());
+                    let outcome = vec_state.push_bulk(Interval::top(), None);
                     record_outcome(refinements, edge_id, outcome);
                 } else {
-                    vec_state.step_push_bulk(Interval::top());
+                    vec_state.step_push_bulk(Interval::top(), None);
                 }
             }
         }
@@ -521,17 +563,7 @@ fn handle_collection_call(
             }
         }
         CollectionOp::VecReserve | CollectionOp::StringReserve | CollectionOp::HashMapReserve => {
-            let add_iv = env
-                .resolve_int(arg_int, const_arg)
-                .unwrap_or(Interval::top());
-            if let Some(vec_state) = env.vec_mut(receiver) {
-                if refinements.is_some() {
-                    let outcome = vec_state.reserve(add_iv);
-                    record_outcome(refinements, edge_id, outcome);
-                } else {
-                    vec_state.step_reserve(add_iv);
-                }
-            }
+            handle_reserve(call, env, refinements);
         }
         CollectionOp::VecClear | CollectionOp::StringClear => {
             if let Some(vec_state) = env.vec_mut(receiver) {
@@ -602,22 +634,65 @@ fn handle_cow_call(
     }
 }
 
+/// `reserve(additional)`: a buffer behind a reference that the body has not tracked yet (a
+/// `&mut Vec` parameter) starts from an unknown state, since the reserve alone gives it a
+/// spare capacity.
+fn handle_reserve(
+    call: &CollectionCall<'_>,
+    env: &mut AbstractEnv,
+    refinements: Option<&mut FxHashMap<EdgeId, RefinedCallEffect>>,
+) {
+    let Some(receiver) = call.receiver else {
+        return;
+    };
+    let add_iv = env
+        .resolve_int(call.arg_int, call.const_arg)
+        .unwrap_or(Interval::top());
+    let counted_by = env.sym_count(call.arg_int);
+    let root = env.resolve_target(receiver);
+    let value = env.values.entry(root).or_default();
+    let untracked = !matches!(value, AbstractValue::Vec(_));
+    if untracked {
+        *value = AbstractValue::Vec(AbstractVec::unknown(collection_elem_size(
+            call.op,
+            call.elem_size,
+        )));
+    }
+    let AbstractValue::Vec(vec_state) = value else {
+        return;
+    };
+    if refinements.is_none() {
+        vec_state.step_reserve(add_iv, counted_by);
+        return;
+    }
+    let outcome = vec_state.reserve(add_iv, counted_by);
+    // An untracked buffer keeps the model of the call unless the reserve is proven free.
+    if !untracked || matches!(outcome, CollectionEffectOutcome::AllocationFree { .. }) {
+        record_outcome(refinements, call.edge_id, outcome);
+    }
+}
+
 fn handle_with_capacity(
     call: &CollectionCall<'_>,
     env: &mut AbstractEnv,
     refinements: Option<&mut FxHashMap<EdgeId, RefinedCallEffect>>,
 ) {
-    let Some(cap_iv) = env.resolve_int(call.arg_int, call.const_arg) else {
+    let counted_by = env.sym_count(call.arg_int);
+    let Some(cap_iv) = env
+        .resolve_int(call.arg_int, call.const_arg)
+        .or_else(|| counted_by.map(|_| Interval::top()))
+    else {
         return;
     };
     let is_hash = call.op.is_hash_table();
     let es = collection_elem_size(call.op, call.elem_size);
     if let Some(d) = call.dest {
-        let av = if let Some(exact) = cap_iv.as_exact() {
+        let mut av = if let Some(exact) = cap_iv.as_exact() {
             AbstractVec::with_exact_capacity_hint(exact, es.clone())
         } else {
             AbstractVec::with_capacity(cap_iv, es.clone())
         };
+        av.spare = counted_by.map(SpareCapacity::AtLeast);
         env.values.insert(d, AbstractValue::Vec(av));
     }
     if cap_iv.definitely_zero() || (!is_hash && es == AbstractSize::Zero) {

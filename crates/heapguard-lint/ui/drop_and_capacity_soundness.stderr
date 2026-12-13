@@ -181,6 +181,217 @@ LL |         let _ = format!("{}", self.0.len());
                             └─ allocator::allocate()
    = note: condition: input-dependent
 
+warning: Conditional allocation · capacity > 0
+  --> $DIR/drop_and_capacity_soundness.rs:144:17
+   |
+LL |     let mut v = Vec::with_capacity(n);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_covers_range_loop()
+             └─ std::vec::Vec::<u32>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: condition: capacity > 0
+   = note: allocation size: symbolic (n * 4 bytes)
+
+warning: Conditional allocation · capacity > 0
+  --> $DIR/drop_and_capacity_soundness.rs:153:17
+   |
+LL |     let mut v = Vec::with_capacity(xs.len());
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_covers_slice_loop()
+             └─ std::vec::Vec::<u32>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: condition: capacity > 0
+   = note: allocation size: 4 bytes
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:163:5
+   |
+LL |     buf.reserve(xs.len());
+   |     ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           reserve_covers_slice_loop()
+             └─ std::vec::Vec::<u32>::reserve()
+                  └─ RawVec::reserve()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 4 bytes
+
+warning: Conditional allocation · capacity > 0
+  --> $DIR/drop_and_capacity_soundness.rs:171:17
+   |
+LL |     let mut v = Vec::with_capacity(n);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_exceeded_by_one()
+             └─ std::vec::Vec::<u32>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: condition: capacity > 0
+   = note: allocation size: symbolic (n * 4 bytes)
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:175:5
+   |
+LL |     v.push(0);
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_exceeded_by_one()
+             └─ std::vec::Vec::<u32>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 4 bytes
+
+warning: Conditional allocation · capacity > 0
+  --> $DIR/drop_and_capacity_soundness.rs:176:17
+   |
+LL |     let mut w = Vec::with_capacity(n);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_exceeded_by_one()
+             └─ std::vec::Vec::<u32>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: condition: capacity > 0
+   = note: allocation size: symbolic (n * 4 bytes)
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:178:9
+   |
+LL |         w.push(i as u32);
+   |         ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_exceeded_by_one()
+             └─ std::vec::Vec::<u32>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 4 bytes
+
+warning: Conditional allocation · capacity > 0
+  --> $DIR/drop_and_capacity_soundness.rs:185:17
+   |
+LL |     let mut v = Vec::with_capacity(n);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_count_reassigned_before_loop()
+             └─ std::vec::Vec::<u32>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: condition: capacity > 0
+   = note: allocation size: symbolic (n * 4 bytes)
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:188:9
+   |
+LL |         v.push(i as u32);
+   |         ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_count_reassigned_before_loop()
+             └─ std::vec::Vec::<u32>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 4 bytes
+
+warning: Conditional allocation · capacity > 0
+  --> $DIR/drop_and_capacity_soundness.rs:195:17
+   |
+LL |     let mut v = Vec::with_capacity(xs.len());
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_exceeded_by_two_pushes_per_item()
+             └─ std::vec::Vec::<u32>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: condition: capacity > 0
+   = note: allocation size: 4 bytes
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:197:9
+   |
+LL |         v.push(*x);
+   |         ^^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_exceeded_by_two_pushes_per_item()
+             └─ std::vec::Vec::<u32>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 4 bytes
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/drop_and_capacity_soundness.rs:198:9
+   |
+LL |         v.push(*x);
+   |         ^^^^^^^^^^
+   |
+   = note: allocation witness:
+           capacity_exceeded_by_two_pushes_per_item()
+             └─ std::vec::Vec::<u32>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 4 bytes
+
+warning: Heap allocation · 40 bytes
+  --> $DIR/drop_and_capacity_soundness.rs:215:13
+   |
+LL |         v = Vec::with_capacity(10);
+   |             ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           reassigned_in_counted_loop_drop_deallocates()
+             └─ std::vec::Vec::<u32>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 40 bytes
+
+warning: Heap deallocation · drop_in_place<std::vec::Vec<u32>>
+  --> $DIR/drop_and_capacity_soundness.rs:215:9
+   |
+LL |         v = Vec::with_capacity(10);
+   |         ^
+   |
+   = note: allocation witness:
+           reassigned_in_counted_loop_drop_deallocates()
+             └─ drop_in_place<std::vec::Vec<u32>>()
+                  └─ allocator::deallocate()
+note: the lint level is defined here
+  --> $DIR/drop_and_capacity_soundness.rs:211:8
+   |
+LL | #[warn(heap_deallocation)]
+   |        ^^^^^^^^^^^^^^^^^
+
+warning: Conditional allocation · capacity exhausted (0/0)
+  --> $DIR/drop_and_capacity_soundness.rs:224:5
+   |
+LL |     v.push(1);
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           pushed_drop_deallocates()
+             └─ std::vec::Vec::<u32>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 4 bytes
+
 warning: Transitive allocation · 1 call edge
   --> $DIR/drop_and_capacity_soundness.rs:30:1
    |
@@ -225,5 +436,32 @@ LL | }
                                  └─ allocator::allocate()
    = note: condition: input-dependent
 
-warning: 16 warnings emitted
+warning: Heap deallocation · drop_in_place<std::vec::Vec<u32>>
+  --> $DIR/drop_and_capacity_soundness.rs:218:1
+   |
+LL | }
+   | ^
+   |
+   = note: allocation witness:
+           reassigned_in_counted_loop_drop_deallocates()
+             └─ drop_in_place<std::vec::Vec<u32>>()
+                  └─ allocator::deallocate()
+
+warning: Heap deallocation · drop_in_place<std::vec::Vec<u32>>
+  --> $DIR/drop_and_capacity_soundness.rs:226:1
+   |
+LL | }
+   | ^
+   |
+   = note: allocation witness:
+           pushed_drop_deallocates()
+             └─ drop_in_place<std::vec::Vec<u32>>()
+                  └─ allocator::deallocate()
+note: the lint level is defined here
+  --> $DIR/drop_and_capacity_soundness.rs:221:8
+   |
+LL | #[warn(heap_deallocation)]
+   |        ^^^^^^^^^^^^^^^^^
+
+warning: 33 warnings emitted
 

@@ -122,8 +122,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                         instantiate_ty(self.tcx, item.instance, item.typing_env, place_ty)
                     {
                         self.walk_custom_drop(&mut walk, bb, inst_ty, term.source_info.span);
-                        if self.include_drops {
-                            self.walk_drop(&walk, bb, inst_ty, term.source_info.span);
+                        if self.include_drops
+                            && let Some(edge_id) =
+                                self.walk_drop(&walk, bb, inst_ty, term.source_info.span)
+                        {
+                            walk.block_calls.insert(bb, MirBlockCall::Drop { edge_id });
                         }
                     }
                 }
@@ -131,8 +134,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             }
         }
 
-        // The CFG-based abstract interpretation of the collection calls of local bodies.
-        if walk.local_owner.is_some() && !walk.block_calls.is_empty() {
+        // The CFG-based abstract interpretation of the collection calls of local bodies. A body
+        // without one has no buffer state that could refine a drop or an unknown mutator.
+        let has_collection_call = walk
+            .block_calls
+            .values()
+            .any(|call| matches!(call, MirBlockCall::Collection { .. }));
+        if walk.local_owner.is_some() && has_collection_call {
             let cfg = lower_mir_to_cfg(self.tcx, item.typing_env, body, &walk.block_calls);
             for (edge_id, refined) in interpret_cfg(&cfg).refinements {
                 self.graph.edge_mut(edge_id).refined_effect = Some(refined);
@@ -586,11 +594,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         bb: BasicBlock,
         inst_ty: Ty<'tcx>,
         raw_span: Span,
-    ) {
+    ) -> Option<EdgeId> {
         if !inst_ty.needs_drop(self.tcx, walk.item.typing_env)
             || !is_heap_owning_drop_ty(self.tcx, walk.item.typing_env, inst_ty)
         {
-            return;
+            return None;
         }
         let type_name = self.names.ty(inst_ty);
         let drop_node = self.graph.get_or_insert_node(
@@ -610,7 +618,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 witness_tail: vec!["allocator::deallocate".into()],
             });
         }
-        self.record_edge(
+        Some(self.record_edge(
             walk,
             CallTarget::Direct(drop_node),
             to_source_span(self.tcx, raw_span),
@@ -623,6 +631,6 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 is_cold: walk.cold_calls[bb.as_usize()],
                 extended: ExtendedEffects::empty(),
             },
-        );
+        ))
     }
 }

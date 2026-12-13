@@ -2,8 +2,10 @@
 //! blocks that run on every normal path.
 
 mod loops;
+mod symbolic;
 
 use self::loops::{DetectedLoop, detect_counted_loops, detect_range_locals, loop_safe_to_collapse};
+use self::symbolic::SymbolicCounts;
 use crate::rustc_util::{
     const_array_len, is_alloc_or_std_crate, is_plain_or_deref_place, operand_plain_local,
 };
@@ -29,6 +31,8 @@ pub enum MirBlockCall {
     },
     /// An unmodeled call taking `&mut`: conservatively invalidates its arguments.
     UnknownMutator,
+    /// The drop of a heap-owning value, free when the interpreter proves it holds no buffer.
+    Drop { edge_id: EdgeId },
 }
 
 /// Dense `cfglib::RootedView` over MIR basic blocks that can reach a normal `Return` terminator.
@@ -203,6 +207,14 @@ pub fn lower_mir_to_cfg<'tcx>(
 ) -> MiniCfg {
     let range_bounds = detect_range_locals(tcx, typing_env, body);
     let loops = detect_counted_loops(tcx, body, &range_bounds);
+    let syms = SymbolicCounts::compute(tcx, body, block_calls);
+    let lowering = Lowering {
+        tcx,
+        typing_env,
+        body,
+        block_calls,
+        syms: &syms,
+    };
 
     let mut loop_body_blocks: FxHashSet<BasicBlock> = FxHashSet::default();
     let mut loop_by_header: FxHashMap<BasicBlock, &DetectedLoop> = FxHashMap::default();
@@ -231,19 +243,13 @@ pub fn lower_mir_to_cfg<'tcx>(
             let mut loop_all: FxHashSet<BasicBlock> = lp.body_blocks.iter().copied().collect();
             loop_all.insert(lp.header);
 
+            // The header defines locals too (the `&mut` borrow of the iterator, the item).
+            lowering.block_ops(bb, bb_data, &mut inner_ops);
             for &inner_bb in &lp.body_blocks {
                 if let Some(inner_data) = body.basic_blocks.get(inner_bb)
                     && !inner_data.is_cleanup
                 {
-                    lower_block_ops(
-                        tcx,
-                        typing_env,
-                        body,
-                        inner_bb,
-                        inner_data,
-                        block_calls,
-                        &mut inner_ops,
-                    );
+                    lowering.block_ops(inner_bb, inner_data, &mut inner_ops);
                 }
             }
 
@@ -270,7 +276,18 @@ pub fn lower_mir_to_cfg<'tcx>(
         }
 
         let mut ops = Vec::new();
-        lower_block_ops(tcx, typing_env, body, bb, bb_data, block_calls, &mut ops);
+        if bb == mir::START_BLOCK {
+            ops.extend(syms.param_ops(body));
+        }
+        if let Some(iter) = syms.yielded(bb) {
+            ops.push(MiniOp::IterYielded { iter });
+        }
+        lowering.block_ops(bb, bb_data, &mut ops);
+        ops.extend(
+            syms.entries(bb)
+                .iter()
+                .map(|&iter| MiniOp::LoopEntry { iter }),
+        );
 
         let successors: Vec<MiniBlockId> = bb_data
             .terminator
@@ -296,153 +313,218 @@ pub fn lower_mir_to_cfg<'tcx>(
     }
 }
 
-fn lower_block_ops<'tcx>(
+/// The facts of one body that the lowering of each of its blocks reads.
+struct Lowering<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
-    body: &Body<'tcx>,
-    bb: BasicBlock,
-    bb_data: &mir::BasicBlockData<'tcx>,
-    block_calls: &FxHashMap<BasicBlock, MirBlockCall>,
-    out: &mut Vec<MiniOp>,
-) {
-    for stmt in &bb_data.statements {
-        if let StatementKind::Assign(assign) = &stmt.kind {
-            let (place, rvalue) = &**assign;
-            if !place.projection.is_empty() {
-                continue;
+    body: &'a Body<'tcx>,
+    block_calls: &'a FxHashMap<BasicBlock, MirBlockCall>,
+    syms: &'a SymbolicCounts,
+}
+
+impl<'tcx> Lowering<'_, 'tcx> {
+    /// Appends the operations of block `bb` to `out`. Every definition of a local becomes an
+    /// operation, so no local keeps the abstract value of an earlier definition.
+    fn block_ops(
+        &self,
+        bb: BasicBlock,
+        bb_data: &mir::BasicBlockData<'tcx>,
+        out: &mut Vec<MiniOp>,
+    ) {
+        let tcx = self.tcx;
+        for stmt in &bb_data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (place, rvalue) = &**assign;
+                if !place.projection.is_empty() {
+                    // A write into a field or through a reference changes what the local holds
+                    // or refers to.
+                    out.push(MiniOp::InvalidateLocal {
+                        local: LocalId(place.local.as_u32()),
+                    });
+                    continue;
+                }
+                let dest = LocalId(place.local.as_u32());
+                let before = out.len();
+                self.rvalue_ops(dest, rvalue, out);
+                if out.len() == before {
+                    out.push(MiniOp::Forget { local: dest });
+                }
+                out.extend(self.syms.assign_op(tcx, place.local, rvalue));
             }
-            let dest = LocalId(place.local.as_u32());
-            match rvalue {
-                Rvalue::Use(Operand::Constant(c), _) => {
-                    if let Some(val) = eval_const_u64(tcx, typing_env, c.const_) {
-                        out.push(MiniOp::AssignConstInt { dest, value: val });
-                    } else if let Some(len) = eval_const_str_len(tcx, typing_env, c.const_) {
-                        out.push(MiniOp::AssignConstInt { dest, value: len });
-                    }
+        }
+
+        match &bb_data.terminator.kind {
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } => self.call_ops(bb, func, args, *destination, out),
+            TerminatorKind::Drop { place, .. } => {
+                if let Some(MirBlockCall::Drop { edge_id }) = self.block_calls.get(&bb)
+                    && place.projection.is_empty()
+                {
+                    out.push(MiniOp::Drop {
+                        edge_id: *edge_id,
+                        local: LocalId(place.local.as_u32()),
+                    });
                 }
-                Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
-                    // Handle both direct copies (`_b = copy _a`) and checked-arithmetic tuple
-                    // extraction (`_b = copy (_tmp.0)` from `AddWithOverflow`/`MulWithOverflow`).
-                    let is_direct_or_field0 = src.projection.is_empty()
-                        || matches!(
-                            src.projection.as_slice(),
-                            [mir::ProjectionElem::Field(f, _)] if f.as_usize() == 0
-                        );
-                    if is_direct_or_field0 {
-                        out.push(MiniOp::AssignCopy {
-                            dest,
-                            src: LocalId(src.local.as_u32()),
-                        });
-                    }
-                }
-                Rvalue::BinaryOp(binop, ops_pair) => {
-                    let arith = match binop {
-                        BinOp::Add | BinOp::AddUnchecked | BinOp::AddWithOverflow => {
-                            Some(BinArithOp::Add)
-                        }
-                        BinOp::Sub | BinOp::SubUnchecked | BinOp::SubWithOverflow => {
-                            Some(BinArithOp::Sub)
-                        }
-                        BinOp::Mul | BinOp::MulUnchecked | BinOp::MulWithOverflow => {
-                            Some(BinArithOp::Mul)
-                        }
-                        _ => None,
-                    };
-                    if let Some(op) = arith
-                        && let (Some(lhs), Some(rhs)) = (
-                            operand_loc_or_const(tcx, typing_env, &ops_pair.0),
-                            operand_loc_or_const(tcx, typing_env, &ops_pair.1),
-                        )
-                    {
-                        out.push(MiniOp::AssignBinOp { dest, op, lhs, rhs });
-                    }
-                }
-                Rvalue::Cast(
-                    mir::CastKind::PointerCoercion(ty::adjustment::PointerCoercion::Unsize, _),
-                    op,
-                    _,
-                ) => {
-                    // Track fixed-size array length when coercing `&[T; N]` to `&[T]` (e.g. `extend_from_slice(&[1, 2, 3])`)
-                    if let Some(n) = const_array_len(tcx, op.ty(body, tcx)) {
-                        out.push(MiniOp::AssignConstInt { dest, value: n });
-                    }
-                }
-                Rvalue::Ref(_, _, target) | Rvalue::RawPtr(_, target) => {
-                    if is_plain_or_deref_place(target) {
-                        out.push(MiniOp::AssignRef {
-                            dest,
-                            target: LocalId(target.local.as_u32()),
-                        });
-                    }
-                }
-                Rvalue::Aggregate(kind, fields) => {
-                    if let AggregateKind::Adt(adt_def_id, variant_idx, _, _, _) = kind.as_ref()
-                        && is_alloc_or_std_crate(tcx, *adt_def_id)
-                        && tcx
-                            .opt_item_name(*adt_def_id)
-                            .is_some_and(|n| n.as_str() == "Cow")
-                    {
-                        let adt = tcx.adt_def(*adt_def_id);
-                        let variant_name = adt.variant(*variant_idx).name.as_str();
-                        let state = match variant_name {
-                            "Borrowed" => {
-                                // `Cow::Borrowed("")` never allocates on `to_mut`/`into_owned`.
-                                let is_empty_str = fields.raw.first().is_some_and(|op| {
-                                    local_const_str_len(tcx, typing_env, body, op) == Some(0)
-                                });
-                                if is_empty_str {
-                                    CowState::Owned
-                                } else {
-                                    CowState::Borrowed
-                                }
-                            }
-                            "Owned" => CowState::Owned,
-                            _ => CowState::Unknown,
-                        };
-                        out.push(MiniOp::AssignCowVariant { dest, state });
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
     }
 
-    let term = &bb_data.terminator;
-    if let TerminatorKind::Call {
-        args, destination, ..
-    } = &term.kind
-        && let Some(info) = block_calls.get(&bb)
-    {
-        match info {
-            MirBlockCall::UnknownMutator => {
+    /// The operations of a call: its destination loses its value before a modeled collection
+    /// operation gives it a new one.
+    fn call_ops(
+        &self,
+        bb: BasicBlock,
+        func: &Operand<'tcx>,
+        args: &[Spanned<Operand<'tcx>>],
+        destination: mir::Place<'tcx>,
+        out: &mut Vec<MiniOp>,
+    ) {
+        let plain_dest = destination
+            .projection
+            .is_empty()
+            .then(|| LocalId(destination.local.as_u32()));
+        match plain_dest {
+            Some(local) => out.push(MiniOp::Forget { local }),
+            None => out.push(MiniOp::InvalidateLocal {
+                local: LocalId(destination.local.as_u32()),
+            }),
+        }
+        match self.block_calls.get(&bb) {
+            Some(MirBlockCall::UnknownMutator) => {
                 for arg in args {
                     if let Some(local) = operand_local(&arg.node) {
                         out.push(MiniOp::InvalidateLocal { local });
                     }
                 }
             }
-            MirBlockCall::Collection {
+            Some(MirBlockCall::Collection {
                 edge_id,
                 op,
                 elem_size,
-            } => {
-                let dest = if destination.projection.is_empty() {
-                    Some(LocalId(destination.local.as_u32()))
-                } else {
-                    None
-                };
+            }) => {
                 let (receiver, arg_int, const_arg) =
-                    extract_collection_call_args(tcx, typing_env, *op, args);
+                    extract_collection_call_args(self.tcx, self.typing_env, *op, args);
                 out.push(MiniOp::CollectionCall {
                     edge_id: *edge_id,
                     op: *op,
                     receiver,
-                    dest,
+                    dest: plain_dest,
                     arg_int,
                     const_arg,
                     elem_size: elem_size.clone(),
                 });
             }
+            Some(MirBlockCall::Drop { .. }) | None => {}
+        }
+        if plain_dest.is_some() {
+            out.extend(self.syms.call_op(self.tcx, destination.local, func, args));
+        }
+    }
+
+    /// The operation of `dest = rvalue`, when the interpreter models the value.
+    fn rvalue_ops(&self, dest: LocalId, rvalue: &Rvalue<'tcx>, out: &mut Vec<MiniOp>) {
+        let Self {
+            tcx,
+            typing_env,
+            body,
+            ..
+        } = *self;
+        match rvalue {
+            Rvalue::Use(Operand::Constant(c), _) => {
+                if let Some(val) = eval_const_u64(tcx, typing_env, c.const_) {
+                    out.push(MiniOp::AssignConstInt { dest, value: val });
+                } else if let Some(len) = eval_const_str_len(tcx, typing_env, c.const_) {
+                    out.push(MiniOp::AssignConstInt { dest, value: len });
+                }
+            }
+            Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
+                // Handle both direct copies (`_b = copy _a`) and checked-arithmetic tuple
+                // extraction (`_b = copy (_tmp.0)` from `AddWithOverflow`/`MulWithOverflow`).
+                let is_direct_or_field0 = src.projection.is_empty()
+                    || matches!(
+                        src.projection.as_slice(),
+                        [mir::ProjectionElem::Field(f, _)] if f.as_usize() == 0
+                    );
+                if is_direct_or_field0 {
+                    out.push(MiniOp::AssignCopy {
+                        dest,
+                        src: LocalId(src.local.as_u32()),
+                    });
+                }
+            }
+            Rvalue::BinaryOp(binop, ops_pair) => {
+                let arith = match binop {
+                    BinOp::Add | BinOp::AddUnchecked | BinOp::AddWithOverflow => {
+                        Some(BinArithOp::Add)
+                    }
+                    BinOp::Sub | BinOp::SubUnchecked | BinOp::SubWithOverflow => {
+                        Some(BinArithOp::Sub)
+                    }
+                    BinOp::Mul | BinOp::MulUnchecked | BinOp::MulWithOverflow => {
+                        Some(BinArithOp::Mul)
+                    }
+                    _ => None,
+                };
+                if let Some(op) = arith
+                    && let (Some(lhs), Some(rhs)) = (
+                        operand_loc_or_const(tcx, typing_env, &ops_pair.0),
+                        operand_loc_or_const(tcx, typing_env, &ops_pair.1),
+                    )
+                {
+                    out.push(MiniOp::AssignBinOp { dest, op, lhs, rhs });
+                }
+            }
+            Rvalue::Cast(
+                mir::CastKind::PointerCoercion(ty::adjustment::PointerCoercion::Unsize, _),
+                op,
+                _,
+            ) => {
+                // Track fixed-size array length when coercing `&[T; N]` to `&[T]` (e.g. `extend_from_slice(&[1, 2, 3])`)
+                if let Some(n) = const_array_len(tcx, op.ty(body, tcx)) {
+                    out.push(MiniOp::AssignConstInt { dest, value: n });
+                }
+            }
+            Rvalue::Ref(_, _, target) | Rvalue::RawPtr(_, target) => {
+                if is_plain_or_deref_place(target) {
+                    out.push(MiniOp::AssignRef {
+                        dest,
+                        target: LocalId(target.local.as_u32()),
+                    });
+                }
+            }
+            Rvalue::Aggregate(kind, fields) => {
+                if let AggregateKind::Adt(adt_def_id, variant_idx, _, _, _) = kind.as_ref()
+                    && is_alloc_or_std_crate(tcx, *adt_def_id)
+                    && tcx
+                        .opt_item_name(*adt_def_id)
+                        .is_some_and(|n| n.as_str() == "Cow")
+                {
+                    let adt = tcx.adt_def(*adt_def_id);
+                    let variant_name = adt.variant(*variant_idx).name.as_str();
+                    let state = match variant_name {
+                        "Borrowed" => {
+                            // `Cow::Borrowed("")` never allocates on `to_mut`/`into_owned`.
+                            let is_empty_str = fields.raw.first().is_some_and(|op| {
+                                local_const_str_len(tcx, typing_env, body, op) == Some(0)
+                            });
+                            if is_empty_str {
+                                CowState::Owned
+                            } else {
+                                CowState::Borrowed
+                            }
+                        }
+                        "Owned" => CowState::Owned,
+                        _ => CowState::Unknown,
+                    };
+                    out.push(MiniOp::AssignCowVariant { dest, state });
+                }
+            }
+            _ => {}
         }
     }
 }

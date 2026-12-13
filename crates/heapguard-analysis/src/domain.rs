@@ -5,6 +5,7 @@ mod collection;
 mod interpret;
 mod interval;
 mod ir;
+mod symbolic;
 
 pub use collection::{AbstractValue, AbstractVec, CollectionEffectOutcome, CowState};
 pub use interpret::interpret_cfg;
@@ -13,3 +14,5 @@ pub use ir::{
     AbstractEnv, BinArithOp, CfgInterpretOutput, LocalId, LocalOrConst, MiniBlock, MiniBlockId,
     MiniCfg, MiniOp,
 };
+use symbolic::SymFact;
+pub use symbolic::{SpareCapacity, SymKind};

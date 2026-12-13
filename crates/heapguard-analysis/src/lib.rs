@@ -15,7 +15,7 @@ mod witness;
 pub use domain::{
     AbstractEnv, AbstractValue, AbstractVec, BinArithOp, CfgInterpretOutput,
     CollectionEffectOutcome, CowState, Interval, LenCapRelation, LocalId, LocalOrConst, MiniBlock,
-    MiniBlockId, MiniCfg, MiniOp, interpret_cfg,
+    MiniBlockId, MiniCfg, MiniOp, SpareCapacity, SymKind, interpret_cfg,
 };
 #[doc(inline)]
 pub use graph::{
@@ -323,14 +323,14 @@ mod tests {
         // 2. ZST push_bulk still advances len, and unbounded push_bulk reports Conditional.
         let mut zst = AbstractVec::new(AbstractSize::Zero);
         assert!(matches!(
-            zst.push_bulk(Interval::exact(3)),
+            zst.push_bulk(Interval::exact(3), None),
             CollectionEffectOutcome::AllocationFree { .. }
         ));
         assert_eq!(zst.len, Interval::exact(3));
 
         let mut v_top = AbstractVec::with_capacity(Interval::exact(4), AbstractSize::Exact(8));
         assert!(matches!(
-            v_top.push_bulk(Interval::top()),
+            v_top.push_bulk(Interval::top(), None),
             CollectionEffectOutcome::Conditional { .. }
         ));
 

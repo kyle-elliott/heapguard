@@ -1,7 +1,7 @@
 //! The abstract values of the locals: buffers with their length and capacity, `Cow`
 //! variants, integers and references.
 
-use super::{Interval, LenCapRelation, LocalId};
+use super::{Interval, LenCapRelation, LocalId, SpareCapacity};
 use heapguard_models::AbstractSize;
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,10 @@ pub struct AbstractVec {
     pub elem_size: AbstractSize,
     /// What is known of `len` against `capacity`.
     pub relation: LenCapRelation,
+    /// What is known of the spare capacity against a symbolic count. The count names a local
+    /// of the body under analysis, so it is never serialized.
+    #[serde(skip)]
+    pub spare: Option<SpareCapacity>,
 }
 
 /// Outcome of executing an abstract `push` / `reserve` on `AbstractVec`.
@@ -49,6 +53,19 @@ impl AbstractVec {
             capacity: Interval::exact(0),
             elem_size,
             relation: LenCapRelation::Equal,
+            spare: None,
+        }
+    }
+
+    #[must_use]
+    /// A buffer of unknown length and capacity, such as one behind a `&mut Vec` parameter.
+    pub const fn unknown(elem_size: AbstractSize) -> Self {
+        Self {
+            len: Interval::top(),
+            capacity: Interval::top(),
+            elem_size,
+            relation: LenCapRelation::LessOrEqual,
+            spare: None,
         }
     }
 
@@ -60,6 +77,7 @@ impl AbstractVec {
             capacity: Interval::at_least(cap.min),
             elem_size,
             relation: LenCapRelation::Unknown,
+            spare: None,
         };
         av.relation = if cap.definitely_nonzero() {
             LenCapRelation::StrictlyLess
@@ -88,6 +106,60 @@ impl AbstractVec {
             capacity: Interval::exact(cap),
             elem_size,
             relation,
+            spare: None,
+        }
+    }
+
+    #[must_use]
+    /// The buffer has no heap block to free: it never allocated (capacity 0) or its elements
+    /// are zero-sized.
+    pub fn holds_no_buffer(&self) -> bool {
+        self.is_zst() || self.capacity.max == Some(0)
+    }
+
+    /// Forgets the spare capacity fact when it names the count or the iterator of `local`.
+    pub(super) fn kill_symbol(&mut self, local: LocalId) {
+        if self.spare.is_some_and(|spare| spare.mentions(local)) {
+            self.spare = None;
+        }
+    }
+
+    /// The entry into a loop over the iterator `iter`, whose items are at most the count
+    /// `bound`: a spare capacity of at least `bound` covers every item of `iter`.
+    pub(super) fn enter_loop(&mut self, iter: LocalId, bound: Option<LocalId>) {
+        if let Some(SpareCapacity::AtLeast(count)) = self.spare
+            && bound == Some(count)
+        {
+            self.spare = Some(SpareCapacity::CoversIter {
+                iter,
+                credit: false,
+            });
+        }
+    }
+
+    /// `iter` yielded an item: one more slot than `iter` has items left.
+    pub(super) fn iter_yielded(&mut self, iter: LocalId) {
+        if let Some(SpareCapacity::CoversIter {
+            iter: covered,
+            credit,
+        }) = &mut self.spare
+            && *covered == iter
+        {
+            *credit = true;
+        }
+    }
+
+    /// The spare capacity fact after a push that takes one slot (`one_slot`) or up to four
+    /// (a `char` into a `String`).
+    fn spare_after_push(&self, one_slot: bool) -> Option<SpareCapacity> {
+        match self.spare {
+            Some(SpareCapacity::CoversIter { iter, credit: true }) if one_slot => {
+                Some(SpareCapacity::CoversIter {
+                    iter,
+                    credit: false,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -122,19 +194,20 @@ impl AbstractVec {
     }
 
     /// Allocation-free state update for `push` during fixpoint iterations.
-    pub(crate) fn step_push(&mut self) {
-        let _ = self.push_impl::<false>();
+    pub(crate) fn step_push(&mut self, one_slot: bool) {
+        let _ = self.push_impl::<false>(one_slot);
     }
 
-    /// Abstract transfer function for `Vec::push(value)`.
-    pub fn push(&mut self) -> CollectionEffectOutcome {
-        self.push_impl::<true>()
+    /// Abstract transfer function for `Vec::push(value)`. `one_slot` is false for a push that
+    /// may take more than one slot of capacity (a `char` into a `String` takes up to four).
+    pub fn push(&mut self, one_slot: bool) -> CollectionEffectOutcome {
+        self.push_impl::<true>(one_slot)
             .unwrap_or_else(|| CollectionEffectOutcome::Conditional {
                 size: self.elem_size.clone(),
             })
     }
 
-    fn push_impl<const RECORD: bool>(&mut self) -> Option<CollectionEffectOutcome> {
+    fn push_impl<const RECORD: bool>(&mut self, one_slot: bool) -> Option<CollectionEffectOutcome> {
         if self.is_zst() {
             self.len = self.len.add_const(1);
             return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
@@ -142,13 +215,20 @@ impl AbstractVec {
             });
         }
 
-        let within =
+        let by_interval =
             self.len.definitely_lt(self.capacity) || self.relation == LenCapRelation::StrictlyLess;
+        let by_credit = one_slot
+            && matches!(
+                self.spare,
+                Some(SpareCapacity::CoversIter { credit: true, .. })
+            );
+        let within = by_interval || by_credit;
         let outcome = if RECORD {
             Some(if within {
-                let detail = match (self.len.max, self.capacity.min) {
-                    (Some(l), c) => format!("len ({l}) < capacity ({c})"),
-                    _ => "len < capacity".into(),
+                let detail = match (by_interval, self.len.max, self.capacity.min) {
+                    (true, Some(l), c) => format!("len ({l}) < capacity ({c})"),
+                    (true, None, _) => "len < capacity".into(),
+                    (false, ..) => "the spare capacity covers the items left in the loop".into(),
                 };
                 CollectionEffectOutcome::AllocationFree { reason: detail }
             } else if self.relation == LenCapRelation::Equal || self.is_exact_len_eq_cap() {
@@ -170,6 +250,7 @@ impl AbstractVec {
         };
 
         self.len = self.len.add_const(1);
+        self.spare = self.spare_after_push(one_slot);
         if within {
             self.refresh_relation();
         } else {
@@ -182,6 +263,7 @@ impl AbstractVec {
     pub(crate) fn push_within_capacity(&mut self) {
         let max_len = self.len.add_const(1).min_bound(self.capacity);
         self.len = self.len.join(max_len);
+        self.spare = self.spare_after_push(true);
         self.refresh_relation();
     }
 
@@ -224,6 +306,7 @@ impl AbstractVec {
             let start_min = self.len.min;
             let cap_min = self.capacity.min;
             self.len = end_len;
+            self.spare = None;
             self.refresh_relation();
             return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
                 reason: format!(
@@ -233,6 +316,7 @@ impl AbstractVec {
         }
 
         self.len = end_len;
+        self.spare = None;
         self.grow_after_overflow();
         RECORD.then(|| CollectionEffectOutcome::Conditional {
             size: self.elem_size.clone(),
@@ -240,22 +324,27 @@ impl AbstractVec {
     }
 
     /// Allocation-free state update for `reserve` during fixpoint iterations.
-    pub(crate) fn step_reserve(&mut self, additional: Interval) {
-        let _ = self.reserve_impl::<false>(additional);
+    pub(crate) fn step_reserve(&mut self, additional: Interval, counted_by: Option<LocalId>) {
+        let _ = self.reserve_impl::<false>(additional, counted_by);
     }
 
-    /// Abstract transfer function for `Vec::reserve(additional)`.
-    pub fn reserve(&mut self, additional: Interval) -> CollectionEffectOutcome {
-        self.reserve_impl::<true>(additional).unwrap_or_else(|| {
-            CollectionEffectOutcome::Conditional {
+    /// Abstract transfer function for `Vec::reserve(additional)` and `reserve_exact`.
+    /// `counted_by` names the symbolic count that `additional` equals, when it has one.
+    pub fn reserve(
+        &mut self,
+        additional: Interval,
+        counted_by: Option<LocalId>,
+    ) -> CollectionEffectOutcome {
+        self.reserve_impl::<true>(additional, counted_by)
+            .unwrap_or_else(|| CollectionEffectOutcome::Conditional {
                 size: self.elem_size.clone(),
-            }
-        })
+            })
     }
 
     fn reserve_impl<const RECORD: bool>(
         &mut self,
         additional: Interval,
+        counted_by: Option<LocalId>,
     ) -> Option<CollectionEffectOutcome> {
         if self.is_zst() || additional.definitely_zero() {
             return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
@@ -263,6 +352,10 @@ impl AbstractVec {
             });
         }
 
+        // The capacity never shrinks, so an earlier spare capacity fact still holds.
+        if let Some(count) = counted_by {
+            self.spare = Some(SpareCapacity::AtLeast(count));
+        }
         let needed = self.len.add(additional);
         if needed.definitely_le(self.capacity) {
             return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
@@ -328,6 +421,7 @@ impl AbstractVec {
         }
         self.capacity = Interval::at_least(self.len.min);
         self.relation = LenCapRelation::LessOrEqual;
+        self.spare = None;
         RECORD.then(|| CollectionEffectOutcome::Conditional {
             size: self.elem_size.clone(),
         })
@@ -356,6 +450,7 @@ impl AbstractVec {
                 reason: "zero-sized element type".into(),
             });
         }
+        self.spare = None;
         if new_len.definitely_le(self.capacity) || new_len.definitely_le(self.len) {
             let cap_min = self.capacity.min;
             let max_len = new_len.max.unwrap_or(new_len.min);
@@ -388,14 +483,19 @@ impl AbstractVec {
     }
 
     /// Allocation-free state update for `push_bulk` during fixpoint iterations.
-    pub(crate) fn step_push_bulk(&mut self, count: Interval) {
-        let _ = self.push_bulk_impl::<false>(count);
+    pub(crate) fn step_push_bulk(&mut self, count: Interval, counted_by: Option<LocalId>) {
+        let _ = self.push_bulk_impl::<false>(count, counted_by);
     }
 
     /// Abstract transfer function for pushing `count` items/bytes at once
     /// (e.g., `String::push_str("abc")` with known byte length `count = [3, 3]`).
-    pub fn push_bulk(&mut self, count: Interval) -> CollectionEffectOutcome {
-        self.push_bulk_impl::<true>(count)
+    /// `counted_by` names the symbolic count that `count` equals, when it has one.
+    pub fn push_bulk(
+        &mut self,
+        count: Interval,
+        counted_by: Option<LocalId>,
+    ) -> CollectionEffectOutcome {
+        self.push_bulk_impl::<true>(count, counted_by)
             .unwrap_or_else(|| CollectionEffectOutcome::Conditional {
                 size: self.elem_size.clone(),
             })
@@ -404,6 +504,7 @@ impl AbstractVec {
     fn push_bulk_impl<const RECORD: bool>(
         &mut self,
         count: Interval,
+        counted_by: Option<LocalId>,
     ) -> Option<CollectionEffectOutcome> {
         if self.is_zst() {
             self.len = self.len.add(count);
@@ -417,6 +518,20 @@ impl AbstractVec {
             });
         }
         let end_len = self.len.add(count);
+        let reserved = matches!(
+            (self.spare.take(), counted_by),
+            (Some(SpareCapacity::AtLeast(spare)), Some(count)) if spare == count
+        );
+        if reserved {
+            self.len = end_len;
+            self.refresh_relation();
+            if self.relation == LenCapRelation::Unknown {
+                self.relation = LenCapRelation::LessOrEqual;
+            }
+            return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
+                reason: "bulk push of the reserved length".into(),
+            });
+        }
         if end_len.definitely_le(self.capacity) {
             let cap_min = self.capacity.min;
             let end_max = end_len.max.unwrap_or(end_len.min);
@@ -464,6 +579,7 @@ impl AbstractVec {
             capacity: self.capacity.join(other.capacity),
             elem_size: self.elem_size.join(&other.elem_size),
             relation: self.relation.join(other.relation),
+            spare: SpareCapacity::join(self.spare, other.spare),
         }
     }
 
@@ -475,6 +591,7 @@ impl AbstractVec {
             capacity: self.capacity.widen(next.capacity),
             elem_size: self.elem_size.join(&next.elem_size),
             relation: self.relation.join(next.relation),
+            spare: SpareCapacity::join(self.spare, next.spare),
         }
     }
 }

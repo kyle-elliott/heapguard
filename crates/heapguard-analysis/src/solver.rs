@@ -69,11 +69,12 @@ pub struct FunctionSummary {
 }
 
 impl FunctionSummary {
-    /// Returns true when the function is allocation-free (considering only hot paths if
-    /// `ignore_cold` is set).
+    /// Returns true when the function neither allocates nor reallocates and has no unknown
+    /// effect (considering only hot paths if `ignore_cold` is set); deallocation does not count.
     #[must_use]
     pub fn is_allocation_free(&self, ignore_cold: bool) -> bool {
-        self.effects.is_allocation_free() || (ignore_cold && self.hot_effects.is_allocation_free())
+        self.effects.is_alloc_and_realloc_free()
+            || (ignore_cold && self.hot_effects.is_alloc_and_realloc_free())
     }
 }
 

@@ -1,7 +1,7 @@
 //! The compiler-independent body that the interpreter runs: the lowered operations, the
 //! blocks of a control-flow graph, and the environment of abstract values.
 
-use super::{AbstractValue, AbstractVec, CowState, Interval};
+use super::{AbstractValue, AbstractVec, CowState, Interval, SymFact, SymKind};
 use crate::graph::{EdgeId, RefinedCallEffect};
 use heapguard_models::{AbstractSize, CollectionOp};
 use rustc_hash::FxHashMap;
@@ -143,12 +143,56 @@ pub enum MiniOp {
         /// The local whose value is lost.
         local: LocalId,
     },
+    /// `local` gets a value that no other operation models: its previous value is gone.
+    Forget {
+        /// The assigned local.
+        local: LocalId,
+    },
+    /// A definition of `local` that derives from no other count. Every fact that names the
+    /// previous count of `local` is lost; with `fresh`, `local` names its new count (its value,
+    /// or the length of its collection).
+    SymDef {
+        /// The assigned local.
+        local: LocalId,
+        /// The value or length of `local` cannot change until its next definition.
+        fresh: bool,
+    },
+    /// A definition of `dest` that counts what `src` counts (see [`SymKind`]). Every fact that
+    /// names the previous count of `dest` is lost.
+    SymDerive {
+        /// The assigned local.
+        dest: LocalId,
+        /// The local it derives from.
+        src: LocalId,
+        /// How `dest` counts relative to `src`.
+        kind: SymKind,
+    },
+    /// The entry into a loop that draws from the iterator `iter`: a buffer whose spare
+    /// capacity is at least the count that bounds `iter` covers every item of the loop.
+    LoopEntry {
+        /// The iterator local.
+        iter: LocalId,
+    },
+    /// The iterator `iter` has just yielded an item (the `Some` arm of its `next`).
+    IterYielded {
+        /// The iterator local.
+        iter: LocalId,
+    },
+    /// The drop of `local` through the drop edge `edge_id`.
+    Drop {
+        /// The drop edge.
+        edge_id: EdgeId,
+        /// The dropped local.
+        local: LocalId,
+    },
 }
 
 /// Abstract environment mapping locals to abstract values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AbstractEnv {
     pub(super) values: FxHashMap<LocalId, AbstractValue>,
+    /// The symbolic count of each local that has one.
+    pub(super) syms: FxHashMap<LocalId, SymFact>,
 }
 
 impl AbstractEnv {
@@ -198,7 +242,68 @@ impl AbstractEnv {
                 merged.insert(k, f(v1, v2));
             }
         }
-        Self { values: merged }
+        let syms = self
+            .syms
+            .iter()
+            .filter(|&(k, fact)| other.syms.get(k) == Some(fact))
+            .map(|(&k, &fact)| (k, fact))
+            .collect();
+        Self {
+            values: merged,
+            syms,
+        }
+    }
+
+    /// The count of `local` when its value or length equals a symbolic count.
+    pub(super) fn sym_count(&self, local: Option<LocalId>) -> Option<LocalId> {
+        match self.syms.get(&local?) {
+            Some(SymFact::Equal(count)) => Some(*count),
+            _ => None,
+        }
+    }
+
+    /// The count that bounds the items of the iterator `local`.
+    pub(super) fn iter_bound(&self, local: LocalId) -> Option<LocalId> {
+        match self.syms.get(&local) {
+            Some(SymFact::AtMost(count)) => Some(*count),
+            _ => None,
+        }
+    }
+
+    /// Forgets every fact that names the count of `local`: `local` is defined again.
+    pub(super) fn kill_symbol(&mut self, local: LocalId) {
+        self.syms.retain(|_, fact| fact.count() != local);
+        for value in self.values.values_mut() {
+            if let AbstractValue::Vec(vec_state) = value {
+                vec_state.kill_symbol(local);
+            }
+        }
+    }
+
+    /// A definition of `dest` that derives from `src` (or from nothing).
+    pub(super) fn define_symbol(&mut self, dest: LocalId, fact: Option<SymFact>) {
+        self.kill_symbol(dest);
+        match fact {
+            Some(fact) => {
+                self.syms.insert(dest, fact);
+            }
+            None => {
+                self.syms.remove(&dest);
+            }
+        }
+    }
+
+    /// The fact of a local that derives from `src` by `kind`, when it does not name `dest`.
+    pub(super) fn derived_fact(
+        &self,
+        dest: LocalId,
+        src: LocalId,
+        kind: SymKind,
+    ) -> Option<SymFact> {
+        self.syms
+            .get(&src)
+            .map(|fact| fact.derive(kind))
+            .filter(|fact| fact.count() != dest)
     }
 
     pub(super) fn join(&self, other: &Self) -> Self {

@@ -63,7 +63,9 @@ pub struct FunctionReportEntry {
     #[serde(default)]
     /// The auxiliary effects of the function.
     pub extended_effects: ExtendedEffects,
-    /// The function provably does not allocate.
+    /// The function provably neither allocates nor reallocates, and has no unknown effect. A
+    /// deallocation (the drop of an owned heap value) does not count, as for `--deny-alloc`;
+    /// `effects` shows it.
     pub allocation_free: bool,
     /// True if the function allocates nothing outside cold paths (`--ignore-cold` gates on it).
     #[serde(default)]
@@ -140,10 +142,12 @@ impl<'a> FunctionEffects<'a> {
         Some(function)
     }
 
-    /// Returns true if the function satisfies an allocation-free check under `ignore_cold`.
+    /// Returns true if the function satisfies an allocation-free check under `ignore_cold`: it
+    /// neither allocates nor reallocates (a deallocation does not count) and has no unknown effect.
     #[must_use]
     pub fn is_allocation_free(&self, ignore_cold: bool) -> bool {
-        self.effects.is_allocation_free() || (ignore_cold && self.hot_effects.is_allocation_free())
+        self.effects.is_alloc_and_realloc_free()
+            || (ignore_cold && self.hot_effects.is_alloc_and_realloc_free())
     }
 }
 
@@ -259,8 +263,8 @@ impl CrateReport {
                     is_local: node.is_local,
                     effects: function.effects,
                     extended_effects: function.extended_effects,
-                    allocation_free: function.effects.is_allocation_free(),
-                    hot_allocation_free: function.hot_effects.is_allocation_free(),
+                    allocation_free: function.effects.is_alloc_and_realloc_free(),
+                    hot_allocation_free: function.hot_effects.is_alloc_and_realloc_free(),
                     asserted_alloc_free: asserted_alloc_free_nodes.contains(&node.id),
                     primary_witness,
                     primary_witness_locations,
