@@ -73,7 +73,11 @@ mod tests {
                 kind: AllocationKind::Conditional,
                 size: AbstractSize::Symbolic("sizeof(Operand)".into()),
                 predicate: AbstractPredicate::CapacityExhausted,
-                witness_tail: vec!["RawVec::grow_one".into(), "allocator::allocate".into()],
+                head_span: None,
+                witness_tail: vec![
+                    WitnessFrame::named("RawVec::grow_one"),
+                    WitnessFrame::named("allocator::allocate"),
+                ],
             });
         }
 
@@ -154,7 +158,8 @@ mod tests {
                 kind: AllocationKind::Direct,
                 size: AbstractSize::Exact(8),
                 predicate: AbstractPredicate::Always,
-                witness_tail: vec!["allocator::allocate".into()],
+                head_span: None,
+                witness_tail: vec![WitnessFrame::named("allocator::allocate")],
             });
         }
 
@@ -361,7 +366,8 @@ mod tests {
                 kind: AllocationKind::Direct,
                 size: AbstractSize::Exact(8),
                 predicate: AbstractPredicate::Always,
-                witness_tail: vec!["allocator::allocate".into()],
+                head_span: None,
+                witness_tail: vec![WitnessFrame::named("allocator::allocate")],
             });
         }
         let indirect_edge = graph.add_edge(
@@ -428,7 +434,8 @@ mod tests {
                 kind: AllocationKind::Deallocation,
                 size: AbstractSize::Unknown,
                 predicate: AbstractPredicate::Always,
-                witness_tail: vec!["allocator::deallocate".into()],
+                head_span: None,
+                witness_tail: vec![WitnessFrame::named("allocator::deallocate")],
             });
         }
         // Hot deallocation + cold unknown inside `inner`.

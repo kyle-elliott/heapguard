@@ -24,7 +24,7 @@ use crate::rustc_util::{
 use crate::span::to_source_span;
 use facts::{build_call_type_context, has_alloc_free_marker, is_known_pure_stdlib};
 use heapguard_analysis::{
-    AnalysisResult, CallGraph, EdgeId, LocalEffectFact, NodeId, SolverConfig, solve,
+    AnalysisResult, CallGraph, EdgeId, LocalEffectFact, NodeId, SolverConfig, WitnessFrame, solve,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
@@ -338,7 +338,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                     kind: term.allocation_kind,
                     size: term.size,
                     predicate: term.predicate,
-                    witness_tail: vec![term.canonical_name],
+                    head_span: None,
+                    witness_tail: vec![WitnessFrame::named(term.canonical_name)],
                 });
                 None
             }
@@ -359,7 +360,12 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                         kind: sem.kind,
                         size: sem.size,
                         predicate: sem.predicate,
-                        witness_tail: sem.witness_tail,
+                        head_span: None,
+                        witness_tail: sem
+                            .witness_tail
+                            .into_iter()
+                            .map(WitnessFrame::named)
+                            .collect(),
                     });
                 }
                 self.modeled_meta.insert(
@@ -539,7 +545,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 kind: AllocationKind::Unknown,
                 size: AbstractSize::Unknown,
                 predicate: AbstractPredicate::ForeignFunction,
-                witness_tail: vec![format!("{def_path} (FFI)")],
+                head_span: None,
+                witness_tail: vec![WitnessFrame::named(format!("{def_path} (FFI)"))],
             });
             return node_id;
         }

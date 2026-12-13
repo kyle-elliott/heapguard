@@ -1,5 +1,6 @@
 //! The instance-sensitive call graph: one node per function instance, one edge per call site.
 
+use crate::witness::WitnessFrame;
 use cfglib::DenseId;
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects,
@@ -146,8 +147,11 @@ pub struct LocalEffectFact {
     pub size: AbstractSize,
     /// When the function allocates.
     pub predicate: AbstractPredicate,
+    /// The location in the function where its witness continues, when it is not the definition
+    /// of the function: the call that the summary of another crate recorded.
+    pub head_span: Option<SourceSpan>,
     /// The internal frames below the function that witnesses show.
-    pub witness_tail: Vec<String>,
+    pub witness_tail: Vec<WitnessFrame>,
 }
 
 /// A node in the instance-sensitive call graph representing one concrete `Instance<'tcx>`.

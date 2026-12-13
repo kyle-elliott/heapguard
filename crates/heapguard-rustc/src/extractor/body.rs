@@ -14,7 +14,8 @@ use crate::mir_lower::{
 use crate::rustc_util::{instantiate_ty, is_concrete_monomorphic, operand_plain_local};
 use crate::span::{project_to_user_span, to_source_span};
 use heapguard_analysis::{
-    CallTarget, EdgeId, LocalEffectFact, NodeId, RefinedCallEffect, SourceSpan, interpret_cfg,
+    CallTarget, EdgeId, LocalEffectFact, NodeId, RefinedCallEffect, SourceSpan, WitnessFrame,
+    interpret_cfg,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CollectionOp, EffectSummary, ExtendedEffects,
@@ -615,7 +616,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 kind: AllocationKind::Deallocation,
                 size: AbstractSize::Unknown,
                 predicate: AbstractPredicate::Always,
-                witness_tail: vec!["allocator::deallocate".into()],
+                head_span: None,
+                witness_tail: vec![WitnessFrame::named("allocator::deallocate")],
             });
         }
         Some(self.record_edge(

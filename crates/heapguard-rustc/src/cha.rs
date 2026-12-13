@@ -518,6 +518,7 @@ pub fn collect_local_trait_impl_summaries(
                                 hot_effects: None,
                                 extended_effects: ExtendedEffects::empty(),
                                 witness_frames: Vec::new(),
+                                witness_locations: Vec::new(),
                                 call_edges: 0,
                                 predicate: AbstractPredicate::UnresolvedDynamicDispatch,
                             },

@@ -678,3 +678,85 @@ pub fn call_ffi(x: u64) -> u64 {
         String::from_utf8_lossy(&ffi_pass.stderr)
     );
 }
+
+/// napbat/heapguard#21: a witness that enters another workspace crate through its summary names
+/// the callee once, at the call that it makes, and keeps the locations of the frames below it.
+#[test]
+fn cli_cross_crate_witness_keeps_the_frame_locations_of_the_callee() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (name, deps, body) in [
+        (
+            "a",
+            "",
+            "pub fn alloc_vec(n: usize) -> Vec<u8> {\n    let mut v = Vec::new();\n    v.push(n as u8);\n    v\n}\n",
+        ),
+        (
+            "b",
+            "\n[dependencies]\na = { path = \"../a\" }\n",
+            "pub fn wit() -> usize {\n    a::alloc_vec(3).len()\n}\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{deps}"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
+    }
+    let report_path = root.join("report.json");
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "deep", "--workspace", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .args(["--format", "json", "-o"])
+        .arg(&report_path)
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "check failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let wit = report["crates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["crate_name"] == "b")
+        .flat_map(|c| c["functions"].as_array().unwrap())
+        .find(|f| f["display_name"] == "wit")
+        .unwrap_or_else(|| panic!("no `b::wit` in {report}"));
+    assert_eq!(
+        wit["primary_witness"],
+        serde_json::json!([
+            "wit",
+            "a::alloc_vec",
+            "std::vec::Vec::<u8>::push",
+            "RawVec::grow_one",
+            "allocator::allocate"
+        ]),
+        "the frame of `alloc_vec` appears once: {wit}"
+    );
+    let location = |idx: usize| wit["primary_witness_locations"][idx].as_str().unwrap_or("");
+    assert!(
+        location(0).starts_with('b') && location(0).ends_with("lib.rs:2:5"),
+        "`wit` calls `alloc_vec` on line 2: {wit}"
+    );
+    assert!(
+        location(1).starts_with('a') && location(1).ends_with("lib.rs:3:5"),
+        "`alloc_vec` calls `push` on line 3, not at its definition: {wit}"
+    );
+    assert!(
+        location(2).contains("vec"),
+        "the frame of `push` keeps its location from the cache: {wit}"
+    );
+}

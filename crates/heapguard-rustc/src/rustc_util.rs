@@ -238,11 +238,13 @@ pub(crate) fn apply_cached_summary(node: &mut FunctionNode, cached: &CachedFunct
     node.cached_call_edges = Some(cached.call_edges);
     node.local_extended |= cached.extended_effects;
     if !cached.effects.is_allocation_free() {
+        let (head_span, witness_tail) = cached.witness_tail();
         node.local_fact = Some(LocalEffectFact {
             kind: cached.effects.classify(cached.call_edges > 0),
             size: AbstractSize::Unknown,
             predicate: cached.predicate.clone(),
-            witness_tail: cached.witness_frames.clone(),
+            head_span,
+            witness_tail,
         });
     }
 }

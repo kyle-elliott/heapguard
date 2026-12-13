@@ -116,7 +116,7 @@ cargo-heapguard check --assume-alloc-free 'collect@src/decode.rs:212'
 
 A rule after `@` trusts only those calls of the callee: the callee keeps its effects everywhere else.
 
-Witnesses in the JSON report (`witness_locations`, `primary_witness_locations`) and in the effect cards of failed assertions give the source location (`file:line:col`) of each frame: where it calls the next one.
+Witnesses in the JSON report (`witness_locations`, `primary_witness_locations`) and in the effect cards of failed assertions give the source location (`file:line:col`) of each frame: where it calls the next one, also in the frames of another workspace crate that a summary cache brings in.
 
 ### Inspect full inferred effects for any function
 ```bash

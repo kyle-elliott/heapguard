@@ -6,7 +6,7 @@ use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
     AllocationSite, AnalysisResult, CallGraph, FunctionSummary, NodeId, SourceSpan, Witness,
-    site_priority,
+    WitnessFrame, site_priority,
 };
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
@@ -390,6 +390,22 @@ fn witness_entries(witness: &Witness) -> (Vec<String>, Vec<Option<String>>) {
         .unzip()
 }
 
+/// The span of a `file:line:col` location of [`witness_entries`], without the byte offsets: they
+/// belong to the source map of the crate that wrote the location.
+fn parse_location(location: &str) -> Option<SourceSpan> {
+    let mut parts = location.rsplitn(3, ':');
+    let col = parts.next()?.parse().ok()?;
+    let line = parts.next()?.parse().ok()?;
+    let file = parts.next()?;
+    Some(SourceSpan {
+        file: file.to_owned(),
+        line,
+        col,
+        byte_start: 0,
+        byte_end: 0,
+    })
+}
+
 /// How a query names functions: `--assert-alloc-free` (`Exact`), `--assert-alloc-free-prefix`
 /// (`Prefix`), `inspect` (`Substring`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -750,6 +766,10 @@ pub struct CachedFunctionSummary {
     pub extended_effects: ExtendedEffects,
     /// The frames of the primary witness.
     pub witness_frames: Vec<String>,
+    /// The source location (`file:line:col`) of each frame of `witness_frames` (see
+    /// `ExprReportEntry::witness_locations`); empty in caches that predate it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_locations: Vec<Option<String>>,
     /// The call edges between the function and the allocation.
     pub call_edges: usize,
     /// The predicate of the primary site (`Unknown` in caches that predate this field).
@@ -765,16 +785,13 @@ impl CachedFunctionSummary {
         sum: &heapguard_analysis::FunctionSummary,
         witnesses: &heapguard_analysis::WitnessStore,
     ) -> Self {
-        let (witness_frames, call_edges, predicate) = match &sum.primary_site {
-            Some(site) => {
-                let w = witnesses.get(site.witness);
-                (
-                    w.frames.iter().map(|f| f.function_name.clone()).collect(),
-                    site.call_edges,
-                    site.condition.clone(),
-                )
-            }
-            None => (Vec::new(), 0, AbstractPredicate::Unknown),
+        let ((witness_frames, witness_locations), call_edges, predicate) = match &sum.primary_site {
+            Some(site) => (
+                witness_entries(witnesses.get(site.witness)),
+                site.call_edges,
+                site.condition.clone(),
+            ),
+            None => ((Vec::new(), Vec::new()), 0, AbstractPredicate::Unknown),
         };
         Self {
             display_name: sum.display_name.clone(),
@@ -783,9 +800,35 @@ impl CachedFunctionSummary {
             hot_effects: Some(sum.hot_effects),
             extended_effects: sum.extended_effects,
             witness_frames,
+            witness_locations,
             call_edges,
             predicate,
         }
+    }
+
+    /// The witness to splice below the frame of the function in a crate that calls it: the
+    /// location of the first frame, where the function itself makes the next call, and the frames
+    /// after it. The first frame names the function as its own crate does, so it is left out.
+    #[must_use]
+    pub fn witness_tail(&self) -> (Option<SourceSpan>, Vec<WitnessFrame>) {
+        let location = |idx: usize| {
+            self.witness_locations
+                .get(idx)
+                .and_then(Option::as_deref)
+                .and_then(parse_location)
+        };
+        let tail = self
+            .witness_frames
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(idx, name)| WitnessFrame {
+                function_name: name.clone(),
+                span: location(idx),
+                note: None,
+            })
+            .collect();
+        (location(0), tail)
     }
 }
 

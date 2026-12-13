@@ -136,10 +136,10 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 let mut frames = Vec::with_capacity(1 + fact.witness_tail.len());
                 frames.push(WitnessFrame::with_span(
                     node.display_name.clone(),
-                    node.span.clone(),
+                    fact.head_span.as_ref().unwrap_or(&node.span).clone(),
                 ));
                 for tail in &fact.witness_tail {
-                    WitnessStore::push_frame_dedup(&mut frames, WitnessFrame::named(tail.clone()));
+                    WitnessStore::push_frame_dedup(&mut frames, tail.clone());
                 }
                 let w_id = witnesses.insert(frames, initial_edges);
                 primary_site = Some(AllocationSite {

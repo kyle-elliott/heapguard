@@ -209,6 +209,7 @@ decode_instruction()
                 hot_effects: None,
                 extended_effects: ExtendedEffects::empty(),
                 witness_frames: Vec::new(),
+                witness_locations: Vec::new(),
                 call_edges: 0,
                 predicate: AbstractPredicate::Never,
             },
@@ -237,6 +238,7 @@ decode_instruction()
                     hot_effects: None,
                     extended_effects: ExtendedEffects::empty(),
                     witness_frames: Vec::new(),
+                    witness_locations: Vec::new(),
                     call_edges: 0,
                     predicate: AbstractPredicate::Unknown,
                 },
@@ -463,7 +465,8 @@ decode_instruction()
                 kind: AllocationKind::Deallocation,
                 size: AbstractSize::Unknown,
                 predicate: AbstractPredicate::Always,
-                witness_tail: vec!["dealloc".into()],
+                head_span: None,
+                witness_tail: vec![WitnessFrame::named("dealloc")],
             });
             let a = graph.node_mut(alloc);
             a.is_model_derived = true;
@@ -472,7 +475,8 @@ decode_instruction()
                 kind: AllocationKind::Direct,
                 size: AbstractSize::Exact(16),
                 predicate: AbstractPredicate::Always,
-                witness_tail: vec!["alloc".into()],
+                head_span: None,
+                witness_tail: vec![WitnessFrame::named("alloc")],
             });
         }
         let shared_span = SourceSpan {
