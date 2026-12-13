@@ -565,6 +565,9 @@ pub struct TraitImplSummary {
     /// The stable crate id of the crate that defines the trait.
     #[serde(default)]
     pub trait_crate: u64,
+    /// The stable crate id of the crate that defines the impl.
+    #[serde(default)]
+    pub impl_crate: u64,
     /// True if this impl is a non-delegating blanket impl (`impl<T: ...> Trait for T`),
     /// which prevents sound closed-world enumeration.
     #[serde(default)]

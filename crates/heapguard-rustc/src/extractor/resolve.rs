@@ -8,7 +8,10 @@ use super::facts::{
 };
 use super::names::strip_global_alloc_suffix;
 use crate::assume::CalleeNames;
-use crate::cha::{MAX_WORKSPACE_CHA_TARGETS, resolve_local_cha_targets};
+use crate::cha::{
+    MAX_WORKSPACE_CHA_TARGETS, VisibleChaTargets, resolve_local_cha_targets,
+    resolve_visible_cha_targets,
+};
 use crate::indirect::{
     LocalIndirectFacts, MAX_SPEC_DEPTH, MAX_SPECS_PER_NODE, SpecCall, SpecContext,
     build_call_spec_context, extract_const_provenance_facts, filter_compatible_fn_targets,
@@ -458,7 +461,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
     /// A `dyn Trait` or type-parameter call that class hierarchy analysis closes: automatically
     /// for local traits closed by privacy (private, `pub(crate)`, sealed, or of a binary crate),
-    /// and through the workspace index of `--closed-world`.
+    /// and through the workspace index of `--closed-world`. Under the index, the impls that this
+    /// crate sees join the call graph, so the solve closes a cycle through the trait; the cached
+    /// summaries of the index stand for the impls of the other workspace crates.
     fn try_resolve_virtual_cha(
         &mut self,
         site: &CallSite<'_, 'tcx>,
@@ -478,16 +483,51 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             }
         }
 
+        let index = self.cha_index?;
         let trait_method_key = canonical_def_key(self.tcx, callee_def_id);
-        let cha_entries = self
-            .cha_index
-            .and_then(|idx| idx.lookup(&trait_method_key, virt_path))
+        let cha_entries = index
+            .lookup(&trait_method_key, virt_path)
             .filter(|entries| entries.len() <= MAX_WORKSPACE_CHA_TARGETS)?;
 
+        let (live, visible_crates) = match resolve_visible_cha_targets(
+            self.tcx,
+            callee_def_id,
+            callee_args,
+            site.typing_env,
+            &index.workspace_crates,
+        ) {
+            VisibleChaTargets::Resolved { targets, crates } => (targets, crates),
+            VisibleChaTargets::Open => return None,
+            // The cached summaries of all impls.
+            VisibleChaTargets::Unresolved => (Vec::new(), Vec::new()),
+        };
         let mut targets = Vec::with_capacity(cha_entries.len());
         let mut extended = ExtendedEffects::empty();
+        for (inst, env) in live {
+            let resolved = self.finalize_resolved_instance(site, inst, env);
+            extended |= resolved.extended;
+            // `finalize_resolved_instance` gives one node, or none past the call depth limit,
+            // which leaves the call unknown.
+            match resolved.target.targets() {
+                [node] => {
+                    if !targets.contains(node) {
+                        targets.push(*node);
+                    }
+                }
+                _ => {
+                    return Some(Resolved::unresolved(
+                        UnresolvedReason::RecursionDepthLimit,
+                        virt_path.to_owned(),
+                        extended,
+                    ));
+                }
+            }
+        }
         let mut cha_key = String::new();
-        for entry in cha_entries {
+        for entry in cha_entries
+            .iter()
+            .filter(|entry| !visible_crates.contains(&entry.impl_crate))
+        {
             cha_key.clear();
             cha_key.push_str("cha::");
             cha_key.push_str(&entry.impl_cache_key);

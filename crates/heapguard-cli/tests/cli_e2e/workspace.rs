@@ -323,9 +323,11 @@ fn main() {
 }
 
 /// `--closed-world` closes only the traits of workspace members: `ext` is a path dependency outside
-/// the workspace, and its own impl of `Sink` allocates.
+/// the workspace, and its own impl of `Sink` allocates. The impls of the crate under analysis join
+/// its call graph, so a cycle through a workspace trait closes from below, also through a generic
+/// impl.
 #[test]
-fn cli_closed_world_external_traits() {
+fn cli_closed_world_external_traits_and_impl_cycles() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let write = |path: &str, contents: &str| {
         let path = tmp.path().join(path);
@@ -363,11 +365,42 @@ impl Sink for Alloc {
     );
     write(
         "ws/cw_a/src/lib.rs",
-        r"pub struct Quiet;
+        r"use std::sync::Arc;
+
+pub struct Quiet;
 impl ext::Sink for Quiet {
     fn put(&self, _v: u64) -> usize {
         0
     }
+}
+
+pub trait Src {
+    fn len(&self) -> usize;
+}
+
+pub struct Leaf;
+impl Src for Leaf {
+    fn len(&self) -> usize {
+        1
+    }
+}
+
+pub struct Shared(pub Arc<dyn Src>);
+impl Src for Shared {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+pub struct Enc<R>(pub R);
+impl<R: Src> Src for Enc<R> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+pub fn total(s: &Shared) -> usize {
+    s.len()
 }
 ",
     );
@@ -425,6 +458,13 @@ impl ext::Sink for Quiet {
     assert_eq!(
         send["allocation_free"], false,
         "`ext::Sink` has impls outside the workspace: {send}"
+    );
+    // `Shared::len -> <dyn Src>::len -> {Leaf, Shared, Enc<R>}::len`, and
+    // `Enc<R>::len -> <R as Src>::len` back into the same impls: no impl allocates.
+    let total = function("cw_a", "total");
+    assert_eq!(
+        total["allocation_free"], true,
+        "every impl of `Src` is allocation-free: {total}"
     );
 }
 

@@ -7,7 +7,8 @@
 //! - **Layer 3B (Opt-in `--closed-world` workspace CHA):** Exports local trait-impl summaries
 //!   into `CrateSummaryCache` and resolves cross-crate `Virtual` calls against a merged
 //!   `WorkspaceChaIndex`: the traits that a workspace crate defines, except user `--open-trait`
-//!   patterns.
+//!   patterns. The impls that the crate under analysis sees join its call graph; the cached
+//!   summaries of the index stand for the impls of the other workspace crates.
 
 use crate::rustc_util::{
     canonical_def_key, is_private_in_defining_crate, is_smart_ptr_adt, is_sysroot_crate,
@@ -17,12 +18,12 @@ use heapguard_analysis::{AnalysisResult, CallGraph, NodeId};
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use heapguard_report::{CachedFunctionSummary, TraitImplSummary};
 use rustc_hash::{FxHashMap, FxHashSet};
-use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
 use rustc_middle::ty::{
     self, GenericArg, GenericArgKind, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind,
     TypeVisitableExt, TypingEnv,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum concrete impls for Layer 3A live-MIR CHA (keeps intra-crate graph bounded).
 pub const MAX_LOCAL_CHA_TARGETS: usize = 64;
@@ -158,9 +159,6 @@ pub fn resolve_local_cha_targets<'tcx>(
         return None;
     }
 
-    let trait_generics = tcx.generics_of(trait_def_id);
-    let trait_param_count = trait_generics.own_params.len();
-
     let mut resolved_targets = Vec::with_capacity(concrete_impl_count);
 
     for &impl_def_id in trait_impls.non_blanket_impls().values().flatten() {
@@ -169,104 +167,22 @@ pub fn resolve_local_cha_targets<'tcx>(
         if is_delegating_blanket_impl(tcx, trait_def_id, impl_def_id) {
             continue;
         }
-
-        let impl_trait_ref = tcx.impl_trait_ref(impl_def_id).skip_binder();
-        let impl_generics = tcx.generics_of(impl_def_id);
-
-        // Build substitution for `impl_def_id`'s generic params by matching `impl_trait_ref.args[1..]`
-        // against the callsite's `callee_args[1..trait_param_count]`.
-        let mut param_map: FxHashMap<u32, GenericArg<'tcx>> = FxHashMap::default();
-        for (impl_arg, call_arg) in impl_trait_ref.args.iter().skip(1).zip(
-            callee_args
-                .iter()
-                .skip(1)
-                .take(trait_param_count.saturating_sub(1)),
+        match resolve_impl_method(
+            tcx,
+            impl_def_id,
+            callee_def_id,
+            callee_args,
+            caller_typing_env,
         ) {
-            match (impl_arg.kind(), call_arg.kind()) {
-                (GenericArgKind::Type(it), _) => {
-                    if let TyKind::Param(p) = it.kind() {
-                        param_map.insert(p.index, call_arg);
-                    }
-                }
-                (GenericArgKind::Const(ic), _) => {
-                    if let ty::ConstKind::Param(p) = ic.kind() {
-                        param_map.insert(p.index, call_arg);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Build `impl_args` for every generic parameter of `impl_def_id`.
-        // Lifetimes are erased; every non-lifetime param must be determined by `param_map`,
-        // otherwise this impl has unconstrained generic parameters and we bail out conservatively!
-        let mut impl_subst = Vec::with_capacity(impl_generics.own_params.len());
-        let mut unconstrained = false;
-        for param in &impl_generics.own_params {
-            match param.kind {
-                ty::GenericParamDefKind::Lifetime => {
-                    impl_subst.push(GenericArg::from(tcx.lifetimes.re_erased));
-                }
-                ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. } => {
-                    if let Some(&mapped) = param_map.get(&param.index) {
-                        impl_subst.push(mapped);
-                    } else {
-                        unconstrained = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if unconstrained {
-            return None;
-        }
-
-        let impl_args_list = tcx.mk_args(&impl_subst);
-        // Instantiate once and erase regions; both `self_ty` and the trait args come from the same
-        // `instantiated_trait_ref`.
-        let instantiated_trait_ref = tcx.erase_and_anonymize_regions(
-            ty::EarlyBinder::bind(tcx, impl_trait_ref)
-                .instantiate(tcx, impl_args_list)
-                .skip_normalization(),
-        );
-        let instantiated_self = instantiated_trait_ref.self_ty();
-        // If `impl_trait_ref` has concrete trait args (e.g. `impl Kind<Core> for Foo`),
-        // skip impls whose concrete trait args clearly don't match the callsite's concrete trait args!
-        let trait_args_compatible = instantiated_trait_ref
-            .args
-            .iter()
-            .skip(1)
-            .zip(
-                callee_args
-                    .iter()
-                    .skip(1)
-                    .take(trait_param_count.saturating_sub(1)),
-            )
-            .all(|(ia, ca)| match (ia.kind(), ca.kind()) {
-                (GenericArgKind::Type(t1), GenericArgKind::Type(t2)) => {
-                    t1.has_param() || t2.has_param() || t1 == tcx.erase_and_anonymize_regions(t2)
-                }
-                _ => true,
-            });
-        if !trait_args_compatible {
-            continue;
-        }
-
-        let new_args = tcx.mk_args_from_iter(
-            std::iter::once(GenericArg::from(instantiated_self)).chain(callee_args.iter().skip(1)),
-        );
-        let (resolve_env, is_mono) = resolve_env(new_args, caller_typing_env);
-
-        match Instance::try_resolve(tcx, resolve_env, callee_def_id, new_args) {
-            Ok(Some(inst)) if !matches!(inst.def, InstanceKind::Virtual(_, _)) => {
+            ImplMethod::Resolved(inst, env, is_mono) => {
                 if !resolved_targets.iter().any(|(prev, _, _)| *prev == inst) {
-                    resolved_targets.push((inst, resolve_env, is_mono));
+                    resolved_targets.push((inst, env, is_mono));
                 }
             }
-            _ => {
-                // Any impl we cannot resolve cleanly forces conservative fallback.
-                return None;
-            }
+            ImplMethod::Incompatible => {}
+            // An unconstrained generic impl or one that does not resolve forces the conservative
+            // fallback.
+            ImplMethod::Unconstrained | ImplMethod::Failed => return None,
         }
     }
 
@@ -275,6 +191,197 @@ pub fn resolve_local_cha_targets<'tcx>(
     } else {
         Some(resolved_targets)
     }
+}
+
+/// The method of an impl that a trait method call runs.
+enum ImplMethod<'tcx> {
+    /// The instance of the method, its typing environment, and whether it is monomorphic.
+    Resolved(Instance<'tcx>, TypingEnv<'tcx>, bool),
+    /// The concrete trait arguments of the impl differ from those of the call.
+    Incompatible,
+    /// The call does not determine a type or const parameter of the impl.
+    Unconstrained,
+    /// The instance does not resolve.
+    Failed,
+}
+
+/// The method that the call of the trait method `callee_def_id` with `callee_args` runs in the
+/// impl `impl_def_id`, with the impl's parameters taken from the trait arguments of the call.
+fn resolve_impl_method<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    impl_def_id: DefId,
+    callee_def_id: DefId,
+    callee_args: GenericArgs<'tcx>,
+    caller_typing_env: TypingEnv<'tcx>,
+) -> ImplMethod<'tcx> {
+    let impl_trait_ref = tcx.impl_trait_ref(impl_def_id).skip_binder();
+    let impl_generics = tcx.generics_of(impl_def_id);
+    let trait_param_count = tcx.generics_of(impl_trait_ref.def_id).own_params.len();
+    let call_trait_args = || {
+        callee_args
+            .iter()
+            .skip(1)
+            .take(trait_param_count.saturating_sub(1))
+    };
+
+    // Build substitution for `impl_def_id`'s generic params by matching `impl_trait_ref.args[1..]`
+    // against the callsite's `callee_args[1..trait_param_count]`.
+    let mut param_map: FxHashMap<u32, GenericArg<'tcx>> = FxHashMap::default();
+    for (impl_arg, call_arg) in impl_trait_ref.args.iter().skip(1).zip(call_trait_args()) {
+        match (impl_arg.kind(), call_arg.kind()) {
+            (GenericArgKind::Type(it), _) => {
+                if let TyKind::Param(p) = it.kind() {
+                    param_map.insert(p.index, call_arg);
+                }
+            }
+            (GenericArgKind::Const(ic), _) => {
+                if let ty::ConstKind::Param(p) = ic.kind() {
+                    param_map.insert(p.index, call_arg);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Build `impl_args` for every generic parameter of `impl_def_id`: lifetimes are erased, and
+    // every other parameter must be determined by `param_map`.
+    let mut impl_subst = Vec::with_capacity(impl_generics.own_params.len());
+    for param in &impl_generics.own_params {
+        match param.kind {
+            ty::GenericParamDefKind::Lifetime => {
+                impl_subst.push(GenericArg::from(tcx.lifetimes.re_erased));
+            }
+            ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. } => {
+                let Some(&mapped) = param_map.get(&param.index) else {
+                    return ImplMethod::Unconstrained;
+                };
+                impl_subst.push(mapped);
+            }
+        }
+    }
+
+    let impl_args_list = tcx.mk_args(&impl_subst);
+    // Instantiate once and erase regions; both `self_ty` and the trait args come from the same
+    // `instantiated_trait_ref`.
+    let instantiated_trait_ref = tcx.erase_and_anonymize_regions(
+        ty::EarlyBinder::bind(tcx, impl_trait_ref)
+            .instantiate(tcx, impl_args_list)
+            .skip_normalization(),
+    );
+    let instantiated_self = instantiated_trait_ref.self_ty();
+    // If `impl_trait_ref` has concrete trait args (e.g. `impl Kind<Core> for Foo`),
+    // skip impls whose concrete trait args clearly don't match the callsite's concrete trait args!
+    let trait_args_compatible = instantiated_trait_ref
+        .args
+        .iter()
+        .skip(1)
+        .zip(call_trait_args())
+        .all(|(ia, ca)| match (ia.kind(), ca.kind()) {
+            (GenericArgKind::Type(t1), GenericArgKind::Type(t2)) => {
+                t1.has_param() || t2.has_param() || t1 == tcx.erase_and_anonymize_regions(t2)
+            }
+            _ => true,
+        });
+    if !trait_args_compatible {
+        return ImplMethod::Incompatible;
+    }
+
+    let new_args = tcx.mk_args_from_iter(
+        std::iter::once(GenericArg::from(instantiated_self)).chain(callee_args.iter().skip(1)),
+    );
+    let (resolve_env, is_mono) = resolve_env(new_args, caller_typing_env);
+    match Instance::try_resolve(tcx, resolve_env, callee_def_id, new_args) {
+        Ok(Some(inst)) if !matches!(inst.def, InstanceKind::Virtual(_, _)) => {
+            ImplMethod::Resolved(inst, resolve_env, is_mono)
+        }
+        _ => ImplMethod::Failed,
+    }
+}
+
+/// The impls of a trait that the workspace index closes, as the crate under analysis sees them.
+#[derive(Debug)]
+pub enum VisibleChaTargets<'tcx> {
+    /// The method instance of each impl that the crate sees (its own and those of its
+    /// dependencies), and the stable crate ids of the crates of these impls: the cached summaries
+    /// of the index stand only for the impls of the other crates.
+    Resolved {
+        /// The method instances with their typing environments.
+        targets: Vec<(Instance<'tcx>, TypingEnv<'tcx>)>,
+        /// The stable crate ids of the crates of the impls.
+        crates: Vec<u64>,
+    },
+    /// A visible impl is a non-delegating blanket impl or lies in a crate outside the workspace:
+    /// the trait is not closed.
+    Open,
+    /// A visible impl does not resolve.
+    Unresolved,
+}
+
+/// Layer 3B: the method instances that the call of the trait method `callee_def_id` with
+/// `callee_args` runs in the impls that the crate under analysis sees, for a trait that the
+/// workspace index closes. They join the call graph, so the solver closes a cycle through the
+/// trait (`Shared::len -> <dyn Src>::len -> Shared::len`) from below. An impl whose parameters the
+/// call determines gives the instance of the caller's arguments; another generic impl gives its
+/// polymorphic method (the trait's default method for an inherited one), whose calls through its
+/// own parameters the index closes in turn.
+#[must_use]
+pub fn resolve_visible_cha_targets<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee_def_id: DefId,
+    callee_args: GenericArgs<'tcx>,
+    caller_typing_env: TypingEnv<'tcx>,
+    workspace_crates: &BTreeSet<u64>,
+) -> VisibleChaTargets<'tcx> {
+    let Some(trait_def_id) = tcx.trait_of_assoc(callee_def_id) else {
+        return VisibleChaTargets::Unresolved;
+    };
+    let trait_impls = tcx.trait_impls_of(trait_def_id);
+    let mut targets = Vec::new();
+    let mut crates = Vec::new();
+    for &impl_def_id in trait_impls
+        .blanket_impls()
+        .iter()
+        .chain(trait_impls.non_blanket_impls().values().flatten())
+    {
+        if is_delegating_blanket_impl(tcx, trait_def_id, impl_def_id) {
+            continue;
+        }
+        let impl_crate = tcx.stable_crate_id(impl_def_id.krate).as_u64();
+        if (!impl_def_id.is_local() && !workspace_crates.contains(&impl_crate))
+            || is_blanket_self_ty(tcx.impl_trait_ref(impl_def_id).skip_binder().self_ty())
+        {
+            return VisibleChaTargets::Open;
+        }
+        let target = match resolve_impl_method(
+            tcx,
+            impl_def_id,
+            callee_def_id,
+            callee_args,
+            caller_typing_env,
+        ) {
+            ImplMethod::Resolved(inst, env, _) => (inst, env),
+            ImplMethod::Incompatible => continue,
+            ImplMethod::Unconstrained => {
+                let method = tcx
+                    .impl_item_implementor_ids(impl_def_id)
+                    .get(&callee_def_id)
+                    .copied()
+                    .unwrap_or(callee_def_id);
+                (
+                    Instance::new_raw(method, GenericArgs::identity_for_item(tcx, method)),
+                    TypingEnv::non_body_analysis(tcx, method),
+                )
+            }
+            ImplMethod::Failed => return VisibleChaTargets::Unresolved,
+        };
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+        if !crates.contains(&impl_crate) {
+            crates.push(impl_crate);
+        }
+    }
+    VisibleChaTargets::Resolved { targets, crates }
 }
 
 /// Discover inherited trait default methods on concrete local non-stdlib trait impls so they
@@ -370,6 +477,7 @@ pub fn collect_local_trait_impl_summaries(
     result: &AnalysisResult,
 ) -> BTreeMap<String, Vec<TraitImplSummary>> {
     let mut map: BTreeMap<String, Vec<TraitImplSummary>> = BTreeMap::new();
+    let impl_crate = tcx.stable_crate_id(LOCAL_CRATE).as_u64();
 
     for (&trait_def_id, impl_ids) in tcx.all_local_trait_impls(()) {
         if is_sysroot_crate(tcx, trait_def_id.krate) {
@@ -401,6 +509,7 @@ pub fn collect_local_trait_impl_summaries(
                             impl_cache_key: impl_key.clone(),
                             impl_display_name: impl_disp.clone(),
                             trait_crate,
+                            impl_crate,
                             is_non_delegating_blanket: true,
                             summary: CachedFunctionSummary {
                                 display_name: impl_disp.clone(),
@@ -442,6 +551,7 @@ pub fn collect_local_trait_impl_summaries(
                         impl_cache_key,
                         impl_display_name: cached.display_name.clone(),
                         trait_crate,
+                        impl_crate,
                         is_non_delegating_blanket: false,
                         summary: cached,
                     });
@@ -464,6 +574,7 @@ pub fn collect_local_trait_impl_summaries(
                     impl_cache_key,
                     impl_display_name: cached.display_name.clone(),
                     trait_crate: tcx.stable_crate_id(trait_def_id.krate).as_u64(),
+                    impl_crate,
                     is_non_delegating_blanket: false,
                     summary: cached,
                 });
