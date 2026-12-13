@@ -1,0 +1,63 @@
+warning: Transitive allocation · 6 call edges
+  --> $DIR/linux_std_leaves.rs:41:5
+   |
+LL |     GUARD.with(|g| g.0)
+   |     ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           linux_tls_destructor()
+             └─ std::thread::LocalKey::<Guard>::with::<{closure@$DIR/linux_std_leaves.rs:41:16: 41:19}, u8>()
+                  └─ std::thread::LocalKey::<Guard>::try_with::<{closure@$DIR/linux_std_leaves.rs:41:16: 41:19}, u8>()
+                       └─ <{closure@/rustc/d25cb07212941b71917f49611ea55e2472ac2f40/library/std/src/sys/thread_local/native/mod.rs:64:21: 64:47} as std::ops::FnOnce<(std::option::Option<&mut std::option::Option<Guard>>,)>>::call_once()
+                            └─ GUARD::{constant#0}::{closure#0}()
+                                 └─ std::thread::local_impl::EagerStorage::<Guard>::get()
+                                      └─ std::thread::local_impl::EagerStorage::<Guard>::get_or_init_slow()
+                                           └─ std::sys::thread_local::destructors::linux_like::register()
+                                                └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/linux_std_leaves.rs:53:19
+   |
+LL |     let mut cmd = std::process::Command::new("true");
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           linux_command()
+             └─ std::process::Command::new::<&str>()
+                  └─ std::sys::process::unix::common::Command::new()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/linux_std_leaves.rs:54:5
+   |
+LL |     cmd.arg("-x").stdin(std::process::Stdio::null());
+   |     ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           linux_command()
+             └─ std::process::Command::arg::<&str>()
+                  └─ std::sys::process::unix::common::Command::arg()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/linux_std_leaves.rs:34:1
+   |
+LL | / thread_local! {
+LL | |     static GUARD: Guard = const { Guard(0) };
+LL | | }
+   | |_^
+   |
+   = note: allocation witness:
+           GUARD::{constant#0}::{closure#0}()
+             └─ std::thread::local_impl::EagerStorage::<Guard>::get()
+                  └─ std::thread::local_impl::EagerStorage::<Guard>::get_or_init_slow()
+                       └─ std::sys::thread_local::destructors::linux_like::register()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: 4 warnings emitted
+

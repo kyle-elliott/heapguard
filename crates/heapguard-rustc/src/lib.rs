@@ -17,6 +17,7 @@ extern crate rustc_attr_ir;
 extern crate rustc_hir;
 extern crate rustc_middle;
 extern crate rustc_span;
+extern crate rustc_target;
 
 mod assume;
 mod cha;

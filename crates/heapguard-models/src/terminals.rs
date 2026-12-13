@@ -1,5 +1,5 @@
-//! Layer 1: the allocator entry points (`__rust_alloc`, `GlobalAlloc`, `malloc`) and the
-//! normalization of the paths that name them.
+//! Layer 1: the allocator entry points (`__rust_alloc`, `GlobalAlloc`, `malloc`), the foreign
+//! functions that never use the heap, and the normalization of the paths that name them.
 
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::{AbstractPredicate, AbstractSize, AllocationKind};
@@ -431,25 +431,53 @@ fn match_allocator_terminal_normalized(norm: &str) -> Option<AllocatorTerminal> 
             HeapEffects::DEALLOCATE,
         )),
         // Foreign C allocator APIs
-        "libc::malloc" | "libc::calloc" | "libc::aligned_alloc" | "libc::posix_memalign" => {
-            Some(AllocatorTerminal::definite(
-                AllocatorTerminalKind::ForeignAlloc,
-                norm,
-                HeapEffects::ALLOCATE,
-            ))
-        }
-        "libc::realloc" => Some(AllocatorTerminal::definite(
+        // The `libc` of the standard library prints its `unix` module.
+        "libc::malloc"
+        | "libc::calloc"
+        | "libc::aligned_alloc"
+        | "libc::posix_memalign"
+        | "libc::unix::malloc"
+        | "libc::unix::calloc"
+        | "libc::unix::aligned_alloc"
+        | "libc::unix::posix_memalign" => Some(AllocatorTerminal::definite(
+            AllocatorTerminalKind::ForeignAlloc,
+            norm,
+            HeapEffects::ALLOCATE,
+        )),
+        "libc::realloc" | "libc::unix::realloc" => Some(AllocatorTerminal::definite(
             AllocatorTerminalKind::ForeignAlloc,
             "libc::realloc",
             HeapEffects::REALLOCATE,
         )),
-        "libc::free" => Some(AllocatorTerminal::definite(
+        "libc::free" | "libc::unix::free" => Some(AllocatorTerminal::definite(
             AllocatorTerminalKind::ForeignAlloc,
             "libc::free",
             HeapEffects::DEALLOCATE,
         )),
         _ => None,
     }
+}
+
+/// Whether the foreign function `item` of `krate` computes on its arguments without the heap:
+/// the SIMD kernels of `blake3`, which hash caller buffers.
+#[must_use]
+pub fn is_pure_foreign_function(krate: &str, item: &str) -> bool {
+    krate == "blake3"
+        && matches!(
+            item,
+            "blake3_compress_in_place_avx512"
+                | "blake3_compress_in_place_sse41"
+                | "blake3_compress_in_place_sse2"
+                | "blake3_compress_xof_avx512"
+                | "blake3_compress_xof_sse41"
+                | "blake3_compress_xof_sse2"
+                | "blake3_hash_many_avx512"
+                | "blake3_hash_many_avx2"
+                | "blake3_hash_many_sse41"
+                | "blake3_hash_many_sse2"
+                | "blake3_hash_many_neon"
+                | "blake3_xof_many_avx512"
+        )
 }
 
 pub(crate) fn match_link_symbol(sym: &str) -> Option<AllocatorTerminal> {

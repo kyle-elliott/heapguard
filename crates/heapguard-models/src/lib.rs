@@ -18,8 +18,8 @@ pub use stdlib::{
 };
 #[doc(inline)]
 pub use terminals::{
-    AllocatorTerminal, AllocatorTerminalKind, match_allocator_terminal, normalize_def_path,
-    normalize_def_path_cow, path_ends_with,
+    AllocatorTerminal, AllocatorTerminalKind, is_pure_foreign_function, match_allocator_terminal,
+    normalize_def_path, normalize_def_path_cow, path_ends_with,
 };
 #[doc(inline)]
 pub use types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, UnresolvedReason};

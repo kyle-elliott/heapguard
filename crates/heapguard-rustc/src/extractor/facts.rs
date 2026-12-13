@@ -14,6 +14,7 @@ use rustc_hash::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::sym;
+use rustc_target::spec::{Env, Os};
 
 /// The types of `core`, `alloc` and `std` whose drop never drops a value of their type
 /// parameters: the lock guards, which release the lock (`std::sync` and `std::sync::nonpoison`),
@@ -675,6 +676,7 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
                     | "std::thread::available_parallelism"
                     | "std::thread::Thread::name"
                     | "std::sys::thread::windows::Thread::join"
+                    | "std::sys::thread::unix::Thread::join"
                     | "std::os::windows::io::OwnedHandle::try_clone"
                     | "std::io::stdout"
                     | "std::io::stderr"
@@ -693,23 +695,45 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
                     | "std::sys::path::windows_prefix::parse_prefix"
                     | "std::process::id"
                     | "std::process::exit"
+                    | "std::process::abort"
                     | "std::process::Command::env_clear"
                     | "std::process::Child::wait"
                     | "std::sys::random::hashmap_random_keys"
+                    | "std::sys::random::linux::hashmap_random_keys"
                     | "std::sys::alloc::windows::get_process_heap"
                     | "std::sys::io::is_terminal::windows::handle_is_console"
                     | "std::fs::File::sync_all"
+                    | "std::fs::File::sync_data"
+                    | "std::fs::File::try_lock"
+                    | "std::fs::Metadata::modified"
                     | "std::fs::File::metadata"
                     | "std::fs::File::set_len"
                     | "std::fs::File::set_permissions"
                     | "std::sys::fs::set_permissions"
                     | "std::sys::fs::hard_link"
                     | "std::sys::fs::windows::File::read"
+                    | "std::sys::process::unix::common::Command::stdin"
+                    | "std::sys::process::unix::common::Command::stdout"
+                    | "std::sys::process::unix::common::Command::stderr"
                     | "std::net::TcpListener::set_nonblocking"
                     | "std::net::TcpStream::set_nodelay"
                     | "std::panic::set_backtrace_style"
                     | "std::panic::take_hook"
             ))
+    {
+        return true;
+    }
+
+    // On Linux with glibc, `DirEntry::metadata` is an `fstatat` of the entry name in the open
+    // directory and `file_type` the `d_type` of the entry or that metadata. Other targets build
+    // the path of the entry.
+    if krate.as_str() == "std"
+        && matches!(
+            def_path,
+            "std::fs::DirEntry::metadata" | "std::fs::DirEntry::file_type"
+        )
+        && tcx.sess.target.os == Os::Linux
+        && tcx.sess.target.env != Env::Musl
     {
         return true;
     }
@@ -789,6 +813,17 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
 /// Pure trait-impl methods on concrete standard-library types (where normalizing `<T as Trait>::m`
 /// would erase `T`).
 fn is_known_pure_stdlib_trait_impl(def_path: &str) -> bool {
+    if matches!(
+        def_path,
+        "<std::fs::File as std::os::unix::fs::FileExt>::read_at"
+            | "<std::fs::File as std::os::unix::fs::FileExt>::write_at"
+            | "<std::sys::stdio::unix::Stdout as std::io::Write>::write"
+            | "<std::sys::stdio::unix::Stdout as std::io::Write>::write_vectored"
+            | "<std::sys::stdio::unix::Stderr as std::io::Write>::write"
+            | "<std::sys::stdio::unix::Stderr as std::io::Write>::write_vectored"
+    ) {
+        return true;
+    }
     if (def_path.starts_with("<std::fs::File as ") || def_path.starts_with("<&std::fs::File as "))
         && (def_path.ends_with("::write")
             || def_path.ends_with("::write_all")
@@ -873,6 +908,7 @@ fn is_known_pure_normalized_stdlib(norm: &str) -> bool {
             | "std::net::TcpListener::accept"
             | "std::net::TcpListener::local_addr"
             | "std::net::TcpStream::connect_timeout"
+            | "std::net::TcpStream::try_clone"
             | "std::net::TcpStream::local_addr"
             | "std::net::TcpStream::peer_addr"
             | "std::net::TcpStream::peek"

@@ -28,7 +28,7 @@ use heapguard_analysis::{
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
-    EffectSummary, ModelLookup, ModelRegistry, classify_extended_effects,
+    EffectSummary, ModelLookup, ModelRegistry, classify_extended_effects, is_pure_foreign_function,
 };
 use heapguard_report::{
     CachedFunctionSummary, CrateSummaryCache, DEFAULT_MAX_FN_TARGETS, TraitImplSummary,
@@ -517,6 +517,11 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             InstanceKind::Intrinsic(_) | InstanceKind::LlvmIntrinsic(_)
         ) || matches!(self.tcx.def_kind(def_id), DefKind::Ctor(..))
             || is_known_pure_stdlib(self.tcx, def_id, &def_path, Some(instance.args))
+            || (is_foreign_ffi
+                && is_pure_foreign_function(
+                    self.tcx.crate_name(def_id.krate).as_str(),
+                    self.tcx.item_name(def_id).as_str(),
+                ))
         {
             let node = self.graph.node_mut(node_id);
             node.is_model_derived = true;

@@ -394,6 +394,43 @@ pub fn checked(input: &[u8]) -> Result<u8, Vec<u8>> {
     );
 }
 
+/// napbat/heapguard#20: the SIMD kernels of `blake3`, foreign functions without a body, hash
+/// caller buffers: a caller passes `--assert-alloc-free` without an assumption.
+#[test]
+fn cli_blake3_simd_kernel_is_allocation_free() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"blake3\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"unsafe extern "C" {
+    fn blake3_compress_in_place_avx512(cv: *mut u32, block: *const u8, len: u8, counter: u64, flags: u8);
+}
+
+pub fn compress(cv: &mut [u32; 8], block: &[u8; 64]) {
+    unsafe { blake3_compress_in_place_avx512(cv.as_mut_ptr(), block.as_ptr(), 64, 0, 0) }
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "fast", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .args(["--format", "json", "--assert-alloc-free", "compress"])
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "the blake3 kernel must not make `compress` unknown:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// napbat/heapguard#7: a call through a function pointer of a `static` table of another crate
 /// resolves to the functions of its initializer, and to none past `--max-fn-targets`.
 #[test]
