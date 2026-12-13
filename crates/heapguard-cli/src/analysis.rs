@@ -196,10 +196,46 @@ pub(crate) fn execute_analysis(
     // Collect all generated CrateReport JSONs from `report_dir`
     let crates = CrateReport::load_dir(&report_dir)
         .with_context(|| format!("failed to load reports from `{}`", report_dir.display()))?;
+    check_every_package_reported(common, &selected, &crates, target_dir)?;
 
     let mut report = WorkspaceReport::from_crates(crates);
     report.apply_filter(filter);
     Ok(report)
+}
+
+/// Fails when a selected package wrote no report: cargo did not run the lint on it (a fresh
+/// fingerprint that the invalidation missed), and a gate must not pass on missing data. Only a
+/// selection that checks the library and binary targets is checked; `--tests` and `--examples`
+/// alone name other crates.
+fn check_every_package_reported(
+    common: &CommonArgs,
+    selected: &[SelectedPkg],
+    crates: &[CrateReport],
+    target_dir: &Path,
+) -> Result<()> {
+    let checks_lib_and_bins = common.lib || common.bins || !(common.tests || common.examples);
+    if !checks_lib_and_bins {
+        return Ok(());
+    }
+    let missing: Vec<&str> = selected
+        .iter()
+        .filter(|pkg| {
+            !pkg.crate_names.is_empty()
+                && !crates
+                    .iter()
+                    .any(|c| pkg.crate_names.contains(&c.crate_name))
+        })
+        .map(|pkg| pkg.name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "the lint wrote no report for {}: cargo did not run it on these packages; remove `{}` \
+             and run again",
+            missing.join(", "),
+            target_dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// The parts of the `cargo check` runs of one analysis that every pass shares.
@@ -258,6 +294,14 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         STD_TARGET_SUBDIR
     });
     cmd.arg("--target-dir").arg(&mode_target_dir);
+    // A configured `build.build-dir` (for example `{workspace-root}/target/build` in the user's
+    // cargo configuration) would move the fingerprints out of the mode directory: the
+    // invalidation of `invalidate_package_fingerprints` would miss them, and cargo would not run
+    // the lint again on a crate that it holds fresh. The command line takes precedence over the
+    // configuration files and the environment.
+    let build_dir = toml::Value::String(mode_target_dir.to_string_lossy().into_owned());
+    cmd.arg("--config")
+        .arg(format!("build.build-dir={build_dir}"));
     if packages.is_empty() {
         if common.workspace {
             cmd.arg("--workspace");

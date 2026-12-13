@@ -80,6 +80,7 @@ pub fn stack_size() -> usize { generic_size(&Stack) }
 /// napbat/heapguard#4: a workspace member analyzed only as a dependency stays in the report of
 /// every run, and a quiet (`--format json`) run prints no warnings that cargo replays from an
 /// earlier run (here those of `ext`, a path dependency outside the workspace, which stays fresh).
+/// napbat/heapguard#9: a configured cargo `build-dir` does not make a repeat run skip the lint.
 #[test]
 fn cli_warm_runs_keep_dependency_members_and_stay_quiet() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -87,6 +88,12 @@ fn cli_warm_runs_keep_dependency_members_and_stay_quiet() {
     fs::write(
         root.join("Cargo.toml"),
         "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nexclude = [\"ext\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\nbuild-dir = \"{workspace-root}/target/build\"\n",
     )
     .unwrap();
     for (name, dep, body) in [

@@ -19,6 +19,18 @@ pub(crate) struct SelectedPkg {
     pub(crate) name: String,
     /// Unambiguous Cargo package spec `name@version` so self-referential dev-deps never collide.
     pub(crate) spec: String,
+    /// The crate names of the library and binary targets of the package (`-` written as `_`):
+    /// the names of the reports that a check of the package writes.
+    pub(crate) crate_names: Vec<String>,
+}
+
+/// The crate names of the library and binary targets of `pkg`, as the compiler names them.
+fn target_crate_names(pkg: &cargo_metadata::Package) -> Vec<String> {
+    pkg.targets
+        .iter()
+        .filter(|t| !(t.is_example() || t.is_test() || t.is_bench() || t.is_custom_build()))
+        .map(|t| t.name.replace('-', "_"))
+        .collect()
 }
 
 /// Returns true if `crate_name` equals `pkg_name` after normalizing `-` in `pkg_name` to `_`.
@@ -98,10 +110,13 @@ pub(crate) fn select_packages(
                 out.push(SelectedPkg {
                     name: pkg.name.to_string(),
                     spec: pkg.id.repr.clone(),
+                    crate_names: target_crate_names(pkg),
                 });
             } else {
+                let name = req.split('@').next().unwrap_or(req).to_owned();
                 out.push(SelectedPkg {
-                    name: req.split('@').next().unwrap_or(req).to_owned(),
+                    crate_names: vec![name.replace('-', "_")],
+                    name,
                     spec: req.clone(),
                 });
             }
@@ -119,6 +134,7 @@ pub(crate) fn workspace_members(metadata: &cargo_metadata::Metadata) -> Vec<Sele
         .map(|p| SelectedPkg {
             name: p.name.to_string(),
             spec: p.id.repr.clone(),
+            crate_names: target_crate_names(p),
         })
         .collect();
     pkgs.sort_by(|a, b| a.name.cmp(&b.name));
