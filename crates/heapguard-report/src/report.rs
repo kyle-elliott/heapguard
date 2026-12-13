@@ -4,7 +4,10 @@
 use crate::config::{DiagnosticFilter, SCHEMA_VERSION};
 use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
-use heapguard_analysis::{AnalysisResult, CallGraph, SourceSpan, Witness, site_priority};
+use heapguard_analysis::{
+    AllocationSite, AnalysisResult, CallGraph, FunctionSummary, NodeId, SourceSpan, Witness,
+    site_priority,
+};
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -81,6 +84,66 @@ impl FunctionReportEntry {
     #[must_use]
     pub const fn is_allocation_free(&self, ignore_cold: bool) -> bool {
         self.allocation_free || (ignore_cold && self.hot_allocation_free)
+    }
+}
+
+/// The effects of a local function as its report entry and its allocation-free assertions see
+/// them. An `async fn` item only builds its future; the coroutine body runs when the future is
+/// polled, so the item holds the effects of the body too.
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionEffects<'a> {
+    /// The summary of the function itself.
+    pub summary: &'a FunctionSummary,
+    /// The heap effects, with those of the coroutine body.
+    pub effects: EffectSummary,
+    /// The heap effects outside cold paths, with those of the coroutine body.
+    pub hot_effects: EffectSummary,
+    /// The auxiliary effects, with those of the coroutine body.
+    pub extended_effects: ExtendedEffects,
+    /// The primary allocation site of the function or of its coroutine body.
+    pub primary_site: Option<&'a AllocationSite>,
+}
+
+impl<'a> FunctionEffects<'a> {
+    /// The effects of the function of `node`, with those of the coroutine body that
+    /// `async_bodies` gives for it; none for a node without a summary.
+    #[must_use]
+    pub fn of(
+        result: &'a AnalysisResult,
+        node: NodeId,
+        async_bodies: &FxHashMap<NodeId, NodeId>,
+    ) -> Option<Self> {
+        let summary = result.summaries.get(&node)?;
+        let mut function = Self {
+            summary,
+            effects: summary.effects,
+            hot_effects: summary.hot_effects,
+            extended_effects: summary.extended_effects,
+            primary_site: summary.primary_site.as_ref(),
+        };
+        if let Some(body) = async_bodies
+            .get(&node)
+            .and_then(|body| result.summaries.get(body))
+        {
+            // The body runs only if the future is polled.
+            function.effects = function.effects.seq_conditional(body.effects);
+            function.hot_effects = function.hot_effects.seq_conditional(body.hot_effects);
+            function.extended_effects |= body.extended_effects;
+            if let Some(site) = &body.primary_site
+                && function
+                    .primary_site
+                    .is_none_or(|own| site_priority(site) < site_priority(own))
+            {
+                function.primary_site = Some(site);
+            }
+        }
+        Some(function)
+    }
+
+    /// Returns true if the function satisfies an allocation-free check under `ignore_cold`.
+    #[must_use]
+    pub fn is_allocation_free(&self, ignore_cold: bool) -> bool {
+        self.effects.is_allocation_free() || (ignore_cold && self.hot_effects.is_allocation_free())
     }
 }
 
@@ -161,20 +224,23 @@ impl CrateReport {
             result,
             &empty,
             &empty,
+            &FxHashMap::default(),
             DiagnosticFilter::default(),
         )
     }
 
     #[must_use]
     /// The report of the local functions of `graph` except `skip_nodes`, marking those of
-    /// `asserted_alloc_free_nodes` and applying `filter` before span deduplication so JSON/SARIF
-    /// diagnostics match terminal emission identically.
+    /// `asserted_alloc_free_nodes`, giving each `async fn` item the effects of its coroutine body
+    /// in `async_bodies` ([`FunctionEffects`]), and applying `filter` before span deduplication
+    /// so JSON/SARIF diagnostics match terminal emission identically.
     pub fn build_with_options(
         crate_name: impl Into<String>,
         graph: &CallGraph,
         result: &AnalysisResult,
-        skip_nodes: &rustc_hash::FxHashSet<heapguard_analysis::NodeId>,
-        asserted_alloc_free_nodes: &rustc_hash::FxHashSet<heapguard_analysis::NodeId>,
+        skip_nodes: &rustc_hash::FxHashSet<NodeId>,
+        asserted_alloc_free_nodes: &rustc_hash::FxHashSet<NodeId>,
+        async_bodies: &FxHashMap<NodeId, NodeId>,
         filter: DiagnosticFilter,
     ) -> Self {
         let mut functions = Vec::new();
@@ -182,20 +248,19 @@ impl CrateReport {
             if !node.is_local || skip_nodes.contains(&node.id) {
                 continue;
             }
-            if let Some(summary) = result.summaries.get(&node.id) {
-                let primary = summary
+            if let Some(function) = FunctionEffects::of(result, node.id, async_bodies) {
+                let primary = function
                     .primary_site
-                    .as_ref()
                     .map(|site| witness_entries(result.witnesses.get(site.witness)));
                 let (primary_witness, primary_witness_locations) = primary.unzip();
                 functions.push(FunctionReportEntry {
-                    key: summary.key.clone(),
-                    display_name: summary.display_name.clone(),
+                    key: function.summary.key.clone(),
+                    display_name: function.summary.display_name.clone(),
                     is_local: node.is_local,
-                    effects: summary.effects,
-                    extended_effects: summary.extended_effects,
-                    allocation_free: summary.effects.is_allocation_free(),
-                    hot_allocation_free: summary.hot_effects.is_allocation_free(),
+                    effects: function.effects,
+                    extended_effects: function.extended_effects,
+                    allocation_free: function.effects.is_allocation_free(),
+                    hot_allocation_free: function.hot_effects.is_allocation_free(),
                     asserted_alloc_free: asserted_alloc_free_nodes.contains(&node.id),
                     primary_witness,
                     primary_witness_locations,

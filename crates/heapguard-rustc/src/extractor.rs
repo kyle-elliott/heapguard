@@ -39,6 +39,7 @@ use names::{Names, strip_global_alloc_suffix};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::{CoroutineKind, CoroutineSource};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::ty::{GenericArgs, Instance, InstanceKind, TyCtxt, TypingEnv};
 use rustc_span::Span;
@@ -96,6 +97,9 @@ pub struct CrateAnalysis<'tcx> {
     pub edge_owners: FxHashMap<EdgeId, LocalDefId>,
     /// Maps each local `LocalDefId` to its root `NodeId` in the call graph.
     pub local_nodes: FxHashMap<LocalDefId, NodeId>,
+    /// The node of the coroutine body (`name::{closure#0}`) of each local `async fn` or `gen fn`
+    /// item, by the node of the item: the item only builds the future that runs the body.
+    pub async_bodies: FxHashMap<NodeId, NodeId>,
     /// True for local nodes whose item definition originates from a `#[derive(...)]` macro.
     pub derive_owners: FxHashSet<LocalDefId>,
     /// Local functions annotated in-source with `#[doc(alias = "heapguard::alloc_free")]`
@@ -141,6 +145,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
             edge_spans: extractor.edge_spans,
             edge_owners: extractor.edge_owners,
             local_nodes: extractor.local_nodes,
+            async_bodies: extractor.async_bodies,
             derive_owners: extractor.derive_owners,
             alloc_free_owners: extractor.alloc_free_owners,
             local_trait_impls,
@@ -189,6 +194,7 @@ struct MirExtractor<'cfg, 'tcx> {
     edge_spans: FxHashMap<EdgeId, Span>,
     edge_owners: FxHashMap<EdgeId, LocalDefId>,
     local_nodes: FxHashMap<LocalDefId, NodeId>,
+    async_bodies: FxHashMap<NodeId, NodeId>,
     inherited_default_nodes: Vec<(String, DefId, NodeId)>,
     unresolved_virtual_methods: FxHashSet<String>,
     derive_owners: FxHashSet<LocalDefId>,
@@ -229,6 +235,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             edge_spans: FxHashMap::default(),
             edge_owners: FxHashMap::default(),
             local_nodes: FxHashMap::default(),
+            async_bodies: FxHashMap::default(),
             inherited_default_nodes: Vec::new(),
             unresolved_virtual_methods: FxHashSet::default(),
             derive_owners: FxHashSet::default(),
@@ -258,6 +265,15 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             let node_id = self.register_instance(instance, typing_env, true, &[]);
             self.local_nodes.insert(local_def_id, node_id);
             self.enqueue(node_id, instance, typing_env, 0, SpecContext::new(), 0);
+        }
+        for (&body, &body_node) in &self.local_nodes {
+            if self.tcx.def_kind(body) == DefKind::Closure
+                && let Some(CoroutineKind::Desugared(_, CoroutineSource::Fn)) =
+                    self.tcx.coroutine_kind(body)
+                && let Some(&item_node) = self.local_nodes.get(&self.tcx.local_parent(body))
+            {
+                self.async_bodies.insert(item_node, body_node);
+            }
         }
 
         // Also analyze inherited trait default methods on concrete local non-stdlib trait impls

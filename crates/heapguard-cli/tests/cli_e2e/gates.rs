@@ -186,7 +186,8 @@ fn cli_warm_runs_keep_dependency_members_and_stay_quiet() {
 
 /// napbat/heapguard#5: `--ignore-cold` gates leave out error-path allocations,
 /// `--assert-alloc-free` names whole paths (`--assert-alloc-free-prefix` a module), and witness
-/// frames carry their source locations.
+/// frames carry their source locations. napbat/heapguard#17: an `async fn` is checked with its
+/// coroutine body.
 #[test]
 fn cli_hot_path_gates_ignore_cold_paths_and_match_whole_paths() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -211,6 +212,18 @@ fn cli_hot_path_gates_ignore_cold_paths_and_match_whole_paths() {
 
 pub fn parse_pair_boxed(a: u8, b: u8) -> Result<Box<u8>, String> {
     Ok(Box::new(digits::parse_pair(a, b)?))
+}
+
+pub async fn outer(n: usize) -> usize {
+    let v = vec![0u8; n];
+    v.len()
+}
+
+pub async fn async_err(ok: bool) -> Result<u32, String> {
+    if !ok {
+        return Err(format!("bad {ok}"));
+    }
+    Ok(1)
 }
 "#,
     )
@@ -262,6 +275,17 @@ pub fn parse_pair_boxed(a: u8, b: u8) -> Result<Box<u8>, String> {
         stderr.contains("std::boxed::Box::<u8>::new()") && stderr.contains("  at src"),
         "expected the hot witness with source locations, got:\n{stderr}"
     );
+    // The `vec!` of `outer` runs in its coroutine body; the item only builds the future.
+    let (ok, stderr) = check(&["--assert-alloc-free", "outer"]);
+    assert!(
+        !ok && stderr.contains("outer::{closure#0}()"),
+        "outer allocates in its body:\n{stderr}"
+    );
+    // The body of `async_err` allocates only for its `Err`.
+    let (ok, stderr) = check(&["--assert-alloc-free", "async_err"]);
+    assert!(!ok, "async_err allocates on its error path:\n{stderr}");
+    let (ok, stderr) = check(&["--ignore-cold", "--assert-alloc-free", "async_err"]);
+    assert!(ok, "the error path of async_err is cold:\n{stderr}");
 
     // The JSON report: cold diagnostics are flagged (and left out with `--ignore-cold`), and
     // each witness frame of a function body has its location.

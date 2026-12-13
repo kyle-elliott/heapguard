@@ -58,3 +58,9 @@ fn main() {
     let _ = fndef_combinator_allocates(Some(1));
     let _fut = async_alloc();
 }
+
+/// @heapguard:alloc_free
+/// napbat/heapguard#17: the marker of an `async fn` checks its body.
+async fn marked_async_alloc(n: usize) -> usize {
+    vec![0u8; n].len()
+}

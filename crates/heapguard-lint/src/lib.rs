@@ -18,7 +18,7 @@ extern crate rustc_span;
 
 use heapguard_analysis::{EdgeId, SitePriority, site_priority};
 use heapguard_report::{
-    COLD_PATH_NOTE, CrateReport, CrateSummaryCache, LintCategory, LintRunConfig,
+    COLD_PATH_NOTE, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
     ProjectedDiagnostic, WorkspaceChaIndex, cache_file_name, project_site, report_file_name,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, project_to_user_span};
@@ -286,16 +286,18 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 let Some(&node_id) = analysis.local_nodes.get(&owner) else {
                     continue;
                 };
-                let Some(summary) = analysis.result.summaries.get(&node_id) else {
+                let Some(function) =
+                    FunctionEffects::of(&analysis.result, node_id, &analysis.async_bodies)
+                else {
                     continue;
                 };
-                if !summary.is_allocation_free(filter.ignore_cold) {
+                if !function.is_allocation_free(filter.ignore_cold) {
                     let span = tcx.def_span(owner.to_def_id());
-                    let projected = if let Some(site) = &summary.primary_site {
+                    let projected = if let Some(site) = function.primary_site {
                         let mut p = project_site(site, &analysis.result.witnesses);
                         p.headline = format!(
                             "Allocation-free violation in `{}` · {}",
-                            summary.display_name, p.headline
+                            function.summary.display_name, p.headline
                         );
                         p
                     } else {
@@ -303,7 +305,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                             category: LintCategory::HeapUnknownEffect,
                             headline: format!(
                                 "Allocation-free violation in `{}` · unresolved or allocating effect",
-                                summary.display_name
+                                function.summary.display_name
                             ),
                             witness_tree: String::new(),
                             condition_note: None,
@@ -324,6 +326,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 &analysis.result,
                 &skip_nodes,
                 &alloc_free_nodes,
+                &analysis.async_bodies,
                 filter,
             );
             report.is_bin = tcx.entry_fn(()).is_some();

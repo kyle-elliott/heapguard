@@ -24,8 +24,8 @@ pub use diff::{CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, diff_repor
 pub use json::JsonFileError;
 #[doc(inline)]
 pub use report::{
-    CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionMatch,
-    FunctionReportEntry, TraitImplSummary, WorkspaceChaIndex, WorkspaceReport,
+    CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects,
+    FunctionMatch, FunctionReportEntry, TraitImplSummary, WorkspaceChaIndex, WorkspaceReport,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
