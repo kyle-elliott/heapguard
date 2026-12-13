@@ -1,7 +1,8 @@
 //! The walk of one body: an edge for each call and heap-owning drop, the refinements of
 //! collection calls, and the call sites that `--assume-alloc-free` trusts.
 
-use super::facts::{CompanionCall, collect_custom_destructors, is_heap_owning_drop_ty};
+use super::drops::collect_custom_destructors;
+use super::facts::{CompanionCall, is_heap_owning_drop_ty};
 use super::resolve::{CallSite, Resolved};
 use super::{MirExtractor, WorkItem};
 use crate::assume::{CalleeNames, Site};

@@ -8,6 +8,7 @@
 //! [`register_instance`]: MirExtractor::register_instance
 
 mod body;
+mod drops;
 mod facts;
 mod in_place;
 mod names;

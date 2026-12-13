@@ -19,7 +19,8 @@ extern crate rustc_span;
 use heapguard_analysis::{EdgeId, SitePriority, site_priority};
 use heapguard_report::{
     COLD_PATH_NOTE, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
-    ProjectedDiagnostic, WorkspaceChaIndex, cache_file_name, project_site, report_file_name,
+    ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, cache_file_name, project_site,
+    report_file_name,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, project_to_user_span};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
@@ -324,10 +325,12 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 crate_name,
                 &analysis.graph,
                 &analysis.result,
-                &skip_nodes,
-                &alloc_free_nodes,
-                &analysis.async_bodies,
-                &analysis.polymorphic_body_instances,
+                ReportNodes {
+                    skip: &skip_nodes,
+                    asserted_alloc_free: &alloc_free_nodes,
+                    async_bodies: &analysis.async_bodies,
+                    polymorphic_body_instances: &analysis.polymorphic_body_instances,
+                },
                 filter,
             );
             report.is_bin = tcx.entry_fn(()).is_some();

@@ -25,8 +25,8 @@ pub use json::JsonFileError;
 #[doc(inline)]
 pub use report::{
     CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects,
-    FunctionMatch, FunctionReportEntry, TraitImplSummary, UnknownWitness, WorkspaceChaIndex,
-    WorkspaceReport,
+    FunctionMatch, FunctionReportEntry, ReportNodes, TraitImplSummary, UnknownWitness,
+    WorkspaceChaIndex, WorkspaceReport,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
