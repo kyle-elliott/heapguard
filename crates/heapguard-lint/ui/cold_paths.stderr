@@ -134,6 +134,51 @@ LL |     Ok(Box::new(x))
                        └─ allocator::allocate()
    = note: allocation size: 1 byte
 
+warning: Transitive allocation · 2 call edges
+  --> $DIR/cold_paths.rs:67:5
+   |
+LL |     r.map_err(|e| format!("bad {e}"))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           mapped()
+             └─ std::result::Result::<u32, u8>::map_err::<std::string::String, {closure@$DIR/cold_paths.rs:67:15: 67:18}>()
+                  └─ mapped::{closure#0}()
+                       └─ std::fmt::format()
+                            └─ alloc::fmt::format()
+                                 └─ String::push_str()
+                                      └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Potential allocation · input-dependent
+  --> $DIR/cold_paths.rs:78:36
+   |
+LL |             return Poll::Ready(Err(format!("zero {}", self.0)));
+   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <Countdown as std::future::Future>::poll()
+             └─ std::fmt::format()
+                  └─ alloc::fmt::format()
+                       └─ String::push_str()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Heap allocation · 4 bytes
+  --> $DIR/cold_paths.rs:80:25
+   |
+LL |         Poll::Ready(Ok(*Box::new(self.0) + 1))
+   |                         ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <Countdown as std::future::Future>::poll()
+             └─ std::boxed::Box::<u32>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
 warning: Potential allocation · input-dependent
   --> $DIR/cold_paths.rs:21:21
    |
@@ -146,6 +191,37 @@ LL |     x.ok_or_else(|| String::from("missing"))
                   └─ Vec::clone()
                        └─ allocator::allocate()
    = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
 
-warning: 10 warnings emitted
+warning: Potential allocation · input-dependent
+  --> $DIR/cold_paths.rs:60:20
+   |
+LL |         return Err(format!("bad {ok}"));
+   |                    ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           async_err::{closure#0}()
+             └─ std::fmt::format()
+                  └─ alloc::fmt::format()
+                       └─ String::push_str()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Potential allocation · input-dependent
+  --> $DIR/cold_paths.rs:67:19
+   |
+LL |     r.map_err(|e| format!("bad {e}"))
+   |                   ^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           mapped::{closure#0}()
+             └─ std::fmt::format()
+                  └─ alloc::fmt::format()
+                       └─ String::push_str()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: 15 warnings emitted
 

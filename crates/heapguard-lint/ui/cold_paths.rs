@@ -48,3 +48,35 @@ pub fn hot(x: u8) -> Result<Box<u8>, String> {
     }
     Ok(Box::new(x))
 }
+
+// napbat/heapguard#16: the error completions of futures and the closures that only cold calls
+// reach are cold too.
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+/// The async body completes with `Poll::Ready(Err(..))`: the `format!` is cold.
+pub async fn async_err(ok: bool) -> Result<u32, String> {
+    if !ok {
+        return Err(format!("bad {ok}"));
+    }
+    Ok(1)
+}
+
+/// The body of the closure runs only for the `Err` that `map_err` returns.
+pub fn mapped(r: Result<u32, u8>) -> Result<u32, String> {
+    r.map_err(|e| format!("bad {e}"))
+}
+
+pub struct Countdown(pub u32);
+
+impl Future for Countdown {
+    type Output = Result<u32, String>;
+
+    /// `Poll::Ready(Err(..))` is an error completion; the success stays hot.
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.0 == 0 {
+            return Poll::Ready(Err(format!("zero {}", self.0)));
+        }
+        Poll::Ready(Ok(*Box::new(self.0) + 1))
+    }
+}

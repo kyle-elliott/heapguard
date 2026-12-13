@@ -130,8 +130,9 @@ pub struct CallEdge {
     pub extended_effects: ExtendedEffects,
     /// Optional local refinement from collection/value abstract interpretation.
     pub refined_effect: Option<RefinedCallEffect>,
-    /// True if the call runs only on the way to a panic or an `Err` return, or calls a cold
-    /// function: its effects are cold (`hot_effects` leaves them out).
+    /// True if the call runs only on the way to a panic or an `Err` return, calls a cold
+    /// function, or is in a closure that only such calls reach: its effects are cold
+    /// (`hot_effects` leaves them out).
     #[serde(default)]
     pub is_cold: bool,
 }

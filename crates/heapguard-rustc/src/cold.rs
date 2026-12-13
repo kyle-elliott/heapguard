@@ -4,15 +4,81 @@
 //! `format!` of an error message, the `Box` of an error value or the formatting before a panic run
 //! only when the function fails. A call is cold when every normal path from it ends in a diverging
 //! call (a panic, an abort, `process::exit`) or returns with the return place last written as
-//! `Result::Err` (`return Err(..)`, the `?` operator's `FromResidual::from_residual`).
+//! `Result::Err` (`return Err(..)`, the `?` operator's `FromResidual::from_residual`), also inside
+//! `Poll::Ready(..)`: the error completion of a hand-written `Future::poll` or of an async body,
+//! whose return place the coroutine transform wraps in `Poll::Ready`.
 
+use heapguard_analysis::{CallGraph, NodeId};
 use rustc_attr_ir::LangItem;
-use rustc_hir::def_id::DefId;
+use rustc_hash::FxHashMap;
+use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::mir::{
     self, AggregateKind, BasicBlock, Body, Operand, Place, Rvalue, StatementKind, TerminatorKind,
 };
 use rustc_middle::ty::{TyCtxt, TyKind};
 use rustc_span::{Symbol, sym};
+
+/// How many calls reach a local closure, and how many of them are not cold.
+#[derive(Clone, Copy, Default)]
+struct ClosureCalls {
+    calls: u32,
+    hot: u32,
+}
+
+/// Marks each call of a local closure cold when every call into the closure is cold: the closure
+/// runs only on the way to a panic or an `Err` return (the closure of `map_err` or `ok_or_else`),
+/// so its own effects are cold too. A closure that only such closures call follows. Closures
+/// without a resolved call and coroutines (async bodies) keep their calls: they may run from a
+/// caller that the graph does not see.
+///
+/// One pass over the edges and one over the calls of each cold closure.
+pub(crate) fn mark_cold_only_closures(
+    tcx: TyCtxt<'_>,
+    graph: &mut CallGraph,
+    local_nodes: &FxHashMap<LocalDefId, NodeId>,
+) {
+    let mut closures: FxHashMap<NodeId, ClosureCalls> = local_nodes
+        .iter()
+        .filter(|&(&def_id, _)| {
+            tcx.is_closure_like(def_id.to_def_id()) && !tcx.is_coroutine(def_id.to_def_id())
+        })
+        .map(|(_, &node)| (node, ClosureCalls::default()))
+        .collect();
+    if closures.is_empty() {
+        return;
+    }
+    for edge in graph.edges() {
+        for target in edge.callee.targets() {
+            if let Some(calls) = closures.get_mut(target) {
+                calls.calls += 1;
+                calls.hot += u32::from(!edge.is_cold);
+            }
+        }
+    }
+    let mut cold: Vec<NodeId> = closures
+        .iter()
+        .filter(|(_, calls)| calls.calls > 0 && calls.hot == 0)
+        .map(|(&node, _)| node)
+        .collect();
+    while let Some(closure) = cold.pop() {
+        for index in 0..graph.outgoing_edges(closure).len() {
+            let edge_id = graph.outgoing_edges(closure)[index];
+            let edge = graph.edge_mut(edge_id);
+            if edge.is_cold {
+                continue;
+            }
+            edge.is_cold = true;
+            for target in edge.callee.targets() {
+                if let Some(calls) = closures.get_mut(target) {
+                    calls.hot -= 1;
+                    if calls.hot == 0 {
+                        cold.push(*target);
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// What every normal path from a program point does before the function exits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -229,11 +295,22 @@ fn before_statement<'tcx>(
                 {
                     Exit::PendingReturn(src.local)
                 }
-                Rvalue::Aggregate(aggregate, _) => match **aggregate {
-                    AggregateKind::Adt(adt, variant, ..)
-                        if is_result_err(tcx, adt, tcx.adt_def(adt).variant(variant).name) =>
-                    {
-                        Exit::Cold
+                Rvalue::Aggregate(aggregate, operands) => match **aggregate {
+                    AggregateKind::Adt(adt, variant, ..) => {
+                        let variant = tcx.adt_def(adt).variant(variant);
+                        if is_result_err(tcx, adt, variant.name) {
+                            Exit::Cold
+                        } else if tcx.is_lang_item(variant.def_id, LangItem::PollReady)
+                            && let [Operand::Copy(src) | Operand::Move(src)] =
+                                operands.raw.as_slice()
+                            && src.projection.is_empty()
+                        {
+                            // A future completes with the value it wraps: an error when it is
+                            // `Err`.
+                            Exit::PendingReturn(src.local)
+                        } else {
+                            Exit::Hot
+                        }
                     }
                     _ => Exit::Hot,
                 },

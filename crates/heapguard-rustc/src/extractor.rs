@@ -15,6 +15,7 @@ mod resolve;
 
 use crate::assume::{AssumeRules, CalleeNames};
 use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_methods};
+use crate::cold::mark_cold_only_closures;
 use crate::indirect::{CrateIndirectIndex, ParamSpec, SpecContext, format_spec_suffix};
 use crate::rustc_util::{
     apply_cached_summary, canonical_def_key, is_analyzable_body_owner, is_proc_macro_crate,
@@ -115,6 +116,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
         let mut extractor = MirExtractor::new(tcx, config);
         extractor.discover_local_crate();
         extractor.run_worklist();
+        mark_cold_only_closures(tcx, &mut extractor.graph, &extractor.local_nodes);
         let solver_config = SolverConfig {
             include_unwind_paths: config.include_unwind_paths,
             include_drops: config.include_drops,
