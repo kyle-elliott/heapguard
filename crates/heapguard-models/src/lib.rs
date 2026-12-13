@@ -14,7 +14,7 @@ pub use effects::{
 pub use stdlib::{
     CallTypeContext, CollectTarget, CollectionOp, CompanionKind, CompanionTiming, ElemCloneSource,
     ElementLayout, InPlaceCollect, ModelGuarantee, ModelLookup, ModelRegistry,
-    SemanticModelSummary,
+    SemanticModelSummary, has_dependency_models,
 };
 #[doc(inline)]
 pub use terminals::{

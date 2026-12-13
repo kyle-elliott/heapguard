@@ -431,6 +431,75 @@ pub fn compress(cv: &mut [u32; 8], block: &[u8; 64]) {
     );
 }
 
+/// napbat/heapguard#25: `http::HeaderMap::with_capacity(0)` allocates nothing, though the body
+/// of `with_capacity` allocates for a non-zero capacity.
+#[test]
+fn cli_header_map_with_zero_capacity_is_allocation_free() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"http\", \"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (name, deps, lib) in [
+        (
+            "http",
+            "",
+            r"pub mod header {
+    pub struct HeaderMap<T = u8> {
+        entries: Vec<T>,
+    }
+
+    impl<T> HeaderMap<T> {
+        pub fn with_capacity(capacity: usize) -> HeaderMap<T> {
+            let entries = if capacity == 0 { Vec::new() } else { Vec::with_capacity(capacity) };
+            HeaderMap { entries }
+        }
+    }
+}
+
+pub use header::HeaderMap;
+",
+        ),
+        (
+            "app",
+            "http = { path = \"../http\" }\n",
+            r"pub fn empty() -> http::HeaderMap { http::HeaderMap::with_capacity(0) }
+
+pub fn sized(n: usize) -> http::HeaderMap { http::HeaderMap::with_capacity(n) }
+",
+        ),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join(name).join("src/lib.rs"), lib).unwrap();
+    }
+    let manifest = root.join("Cargo.toml");
+    let passes = |query: &str| {
+        Command::new(cli_bin())
+            .args(["check", "--mode", "fast", "--workspace", "--manifest-path"])
+            .arg(&manifest)
+            .args(["--format", "json", "--assert-alloc-free", query])
+            .output()
+            .expect("run cargo-heapguard check")
+            .status
+            .success()
+    };
+
+    assert!(passes("empty"), "`with_capacity(0)` allocates nothing");
+    assert!(
+        !passes("sized"),
+        "`with_capacity(n)` allocates for a non-zero `n`"
+    );
+}
+
 /// napbat/heapguard#7: a call through a function pointer of a `static` table of another crate
 /// resolves to the functions of its initializer, and to none past `--max-fn-targets`.
 #[test]

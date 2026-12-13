@@ -4,6 +4,7 @@
 //! layer. The models live in one submodule for each family of types.
 
 mod collections;
+mod headers;
 mod shared;
 mod sync;
 mod text;
@@ -14,6 +15,7 @@ use crate::terminals::{
     AllocatorTerminal, match_terminal_or_normalize, normalize_def_path, normalize_def_path_cow,
 };
 use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
+pub use headers::has_dependency_models;
 use serde::{Deserialize, Serialize};
 
 /// Distinguishes genuine Rust standard-library semantic guarantees from
@@ -96,7 +98,8 @@ pub enum CollectionOp {
     CowIntoOwned,
     /// `HashMap::new`: never allocates.
     HashMapNew,
-    /// `HashMap::with_capacity`: allocates unless the capacity is zero.
+    /// `HashMap::with_capacity` and the other hash tables with a capacity (`http::HeaderMap`):
+    /// allocates unless the capacity is zero.
     HashMapWithCapacity,
     /// `HashMap::insert`: grows when the table is full.
     HashMapInsert,
@@ -500,6 +503,7 @@ impl ModelRegistry {
             .or_else(|| query.proc_macro())
             .or_else(|| query.cow())
             .or_else(|| query.hash_maps())
+            .or_else(|| query.header_maps())
             .or_else(|| query.collect())
             .or_else(|| query.slice_to_vec())
     }
