@@ -322,6 +322,112 @@ fn main() {
     );
 }
 
+/// `--closed-world` closes only the traits of workspace members: `ext` is a path dependency outside
+/// the workspace, and its own impl of `Sink` allocates.
+#[test]
+fn cli_closed_world_external_traits() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let write = |path: &str, contents: &str| {
+        let path = tmp.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent directory")).unwrap();
+        fs::write(path, contents).unwrap();
+    };
+    let package = |name: &str, deps: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\n{deps}"
+        )
+    };
+    write("ext/Cargo.toml", &package("ext", ""));
+    write(
+        "ext/src/lib.rs",
+        r"pub trait Sink {
+    fn put(&self, v: u64) -> usize;
+}
+
+pub struct Alloc;
+impl Sink for Alloc {
+    fn put(&self, v: u64) -> usize {
+        Box::new(v).count_ones() as usize
+    }
+}
+",
+    );
+    write(
+        "ws/Cargo.toml",
+        "[workspace]\nmembers = [\"cw_a\", \"cw_b\"]\nresolver = \"2\"\n",
+    );
+    write(
+        "ws/cw_a/Cargo.toml",
+        &package("cw_a", "ext = { path = \"../../ext\" }\n"),
+    );
+    write(
+        "ws/cw_a/src/lib.rs",
+        r"pub struct Quiet;
+impl ext::Sink for Quiet {
+    fn put(&self, _v: u64) -> usize {
+        0
+    }
+}
+",
+    );
+    write(
+        "ws/cw_b/Cargo.toml",
+        &package("cw_b", "ext = { path = \"../../ext\" }\n"),
+    );
+    write(
+        "ws/cw_b/src/lib.rs",
+        r"pub fn send(s: &dyn ext::Sink) -> usize {
+    s.put(1)
+}
+",
+    );
+
+    let manifest = tmp.path().join("ws/Cargo.toml");
+    let json_path = tmp.path().join("cw.json");
+    let out = Command::new(cli_bin())
+        .args([
+            "check",
+            "--mode",
+            "deep",
+            "--closed-world",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "--format",
+            "json",
+            "-o",
+            json_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run closed-world check");
+    assert!(
+        out.status.success(),
+        "closed-world check failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json_path).expect("read cw.json"))
+            .expect("parse cw.json");
+    let function = |krate: &str, name: &str| {
+        report["crates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["crate_name"] == krate)
+            .flat_map(|c| c["functions"].as_array().unwrap())
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no function `{name}` in the report of `{krate}`"))
+            .clone()
+    };
+
+    let send = function("cw_b", "send");
+    assert_eq!(
+        send["allocation_free"], false,
+        "`ext::Sink` has impls outside the workspace: {send}"
+    );
+}
+
 #[test]
 fn cli_features_config_diff_and_inline_alloc_free() {
     let tmp = tempfile::tempdir().expect("tempdir");

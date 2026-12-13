@@ -11,7 +11,7 @@ use heapguard_analysis::{
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Structured expression-level diagnostic entry.
@@ -539,6 +539,10 @@ pub struct CrateSummaryCache {
     pub schema_version: u32,
     /// The crate.
     pub crate_name: String,
+    /// The stable crate id of the crate (`StableCrateId`), which tells it from another crate of
+    /// the same name.
+    #[serde(default)]
+    pub stable_crate_id: u64,
     /// The summary of each function by its cache key.
     pub summaries: FxHashMap<String, CachedFunctionSummary>,
     /// Map from canonical trait-method key (`<trait_crate>::...::Trait::method`)
@@ -558,6 +562,9 @@ pub struct TraitImplSummary {
     pub impl_cache_key: String,
     /// Human-readable display name (e.g. `<PeModule as Module>::load_base`).
     pub impl_display_name: String,
+    /// The stable crate id of the crate that defines the trait.
+    #[serde(default)]
+    pub trait_crate: u64,
     /// True if this impl is a non-delegating blanket impl (`impl<T: ...> Trait for T`),
     /// which prevents sound closed-world enumeration.
     #[serde(default)]
@@ -571,6 +578,11 @@ pub struct TraitImplSummary {
 pub struct WorkspaceChaIndex {
     /// The version of the index format.
     pub schema_version: u32,
+    /// The stable crate ids of the crates whose caches the index merges: the crates of the
+    /// workspace. Only a trait that one of them defines is closed; a trait of another crate may
+    /// have impls in any crate.
+    #[serde(default)]
+    pub workspace_crates: BTreeSet<u64>,
     /// Map from canonical trait-method key to all concrete impls across the workspace.
     pub trait_impls: BTreeMap<String, Vec<TraitImplSummary>>,
     /// Traits explicitly forced open via `--open-trait`.
@@ -583,7 +595,9 @@ impl WorkspaceChaIndex {
     #[must_use]
     pub fn merge_from_caches(caches: &[CrateSummaryCache], open_traits: Vec<String>) -> Self {
         let mut merged: BTreeMap<&str, BTreeMap<&str, &TraitImplSummary>> = BTreeMap::new();
+        let mut workspace_crates = BTreeSet::new();
         for cache in caches {
+            workspace_crates.insert(cache.stable_crate_id);
             for (trait_method_key, entries) in &cache.trait_impls {
                 let bucket = merged.entry(trait_method_key.as_str()).or_default();
                 for entry in entries {
@@ -597,23 +611,15 @@ impl WorkspaceChaIndex {
             .collect();
         Self {
             schema_version: SCHEMA_VERSION,
+            workspace_crates,
             trait_impls,
             open_traits,
         }
     }
 
-    /// Returns true if a trait must remain open (stdlib traits or user `--open-trait` patterns).
+    /// Returns true if the user keeps the trait open (`--open-trait` patterns).
     #[must_use]
     pub fn is_trait_open(&self, trait_method_cache_key: &str, trait_def_path: &str) -> bool {
-        if trait_method_cache_key.starts_with("core::")
-            || trait_method_cache_key.starts_with("alloc::")
-            || trait_method_cache_key.starts_with("std::")
-            || trait_def_path.starts_with("core::")
-            || trait_def_path.starts_with("alloc::")
-            || trait_def_path.starts_with("std::")
-        {
-            return true;
-        }
         self.open_traits.iter().any(|pat| {
             let p = pat.trim();
             !p.is_empty()
@@ -623,7 +629,9 @@ impl WorkspaceChaIndex {
     }
 
     /// Look up closed-world candidate impls for a canonical trait-method key.
-    /// Returns `None` if the trait is open, has no known impls, or has a non-delegating blanket impl.
+    /// Returns `None` if the user keeps the trait open, a crate outside the workspace defines it
+    /// (its impls in other crates are unknown), or it has no known impls or a non-delegating
+    /// blanket impl.
     #[must_use]
     pub fn lookup(
         &self,
@@ -634,7 +642,11 @@ impl WorkspaceChaIndex {
             return None;
         }
         let entries = self.trait_impls.get(trait_method_cache_key)?;
-        if entries.is_empty() || entries.iter().any(|e| e.is_non_delegating_blanket) {
+        if entries.is_empty()
+            || entries.iter().any(|e| {
+                e.is_non_delegating_blanket || !self.workspace_crates.contains(&e.trait_crate)
+            })
+        {
             return None;
         }
         Some(entries.as_slice())
@@ -772,9 +784,11 @@ impl CachedFunctionSummary {
 
 impl CrateSummaryCache {
     #[must_use]
-    /// The cache of the local functions of `graph`.
+    /// The cache of the local functions of `graph` in the crate `crate_name` with the stable crate
+    /// id `stable_crate_id`.
     pub fn from_analysis(
         crate_name: impl Into<String>,
+        stable_crate_id: u64,
         graph: &CallGraph,
         result: &AnalysisResult,
     ) -> Self {
@@ -815,6 +829,7 @@ impl CrateSummaryCache {
         Self {
             schema_version: SCHEMA_VERSION,
             crate_name,
+            stable_crate_id,
             summaries,
             trait_impls: BTreeMap::new(),
             unresolved_virtual_methods: Vec::new(),

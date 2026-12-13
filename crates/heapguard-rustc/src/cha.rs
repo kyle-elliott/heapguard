@@ -6,7 +6,8 @@
 //!   with a non-exported local supertrait, or any local trait inside a binary crate).
 //! - **Layer 3B (Opt-in `--closed-world` workspace CHA):** Exports local trait-impl summaries
 //!   into `CrateSummaryCache` and resolves cross-crate `Virtual` calls against a merged
-//!   `WorkspaceChaIndex` (excluding open stdlib traits and user `--open-trait` patterns).
+//!   `WorkspaceChaIndex`: the traits that a workspace crate defines, except user `--open-trait`
+//!   patterns.
 
 use crate::rustc_util::{
     canonical_def_key, is_private_in_defining_crate, is_smart_ptr_adt, is_sysroot_crate,
@@ -374,6 +375,7 @@ pub fn collect_local_trait_impl_summaries(
         if is_sysroot_crate(tcx, trait_def_id.krate) {
             continue;
         }
+        let trait_crate = tcx.stable_crate_id(trait_def_id.krate).as_u64();
 
         for &impl_local_id in impl_ids {
             let impl_def_id = impl_local_id.to_def_id();
@@ -398,6 +400,7 @@ pub fn collect_local_trait_impl_summaries(
                         .push(TraitImplSummary {
                             impl_cache_key: impl_key.clone(),
                             impl_display_name: impl_disp.clone(),
+                            trait_crate,
                             is_non_delegating_blanket: true,
                             summary: CachedFunctionSummary {
                                 display_name: impl_disp.clone(),
@@ -438,6 +441,7 @@ pub fn collect_local_trait_impl_summaries(
                     .push(TraitImplSummary {
                         impl_cache_key,
                         impl_display_name: cached.display_name.clone(),
+                        trait_crate,
                         is_non_delegating_blanket: false,
                         summary: cached,
                     });
@@ -453,11 +457,13 @@ pub fn collect_local_trait_impl_summaries(
                 trait_method_key,
                 canonical_def_key(tcx, *impl_def_id)
             );
+            let trait_def_id = tcx.impl_trait_ref(*impl_def_id).skip_binder().def_id;
             map.entry(trait_method_key.clone())
                 .or_default()
                 .push(TraitImplSummary {
                     impl_cache_key,
                     impl_display_name: cached.display_name.clone(),
+                    trait_crate: tcx.stable_crate_id(trait_def_id.krate).as_u64(),
                     is_non_delegating_blanket: false,
                     summary: cached,
                 });

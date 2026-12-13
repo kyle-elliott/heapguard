@@ -101,7 +101,9 @@ pub(crate) struct CommonArgs {
     pub(crate) assume_alloc_free: Vec<String>,
 
     /// Enable opt-in workspace closed-world Class Hierarchy Analysis (CHA) to resolve
-    /// cross-crate `dyn Trait` calls across all concrete implementations in the workspace.
+    /// cross-crate `dyn Trait` calls across all concrete implementations in the workspace. Only
+    /// the traits that a workspace member defines are closed; the traits of dependencies stay
+    /// open, as crates outside the workspace may implement them.
     #[arg(long)]
     pub(crate) closed_world: bool,
 

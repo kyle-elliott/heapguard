@@ -333,8 +333,12 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
             self.report = Some(report);
         }
         if self.config.cache_out_path.is_some() || self.config.cache_dir.is_some() {
-            let mut cache =
-                CrateSummaryCache::from_analysis(crate_name, &analysis.graph, &analysis.result);
+            let mut cache = CrateSummaryCache::from_analysis(
+                crate_name,
+                tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64(),
+                &analysis.graph,
+                &analysis.result,
+            );
             cache.trait_impls = analysis.local_trait_impls;
             cache.unresolved_virtual_methods = analysis.unresolved_virtual_methods;
             self.summary_cache = Some(cache);

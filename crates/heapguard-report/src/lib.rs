@@ -179,34 +179,54 @@ decode_instruction()
 
     #[test]
     fn workspace_cha_index_merge_open_and_blanket_guards() {
+        // The stable crate ids: `core_lib` defines the traits and `plat_a` implements them, both in
+        // the workspace; `ext_lib` is a dependency outside it.
+        const CORE_LIB: u64 = 1;
+        const PLAT_A: u64 = 2;
+        const EXT_LIB: u64 = 3;
+        let core_lib = CrateSummaryCache {
+            schema_version: 1,
+            crate_name: "core_lib".into(),
+            stable_crate_id: CORE_LIB,
+            ..Default::default()
+        };
         let mut c1 = CrateSummaryCache {
             schema_version: 1,
             crate_name: "plat_a".into(),
+            stable_crate_id: PLAT_A,
             ..Default::default()
         };
+        let fast_codec = TraitImplSummary {
+            impl_cache_key: "plat_a::FastCodec::encode".into(),
+            impl_display_name: "<FastCodec as Codec>::encode".into(),
+            trait_crate: CORE_LIB,
+            is_non_delegating_blanket: false,
+            summary: CachedFunctionSummary {
+                display_name: "<FastCodec as Codec>::encode".into(),
+                def_path: "plat_a::FastCodec::encode".into(),
+                effects: EffectSummary::bottom(),
+                hot_effects: None,
+                extended_effects: ExtendedEffects::empty(),
+                witness_frames: Vec::new(),
+                call_edges: 0,
+                predicate: AbstractPredicate::Never,
+            },
+        };
         c1.trait_impls.insert(
-            "core_lib::Codec::encode".into(),
+            "ext_lib::Sink::put".into(),
             vec![TraitImplSummary {
-                impl_cache_key: "plat_a::FastCodec::encode".into(),
-                impl_display_name: "<FastCodec as Codec>::encode".into(),
-                is_non_delegating_blanket: false,
-                summary: CachedFunctionSummary {
-                    display_name: "<FastCodec as Codec>::encode".into(),
-                    def_path: "plat_a::FastCodec::encode".into(),
-                    effects: EffectSummary::bottom(),
-                    hot_effects: None,
-                    extended_effects: ExtendedEffects::empty(),
-                    witness_frames: Vec::new(),
-                    call_edges: 0,
-                    predicate: AbstractPredicate::Never,
-                },
+                trait_crate: EXT_LIB,
+                ..fast_codec.clone()
             }],
         );
+        c1.trait_impls
+            .insert("core_lib::Codec::encode".into(), vec![fast_codec]);
         c1.trait_impls.insert(
             "core_lib::BlanketTrait::run".into(),
             vec![TraitImplSummary {
                 impl_cache_key: "plat_a::blanket".into(),
                 impl_display_name: "impl<T> BlanketTrait for T".into(),
+                trait_crate: CORE_LIB,
                 is_non_delegating_blanket: true,
                 summary: CachedFunctionSummary {
                     display_name: "blanket".into(),
@@ -221,7 +241,7 @@ decode_instruction()
             }],
         );
 
-        let idx = WorkspaceChaIndex::merge_from_caches(&[c1.clone()], vec![]);
+        let idx = WorkspaceChaIndex::merge_from_caches(&[core_lib.clone(), c1.clone()], vec![]);
         assert_eq!(
             idx.lookup("core_lib::Codec::encode", "core_lib::Codec::encode")
                 .map(<[TraitImplSummary]>::len),
@@ -232,11 +252,22 @@ decode_instruction()
             idx.lookup("core_lib::BlanketTrait::run", "core_lib::BlanketTrait::run")
                 .is_none()
         );
-        // Stdlib traits always remain open
-        assert!(idx.is_trait_open("core::ops::FnMut::call_mut", "std::ops::FnMut::call_mut"));
+        // A trait of a crate outside the workspace stays open: its impls elsewhere are unknown.
+        assert!(
+            idx.lookup("ext_lib::Sink::put", "ext_lib::Sink::put")
+                .is_none()
+        );
+        // Without the cache of its defining crate, a workspace trait counts as one of another crate.
+        let idx_partial = WorkspaceChaIndex::merge_from_caches(&[c1.clone()], vec![]);
+        assert!(
+            idx_partial
+                .lookup("core_lib::Codec::encode", "core_lib::Codec::encode")
+                .is_none()
+        );
 
         // Explicit `--open-trait` keeps a workspace trait open by segment, not substring.
-        let idx_open = WorkspaceChaIndex::merge_from_caches(&[c1], vec!["core_lib::Codec".into()]);
+        let idx_open =
+            WorkspaceChaIndex::merge_from_caches(&[core_lib, c1], vec!["core_lib::Codec".into()]);
         assert!(
             idx_open
                 .lookup("core_lib::Codec::encode", "core_lib::Codec::encode")
