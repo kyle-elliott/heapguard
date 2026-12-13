@@ -8,6 +8,8 @@ use std::process::Command;
 
 /// napbat/heapguard#3: `--assert-alloc-free` must not pass a generic function whose trait-method
 /// call through a type parameter may allocate; its allocating instance must show the impl.
+/// napbat/heapguard#24: an incomplete function names the call that makes it incomplete, also
+/// when its primary witness is a known allocation.
 #[test]
 fn cli_generic_trait_parameter_call_is_not_allocation_free() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -34,6 +36,13 @@ impl Source for Stack { fn size(&self) -> usize { 3 } }
 pub fn heap_size() -> usize { generic_size(&Heap) }
 
 pub fn stack_size() -> usize { generic_size(&Stack) }
+
+/// Allocates, and calls `size` through `dyn Source`.
+pub fn boxed_dyn_size(source: &dyn Source) -> usize { vec![0u8; 4].len() + source.size() }
+
+pub fn calls_boxed_dyn_size(source: &dyn Source) -> usize {
+    boxed_dyn_size(source)
+}
 ",
     )
     .unwrap();
@@ -74,6 +83,51 @@ pub fn stack_size() -> usize { generic_size(&Stack) }
         stack.status.success(),
         "stack_size resolves to `<Stack as Source>::size`, which allocates nothing:\n{}",
         String::from_utf8_lossy(&stack.stderr)
+    );
+
+    // The primary witness is the `vec!` of `boxed_dyn_size`; the unknown witness is the dynamic
+    // call, in the JSON report and in the effect card of the failed assertion.
+    let mixed = check("calls_boxed_dyn_size");
+    assert!(!mixed.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    let entry = report["crates"][0]["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["display_name"] == "calls_boxed_dyn_size")
+        .unwrap_or_else(|| panic!("no `calls_boxed_dyn_size` in {report}"));
+    assert_eq!(entry["effects"]["incomplete"], true);
+    assert!(
+        entry["primary_witness"].as_array().is_some_and(|frames| {
+            frames.len() > 2
+                && frames
+                    .iter()
+                    .all(|frame| !frame.as_str().unwrap_or("").contains("unresolved"))
+        }),
+        "the primary witness is the allocation of `vec!`: {entry}"
+    );
+    let unknown = &entry["unknown_witness"];
+    assert_eq!(
+        unknown["frames"],
+        serde_json::json!([
+            "calls_boxed_dyn_size",
+            "boxed_dyn_size",
+            "Source::size (unresolved dynamic dispatch)"
+        ]),
+        "the unknown witness ends at the dynamic call: {entry}"
+    );
+    assert_eq!(unknown["condition"], "unresolved dynamic dispatch");
+    assert!(
+        unknown["locations"][1]
+            .as_str()
+            .is_some_and(|l| l.contains("lib.rs:17:")),
+        "`boxed_dyn_size` makes the dynamic call on line 17: {entry}"
+    );
+    let mixed_stderr = String::from_utf8_lossy(&mixed.stderr);
+    assert!(
+        mixed_stderr.contains("Unknown effect witness (unresolved dynamic dispatch):")
+            && mixed_stderr.contains("└─ boxed_dyn_size()  at "),
+        "expected the unknown witness in the effect card, got:\n{mixed_stderr}"
     );
 }
 

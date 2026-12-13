@@ -24,8 +24,8 @@ pub use graph::{
 };
 #[doc(inline)]
 pub use solver::{
-    AllocationSite, AnalysisResult, FunctionSummary, SitePriority, SolverConfig, site_priority,
-    solve,
+    AllocationSite, AnalysisResult, FunctionSummary, SitePriority, SolverConfig, UnknownSite,
+    site_priority, solve,
 };
 #[doc(inline)]
 pub use witness::{Witness, WitnessFrame, WitnessStore};

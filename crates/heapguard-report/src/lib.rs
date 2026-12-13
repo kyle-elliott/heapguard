@@ -25,7 +25,8 @@ pub use json::JsonFileError;
 #[doc(inline)]
 pub use report::{
     CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects,
-    FunctionMatch, FunctionReportEntry, TraitImplSummary, WorkspaceChaIndex, WorkspaceReport,
+    FunctionMatch, FunctionReportEntry, TraitImplSummary, UnknownWitness, WorkspaceChaIndex,
+    WorkspaceReport,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
@@ -135,6 +136,7 @@ decode_instruction()
                 Some("src/operands.rs:40:9".into()),
                 None,
             ]),
+            unknown_witness: None,
         };
         let card = render_effect_card("decoder", &func);
         assert!(card.contains("Heap allocation:   May"));
@@ -306,6 +308,7 @@ decode_instruction()
                 Some(vec![name.into(), "Box::new".into()])
             },
             primary_witness_locations: None,
+            unknown_witness: None,
         };
         let mk_diag = |func: &str| ExprReportEntry {
             function: func.into(),
@@ -374,6 +377,7 @@ decode_instruction()
             asserted_alloc_free: false,
             primary_witness: None,
             primary_witness_locations: None,
+            unknown_witness: None,
         };
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
             schema_version: SCHEMA_VERSION,
@@ -521,6 +525,7 @@ decode_instruction()
             asserted_alloc_free: false,
             primary_witness: None,
             primary_witness_locations: None,
+            unknown_witness: None,
         };
         let before = WorkspaceReport::from_crates(vec![
             CrateReport {

@@ -5,8 +5,8 @@ use crate::config::{DiagnosticFilter, SCHEMA_VERSION};
 use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
-    AllocationSite, AnalysisResult, CallGraph, FunctionSummary, NodeId, SourceSpan, Witness,
-    WitnessFrame, site_priority,
+    AllocationSite, AnalysisResult, CallGraph, FunctionSummary, NodeId, SourceSpan, UnknownSite,
+    Witness, WitnessFrame, site_priority,
 };
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
@@ -79,6 +79,20 @@ pub struct FunctionReportEntry {
     /// `ExprReportEntry::witness_locations`).
     #[serde(default)]
     pub primary_witness_locations: Option<Vec<Option<String>>>,
+    /// The shortest witness to a call whose effects are unknown, when `effects.incomplete`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_witness: Option<UnknownWitness>,
+}
+
+/// The shortest path from a function to a call whose effects are unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownWitness {
+    /// The frames, from the function to the unknown call.
+    pub frames: Vec<String>,
+    /// The source location of each frame (see `ExprReportEntry::witness_locations`).
+    pub locations: Vec<Option<String>>,
+    /// Why the effects of the call are unknown, such as `unresolved dynamic dispatch`.
+    pub condition: String,
 }
 
 impl FunctionReportEntry {
@@ -104,6 +118,8 @@ pub struct FunctionEffects<'a> {
     pub extended_effects: ExtendedEffects,
     /// The primary allocation site of the function or of its coroutine body.
     pub primary_site: Option<&'a AllocationSite>,
+    /// The shortest path to an unknown call of the function, else of its coroutine body.
+    pub unknown_site: Option<&'a UnknownSite>,
 }
 
 impl<'a> FunctionEffects<'a> {
@@ -122,6 +138,7 @@ impl<'a> FunctionEffects<'a> {
             hot_effects: summary.hot_effects,
             extended_effects: summary.extended_effects,
             primary_site: summary.primary_site.as_ref(),
+            unknown_site: summary.unknown_site.as_ref(),
         };
         if let Some(body) = async_bodies
             .get(&node)
@@ -137,6 +154,9 @@ impl<'a> FunctionEffects<'a> {
                     .is_none_or(|own| site_priority(site) < site_priority(own))
             {
                 function.primary_site = Some(site);
+            }
+            if function.unknown_site.is_none() {
+                function.unknown_site = body.unknown_site.as_ref();
             }
         }
         Some(function)
@@ -257,6 +277,15 @@ impl CrateReport {
                     .primary_site
                     .map(|site| witness_entries(result.witnesses.get(site.witness)));
                 let (primary_witness, primary_witness_locations) = primary.unzip();
+                let unknown_witness = function.unknown_site.map(|unknown| {
+                    let (frames, locations) =
+                        witness_entries(result.witnesses.get(unknown.witness));
+                    UnknownWitness {
+                        frames,
+                        locations,
+                        condition: unknown.condition.short_label().to_owned(),
+                    }
+                });
                 functions.push(FunctionReportEntry {
                     key: function.summary.key.clone(),
                     display_name: function.summary.display_name.clone(),
@@ -268,6 +297,7 @@ impl CrateReport {
                     asserted_alloc_free: asserted_alloc_free_nodes.contains(&node.id),
                     primary_witness,
                     primary_witness_locations,
+                    unknown_witness,
                 });
             }
         }

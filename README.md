@@ -118,6 +118,8 @@ A rule after `@` trusts only those calls of the callee: the callee keeps its eff
 
 Witnesses in the JSON report (`witness_locations`, `primary_witness_locations`) and in the effect cards of failed assertions give the source location (`file:line:col`) of each frame: where it calls the next one, also in the frames of another workspace crate that a summary cache brings in.
 
+An incomplete function (`effects.incomplete`) also carries `unknown_witness` in the JSON report: the frames and locations of the shortest path to a call whose effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`). Its primary witness shows a known allocation first, so the effect card of a failed assertion prints both. When the unknown lies in another crate below a known allocation of its summary, the path ends at that crate's function, whose own entry names the call.
+
 ### Inspect full inferred effects for any function
 ```bash
 cargo-heapguard inspect solver::solve -p heapguard-analysis

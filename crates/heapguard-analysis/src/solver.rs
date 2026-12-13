@@ -44,6 +44,31 @@ pub struct AllocationSite {
     pub cold: bool,
 }
 
+/// The shortest path from a function to a call whose effects are unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownSite {
+    /// The call chain from the function to the unknown call.
+    pub witness: crate::graph::WitnessId,
+    /// Why the effects of the call are unknown, such as unresolved dynamic dispatch.
+    pub condition: AbstractPredicate,
+    /// The call edges between the function and the unknown call.
+    pub call_edges: usize,
+    /// True if the path runs only on the way to a panic or an `Err` return.
+    pub cold: bool,
+}
+
+impl UnknownSite {
+    /// Sort key: hot before cold, then fewer call edges.
+    const fn priority(&self) -> (bool, usize) {
+        (self.cold, self.call_edges)
+    }
+}
+
+/// The condition of an unknown that the summary of another crate holds below a known
+/// allocation: the cache keeps only the primary witness, so the report of that crate names the
+/// unknown call.
+const CACHED_UNKNOWN: &str = "unknown in the summary of another crate";
+
 /// Per-function interprocedural allocation effect summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionSummary {
@@ -61,6 +86,10 @@ pub struct FunctionSummary {
     pub extended_effects: ExtendedEffects,
     /// Representative primary allocation site (shortest witness) for transitive callers.
     pub primary_site: Option<AllocationSite>,
+    /// The shortest path to a call whose effects are unknown, when `effects` are incomplete
+    /// (the primary site prefers a known allocation).
+    #[serde(default)]
+    pub unknown_site: Option<UnknownSite>,
     /// A model, a cached summary or an assumption gives the effects.
     pub is_model_derived: bool,
     /// True when hydrated from a cross-crate summary cache rather than a Layer 1/2 model.
@@ -180,6 +209,15 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 cold: node_cold,
             });
         }
+        let unknown_site = node.local_effects.incomplete.then(|| {
+            local_unknown_site(
+                &node.display_name,
+                &node.span,
+                primary_site.as_ref(),
+                node_cold,
+                &mut witnesses,
+            )
+        });
 
         summaries.insert(
             node.id,
@@ -191,6 +229,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 hot_effects: node_hot,
                 extended_effects: node.base_extended_effects(),
                 primary_site,
+                unknown_site,
                 is_model_derived: node.is_model_derived,
                 is_cached_summary: node.cached_call_edges.is_some(),
             },
@@ -217,6 +256,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 let mut new_extended = node.base_extended_effects();
                 let mut best_site: Option<AllocationSite> =
                     summaries[&node_id].primary_site.clone();
+                let mut best_unknown = summaries[&node_id].unknown_site.clone();
 
                 for &edge_id in graph.outgoing_edges(node_id) {
                     let edge = graph.edge(edge_id);
@@ -264,6 +304,19 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                             }
                         }
                         new_extended |= ExtendedEffects::from(site.effects.may);
+                        if site.effects.incomplete
+                            && let Some(unknown) = unknown_through_edge(
+                                edge,
+                                &site,
+                                node.display_name.as_str(),
+                                &summaries,
+                                &mut witnesses,
+                                config,
+                                best_unknown.as_ref(),
+                            )
+                        {
+                            best_unknown = Some(unknown);
+                        }
                         edge_sites.insert(edge_id, site.clone());
                         best_site = Some(pick_better_site(best_site, site));
                     }
@@ -277,6 +330,10 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 }
                 if cur.extended_effects != new_extended {
                     cur.extended_effects = new_extended;
+                    changed = true;
+                }
+                if cur.unknown_site != best_unknown {
+                    cur.unknown_site = best_unknown;
                     changed = true;
                 }
                 if cur.primary_site.is_none() && best_site.is_some() {
@@ -301,6 +358,96 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
         edge_sites,
         witnesses,
     }
+}
+
+/// The unknown site of a function's own unknown effects: its primary site when that is unknown,
+/// else the frame of the function (a summary of another crate that also allocates).
+fn local_unknown_site(
+    display_name: &str,
+    span: &SourceSpan,
+    primary_site: Option<&AllocationSite>,
+    cold: bool,
+    witnesses: &mut WitnessStore,
+) -> UnknownSite {
+    if let Some(site) = primary_site.filter(|site| site.kind == AllocationKind::Unknown) {
+        return UnknownSite {
+            witness: site.witness,
+            condition: site.condition.clone(),
+            call_edges: site.call_edges,
+            cold: site.cold,
+        };
+    }
+    let witness = witnesses.insert(
+        vec![WitnessFrame::with_span(
+            display_name.to_owned(),
+            span.clone(),
+        )],
+        0,
+    );
+    UnknownSite {
+        witness,
+        condition: AbstractPredicate::Custom(CACHED_UNKNOWN.to_owned()),
+        call_edges: 0,
+        cold,
+    }
+}
+
+/// The unknown site of a caller through `edge`, whose site `site` is incomplete, when it comes
+/// before `best`.
+fn unknown_through_edge(
+    edge: &CallEdge,
+    site: &AllocationSite,
+    caller_name: &str,
+    summaries: &FxHashMap<NodeId, FunctionSummary>,
+    witnesses: &mut WitnessStore,
+    config: &SolverConfig,
+    best: Option<&UnknownSite>,
+) -> Option<UnknownSite> {
+    let comes_first = |key: (bool, usize)| best.is_none_or(|best| key < best.priority());
+    if let CallTarget::Unresolved(_) = edge.callee {
+        return comes_first((site.cold, 1)).then(|| UnknownSite {
+            witness: site.witness,
+            condition: site.condition.clone(),
+            call_edges: 1,
+            cold: site.cold,
+        });
+    }
+    let (callee, unknown) = edge
+        .callee
+        .targets()
+        .iter()
+        .filter_map(|target| {
+            let callee = summaries.get(target)?;
+            Some((callee, callee.unknown_site.as_ref()?))
+        })
+        .min_by_key(|(_, unknown)| unknown.priority())?;
+    let cold = edge.is_cold || unknown.cold;
+    let call_edges = unknown.call_edges + 1;
+    if !comes_first((cold, call_edges)) {
+        return None;
+    }
+    // The site of a direct call already prepends the caller to the callee's primary witness.
+    let witness = if matches!(edge.callee, CallTarget::Direct(_))
+        && callee
+            .primary_site
+            .as_ref()
+            .is_some_and(|primary| primary.witness == unknown.witness)
+    {
+        site.witness
+    } else {
+        witnesses.prepend_frame(
+            WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone()),
+            unknown.witness,
+            true,
+            config.max_witness_depth,
+        )
+    };
+    Some(UnknownSite {
+        witness,
+        condition: unknown.condition.clone(),
+        call_edges,
+        cold,
+    })
 }
 
 /// The allocation site of a call edge, with its hot effects: none on a cold edge.

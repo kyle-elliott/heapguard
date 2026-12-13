@@ -113,6 +113,23 @@ pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> Strin
         );
     }
 
+    // An unknown primary witness is already printed above.
+    if let Some(unknown) = &func.unknown_witness
+        && func.primary_witness.as_ref() != Some(&unknown.frames)
+    {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Unknown effect witness ({}):", unknown.condition);
+        write_witness_tree_lines(
+            &mut out,
+            4,
+            true,
+            unknown.frames.iter().enumerate().map(|(idx, frame)| {
+                let loc = unknown.locations.get(idx).and_then(|l| l.as_deref());
+                (frame.as_str(), None, loc)
+            }),
+        );
+    }
+
     out
 }
 
