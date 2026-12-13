@@ -508,6 +508,50 @@ fn walk_const_allocation<'tcx>(
     facts
 }
 
+/// The initializers of the `static LazyLock<T, fn() -> T>` that `op` points to: the functions of
+/// the memory of its initial value. Only `LazyLock::new` writes the initializer, so the initial
+/// value of a `static` that the program cannot assign (not `mut`, thread-local or foreign) holds
+/// the only one, though the cell has interior mutability. None when `op` points to no such
+/// `static` or when the walk of its memory is incomplete.
+pub(crate) fn lazy_static_init_fns<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller_instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    op: &Operand<'tcx>,
+    facts: &LocalIndirectFacts<'tcx>,
+    span: Span,
+) -> Option<Vec<Instance<'tcx>>> {
+    let sdid = operand_static_def_id(
+        tcx,
+        caller_instance,
+        typing_env,
+        op,
+        &facts.static_refs,
+        span,
+    )?;
+    let DefKind::Static {
+        mutability: ty::Mutability::Not,
+        nested: false,
+        ..
+    } = tcx.def_kind(sdid)
+    else {
+        return None;
+    };
+    // The local refers to the cell itself only when the `static` is the cell: through a field
+    // or a pointer of another `static`, it may reach a cell that this memory does not hold.
+    let is_lazy_static = matches!(
+        tcx.type_of(sdid).instantiate_identity().skip_normalization().kind(),
+        TyKind::Adt(adt, _) if is_lazy_cell_adt(tcx, adt.did())
+    );
+    if !is_lazy_static || tcx.is_foreign_item(sdid) || tcx.is_thread_local_static(sdid) {
+        return None;
+    }
+    let alloc = tcx.eval_static_initializer(sdid).ok()?;
+    walk_const_allocation(tcx, alloc, facts.max_fn_targets)
+        .known_fns()
+        .map(<[_]>::to_vec)
+}
+
 /// Returns `(is_atomic_ptr, is_once_cell)` for a callee def-path.
 fn classify_static_cell_path(callee_path: &str) -> (bool, bool) {
     let is_atomic_ptr = callee_path.contains("AtomicPtr") || callee_path.contains("atomic::Atomic");

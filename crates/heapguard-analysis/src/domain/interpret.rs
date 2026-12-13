@@ -561,7 +561,8 @@ fn handle_collection_call(
         | CollectionOp::ToString
         | CollectionOp::SliceToVec
         | CollectionOp::RawVecGrow
-        | CollectionOp::HashTableProbe => {}
+        | CollectionOp::HashTableProbe
+        | CollectionOp::OnceInit => {}
     }
 }
 

@@ -1,11 +1,11 @@
 //! Soundness and precision for counted loops (nested loops, conditional `clear`, branch bounds,
-//! bounded adapters), `Unknown` propagation through deallocating callees, `LazyLock` and
-//! `OnceLock::get_or_try_init`, `Cow` precision, and transitively sealed traits.
+//! bounded adapters), `Unknown` propagation through deallocating callees, `LazyLock`,
+//! `OnceLock` and `Once` initializers, `Cow` precision, and transitively sealed traits.
 #![crate_type = "lib"]
 #![feature(once_cell_try)]
 
 use std::borrow::Cow;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Once, OnceLock};
 
 /// Nested counted loops must not collapse to only the outer trip count.
 pub fn nested_loop_exceeds_capacity() -> Vec<u64> {
@@ -137,4 +137,30 @@ impl Sub for Leaf {
 /// Transitively sealed trait `Sub: Mid: private::Sealed` is closed by CHA.
 pub fn call_transitively_sealed(s: &dyn Sub) -> u64 {
     s.value()
+}
+
+pub struct LazyBox {
+    n: u64,
+    cell: OnceLock<Box<u64>>,
+}
+
+impl LazyBox {
+    /// The initializer of `OnceLock::get_or_init` runs in the caller, which allocates.
+    pub fn get(&self) -> u64 {
+        **self.cell.get_or_init(|| Box::new(self.n))
+    }
+}
+
+static TABLE: LazyLock<Vec<u64>> = LazyLock::new(|| vec![1, 2, 3]);
+
+/// The deref of a `static LazyLock` runs the initializer of that `static`.
+pub fn lazy_table_len() -> usize {
+    TABLE.len()
+}
+
+static START: Once = Once::new();
+
+/// `Once::call_once` runs its closure in the caller.
+pub fn once_leaks_box() {
+    START.call_once(|| std::mem::forget(Box::new(1u8)));
 }

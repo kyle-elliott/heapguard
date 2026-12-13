@@ -5,6 +5,7 @@
 
 mod collections;
 mod shared;
+mod sync;
 mod text;
 mod vec;
 
@@ -126,6 +127,9 @@ pub enum CollectionOp {
     SliceToVec,
     /// The growth of a `RawVec`, when the walk enters it.
     RawVecGrow,
+    /// `Once::call_once` and `LazyLock::force`: run an initializer at most once; the call itself
+    /// never allocates.
+    OnceInit,
 }
 
 impl CollectionOp {
@@ -180,7 +184,8 @@ impl CollectionOp {
             | Self::Format
             | Self::ToString
             | Self::SliceToVec
-            | Self::RawVecGrow => false,
+            | Self::RawVecGrow
+            | Self::OnceInit => false,
         }
     }
 
@@ -260,6 +265,16 @@ pub enum CompanionKind {
         /// Only emit when the outer call is proven allocation-free by abstract interpretation.
         defer_if_allocating: bool,
     },
+    /// `Once::call_once` and `Once::call_once_force`: invoke `FnOnce::call_once` on the closure
+    /// parameter, with the argument tuple of its `FnOnce` bound.
+    FnOnceArg {
+        /// Signature parameter index of the `FnOnce` closure.
+        arg_idx: usize,
+    },
+    /// `LazyLock::force` and `<LazyLock as Deref>::deref`: invoke the initializer `F` of the
+    /// `LazyLock<T, F>` of parameter 0. A `fn() -> T` initializer is the one of the `static` that
+    /// the argument points to.
+    LazyInit,
     /// Invokes `<T as Clone>::clone` on the element type.
     ElemClone {
         /// Where to extract `T` from the call instance / signature.
@@ -283,7 +298,11 @@ impl CompanionKind {
                 defer_if_allocating,
                 ..
             } => defer_if_allocating,
-            Self::None | Self::IteratorNext | Self::IntoIterNext { .. } => false,
+            Self::None
+            | Self::IteratorNext
+            | Self::IntoIterNext { .. }
+            | Self::FnOnceArg { .. }
+            | Self::LazyInit => false,
         }
     }
 }
@@ -470,6 +489,7 @@ impl ModelRegistry {
             .or_else(|| query.boxed())
             .or_else(|| query.string())
             .or_else(|| query.shared())
+            .or_else(|| query.once())
             .or_else(|| query.collections())
             .or_else(|| query.text())
             .or_else(|| query.proc_macro())

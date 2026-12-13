@@ -15,7 +15,7 @@ use crate::cha::{
 use crate::indirect::{
     LocalIndirectFacts, MAX_SPEC_DEPTH, MAX_SPECS_PER_NODE, SpecCall, SpecContext,
     build_call_spec_context, extract_const_provenance_facts, filter_compatible_fn_targets,
-    format_spec_suffix,
+    format_spec_suffix, lazy_static_init_fns,
 };
 use crate::rustc_util::{
     apply_cached_summary, canonical_def_key, instantiate_ty, is_concrete_monomorphic,
@@ -177,6 +177,37 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             }
             Operand::RuntimeChecks(_) => None,
         };
+        self.resolve_fn_candidates(site, known, call_sig)
+    }
+
+    /// The call of the `fn() -> T` initializer of the `LazyLock<T, fn() -> T>` that the first
+    /// argument of `site` points to: the functions of the initializer of that `static`.
+    pub(super) fn resolve_lazy_static_init(
+        &mut self,
+        site: &CallSite<'_, 'tcx>,
+        init_ty: Ty<'tcx>,
+    ) -> Resolved<'tcx> {
+        let known = site.args.first().and_then(|lazy| {
+            lazy_static_init_fns(
+                self.tcx,
+                site.caller,
+                site.typing_env,
+                &lazy.node,
+                site.facts,
+                site.span,
+            )
+        });
+        let init_site = CallSite { args: &[], ..*site };
+        self.resolve_fn_candidates(&init_site, known.as_deref(), init_ty.fn_sig(self.tcx))
+    }
+
+    /// A call through a function pointer of the signature `call_sig` that may reach `known`.
+    fn resolve_fn_candidates(
+        &mut self,
+        site: &CallSite<'_, 'tcx>,
+        known: Option<&[Instance<'tcx>]>,
+        call_sig: ty::PolyFnSig<'tcx>,
+    ) -> Resolved<'tcx> {
         // The functions of the signature of the call; all of them when none has it, as a call
         // through an ABI-compatible signature may reach any.
         let candidates = known.map(|fns| {

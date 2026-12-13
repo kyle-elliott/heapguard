@@ -174,6 +174,54 @@ LL |     Cow::Borrowed(s).into_owned()
                                  └─ allocator::allocate()
    = note: condition: input-dependent
 
+warning: Transitive allocation · 6 call edges
+  --> $DIR/loops_cow_lazy_and_sealed.rs:150:11
+   |
+LL |         **self.cell.get_or_init(|| Box::new(self.n))
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           LazyBox::get()
+             └─ std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_init::<{closure@$DIR/loops_cow_lazy_and_sealed.rs:150:33: 150:35}>()
+                  └─ std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_try_init::<{closure@std::sync::OnceLock<std::boxed::Box<u64>>::get_or_init<{closure@$DIR/loops_cow_lazy_and_sealed.rs:150:33: 150:35}>::{closure#0}}, !>()
+                       └─ std::sync::OnceLock::<std::boxed::Box<u64>>::initialize::<{closure@std::sync::OnceLock<std::boxed::Box<u64>>::get_or_init<{closure@$DIR/loops_cow_lazy_and_sealed.rs:150:33: 150:35}>::{closure#0}}, !>()
+                            └─ std::sync::OnceLock::<std::boxed::Box<u64>>::initialize::<{closure@std::sync::OnceLock<std::boxed::Box<u64>>::get_or_init<{closure@$DIR/loops_cow_lazy_and_sealed.rs:150:33: 150:35}>::{closure#0}}, !>::{closure#0}()
+                                 └─ std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_init::<{closure@$DIR/loops_cow_lazy_and_sealed.rs:150:33: 150:35}>::{closure#0}()
+                                      └─ LazyBox::get::{closure#0}()
+                                           └─ std::boxed::Box::<u64>::new()
+                                                └─ alloc::alloc::exchange_malloc()
+                                                     └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/loops_cow_lazy_and_sealed.rs:158:5
+   |
+LL |     TABLE.len()
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           lazy_table_len()
+             └─ <{closure@$DIR/loops_cow_lazy_and_sealed.rs:154:50: 154:52} as std::ops::FnOnce<()>>::call_once()
+                  └─ TABLE::{closure#0}()
+                       └─ std::boxed::Box::<[u64; 3]>::new_uninit()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 24 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/loops_cow_lazy_and_sealed.rs:165:5
+   |
+LL |     START.call_once(|| std::mem::forget(Box::new(1u8)));
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           once_leaks_box()
+             └─ once_leaks_box::{closure#0}()
+                  └─ std::boxed::Box::<u8>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 1 byte
+
 warning: Unknown · unresolved function pointer
   --> $DIR/loops_cow_lazy_and_sealed.rs:98:34
    |
@@ -185,5 +233,44 @@ LL |     TRY_ONCE.get().map_or(0, |f| f(x))
              └─ fn_ptr (unresolved function pointer)
    = note: condition: unresolved function pointer
 
-warning: 14 warnings emitted
+warning: Heap allocation · 8 bytes
+  --> $DIR/loops_cow_lazy_and_sealed.rs:150:36
+   |
+LL |         **self.cell.get_or_init(|| Box::new(self.n))
+   |                                    ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           LazyBox::get::{closure#0}()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 24 bytes
+  --> $DIR/loops_cow_lazy_and_sealed.rs:154:53
+   |
+LL | static TABLE: LazyLock<Vec<u64>> = LazyLock::new(|| vec![1, 2, 3]);
+   |                                                     ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           TABLE::{closure#0}()
+             └─ std::boxed::Box::<[u64; 3]>::new_uninit()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 24 bytes
+
+warning: Heap allocation · 1 byte
+  --> $DIR/loops_cow_lazy_and_sealed.rs:165:41
+   |
+LL |     START.call_once(|| std::mem::forget(Box::new(1u8)));
+   |                                         ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           once_leaks_box::{closure#0}()
+             └─ std::boxed::Box::<u8>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 1 byte
+
+warning: 20 warnings emitted
 

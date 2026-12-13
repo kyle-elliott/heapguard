@@ -379,7 +379,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 depth: item.depth + 1,
                 spec_depth: item.spec_depth,
             };
-            let resolved = self.resolve_fn_def(&comp_site, comp.def_id, comp.args);
+            let resolved = if comp.lazy_static_init {
+                self.resolve_lazy_static_init(&comp_site, comp.args.type_at(0))
+            } else {
+                self.resolve_fn_def(&comp_site, comp.def_id, comp.args)
+            };
             if resolved.display.is_empty() {
                 self.merge_omitted_extended(item.node_id, resolved.extended);
                 continue;

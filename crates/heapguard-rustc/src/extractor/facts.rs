@@ -363,6 +363,38 @@ pub(super) struct CompanionCall<'tcx> {
     /// Index in the outer call's arguments holding the `fn(..)` receiver, when the companion
     /// calls a closure/fn parameter directly (`Vec::resize_with`).
     pub(super) receiver_arg: Option<usize>,
+    /// The companion calls the `fn() -> T` initializer of the `LazyLock` that argument
+    /// `receiver_arg` points to: the initializer of that `static`.
+    pub(super) lazy_static_init: bool,
+}
+
+/// `<F as FnOnce<A>>::call_once` of the callable `f_ty` that `instance` takes, with the argument
+/// tuple `A` of the `Fn*` bound of `f_ty` in the predicates of `instance`.
+fn fn_once_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    f_ty: Ty<'tcx>,
+) -> Option<(DefId, GenericArgs<'tcx>)> {
+    let lang = tcx.lang_items();
+    let fn_once = lang.fn_once_trait()?;
+    let fn_traits = [Some(fn_once), lang.fn_mut_trait(), lang.fn_trait()];
+    let args_tuple = tcx
+        .clauses_of(instance.def_id())
+        .instantiate(tcx, instance.args)
+        .clauses
+        .into_iter()
+        .find_map(|clause| {
+            let pred = clause.skip_normalization().as_trait_clause()?;
+            if !fn_traits.contains(&Some(pred.def_id())) {
+                return None;
+            }
+            let pred = tcx.instantiate_bound_regions_with_erased(pred);
+            (pred.self_ty() == f_ty).then(|| pred.trait_ref.args.type_at(1))
+        })?;
+    Some((
+        assoc_named(tcx, fn_once, "call_once")?,
+        tcx.mk_args(&[f_ty.into(), args_tuple.into()]),
+    ))
 }
 
 /// The user-supplied iterator, closure, or element `Clone` calls that a modeled standard-library
@@ -386,6 +418,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
                     def_id: next_fn,
                     args: tcx.mk_args(&[iter_ty.into()]),
                     receiver_arg: None,
+                    lazy_static_init: false,
                 });
             }
         }
@@ -400,6 +433,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
                         def_id: into_iter_fn,
                         args: tcx.mk_args(&[into_iter_ty.into()]),
                         receiver_arg: None,
+                        lazy_static_init: false,
                     });
                 }
                 if let Some(into_iter_assoc) = assoc_named(tcx, into_iter_trait, "IntoIter")
@@ -413,6 +447,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
                         def_id: next_fn,
                         args: tcx.mk_args(&[iter_ty.into()]),
                         receiver_arg: None,
+                        lazy_static_init: false,
                     });
                 }
             }
@@ -429,6 +464,35 @@ pub(super) fn modeled_companion_callees<'tcx>(
                     def_id: call_mut_fn,
                     args: tcx.mk_args(&[self_ty.into(), args_ty.into()]),
                     receiver_arg: Some(arg_idx),
+                    lazy_static_init: false,
+                });
+            }
+        }
+        CompanionKind::FnOnceArg { arg_idx } => {
+            let sig = instantiated_fn_sig(tcx, instance);
+            if let Some(&f_ty) = sig.inputs().get(arg_idx)
+                && let Some((def_id, args)) = fn_once_call(tcx, instance, f_ty)
+            {
+                out.push(CompanionCall {
+                    def_id,
+                    args,
+                    receiver_arg: Some(arg_idx),
+                    lazy_static_init: false,
+                });
+            }
+        }
+        CompanionKind::LazyInit => {
+            // `LazyLock<T, F>` holds its initializer, so no argument is the callee; a
+            // `fn() -> T` resolves through the `static` that argument 0 points to.
+            if let Some(f_ty) = instance.args.types().nth(1)
+                && let Some((def_id, args)) = fn_once_call(tcx, instance, f_ty)
+            {
+                let lazy_static_init = f_ty.is_fn_ptr();
+                out.push(CompanionCall {
+                    def_id,
+                    args,
+                    receiver_arg: lazy_static_init.then_some(0),
+                    lazy_static_init,
                 });
             }
         }
@@ -456,6 +520,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
                     def_id: clone_fn,
                     args: tcx.mk_args(&[elem_ty.into()]),
                     receiver_arg: None,
+                    lazy_static_init: false,
                 });
             }
         }
