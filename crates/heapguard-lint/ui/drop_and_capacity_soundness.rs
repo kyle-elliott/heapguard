@@ -105,3 +105,36 @@ impl<'unused, A, B> Drop for ExtraLifetimeDrop<A, B> {
 pub fn drop_extra_lifetime_guard() {
     let _g = ExtraLifetimeDrop(1u8, 2u32);
 }
+
+/// A value whose destructor allocates.
+pub struct Big(pub Vec<u8>);
+
+impl Drop for Big {
+    fn drop(&mut self) {
+        let _ = format!("{}", self.0.len());
+    }
+}
+
+/// Dropping a lock guard releases the lock: it never drops the value of the lock.
+pub fn peek(m: &std::sync::Mutex<Big>) -> usize {
+    let g = m.lock().unwrap();
+    g.0.len()
+}
+
+/// Neither do the guards of a `RwLock`, the borrows of a `RefCell` and a `Weak` reference.
+pub fn peek_other_guards(
+    rw: &std::sync::RwLock<Big>,
+    cell: &std::cell::RefCell<Big>,
+    weak: std::sync::Weak<Big>,
+) -> usize {
+    let read = rw.read().unwrap().0.len();
+    let write = rw.write().unwrap().0.len();
+    let borrowed = cell.borrow().0.len();
+    let borrowed_mut = cell.borrow_mut().0.len();
+    read + write + borrowed + borrowed_mut + weak.strong_count()
+}
+
+/// The last `Arc` of a value drops it.
+pub fn drop_shared(shared: std::sync::Arc<Big>) -> usize {
+    shared.0.len()
+}

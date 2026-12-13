@@ -15,6 +15,27 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::sym;
 
+/// The types of `core`, `alloc` and `std` whose drop never drops a value of their type
+/// parameters: the lock guards, which release the lock (`std::sync` and `std::sync::nonpoison`),
+/// the borrows of a `RefCell`, the `BinaryHeap` borrow `PeekMut`, which restores the heap order,
+/// a `Weak` reference, which frees only the allocation of a value that the last `Arc` or `Rc`
+/// has dropped, and `MaybeUninit`. `ManuallyDrop`, `PhantomData` and references are told by
+/// their kind.
+const NON_OWNING_STD_ADTS: [&str; 12] = [
+    "MutexGuard",
+    "MappedMutexGuard",
+    "RwLockReadGuard",
+    "RwLockWriteGuard",
+    "MappedRwLockReadGuard",
+    "MappedRwLockWriteGuard",
+    "ReentrantLockGuard",
+    "Ref",
+    "RefMut",
+    "PeekMut",
+    "Weak",
+    "MaybeUninit",
+];
+
 pub(super) fn peel_refs_and_box<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
     let mut cur = ty.peel_refs();
     while let TyKind::Adt(adt, args) = cur.kind() {
@@ -86,12 +107,13 @@ fn collect_custom_destructors_rec<'tcx>(
     }
     match ty.kind() {
         TyKind::Adt(adt, args) => {
+            let in_std = crate::rustc_util::is_stdlib_crate(tcx, adt.did());
             if adt.is_manually_drop()
                 || adt.is_phantom_data()
-                || (is_core_or_std_crate(tcx, adt.did())
+                || (in_std
                     && tcx
                         .opt_item_name(adt.did())
-                        .is_some_and(|n| n.as_str() == "MaybeUninit"))
+                        .is_some_and(|n| NON_OWNING_STD_ADTS.contains(&n.as_str())))
             {
                 return;
             }
@@ -104,10 +126,12 @@ fn collect_custom_destructors_rec<'tcx>(
             if adt.is_union() {
                 return;
             }
-            if crate::rustc_util::is_stdlib_crate(tcx, adt.did()) {
-                // Stdlib wrappers (`Box`, `Option`, `Result`, `Vec`, `Arc`, `Mutex`, ...)
-                // drop values of their generic type parameters; avoid walking private raw-pointer
-                // fields.
+            if in_std {
+                // The other stdlib wrappers (`Box`, `Option`, `Result`, `Vec`, `Arc`, `Mutex`,
+                // ...) drop values of their generic type parameters; avoid walking private
+                // raw-pointer fields. Only a `Box` drops its value whenever it is dropped: an
+                // enum or a collection may hold none, and an `Arc` or `Rc` drops it only as the
+                // last reference.
                 let child_definite = definite && adt.is_box();
                 for inner_ty in args.types() {
                     collect_custom_destructors_rec(

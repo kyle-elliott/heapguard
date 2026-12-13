@@ -167,6 +167,20 @@ LL |     let mut q = VecDeque::with_capacity(4);
                        └─ allocator::allocate()
    = note: allocation size: 32 bytes
 
+warning: Potential allocation · input-dependent
+  --> $DIR/drop_and_capacity_soundness.rs:114:17
+   |
+LL |         let _ = format!("{}", self.0.len());
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <Big as std::ops::Drop>::drop()
+             └─ std::fmt::format()
+                  └─ alloc::fmt::format()
+                       └─ String::push_str()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+
 warning: Transitive allocation · 1 call edge
   --> $DIR/drop_and_capacity_soundness.rs:30:1
    |
@@ -196,5 +210,20 @@ LL |     }
    = note: allocation size: 8 bytes
    = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
 
-warning: 14 warnings emitted
+warning: Transitive allocation · 1 call edge
+  --> $DIR/drop_and_capacity_soundness.rs:140:1
+   |
+LL | }
+   | ^
+   |
+   = note: allocation witness:
+           drop_shared()
+             └─ <Big as std::ops::Drop>::drop()
+                  └─ std::fmt::format()
+                       └─ alloc::fmt::format()
+                            └─ String::push_str()
+                                 └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: 16 warnings emitted
 
