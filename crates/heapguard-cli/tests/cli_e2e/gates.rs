@@ -542,3 +542,52 @@ pub fn run_engine(e: &dyn Engine, x: u32) -> u32 { e.score(x) }
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// napbat/heapguard#23: `--profile release` analyzes the code that ships, so a function that
+/// allocates only under `cfg(debug_assertions)` passes its gate; a repeat run of the profile
+/// analyzes the crate again.
+#[test]
+fn cli_profile_release_leaves_out_debug_assertions_code() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"profile_repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r"#[cfg(debug_assertions)]
+pub fn probe() -> Vec<u8> { vec![1] }
+
+#[cfg(not(debug_assertions))]
+pub fn probe() -> Vec<u8> { Vec::new() }
+",
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let check = |profile: Option<&str>| {
+        let mut cmd = Command::new(cli_bin());
+        cmd.args(["check", "--mode", "deep", "--manifest-path"])
+            .arg(&manifest)
+            .args(["--format", "json", "--assert-alloc-free", "probe"]);
+        if let Some(profile) = profile {
+            cmd.args(["--profile", profile]);
+        }
+        cmd.output().expect("run cargo-heapguard check")
+    };
+
+    assert!(
+        !check(None).status.success(),
+        "the dev profile keeps the `cfg(debug_assertions)` probe, which allocates"
+    );
+    for run in ["first", "repeat"] {
+        let release = check(Some("release"));
+        assert!(
+            release.status.success(),
+            "{run} release run: the shipped probe allocates nothing:\n{}",
+            String::from_utf8_lossy(&release.stderr)
+        );
+    }
+}

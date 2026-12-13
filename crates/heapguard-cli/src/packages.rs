@@ -58,11 +58,15 @@ pub(crate) fn matches_pkg_fingerprint_prefix(entry_name: &str, pkg_name: &str) -
             .is_some_and(|prefix| pkg_matches_crate_bytes(pkg_name, prefix))
 }
 
-pub(crate) fn invalidate_package_fingerprints(target_dir: &Path, packages: &[SelectedPkg]) {
+pub(crate) fn invalidate_package_fingerprints(
+    target_dir: &Path,
+    profile_dir: &str,
+    packages: &[SelectedPkg],
+) {
     for sub in [STD_TARGET_SUBDIR, DEEP_TARGET_SUBDIR] {
-        let debug_dir = target_dir.join(sub).join("debug");
-        // Legacy Cargo layout: debug/.fingerprint/<pkg>-*
-        let fp_dir = debug_dir.join(".fingerprint");
+        let profile_root = target_dir.join(sub).join(profile_dir);
+        // Legacy Cargo layout: <profile>/.fingerprint/<pkg>-*
+        let fp_dir = profile_root.join(".fingerprint");
         if let Ok(entries) = fs::read_dir(&fp_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -75,8 +79,8 @@ pub(crate) fn invalidate_package_fingerprints(target_dir: &Path, packages: &[Sel
                 }
             }
         }
-        // Modern Cargo build-dir layout: debug/build/<pkg>/
-        let build_dir = debug_dir.join("build");
+        // Modern Cargo build-dir layout: <profile>/build/<pkg>/
+        let build_dir = profile_root.join("build");
         for pkg in packages {
             let pkg_dir = build_dir.join(&pkg.name);
             if pkg_dir.exists() {

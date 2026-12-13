@@ -66,6 +66,10 @@ cargo-heapguard check --mode fast -p my_crate
 # Deep mode (passes -Zalways-encode-mir for full upstream MIR coverage)
 cargo-heapguard check --mode deep -p my_crate
 
+# Analyze the release profile (`profile = "release"` in heapguard.toml): the code under
+# `cfg(debug_assertions)` is left out, as in the shipped build
+cargo-heapguard check --mode deep --profile release -p my_crate
+
 # Print compiler diagnostics followed by a per-crate summary table
 cargo-heapguard check --format summary --workspace
 

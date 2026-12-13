@@ -75,7 +75,11 @@ pub(crate) fn execute_analysis(
     // Cargo re-invokes `dylint-driver` on each member the run compiles, the members it compiles as
     // dependencies included: `reports/` was cleared, and a fresh member would write no report.
     // Third-party dependencies stay cached.
-    invalidate_package_fingerprints(target_dir, &workspace_members(&metadata));
+    invalidate_package_fingerprints(
+        target_dir,
+        common.profile_dir(),
+        &workspace_members(&metadata),
+    );
 
     let session = CheckSession {
         rt: &rt,
@@ -171,7 +175,11 @@ pub(crate) fn execute_analysis(
                 for _round in 0..2 {
                     cha_index.save_json(&cha_path)?;
                     let prev_fp = cha_index.effect_fingerprint();
-                    invalidate_package_fingerprints(target_dir, &affected_pkgs);
+                    invalidate_package_fingerprints(
+                        target_dir,
+                        common.profile_dir(),
+                        &affected_pkgs,
+                    );
                     run_cargo_check(
                         &session,
                         &CheckPass {
@@ -332,6 +340,9 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     }
     if common.examples {
         cmd.arg("--examples");
+    }
+    if let Some(profile) = &common.profile {
+        cmd.arg("--profile").arg(profile);
     }
 
     // Cap lints at `warn` so target workspaces with `[workspace.lints.rust] warnings = "deny"`

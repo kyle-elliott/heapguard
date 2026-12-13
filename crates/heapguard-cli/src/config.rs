@@ -34,6 +34,8 @@ pub struct HeapGuardFileConfig {
     pub all_features: bool,
     /// Disable default Cargo features.
     pub no_default_features: bool,
+    /// The Cargo profile to analyze (`--profile`), `dev` when unset.
+    pub profile: Option<String>,
     /// Additional custom allocator function paths (Layer 1 terminals).
     pub custom_allocators: Vec<String>,
     /// Callees trusted as allocation-free (`--assume-alloc-free`): functions, instances and call

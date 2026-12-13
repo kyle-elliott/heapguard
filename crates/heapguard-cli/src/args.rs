@@ -69,6 +69,11 @@ pub(crate) struct CommonArgs {
     #[arg(long)]
     pub(crate) examples: bool,
 
+    /// The Cargo profile to analyze (`dev` by default, or `heapguard.toml`). `release` analyzes
+    /// the code that ships: `cfg(debug_assertions)` code is left out.
+    #[arg(long)]
+    pub(crate) profile: Option<String>,
+
     /// Include compiler-generated `#[derive(...)]` macro implementations in diagnostics.
     #[arg(long)]
     pub(crate) include_derives: bool,
@@ -131,6 +136,16 @@ impl CommonArgs {
         self.max_fn_targets.unwrap_or(DEFAULT_MAX_FN_TARGETS)
     }
 
+    /// The directory of the analyzed profile under a target directory, as Cargo names it:
+    /// `debug` for `dev` and `test`, `release` for `release` and `bench`, else the profile name.
+    pub(crate) fn profile_dir(&self) -> &str {
+        match self.profile.as_deref() {
+            None | Some("dev" | "test") => "debug",
+            Some("release" | "bench") => "release",
+            Some(other) => other,
+        }
+    }
+
     pub(crate) fn merge_file_config(&mut self, cfg: &HeapGuardFileConfig) {
         if self.mode.is_none() {
             self.mode = cfg.mode;
@@ -140,6 +155,9 @@ impl CommonArgs {
         }
         if self.max_fn_targets.is_none() {
             self.max_fn_targets = cfg.max_fn_targets;
+        }
+        if self.profile.is_none() {
+            self.profile.clone_from(&cfg.profile);
         }
         self.closed_world |= cfg.closed_world;
         self.include_derives |= cfg.include_derives;
