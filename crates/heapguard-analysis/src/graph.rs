@@ -138,6 +138,18 @@ pub struct CallEdge {
     pub is_cold: bool,
 }
 
+/// Why the effects of a function are incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncompleteReason {
+    /// Every unknown is a call through a type parameter of the polymorphic body (a trait method
+    /// of the parameter): each monomorphic instance resolves it.
+    TypeParameter,
+    /// Some unknown stays unknown in every instance, such as dynamic dispatch, a function
+    /// pointer, FFI or missing MIR.
+    Unresolved,
+}
+
 /// Local effect fact directly associated with a node (e.g. allocator terminal or stdlib model).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalEffectFact {
@@ -182,6 +194,18 @@ pub struct FunctionNode {
     /// allocations are all cold.
     #[serde(default)]
     pub is_cold: bool,
+    /// The instance has type or const arguments: an instance of a generic function, or its
+    /// polymorphic body.
+    #[serde(default)]
+    pub is_generic: bool,
+    /// Some argument of the instance is a generic parameter: the polymorphic body, whose calls
+    /// through the parameters stay unknown until an instance resolves them.
+    #[serde(default)]
+    pub is_polymorphic: bool,
+    /// Why `local_effects` are incomplete, as the summary cache of another crate records it;
+    /// `None` counts as [`IncompleteReason::Unresolved`].
+    #[serde(default)]
+    pub local_incomplete_reason: Option<IncompleteReason>,
     /// The effects of the function itself, without its calls.
     pub local_effects: EffectSummary,
     /// Explicit hot-path subset of `local_effects` for cached cross-crate summaries (preserves
@@ -310,6 +334,9 @@ impl CallGraph {
             has_body: false,
             is_model_derived: false,
             is_cold: false,
+            is_generic: false,
+            is_polymorphic: false,
+            local_incomplete_reason: None,
             local_effects: EffectSummary::bottom(),
             local_hot_effects: None,
             cached_call_edges: None,

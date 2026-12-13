@@ -681,8 +681,10 @@ pub fn call_ffi(x: u64) -> u64 {
 
 /// napbat/heapguard#21: a witness that enters another workspace crate through its summary names
 /// the callee once, at the call that it makes, and keeps the locations of the frames below it.
+/// napbat/heapguard#22: a polymorphic body whose only unknowns are its type parameters has its
+/// own status, and `--assert-alloc-free` checks it through the instances of other crates.
 #[test]
-fn cli_cross_crate_witness_keeps_the_frame_locations_of_the_callee() {
+fn cli_cross_crate_witness_locations_and_generic_instances() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
     fs::write(
@@ -694,12 +696,34 @@ fn cli_cross_crate_witness_keeps_the_frame_locations_of_the_callee() {
         (
             "a",
             "",
-            "pub fn alloc_vec(n: usize) -> Vec<u8> {\n    let mut v = Vec::new();\n    v.push(n as u8);\n    v\n}\n",
+            r"pub fn alloc_vec(n: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.push(n as u8);
+    v
+}
+
+pub trait Store { fn put(&self, v: u64) -> u64; }
+
+pub struct Mem;
+impl Store for Mem { fn put(&self, v: u64) -> u64 { v + 1 } }
+
+pub struct Heap;
+impl Store for Heap { fn put(&self, v: u64) -> u64 { *Box::new(v) } }
+
+pub fn total<S: Store>(s: &S) -> u64 { s.put(2) }
+",
         ),
         (
             "b",
             "\n[dependencies]\na = { path = \"../a\" }\n",
-            "pub fn wit() -> usize {\n    a::alloc_vec(3).len()\n}\n",
+            r"pub fn wit() -> usize {
+    a::alloc_vec(3).len()
+}
+
+pub fn mono() -> u64 { a::total(&a::Mem) }
+
+pub fn dynamic(s: &dyn a::Store) -> u64 { s.put(1) }
+",
         ),
     ] {
         fs::create_dir_all(root.join(name).join("src")).unwrap();
@@ -713,28 +737,50 @@ fn cli_cross_crate_witness_keeps_the_frame_locations_of_the_callee() {
         fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
     }
     let report_path = root.join("report.json");
-    let out = Command::new(cli_bin())
-        .args(["check", "--mode", "deep", "--workspace", "--manifest-path"])
-        .arg(root.join("Cargo.toml"))
-        .args(["--format", "json", "-o"])
-        .arg(&report_path)
-        .output()
-        .expect("run cargo-heapguard check");
-    assert!(
-        out.status.success(),
-        "check failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let check = || {
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", "deep", "--workspace", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .args(["--format", "json", "-o"])
+            .arg(&report_path)
+            .args(["--assert-alloc-free", "total"])
+            .output()
+            .expect("run cargo-heapguard check");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // `total::<S>` is unknown through `S::put`, and its only instance, `total::<Mem>` in `b`,
+    // allocates nothing.
+    let (ok, stderr) = check();
+    assert!(ok, "the instance of `total` is allocation-free:\n{stderr}");
     let report: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
-    let wit = report["crates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| c["crate_name"] == "b")
-        .flat_map(|c| c["functions"].as_array().unwrap())
-        .find(|f| f["display_name"] == "wit")
-        .unwrap_or_else(|| panic!("no `b::wit` in {report}"));
+    let entry = |krate: &str, list: &str, name: &str| {
+        report["crates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["crate_name"] == krate)
+            .flat_map(|c| c[list].as_array().cloned().unwrap_or_default())
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in the {list} of `{krate}`: {report}"))
+    };
+    assert_eq!(
+        entry("a", "functions", "total::<S>")["incomplete_reason"],
+        "type_parameter"
+    );
+    assert_eq!(
+        entry("b", "functions", "dynamic")["incomplete_reason"],
+        "unresolved"
+    );
+    let instance = entry("b", "instances", "a::total::<a::Mem>");
+    assert_eq!(instance["allocation_free"], true, "{instance}");
+    assert_eq!(instance["generic_def"], "a::total", "{instance}");
+
+    let wit = entry("b", "functions", "wit");
     assert_eq!(
         wit["primary_witness"],
         serde_json::json!([
@@ -758,5 +804,23 @@ fn cli_cross_crate_witness_keeps_the_frame_locations_of_the_callee() {
     assert!(
         location(2).contains("vec"),
         "the frame of `push` keeps its location from the cache: {wit}"
+    );
+
+    // An instance that allocates fails the assertion of `total`.
+    let b_lib = root.join("b/src/lib.rs");
+    let mut source = fs::read_to_string(&b_lib).unwrap();
+    source.push_str("\npub fn heap() -> u64 { a::total(&a::Heap) }\n");
+    fs::write(&b_lib, source).unwrap();
+    let (ok, stderr) = check();
+    assert!(!ok, "`total::<Heap>` allocates:\n{stderr}");
+    assert!(
+        stderr.contains("FAILED allocation-free assertion for `a::total::<S>`")
+            && stderr.contains("trait method of a type parameter")
+            && stderr.contains("a::total::<a::Heap> (analyzed in b)"),
+        "expected the allocating instance in the failure, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("a::total::<a::Mem>"),
+        "the instance that allocates nothing passes:\n{stderr}"
     );
 }

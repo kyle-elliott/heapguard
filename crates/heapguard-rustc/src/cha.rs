@@ -14,7 +14,7 @@ use crate::rustc_util::{
     canonical_def_key, is_private_in_defining_crate, is_smart_ptr_adt, is_sysroot_crate,
     resolve_env,
 };
-use heapguard_analysis::{AnalysisResult, CallGraph, NodeId};
+use heapguard_analysis::{AnalysisResult, CallGraph, IncompleteReason, NodeId};
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use heapguard_report::{CachedFunctionSummary, TraitImplSummary};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -521,6 +521,7 @@ pub fn collect_local_trait_impl_summaries(
                                 witness_locations: Vec::new(),
                                 call_edges: 0,
                                 predicate: AbstractPredicate::UnresolvedDynamicDispatch,
+                                incomplete_reason: Some(IncompleteReason::Unresolved),
                             },
                         });
                 }

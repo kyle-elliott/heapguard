@@ -5,8 +5,8 @@ use crate::config::{DiagnosticFilter, SCHEMA_VERSION};
 use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
-    AllocationSite, AnalysisResult, CallGraph, FunctionSummary, NodeId, SourceSpan, UnknownSite,
-    Witness, WitnessFrame, site_priority,
+    AllocationSite, AnalysisResult, CallGraph, FunctionNode, FunctionSummary, IncompleteReason,
+    NodeId, SourceSpan, UnknownSite, Witness, WitnessFrame, site_priority,
 };
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
@@ -82,6 +82,15 @@ pub struct FunctionReportEntry {
     /// The shortest witness to a call whose effects are unknown, when `effects.incomplete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_witness: Option<UnknownWitness>,
+    /// Why `effects` are incomplete: `type_parameter` for a polymorphic body whose unknowns are
+    /// all calls through its type parameters, which each instance resolves; else `unresolved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<IncompleteReason>,
+    /// The canonical path of the generic function, on its polymorphic body when that is
+    /// incomplete only through its type parameters and on the instances of that body:
+    /// `--assert-alloc-free` checks the body through its instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generic_def: Option<String>,
 }
 
 /// The shortest path from a function to a call whose effects are unknown.
@@ -120,6 +129,8 @@ pub struct FunctionEffects<'a> {
     pub primary_site: Option<&'a AllocationSite>,
     /// The shortest path to an unknown call of the function, else of its coroutine body.
     pub unknown_site: Option<&'a UnknownSite>,
+    /// Why the function, else its coroutine body, is incomplete.
+    pub incomplete_reason: Option<IncompleteReason>,
 }
 
 impl<'a> FunctionEffects<'a> {
@@ -139,6 +150,7 @@ impl<'a> FunctionEffects<'a> {
             extended_effects: summary.extended_effects,
             primary_site: summary.primary_site.as_ref(),
             unknown_site: summary.unknown_site.as_ref(),
+            incomplete_reason: summary.incomplete_reason,
         };
         if let Some(body) = async_bodies
             .get(&node)
@@ -158,6 +170,13 @@ impl<'a> FunctionEffects<'a> {
             if function.unknown_site.is_none() {
                 function.unknown_site = body.unknown_site.as_ref();
             }
+            // An unresolved call of either makes the item unresolved.
+            function.incomplete_reason = match (function.incomplete_reason, body.incomplete_reason)
+            {
+                (Some(IncompleteReason::Unresolved), _)
+                | (_, Some(IncompleteReason::Unresolved)) => Some(IncompleteReason::Unresolved),
+                (own, body) => own.or(body),
+            };
         }
         Some(function)
     }
@@ -183,6 +202,11 @@ pub struct CrateReport {
     pub is_bin: bool,
     /// The local functions.
     pub functions: Vec<FunctionReportEntry>,
+    /// The instances of generic functions of other crates that the crate analyzed, of those whose
+    /// polymorphic body is incomplete only through its type parameters (see
+    /// `FunctionReportEntry::generic_def`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<FunctionReportEntry>,
     /// The expression-level diagnostics.
     pub diagnostics: Vec<ExprReportEntry>,
 }
@@ -249,12 +273,14 @@ impl CrateReport {
             &empty,
             &empty,
             &FxHashMap::default(),
+            &[],
             DiagnosticFilter::default(),
         )
     }
 
     #[must_use]
-    /// The report of the local functions of `graph` except `skip_nodes`, marking those of
+    /// The report of the local functions of `graph` except `skip_nodes` and of the
+    /// `polymorphic_body_instances` of other crates' functions, marking those of
     /// `asserted_alloc_free_nodes`, giving each `async fn` item the effects of its coroutine body
     /// in `async_bodies` ([`FunctionEffects`]), and applying `filter` before span deduplication
     /// so JSON/SARIF diagnostics match terminal emission identically.
@@ -265,42 +291,49 @@ impl CrateReport {
         skip_nodes: &rustc_hash::FxHashSet<NodeId>,
         asserted_alloc_free_nodes: &rustc_hash::FxHashSet<NodeId>,
         async_bodies: &FxHashMap<NodeId, NodeId>,
+        polymorphic_body_instances: &[NodeId],
         filter: DiagnosticFilter,
     ) -> Self {
-        let mut functions = Vec::new();
-        for node in graph.nodes() {
-            if !node.is_local || skip_nodes.contains(&node.id) {
-                continue;
-            }
-            if let Some(function) = FunctionEffects::of(result, node.id, async_bodies) {
-                let primary = function
-                    .primary_site
-                    .map(|site| witness_entries(result.witnesses.get(site.witness)));
-                let (primary_witness, primary_witness_locations) = primary.unzip();
-                let unknown_witness = function.unknown_site.map(|unknown| {
-                    let (frames, locations) =
-                        witness_entries(result.witnesses.get(unknown.witness));
-                    UnknownWitness {
-                        frames,
-                        locations,
-                        condition: unknown.condition.short_label().to_owned(),
-                    }
-                });
-                functions.push(FunctionReportEntry {
-                    key: function.summary.key.clone(),
-                    display_name: function.summary.display_name.clone(),
-                    is_local: node.is_local,
-                    effects: function.effects,
-                    extended_effects: function.extended_effects,
-                    allocation_free: function.effects.is_alloc_and_realloc_free(),
-                    hot_allocation_free: function.hot_effects.is_alloc_and_realloc_free(),
-                    asserted_alloc_free: asserted_alloc_free_nodes.contains(&node.id),
-                    primary_witness,
-                    primary_witness_locations,
-                    unknown_witness,
-                });
-            }
-        }
+        let local = || {
+            graph
+                .nodes()
+                .iter()
+                .filter(|node| node.is_local && !skip_nodes.contains(&node.id))
+                .filter_map(|node| {
+                    Some((node, FunctionEffects::of(result, node.id, async_bodies)?))
+                })
+        };
+        // The local polymorphic bodies that their instances resolve.
+        let type_parameter_bodies: rustc_hash::FxHashSet<&str> = local()
+            .filter(|(node, function)| {
+                node.is_polymorphic
+                    && function.incomplete_reason == Some(IncompleteReason::TypeParameter)
+            })
+            .map(|(node, _)| node.cache_key.as_str())
+            .collect();
+        let functions = local()
+            .map(|(node, function)| {
+                let generic_def = (node.is_generic
+                    && type_parameter_bodies.contains(node.cache_key.as_str()))
+                .then(|| node.cache_key.clone());
+                let asserted = asserted_alloc_free_nodes.contains(&node.id);
+                function_entry(node, &function, result, asserted, generic_def)
+            })
+            .collect();
+        let instances = polymorphic_body_instances
+            .iter()
+            .filter_map(|&id| {
+                let node = graph.node(id);
+                let function = FunctionEffects::of(result, id, async_bodies)?;
+                Some(function_entry(
+                    node,
+                    &function,
+                    result,
+                    false,
+                    Some(node.cache_key.clone()),
+                ))
+            })
+            .collect();
 
         // Deduplicate macro-expanded call edges mapped to the same user span by keeping the
         // highest-priority allocation site (using the same canonical `site_priority` ordering as
@@ -366,6 +399,7 @@ impl CrateReport {
             crate_name: crate_name.into(),
             is_bin: false,
             functions,
+            instances,
             diagnostics,
         }
     }
@@ -401,6 +435,43 @@ impl CrateReport {
     /// When the directory or the file cannot be written.
     pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
         json::save(self, path)
+    }
+}
+
+/// The report entry of a function or an instance.
+fn function_entry(
+    node: &FunctionNode,
+    function: &FunctionEffects<'_>,
+    result: &AnalysisResult,
+    asserted_alloc_free: bool,
+    generic_def: Option<String>,
+) -> FunctionReportEntry {
+    let primary = function
+        .primary_site
+        .map(|site| witness_entries(result.witnesses.get(site.witness)));
+    let (primary_witness, primary_witness_locations) = primary.unzip();
+    let unknown_witness = function.unknown_site.map(|unknown| {
+        let (frames, locations) = witness_entries(result.witnesses.get(unknown.witness));
+        UnknownWitness {
+            frames,
+            locations,
+            condition: unknown.condition.short_label().to_owned(),
+        }
+    });
+    FunctionReportEntry {
+        key: function.summary.key.clone(),
+        display_name: function.summary.display_name.clone(),
+        is_local: node.is_local,
+        effects: function.effects,
+        extended_effects: function.extended_effects,
+        allocation_free: function.effects.is_alloc_and_realloc_free(),
+        hot_allocation_free: function.hot_effects.is_alloc_and_realloc_free(),
+        asserted_alloc_free,
+        primary_witness,
+        primary_witness_locations,
+        unknown_witness,
+        incomplete_reason: function.incomplete_reason,
+        generic_def,
     }
 }
 
@@ -561,6 +632,33 @@ impl WorkspaceReport {
             }
         }
         out
+    }
+
+    /// The instances that the workspace analyzed of `body`, a polymorphic body that is incomplete
+    /// only through its type parameters: those of its own crate and those that other crates
+    /// list, each with the crate whose report holds it. Empty for any other function. A
+    /// polymorphic instance with the same status, such as the call of the body from another
+    /// generic function, is left out: its own instances are listed.
+    #[must_use]
+    pub fn instances_of(&self, body: &FunctionReportEntry) -> Vec<(&str, &FunctionReportEntry)> {
+        let (Some(IncompleteReason::TypeParameter), Some(def)) =
+            (body.incomplete_reason, body.generic_def.as_deref())
+        else {
+            return Vec::new();
+        };
+        self.crates
+            .iter()
+            .flat_map(|c| {
+                c.functions
+                    .iter()
+                    .chain(&c.instances)
+                    .map(move |f| (c.crate_name.as_str(), f))
+            })
+            .filter(|(_, f)| {
+                f.generic_def.as_deref() == Some(def)
+                    && f.incomplete_reason != Some(IncompleteReason::TypeParameter)
+            })
+            .collect()
     }
 
     /// Reads the JSON file of `path`.
@@ -805,6 +903,10 @@ pub struct CachedFunctionSummary {
     /// The predicate of the primary site (`Unknown` in caches that predate this field).
     #[serde(default)]
     pub predicate: AbstractPredicate,
+    /// Why `effects` are incomplete (`None` when they are complete, and in caches that predate
+    /// this field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<IncompleteReason>,
 }
 
 impl CachedFunctionSummary {
@@ -833,6 +935,7 @@ impl CachedFunctionSummary {
             witness_locations,
             call_edges,
             predicate,
+            incomplete_reason: sum.incomplete_reason,
         }
     }
 
@@ -890,9 +993,14 @@ impl CrateSummaryCache {
                     .key
                     .strip_prefix(crate_name.as_str())
                     .is_some_and(|rest| rest.starts_with("::"));
+                // The canonical path of a generic function names its polymorphic body, not one of
+                // its instances: the walk registers each local function with its own parameters
+                // before any instance, so the first node of a path holds it.
                 let need_cache_key = !node.cache_key.is_empty() && node.cache_key != sum.key;
                 if need_cache_key {
-                    summaries.insert(node.cache_key.clone(), entry.clone());
+                    summaries
+                        .entry(node.cache_key.clone())
+                        .or_insert_with(|| entry.clone());
                 }
                 if already_qualified {
                     summaries.insert(sum.key.clone(), entry);

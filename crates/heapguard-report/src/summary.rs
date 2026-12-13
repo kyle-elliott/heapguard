@@ -24,7 +24,12 @@ use std::fmt::Write;
 #[must_use]
 pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "{}::{}", crate_name, func.display_name);
+    if func.is_local {
+        let _ = writeln!(out, "{}::{}", crate_name, func.display_name);
+    } else {
+        // An instance that another crate analyzed: its name already holds its own crate.
+        let _ = writeln!(out, "{} (analyzed in {crate_name})", func.display_name);
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "Effects:");
 

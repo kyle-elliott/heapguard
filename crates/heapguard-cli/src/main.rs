@@ -15,9 +15,10 @@ use args::{
 use clap::{Parser, Subcommand, ValueEnum};
 use config::HeapGuardFileConfig;
 use heapguard_report::{
-    DiagnosticFilter, FunctionMatch, WorkspaceReport, diff_reports, render_diff,
-    render_effect_card, render_hotspots, render_workspace_summary, to_sarif,
+    DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport, diff_reports,
+    render_diff, render_effect_card, render_hotspots, render_workspace_summary, to_sarif,
 };
+use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use std::env;
 use std::fs;
@@ -191,13 +192,9 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
             failed = true;
             continue;
         }
+        let mut reported = FxHashSet::default();
         for (crate_name, func) in matches {
-            if !func.is_allocation_free(filter.ignore_cold) {
-                eprintln!(
-                    "heapguard: FAILED allocation-free assertion for `{}::{}`:",
-                    crate_name, func.display_name
-                );
-                eprintln!("{}", render_effect_card(crate_name, func));
+            if !holds_alloc_free(&report, crate_name, func, filter.ignore_cold, &mut reported) {
                 failed = true;
             }
         }
@@ -224,6 +221,59 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Checks one function that an allocation-free assertion names, and prints the effect card of
+/// each failure once (`reported`); false if it may allocate or is unknown. A polymorphic body
+/// that is unknown only through its type parameters holds when each of its instances that the
+/// workspace analyzed holds.
+fn holds_alloc_free<'a>(
+    report: &'a WorkspaceReport,
+    crate_name: &'a str,
+    func: &'a FunctionReportEntry,
+    ignore_cold: bool,
+    reported: &mut FxHashSet<(&'a str, &'a str)>,
+) -> bool {
+    if func.is_allocation_free(ignore_cold) {
+        return true;
+    }
+    let instances = report.instances_of(func);
+    if instances.is_empty() {
+        if reported.insert((crate_name, func.key.as_str())) {
+            eprintln!(
+                "heapguard: FAILED allocation-free assertion for `{crate_name}::{}`:",
+                func.display_name
+            );
+            eprintln!("{}", render_effect_card(crate_name, func));
+        }
+        return false;
+    }
+    let analyzed = instances.len();
+    let failing: Vec<_> = instances
+        .into_iter()
+        .filter(|(_, instance)| !instance.is_allocation_free(ignore_cold))
+        .collect();
+    if failing.is_empty() {
+        return true;
+    }
+    let unknown_call = func
+        .unknown_witness
+        .as_ref()
+        .and_then(|unknown| unknown.frames.last())
+        .map_or("", String::as_str);
+    eprintln!(
+        "heapguard: FAILED allocation-free assertion for `{crate_name}::{}`: its only unknowns are \
+         calls through its type parameters (`{unknown_call}`), and {} of its {analyzed} analyzed \
+         instances may allocate or are unknown:",
+        func.display_name,
+        failing.len()
+    );
+    for (instance_crate, instance) in failing {
+        if reported.insert((instance_crate, instance.key.as_str())) {
+            eprintln!("{}", render_effect_card(instance_crate, instance));
+        }
+    }
+    false
 }
 
 fn run_quiet_analysis(

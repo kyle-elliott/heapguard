@@ -237,6 +237,7 @@ pub(crate) fn apply_cached_summary(node: &mut FunctionNode, cached: &CachedFunct
     node.local_hot_effects = cached.hot_effects;
     node.cached_call_edges = Some(cached.call_edges);
     node.local_extended |= cached.extended_effects;
+    node.local_incomplete_reason = cached.incomplete_reason;
     if !cached.effects.is_allocation_free() {
         let (head_span, witness_tail) = cached.witness_tail();
         node.local_fact = Some(LocalEffectFact {

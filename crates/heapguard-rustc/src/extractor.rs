@@ -24,7 +24,8 @@ use crate::rustc_util::{
 use crate::span::to_source_span;
 use facts::{build_call_type_context, has_alloc_free_marker, is_known_pure_stdlib};
 use heapguard_analysis::{
-    AnalysisResult, CallGraph, EdgeId, LocalEffectFact, NodeId, SolverConfig, WitnessFrame, solve,
+    AnalysisResult, CallGraph, EdgeId, IncompleteReason, LocalEffectFact, NodeId, SolverConfig,
+    WitnessFrame, solve,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
@@ -42,7 +43,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{CoroutineKind, CoroutineSource};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::ty::{GenericArgs, Instance, InstanceKind, TyCtxt, TypingEnv};
+use rustc_middle::ty::{GenericArgs, Instance, InstanceKind, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::Span;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -110,6 +111,10 @@ pub struct CrateAnalysis<'tcx> {
     pub local_trait_impls: BTreeMap<String, Vec<TraitImplSummary>>,
     /// Canonical trait-method keys of unresolved `Virtual` (`dyn Trait`) calls in this crate.
     pub unresolved_virtual_methods: Vec<String>,
+    /// The analyzed instances of generic functions of other crates whose polymorphic body is
+    /// incomplete only through its type parameters, as their summary caches record it: the
+    /// report lists them, and `--assert-alloc-free` checks such a body through its instances.
+    pub polymorphic_body_instances: Vec<NodeId>,
     _marker: std::marker::PhantomData<&'tcx ()>,
 }
 
@@ -136,6 +141,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
             &extractor.graph,
             &result,
         );
+        let polymorphic_body_instances = extractor.polymorphic_body_instances();
         let mut unresolved_virtual_methods: Vec<String> =
             extractor.unresolved_virtual_methods.into_iter().collect();
         unresolved_virtual_methods.sort();
@@ -151,6 +157,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
             alloc_free_owners: extractor.alloc_free_owners,
             local_trait_impls,
             unresolved_virtual_methods,
+            polymorphic_body_instances,
             _marker: std::marker::PhantomData,
         }
     }
@@ -291,6 +298,33 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
     }
 
+    /// The monomorphic instances of other crates' generic functions that the walk entered, of
+    /// those whose cached polymorphic summary (under the canonical path of the function) is
+    /// incomplete only through its type parameters.
+    fn polymorphic_body_instances(&self) -> Vec<NodeId> {
+        if self.cached_summaries.is_empty() {
+            return Vec::new();
+        }
+        self.graph
+            .nodes()
+            .iter()
+            .filter(|node| {
+                !node.is_local
+                    && node.has_body
+                    && !node.is_model_derived
+                    && node.is_generic
+                    && !node.is_polymorphic
+                    && self
+                        .cached_summaries
+                        .get(node.cache_key.as_str())
+                        .is_some_and(|body| {
+                            body.incomplete_reason == Some(IncompleteReason::TypeParameter)
+                        })
+            })
+            .map(|node| node.id)
+            .collect()
+    }
+
     fn run_worklist(&mut self) {
         while let Some(item) = self.worklist.pop_front() {
             if !self.visited.insert(item.node_id) {
@@ -427,10 +461,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let fn_attrs = self.tcx.codegen_fn_attrs(def_id);
         let in_std = is_stdlib_crate(self.tcx, def_id);
         let is_proc_macro = is_proc_macro_crate(self.tcx, def_id);
+        let is_generic =
+            instance.args.types().next().is_some() || instance.args.consts().next().is_some();
 
         {
             let node = self.graph.node_mut(node_id);
             node.span = to_source_span(self.tcx, span);
+            node.is_generic = is_generic;
+            node.is_polymorphic = instance.args.has_non_region_param();
             // Classify auxiliary non-heap effects (atomics, locks, blocking, panics, I/O, FFI)
             node.local_extended = classify_extended_effects(&def_path, is_foreign_ffi);
             // Calls into a `#[cold]` function are cold. Not those of the standard library: its cold
@@ -494,8 +532,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         //    generic function under its path is the polymorphic one, where calls through its type
         //    parameters are unknown: an instance with MIR is analyzed with its own arguments.
         let mir_available = self.tcx.is_mir_available(def_id);
-        let generic_with_mir = mir_available
-            && (instance.args.types().next().is_some() || instance.args.consts().next().is_some());
+        let generic_with_mir = mir_available && is_generic;
         if !is_local && (spec_ctx.is_empty() || !mir_available) {
             let by_instance = self.cached_summaries.get(key);
             let cached_opt = if generic_with_mir {

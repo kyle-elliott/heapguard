@@ -327,6 +327,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 &skip_nodes,
                 &alloc_free_nodes,
                 &analysis.async_bodies,
+                &analysis.polymorphic_body_instances,
                 filter,
             );
             report.is_bin = tcx.entry_fn(()).is_some();

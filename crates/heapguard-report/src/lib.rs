@@ -137,6 +137,8 @@ decode_instruction()
                 None,
             ]),
             unknown_witness: None,
+            incomplete_reason: None,
+            generic_def: None,
         };
         let card = render_effect_card("decoder", &func);
         assert!(card.contains("Heap allocation:   May"));
@@ -150,6 +152,7 @@ decode_instruction()
             crate_name: "decoder".into(),
             is_bin: false,
             functions: vec![func],
+            instances: Vec::new(),
             diagnostics: vec![ExprReportEntry {
                 function: "decode_instruction".into(),
                 span: SourceSpan {
@@ -214,6 +217,7 @@ decode_instruction()
                 witness_locations: Vec::new(),
                 call_edges: 0,
                 predicate: AbstractPredicate::Never,
+                incomplete_reason: None,
             },
         };
         c1.trait_impls.insert(
@@ -243,6 +247,7 @@ decode_instruction()
                     witness_locations: Vec::new(),
                     call_edges: 0,
                     predicate: AbstractPredicate::Unknown,
+                    incomplete_reason: Some(heapguard_analysis::IncompleteReason::Unresolved),
                 },
             }],
         );
@@ -309,6 +314,8 @@ decode_instruction()
             },
             primary_witness_locations: None,
             unknown_witness: None,
+            incomplete_reason: None,
+            generic_def: None,
         };
         let mk_diag = |func: &str| ExprReportEntry {
             function: func.into(),
@@ -332,6 +339,7 @@ decode_instruction()
                 mk_fn("hot_path", true, false),
                 mk_fn("old_alloc", false, true),
             ],
+            instances: Vec::new(),
             diagnostics: vec![mk_diag("old_alloc")],
         }]);
         let after = WorkspaceReport::from_crates(vec![CrateReport {
@@ -342,6 +350,7 @@ decode_instruction()
                 mk_fn("hot_path", false, true),
                 mk_fn("old_alloc", true, false),
             ],
+            instances: Vec::new(),
             diagnostics: vec![mk_diag("hot_path")],
         }]);
 
@@ -378,6 +387,8 @@ decode_instruction()
             primary_witness: None,
             primary_witness_locations: None,
             unknown_witness: None,
+            incomplete_reason: None,
+            generic_def: None,
         };
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
             schema_version: SCHEMA_VERSION,
@@ -389,6 +400,7 @@ decode_instruction()
                 mk_fn("Disassembler::<A, D>::decode_at::<S>"),
                 mk_fn("<Heap as Source>::size"),
             ],
+            instances: Vec::new(),
             diagnostics: Vec::new(),
         }]);
         let names = |query: &str, mode: FunctionMatch| -> Vec<&str> {
@@ -526,6 +538,8 @@ decode_instruction()
             primary_witness: None,
             primary_witness_locations: None,
             unknown_witness: None,
+            incomplete_reason: None,
+            generic_def: None,
         };
         let before = WorkspaceReport::from_crates(vec![
             CrateReport {
@@ -533,6 +547,7 @@ decode_instruction()
                 crate_name: "demo".into(),
                 is_bin: false,
                 functions: vec![mk_entry("drop_only", EffectSummary::bottom())],
+                instances: Vec::new(),
                 diagnostics: Vec::new(),
             },
             CrateReport {
@@ -540,6 +555,7 @@ decode_instruction()
                 crate_name: "demo".into(),
                 is_bin: true,
                 functions: vec![mk_entry("main", EffectSummary::bottom())],
+                instances: Vec::new(),
                 diagnostics: Vec::new(),
             },
         ]);
@@ -552,6 +568,7 @@ decode_instruction()
                     "drop_only",
                     EffectSummary::definite(HeapEffects::DEALLOCATE),
                 )],
+                instances: Vec::new(),
                 diagnostics: Vec::new(),
             },
             CrateReport {
@@ -562,6 +579,7 @@ decode_instruction()
                     "main",
                     EffectSummary::definite(HeapEffects::ALLOCATE),
                 )],
+                instances: Vec::new(),
                 diagnostics: Vec::new(),
             },
         ]);

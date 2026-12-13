@@ -2,12 +2,13 @@
 //! strongly connected components, and the allocation site of each call edge.
 
 use crate::graph::{
-    CallEdge, CallGraph, CallTarget, EdgeId, NodeId, RefinedCallEffect, SourceSpan,
+    CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, IncompleteReason, NodeId,
+    RefinedCallEffect, SourceSpan,
 };
 use crate::witness::{WitnessFrame, WitnessStore};
 use heapguard_models::{
     AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects,
-    HeapEffects,
+    HeapEffects, UnresolvedReason,
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,9 @@ pub struct FunctionSummary {
     /// (the primary site prefers a known allocation).
     #[serde(default)]
     pub unknown_site: Option<UnknownSite>,
+    /// Why `effects` are incomplete; `None` when they are complete.
+    #[serde(default)]
+    pub incomplete_reason: Option<IncompleteReason>,
     /// A model, a cached summary or an assumption gives the effects.
     pub is_model_derived: bool,
     /// True when hydrated from a cross-crate summary cache rather than a Layer 1/2 model.
@@ -155,85 +159,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
 
     // 1. Initialize every node with its local facts (allocator terminals / stdlib models / caches).
     for node in graph.nodes() {
-        let mut primary_site = None;
-        let node_hot = node.local_hot_effects();
-        let node_cold = !node.local_effects.is_allocation_free() && node_hot.is_allocation_free();
-        let initial_edges = node.cached_call_edges.unwrap_or(0);
-
-        if let Some(fact) = &node.local_fact {
-            if !node.local_effects.is_allocation_free() {
-                let mut frames = Vec::with_capacity(1 + fact.witness_tail.len());
-                frames.push(WitnessFrame::with_span(
-                    node.display_name.clone(),
-                    fact.head_span.as_ref().unwrap_or(&node.span).clone(),
-                ));
-                for tail in &fact.witness_tail {
-                    WitnessStore::push_frame_dedup(&mut frames, tail.clone());
-                }
-                let w_id = witnesses.insert(frames, initial_edges);
-                primary_site = Some(AllocationSite {
-                    kind: fact.kind,
-                    effects: node.local_effects,
-                    size: fact.size.clone(),
-                    condition: fact.predicate.clone(),
-                    multiplicity: AbstractCount::One,
-                    witness: w_id,
-                    span: node.span.clone(),
-                    target_name: node.display_name.clone(),
-                    call_edges: initial_edges,
-                    is_unwind_path: false,
-                    detail: None,
-                    hot_effects: node_hot,
-                    cold: node_cold,
-                });
-            }
-        } else if !node.has_body && !node.is_model_derived && node.local_effects.incomplete {
-            let frames = vec![WitnessFrame::with_span(
-                node.display_name.clone(),
-                node.span.clone(),
-            )];
-            let w_id = witnesses.insert(frames, 0);
-            primary_site = Some(AllocationSite {
-                kind: AllocationKind::Unknown,
-                effects: node.local_effects,
-                size: AbstractSize::Unknown,
-                condition: AbstractPredicate::OpaqueExternal,
-                multiplicity: AbstractCount::One,
-                witness: w_id,
-                span: node.span.clone(),
-                target_name: node.display_name.clone(),
-                call_edges: 0,
-                is_unwind_path: false,
-                detail: None,
-                hot_effects: node_hot,
-                cold: node_cold,
-            });
-        }
-        let unknown_site = node.local_effects.incomplete.then(|| {
-            local_unknown_site(
-                &node.display_name,
-                &node.span,
-                primary_site.as_ref(),
-                node_cold,
-                &mut witnesses,
-            )
-        });
-
-        summaries.insert(
-            node.id,
-            FunctionSummary {
-                node_id: node.id,
-                key: node.key.clone(),
-                display_name: node.display_name.clone(),
-                effects: node.local_effects,
-                hot_effects: node_hot,
-                extended_effects: node.base_extended_effects(),
-                primary_site,
-                unknown_site,
-                is_model_derived: node.is_model_derived,
-                is_cached_summary: node.cached_call_edges.is_some(),
-            },
-        );
+        summaries.insert(node.id, local_summary(node, &mut witnesses));
     }
 
     // 2. Compute SCCs in reverse topological order (callees before callers) and iterate to fixed point.
@@ -257,6 +183,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 let mut best_site: Option<AllocationSite> =
                     summaries[&node_id].primary_site.clone();
                 let mut best_unknown = summaries[&node_id].unknown_site.clone();
+                let mut unresolved = local_unknowns_unresolved(node);
 
                 for &edge_id in graph.outgoing_edges(node_id) {
                     let edge = graph.edge(edge_id);
@@ -304,8 +231,10 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                             }
                         }
                         new_extended |= ExtendedEffects::from(site.effects.may);
-                        if site.effects.incomplete
-                            && let Some(unknown) = unknown_through_edge(
+                        if site.effects.incomplete {
+                            unresolved = unresolved
+                                || edge_unknowns_unresolved(edge, node.is_polymorphic, &summaries);
+                            if let Some(unknown) = unknown_through_edge(
                                 edge,
                                 &site,
                                 node.display_name.as_str(),
@@ -313,9 +242,9 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                                 &mut witnesses,
                                 config,
                                 best_unknown.as_ref(),
-                            )
-                        {
-                            best_unknown = Some(unknown);
+                            ) {
+                                best_unknown = Some(unknown);
+                            }
                         }
                         edge_sites.insert(edge_id, site.clone());
                         best_site = Some(pick_better_site(best_site, site));
@@ -334,6 +263,11 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 }
                 if cur.unknown_site != best_unknown {
                     cur.unknown_site = best_unknown;
+                    changed = true;
+                }
+                let new_reason = incomplete_reason(new_effects.incomplete, unresolved);
+                if cur.incomplete_reason != new_reason {
+                    cur.incomplete_reason = new_reason;
                     changed = true;
                 }
                 if cur.primary_site.is_none() && best_site.is_some() {
@@ -357,6 +291,136 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
         summaries,
         edge_sites,
         witnesses,
+    }
+}
+
+/// The summary of a function's own effects, before its calls: those of an allocator terminal, a
+/// model, a cached summary, or a function without a body.
+fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionSummary {
+    let mut primary_site = None;
+    let node_hot = node.local_hot_effects();
+    let node_cold = !node.local_effects.is_allocation_free() && node_hot.is_allocation_free();
+    let initial_edges = node.cached_call_edges.unwrap_or(0);
+
+    if let Some(fact) = &node.local_fact {
+        if !node.local_effects.is_allocation_free() {
+            let mut frames = Vec::with_capacity(1 + fact.witness_tail.len());
+            frames.push(WitnessFrame::with_span(
+                node.display_name.clone(),
+                fact.head_span.as_ref().unwrap_or(&node.span).clone(),
+            ));
+            for tail in &fact.witness_tail {
+                WitnessStore::push_frame_dedup(&mut frames, tail.clone());
+            }
+            let w_id = witnesses.insert(frames, initial_edges);
+            primary_site = Some(AllocationSite {
+                kind: fact.kind,
+                effects: node.local_effects,
+                size: fact.size.clone(),
+                condition: fact.predicate.clone(),
+                multiplicity: AbstractCount::One,
+                witness: w_id,
+                span: node.span.clone(),
+                target_name: node.display_name.clone(),
+                call_edges: initial_edges,
+                is_unwind_path: false,
+                detail: None,
+                hot_effects: node_hot,
+                cold: node_cold,
+            });
+        }
+    } else if !node.has_body && !node.is_model_derived && node.local_effects.incomplete {
+        let frames = vec![WitnessFrame::with_span(
+            node.display_name.clone(),
+            node.span.clone(),
+        )];
+        let w_id = witnesses.insert(frames, 0);
+        primary_site = Some(AllocationSite {
+            kind: AllocationKind::Unknown,
+            effects: node.local_effects,
+            size: AbstractSize::Unknown,
+            condition: AbstractPredicate::OpaqueExternal,
+            multiplicity: AbstractCount::One,
+            witness: w_id,
+            span: node.span.clone(),
+            target_name: node.display_name.clone(),
+            call_edges: 0,
+            is_unwind_path: false,
+            detail: None,
+            hot_effects: node_hot,
+            cold: node_cold,
+        });
+    }
+    let unknown_site = node.local_effects.incomplete.then(|| {
+        local_unknown_site(
+            &node.display_name,
+            &node.span,
+            primary_site.as_ref(),
+            node_cold,
+            witnesses,
+        )
+    });
+
+    FunctionSummary {
+        node_id: node.id,
+        key: node.key.clone(),
+        display_name: node.display_name.clone(),
+        effects: node.local_effects,
+        hot_effects: node_hot,
+        extended_effects: node.base_extended_effects(),
+        primary_site,
+        unknown_site,
+        incomplete_reason: incomplete_reason(
+            node.local_effects.incomplete,
+            local_unknowns_unresolved(node),
+        ),
+        is_model_derived: node.is_model_derived,
+        is_cached_summary: node.cached_call_edges.is_some(),
+    }
+}
+
+/// The reason of incomplete effects: unresolved when some unknown stays unknown in every
+/// instance, else the type parameters of the polymorphic body.
+const fn incomplete_reason(incomplete: bool, unresolved: bool) -> Option<IncompleteReason> {
+    match (incomplete, unresolved) {
+        (false, _) => None,
+        (true, true) => Some(IncompleteReason::Unresolved),
+        (true, false) => Some(IncompleteReason::TypeParameter),
+    }
+}
+
+/// True if the function's own effects hold an unknown that its instances do not resolve: all
+/// but the cached summary of a polymorphic body whose unknowns are its type parameters.
+fn local_unknowns_unresolved(node: &FunctionNode) -> bool {
+    node.local_effects.incomplete
+        && !(node.is_polymorphic
+            && node.local_incomplete_reason == Some(IncompleteReason::TypeParameter))
+}
+
+/// True if the incomplete call `edge` of a caller holds an unknown that the caller's instances do
+/// not resolve. Only a polymorphic caller resolves anything: a call through its type parameters,
+/// or a polymorphic callee whose unknowns are its type parameters (the caller's instances call
+/// the callee's instances).
+fn edge_unknowns_unresolved(
+    edge: &CallEdge,
+    polymorphic_caller: bool,
+    summaries: &FxHashMap<NodeId, FunctionSummary>,
+) -> bool {
+    match edge.callee {
+        CallTarget::Unresolved(reason) => {
+            !(polymorphic_caller && reason == UnresolvedReason::TypeParameter)
+        }
+        CallTarget::Direct(_) | CallTarget::Indirect(_) => {
+            edge.callee.targets().iter().any(|target| {
+                summaries
+                    .get(target)
+                    .is_some_and(|callee| match callee.incomplete_reason {
+                        Some(IncompleteReason::Unresolved) => true,
+                        Some(IncompleteReason::TypeParameter) => !polymorphic_caller,
+                        None => false,
+                    })
+            })
+        }
     }
 }
 
