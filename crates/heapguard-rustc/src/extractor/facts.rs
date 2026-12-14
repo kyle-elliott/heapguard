@@ -680,6 +680,11 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
         return tcx.crate_name(def_id.krate).as_str() == "std_detect";
     };
     if krate == SysrootCrate::Core {
+        // A `std` crate prints a `core` item through the `std` facade (`std::fmt::write`), a
+        // `no_std` crate under `core`.
+        let module_path = def_path
+            .strip_prefix("core::")
+            .or_else(|| def_path.strip_prefix("std::"));
         if def_path.contains("::alloc::")
             || def_path.ends_with("::collect")
             || def_path.ends_with("::from_iter")
@@ -689,8 +694,8 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
             || def_path.ends_with("::fmt::Display::fmt")
             || def_path.ends_with("::fmt::Debug::fmt")
             || def_path.contains("::future::Future::poll")
-            || def_path == "core::fmt::write"
-            || def_path.starts_with("core::fmt::Write::")
+            || module_path
+                .is_some_and(|path| path == "fmt::write" || path.starts_with("fmt::Write::"))
         {
             return false;
         }

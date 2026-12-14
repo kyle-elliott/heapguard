@@ -1,13 +1,35 @@
+warning: Unknown · opaque external call
+  --> $DIR/linux_std_leaves.rs:15:13
+   |
+LL |     let _ = std::collections::hash_map::RandomState::new();
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           linux_syscalls()
+             └─ std::hash::RandomState::new()
+                  └─ std::thread::LocalKey::<std::cell::Cell<(u64, u64)>>::with::<{closure@std::hash::RandomState::new::{closure#0}}, std::hash::RandomState>()
+                       └─ std::thread::LocalKey::<std::cell::Cell<(u64, u64)>>::try_with::<{closure@std::hash::RandomState::new::{closure#0}}, std::hash::RandomState>()
+                            └─ <{closure@std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}} as std::ops::FnOnce<(std::option::Option<&mut std::option::Option<std::cell::Cell<(u64, u64)>>>,)>>::call_once()
+                                 └─ std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}()
+                                      └─ std::thread::local_impl::LazyStorage::<std::cell::Cell<(u64, u64)>, !>::get_or_init::<{closure@std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}::{closure#0}}>()
+                                           └─ std::thread::local_impl::LazyStorage::<std::cell::Cell<(u64, u64)>, !>::get_or_init_slow::<{closure@std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}::{closure#0}}>()
+                                                └─ <std::sys::stdio::unix::Stderr as std::io::Write>::write_fmt()
+                                                     └─ core::io::write::default_write_fmt::<std::sys::stdio::unix::Stderr>()
+                                                          └─ std::fmt::write()
+   = note: condition: opaque external call
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
 warning: Transitive allocation · 6 call edges
-  --> $DIR/linux_std_leaves.rs:41:5
+  --> $DIR/linux_std_leaves.rs:42:5
    |
 LL |     GUARD.with(|g| g.0)
    |     ^^^^^^^^^^^^^^^^^^^
    |
    = note: allocation witness:
            linux_tls_destructor()
-             └─ std::thread::LocalKey::<Guard>::with::<{closure@$DIR/linux_std_leaves.rs:41:16: 41:19}, u8>()
-                  └─ std::thread::LocalKey::<Guard>::try_with::<{closure@$DIR/linux_std_leaves.rs:41:16: 41:19}, u8>()
+             └─ std::thread::LocalKey::<Guard>::with::<{closure@$DIR/linux_std_leaves.rs:42:16: 42:19}, u8>()
+                  └─ std::thread::LocalKey::<Guard>::try_with::<{closure@$DIR/linux_std_leaves.rs:42:16: 42:19}, u8>()
                        └─ <{closure@/rustc/d25cb07212941b71917f49611ea55e2472ac2f40/library/std/src/sys/thread_local/native/mod.rs:64:21: 64:47} as std::ops::FnOnce<(std::option::Option<&mut std::option::Option<Guard>>,)>>::call_once()
                             └─ GUARD::{constant#0}::{closure#0}()
                                  └─ std::thread::local_impl::EagerStorage::<Guard>::get()
@@ -18,7 +40,7 @@ LL |     GUARD.with(|g| g.0)
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
 warning: Transitive allocation · 1 call edge
-  --> $DIR/linux_std_leaves.rs:53:19
+  --> $DIR/linux_std_leaves.rs:54:19
    |
 LL |     let mut cmd = std::process::Command::new("true");
    |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -31,7 +53,7 @@ LL |     let mut cmd = std::process::Command::new("true");
    = note: condition: input-dependent
 
 warning: Transitive allocation · 1 call edge
-  --> $DIR/linux_std_leaves.rs:54:5
+  --> $DIR/linux_std_leaves.rs:55:5
    |
 LL |     cmd.arg("-x").stdin(std::process::Stdio::null());
    |     ^^^^^^^^^^^^^
@@ -44,7 +66,7 @@ LL |     cmd.arg("-x").stdin(std::process::Stdio::null());
    = note: condition: input-dependent
 
 warning: Transitive allocation · 2 call edges
-  --> $DIR/linux_std_leaves.rs:34:1
+  --> $DIR/linux_std_leaves.rs:35:1
    |
 LL | / thread_local! {
 LL | |     static GUARD: Guard = const { Guard(0) };
@@ -59,5 +81,5 @@ LL | | }
                             └─ allocator::allocate()
    = note: condition: input-dependent
 
-warning: 4 warnings emitted
+warning: 5 warnings emitted
 

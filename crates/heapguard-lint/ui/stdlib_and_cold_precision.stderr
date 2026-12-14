@@ -99,6 +99,33 @@ LL |     map.get(&BoxedKey(key)).copied()
                                                           └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
+warning: Heap allocation · 1 byte
+  --> $DIR/stdlib_and_cold_precision.rs:124:25
+   |
+LL |         f.write_str(if *Box::new(1u8) == 1 { "1" } else { "0" })
+   |                         ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <BoxedDisplay as std::fmt::Display>::fmt()
+             └─ std::boxed::Box::<u8>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 1 byte
+
+warning: Unknown · opaque external call
+  --> $DIR/stdlib_and_cold_precision.rs:132:5
+   |
+LL |     write!(counter, "{}", BoxedDisplay)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           format_into_counter()
+             └─ <ByteCounter as std::fmt::Write>::write_fmt()
+                  └─ <&mut ByteCounter as std::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt()
+                       └─ std::fmt::write()
+   = note: condition: opaque external call
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
 warning: Heap allocation · 8 bytes
   --> $DIR/stdlib_and_cold_precision.rs:19:21
    |
@@ -112,5 +139,5 @@ LL |             let _ = Box::new(x);
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: 7 warnings emitted
+warning: 9 warnings emitted
 

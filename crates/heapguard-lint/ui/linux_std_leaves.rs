@@ -6,7 +6,8 @@
 #![crate_type = "lib"]
 
 /// The Linux system calls of `std` without MIR (`fdatasync`, `pread`, `fstatat`, `getrandom`)
-/// do not allocate.
+/// do not allocate. The runtime abort of the thread-local that keeps the keys of `RandomState`
+/// formats its message through `fmt::write`, which stays unknown on that cold path.
 pub fn linux_syscalls(f: &std::fs::File, e: &std::fs::DirEntry, buf: &mut [u8]) -> bool {
     let synced = f.sync_data().is_ok();
     let read = std::os::unix::fs::FileExt::read_at(f, buf, 0).is_ok();

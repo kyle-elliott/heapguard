@@ -105,3 +105,29 @@ pub fn get_boxed_key(map: &std::collections::HashMap<BoxedKey, u64>, key: u64) -
 pub fn cstring_into_bytes(c: std::ffi::CString) -> Vec<u8> {
     c.into_bytes()
 }
+
+/// A writer that only counts the bytes written to it.
+pub struct ByteCounter(pub usize);
+
+impl std::fmt::Write for ByteCounter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 += s.len();
+        Ok(())
+    }
+}
+
+/// A value whose `Display` allocates.
+pub struct BoxedDisplay;
+
+impl std::fmt::Display for BoxedDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if *Box::new(1u8) == 1 { "1" } else { "0" })
+    }
+}
+
+/// `fmt::write` calls the `Display` of each argument through `fmt::Arguments`, which the walk
+/// does not follow: the formatting stays unknown, although the writer never allocates.
+pub fn format_into_counter(counter: &mut ByteCounter) -> std::fmt::Result {
+    use std::fmt::Write;
+    write!(counter, "{}", BoxedDisplay)
+}
