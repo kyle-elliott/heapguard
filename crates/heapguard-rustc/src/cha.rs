@@ -361,17 +361,13 @@ pub fn resolve_visible_cha_targets<'tcx>(
         ) {
             ImplMethod::Resolved(inst, env, _) => (inst, env),
             ImplMethod::Incompatible => continue,
-            ImplMethod::Unconstrained => {
-                let method = tcx
-                    .impl_item_implementor_ids(impl_def_id)
+            ImplMethod::Unconstrained => polymorphic_method(
+                tcx,
+                tcx.impl_item_implementor_ids(impl_def_id)
                     .get(&callee_def_id)
                     .copied()
-                    .unwrap_or(callee_def_id);
-                (
-                    Instance::new_raw(method, GenericArgs::identity_for_item(tcx, method)),
-                    TypingEnv::non_body_analysis(tcx, method),
-                )
-            }
+                    .unwrap_or(callee_def_id),
+            ),
             ImplMethod::Failed => return VisibleChaTargets::Unresolved,
         };
         if !targets.contains(&target) {
@@ -384,8 +380,26 @@ pub fn resolve_visible_cha_targets<'tcx>(
     VisibleChaTargets::Resolved { targets, crates }
 }
 
-/// Discover inherited trait default methods on concrete local non-stdlib trait impls so they
-/// are analyzed and exported into `CrateSummaryCache.trait_impls` for `--closed-world`.
+/// The polymorphic method `method` with its own parameters, and its typing environment: the
+/// method of a generic impl whose parameters a call does not determine, or the default method of
+/// a trait for every impl that inherits it.
+fn polymorphic_method(tcx: TyCtxt<'_>, method: DefId) -> (Instance<'_>, TypingEnv<'_>) {
+    (
+        Instance::new_raw(method, GenericArgs::identity_for_item(tcx, method)),
+        TypingEnv::non_body_analysis(tcx, method),
+    )
+}
+
+/// The trait default methods that the local impls of non-stdlib traits inherit, by the key of the
+/// trait method and the impl, so they are analyzed and exported into
+/// `CrateSummaryCache.trait_impls` for `--closed-world`: the index must hold every implementation
+/// of a trait method that it closes.
+///
+/// A concrete impl gets the instance of its inherited method. A generic impl, a method with type
+/// parameters of its own, an unsized `Self`, or an instance that does not resolve gets the
+/// polymorphic default method of the trait, whose calls through `Self` the index closes in turn
+/// and otherwise leave the entry unknown. A method that requires `Self: Sized` does not exist for
+/// an unsized concrete `Self`.
 #[must_use]
 pub fn discover_inherited_default_methods(
     tcx: TyCtxt<'_>,
@@ -398,11 +412,7 @@ pub fn discover_inherited_default_methods(
         let trait_methods: Vec<_> = tcx
             .associated_items(trait_def_id)
             .in_definition_order()
-            .filter(|item| {
-                item.is_method()
-                    && item.defaultness(tcx).has_value()
-                    && !method_requires_sized_self(tcx, item.def_id)
-            })
+            .filter(|item| item.is_method() && item.defaultness(tcx).has_value())
             .collect();
         if trait_methods.is_empty() {
             continue;
@@ -411,56 +421,59 @@ pub fn discover_inherited_default_methods(
         for &impl_local_id in impl_ids {
             let impl_def_id = impl_local_id.to_def_id();
             let impl_trait_ref = tcx.impl_trait_ref(impl_def_id).skip_binder();
-            if is_blanket_self_ty(impl_trait_ref.self_ty())
-                || is_delegating_blanket_impl(tcx, trait_def_id, impl_def_id)
-            {
+            // A non-delegating blanket impl keeps the trait open (see
+            // `collect_local_trait_impl_summaries`).
+            if is_blanket_self_ty(impl_trait_ref.self_ty()) {
                 continue;
             }
-            // Only instantiate default methods for impls with no non-region generic params
-            // (generic default methods stay safe via trait-level analysis).
-            if impl_trait_ref.has_non_region_param() {
-                continue;
-            }
-            let erased_self = tcx.erase_and_anonymize_regions(impl_trait_ref.self_ty());
-            if !erased_self.is_sized(tcx, TypingEnv::fully_monomorphized()) {
-                continue;
-            }
+            let concrete_args = (!impl_trait_ref.has_non_region_param())
+                .then(|| tcx.erase_and_anonymize_regions(impl_trait_ref.args));
+            let sized_self = concrete_args.is_some_and(|args| {
+                args.type_at(0)
+                    .is_sized(tcx, TypingEnv::fully_monomorphized())
+            });
 
-            let overridden: rustc_hash::FxHashSet<DefId> = tcx
+            let overridden: FxHashSet<DefId> = tcx
                 .associated_items(impl_def_id)
                 .in_definition_order()
-                .filter_map(rustc_middle::ty::AssocItem::trait_item_def_id)
+                .filter_map(ty::AssocItem::trait_item_def_id)
                 .collect();
 
-            let erased_args = tcx.erase_and_anonymize_regions(impl_trait_ref.args);
             for tm in &trait_methods {
                 if overridden.contains(&tm.def_id) {
                     continue;
                 }
-                // Skip methods that have their own extra generic params
-                let method_gens = tcx.generics_of(tm.def_id);
-                if !method_gens
-                    .own_params
-                    .iter()
-                    .all(|p| matches!(p.kind, ty::GenericParamDefKind::Lifetime))
+                if concrete_args.is_some()
+                    && !sized_self
+                    && method_requires_sized_self(tcx, tm.def_id)
                 {
                     continue;
                 }
-                let full_args = tcx.mk_args_from_iter(
-                    erased_args.iter().chain(
-                        method_gens
-                            .own_params
-                            .iter()
-                            .map(|_| GenericArg::from(tcx.lifetimes.re_erased)),
-                    ),
-                );
+                let method_gens = tcx.generics_of(tm.def_id);
+                let only_lifetimes = method_gens
+                    .own_params
+                    .iter()
+                    .all(|p| matches!(p.kind, ty::GenericParamDefKind::Lifetime));
                 let env = TypingEnv::fully_monomorphized();
-                if let Ok(Some(inst)) = Instance::try_resolve(tcx, env, tm.def_id, full_args)
-                    && !matches!(inst.def, InstanceKind::Virtual(_, _))
-                {
-                    let trait_method_key = canonical_def_key(tcx, tm.def_id);
-                    out.push((trait_method_key, impl_def_id, inst, env));
-                }
+                let instance = concrete_args
+                    .filter(|_| sized_self && only_lifetimes)
+                    .and_then(|args| {
+                        let full_args = tcx.mk_args_from_iter(
+                            args.iter().chain(
+                                method_gens
+                                    .own_params
+                                    .iter()
+                                    .map(|_| GenericArg::from(tcx.lifetimes.re_erased)),
+                            ),
+                        );
+                        Instance::try_resolve(tcx, env, tm.def_id, full_args).ok()?
+                    })
+                    .filter(|inst| !matches!(inst.def, InstanceKind::Virtual(_, _)));
+                let (inst, env) = match instance {
+                    Some(inst) => (inst, env),
+                    None => polymorphic_method(tcx, tm.def_id),
+                };
+                out.push((canonical_def_key(tcx, tm.def_id), impl_def_id, inst, env));
             }
         }
     }

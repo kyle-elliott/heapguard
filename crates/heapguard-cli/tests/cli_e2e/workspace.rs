@@ -325,7 +325,8 @@ fn main() {
 /// `--closed-world` closes only the traits of workspace members: `ext` is a path dependency outside
 /// the workspace, and its own impl of `Sink` allocates. The impls of the crate under analysis join
 /// its call graph, so a cycle through a workspace trait closes from below, also through a generic
-/// impl.
+/// impl. napbat/heapguard#28: the index holds the default methods that the impls of another crate
+/// inherit, also those of a generic impl and those with type parameters of their own.
 #[test]
 fn cli_closed_world_external_traits_and_impl_cycles() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -402,16 +403,70 @@ impl<R: Src> Src for Enc<R> {
 pub fn total(s: &Shared) -> usize {
     s.len()
 }
+
+pub trait Fmt {
+    fn width(&self) -> usize;
+    fn padded(&self) -> usize {
+        self.width() + 1
+    }
+}
+
+pub trait Map {
+    fn base(&self) -> usize;
+    fn scaled<T>(&self) -> usize {
+        self.base() * core::mem::size_of::<T>()
+    }
+}
+
+pub struct Plain;
+impl Fmt for Plain {
+    fn width(&self) -> usize {
+        1
+    }
+}
+impl Map for Plain {
+    fn base(&self) -> usize {
+        1
+    }
+    fn scaled<T>(&self) -> usize {
+        core::mem::size_of::<T>()
+    }
+}
+
+pub fn total_padded(f: &dyn Fmt) -> usize {
+    f.padded()
+}
+
+pub fn total_scaled<M: Map>(m: &M) -> usize {
+    m.scaled::<u64>()
+}
 ",
     );
     write(
         "ws/cw_b/Cargo.toml",
-        &package("cw_b", "ext = { path = \"../../ext\" }\n"),
+        &package(
+            "cw_b",
+            "ext = { path = \"../../ext\" }\ncw_a = { path = \"../cw_a\" }\n",
+        ),
     );
     write(
         "ws/cw_b/src/lib.rs",
         r"pub fn send(s: &dyn ext::Sink) -> usize {
     s.put(1)
+}
+
+pub struct Boxed<R>(pub R);
+impl<R: cw_a::Fmt> cw_a::Fmt for Boxed<R> {
+    fn width(&self) -> usize {
+        vec![0u8; 4].len() + self.0.width()
+    }
+}
+
+pub struct Wide;
+impl cw_a::Map for Wide {
+    fn base(&self) -> usize {
+        vec![0u8; 8].len()
+    }
 }
 ",
     );
@@ -466,6 +521,15 @@ pub fn total(s: &Shared) -> usize {
         total["allocation_free"], true,
         "every impl of `Src` is allocation-free: {total}"
     );
+    // `<Boxed<R> as Fmt>::padded` and `<Wide as Map>::scaled::<T>` are the default methods of
+    // `cw_a`, which call the allocating impls of `cw_b`.
+    for name in ["total_padded", "total_scaled::<M>"] {
+        let f = function("cw_a", name);
+        assert_eq!(
+            f["allocation_free"], false,
+            "an inherited default method of `cw_b` allocates: {f}"
+        );
+    }
 }
 
 #[test]

@@ -285,8 +285,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             }
         }
 
-        // Also analyze inherited trait default methods on concrete local non-stdlib trait impls
-        // so `--closed-world` workspace CHA sees them alongside overridden methods.
+        // Also analyze the trait default methods that the local impls inherit, so the
+        // `--closed-world` workspace CHA sees them alongside overridden methods.
         for (trait_method_key, impl_def_id, inst, env) in
             discover_inherited_default_methods(self.tcx)
         {
