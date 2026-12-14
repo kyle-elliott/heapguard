@@ -8,7 +8,8 @@ use crate::rustc_util::{
     is_core_or_std_crate, is_smart_ptr_adt, normalize_projection,
 };
 use heapguard_models::{
-    CallTypeContext, CollectTarget, CompanionKind, ElemCloneSource, is_stdlib_panic_path,
+    CallTypeContext, CollectTarget, CompanionKind, CorePurity, ElemCloneSource, core_purity,
+    is_pure_stdlib_path, is_stdlib_panic_path,
 };
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
@@ -530,371 +531,87 @@ pub(super) fn is_heap_owning_drop_ty<'tcx>(
     true
 }
 
+/// Whether the function `def_id` of the standard library (or of `std_detect`), printed as
+/// `def_path` and instantiated with `args`, never uses the heap: a panic, a pure path of the
+/// models, or a `core` function whose path or type arguments rule out an allocating
+/// implementation.
 pub(super) fn is_known_pure_stdlib<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
     def_path: &str,
     args: Option<GenericArgs<'tcx>>,
 ) -> bool {
-    // Cold panic/abort helpers and OS synchronization wait/wake primitives do not heap-allocate.
-    let krate = SysrootCrate::of(tcx, def_id.krate);
-    if (krate.is_some_and(SysrootCrate::is_stdlib) && is_stdlib_panic_path(def_path))
-        || def_path.starts_with("std::sys::sync::")
-        || def_path.starts_with("std::sys::pal::")
-        || def_path.starts_with("std::sys::io::error::")
-    {
-        return true;
-    }
-
-    // `const`-initialized thread-local `EagerStorage<T>` never allocates or registers a
-    // destructor when `!mem::needs_drop::<T>()` (guarded by `if const { mem::needs_drop::<T>() }`).
-    if krate == Some(SysrootCrate::Std)
-        && def_path.contains("::thread::local_impl::EagerStorage::")
-        && let Some(generic_args) = args
-        && let Some(first_ty) = generic_args.types().next()
-        && is_concrete_ty(first_ty)
-        && !first_ty.needs_drop(tcx, TypingEnv::fully_monomorphized())
-    {
-        return true;
-    }
-
-    // Pure std::time::Instant / SystemTime / Path slice inspection / Condvar wake / stdio handles
-    if krate == Some(SysrootCrate::Std)
-        && (def_path.starts_with("std::time::Instant::")
-            || def_path.starts_with("<std::time::Instant as ")
-            || def_path.starts_with("std::time::SystemTime::")
-            || def_path.starts_with("<std::time::SystemTime as ")
-            || def_path.starts_with("<std::path::Components")
-            || def_path.starts_with("std::path::Components::")
-            || def_path.starts_with("<std::path::Display")
-            || ((def_path.starts_with("<std::io::Stdout as ")
-                || def_path.starts_with("<std::io::Stderr as ")
-                || def_path.starts_with("<std::io::Stdin as "))
-                && (def_path.ends_with("::as_raw_handle") || def_path.ends_with("::as_raw_fd")))
-            || ((def_path.starts_with("<std::fs::File as ")
-                || def_path.starts_with("<&std::fs::File as "))
-                && def_path.ends_with("::seek"))
-            || matches!(
-                def_path,
-                "std::sync::Condvar::notify_all"
-                    | "std::sync::Condvar::notify_one"
-                    | "std::sync::condvar::Condvar::notify_all"
-                    | "std::sync::condvar::Condvar::notify_one"
-                    | "std::thread::sleep"
-                    | "std::thread::current"
-                    | "std::thread::park_timeout"
-                    | "std::thread::available_parallelism"
-                    | "std::thread::Thread::name"
-                    | "std::sys::thread::windows::Thread::join"
-                    | "std::sys::thread::unix::Thread::join"
-                    | "std::os::windows::io::OwnedHandle::try_clone"
-                    | "std::io::stdout"
-                    | "std::io::stderr"
-                    | "std::io::stdin"
-                    | "std::io::stdio::stdout"
-                    | "std::io::stdio::stderr"
-                    | "std::io::stdio::stdin"
-                    | "std::io::Stdout::lock"
-                    | "std::io::Stderr::lock"
-                    | "std::io::Stdin::lock"
-                    | "std::io::stdio::Stdout::lock"
-                    | "std::io::stdio::Stderr::lock"
-                    | "std::io::stdio::Stdin::lock"
-                    | "std::path::compare_components"
-                    | "std::path::PathBuf::pop"
-                    | "std::sys::path::windows_prefix::parse_prefix"
-                    | "std::process::id"
-                    | "std::process::exit"
-                    | "std::process::abort"
-                    | "std::process::Command::env_clear"
-                    | "std::process::Child::wait"
-                    | "std::sys::random::hashmap_random_keys"
-                    | "std::sys::random::linux::hashmap_random_keys"
-                    | "std::sys::alloc::windows::get_process_heap"
-                    | "std::sys::io::is_terminal::windows::handle_is_console"
-                    | "std::fs::File::sync_all"
-                    | "std::fs::File::sync_data"
-                    | "std::fs::File::try_lock"
-                    | "std::fs::Metadata::modified"
-                    | "std::fs::File::metadata"
-                    | "std::fs::File::set_len"
-                    | "std::fs::File::set_permissions"
-                    | "std::sys::fs::set_permissions"
-                    | "std::sys::fs::hard_link"
-                    | "std::sys::fs::windows::File::read"
-                    | "std::sys::process::unix::common::Command::stdin"
-                    | "std::sys::process::unix::common::Command::stdout"
-                    | "std::sys::process::unix::common::Command::stderr"
-                    | "std::net::TcpListener::set_nonblocking"
-                    | "std::net::TcpStream::set_nodelay"
-                    | "std::panic::set_backtrace_style"
-                    | "std::panic::take_hook"
-            ))
-    {
-        return true;
-    }
-
-    // On Linux with glibc, `DirEntry::metadata` is an `fstatat` of the entry name in the open
-    // directory and `file_type` the `d_type` of the entry or that metadata. Other targets build
-    // the path of the entry.
-    if krate == Some(SysrootCrate::Std)
-        && matches!(
-            def_path,
-            "std::fs::DirEntry::metadata" | "std::fs::DirEntry::file_type"
-        )
-        && tcx.sess.target.os == Os::Linux
-        && tcx.sess.target.env != Env::Musl
-    {
-        return true;
-    }
-
-    if krate == Some(SysrootCrate::Alloc)
-        && matches!(
-            def_path,
-            "alloc::wtf8::Wtf8Buf::into_string" | "alloc::raw_vec::handle_error"
-        )
-    {
-        return true;
-    }
-
     // NEVER treat a higher-order combinator as pure when instantiated with a closure, fn item,
-    // coroutine, or function pointer — traverse into its MIR so allocations inside the callback
-    // (e.g. `opt.map(|x| Box::new(x))`) are soundly discovered!
-    if let Some(generic_args) = args {
-        let has_callable_arg = generic_args.types().any(|t| {
-            matches!(
-                t.peel_refs().kind(),
-                TyKind::Closure(..)
-                    | TyKind::Coroutine(..)
-                    | TyKind::CoroutineClosure(..)
-                    | TyKind::FnDef(..)
-                    | TyKind::FnPtr(..)
-            )
-        });
-        if has_callable_arg {
-            return false;
-        }
-    }
-
-    let Some(krate) = krate else {
-        return tcx.crate_name(def_id.krate).as_str() == "std_detect";
-    };
-    if krate == SysrootCrate::Core {
-        // A `std` crate prints a `core` item through the `std` facade (`std::fmt::write`), a
-        // `no_std` crate under `core`.
-        let module_path = def_path
-            .strip_prefix("core::")
-            .or_else(|| def_path.strip_prefix("std::"));
-        if def_path.contains("::alloc::")
-            || def_path.ends_with("::collect")
-            || def_path.ends_with("::from_iter")
-            || def_path.ends_with("::clone")
-            || def_path.ends_with("::drop_in_place")
-            || def_path.contains("::ops::function::")
-            || def_path.ends_with("::fmt::Display::fmt")
-            || def_path.ends_with("::fmt::Debug::fmt")
-            || def_path.contains("::future::Future::poll")
-            || module_path
-                .is_some_and(|path| path == "fmt::write" || path.starts_with("fmt::Write::"))
-        {
-            return false;
-        }
-        if is_always_pure_core_leaf(def_path) {
-            return true;
-        }
-        // `core` cannot depend on `alloc` or `std`: a non-generic `core` function or one
-        // instantiated solely with primitive / pure-`core` types cannot invoke an allocating
-        // trait implementation. Generic `core` functions with user, `alloc`, or type-parameter
-        // arguments (`Into::into`, `Option::unwrap_or_default`, `Iterator::count`,
-        // `FromResidual::from_residual`, ...) walk their MIR instead.
-        return args.is_none_or(|ga| ga.types().all(|t| is_pure_core_primitive_ty(tcx, t, 0)));
-    }
-
-    if !matches!(krate, SysrootCrate::Alloc | SysrootCrate::Std) {
+    // coroutine, or function pointer, whatever its path: its MIR shows the allocations inside the
+    // callback (`opt.map(|x| Box::new(x))`).
+    if args.is_some_and(|generic_args| generic_args.types().any(is_callable)) {
         return false;
     }
-    if is_known_pure_stdlib_trait_impl(def_path) {
+    let Some(krate) = SysrootCrate::of(tcx, def_id.krate) else {
+        return tcx.crate_name(def_id.krate).as_str() == "std_detect";
+    };
+    // Cold panic and abort helpers.
+    if krate.is_stdlib() && is_stdlib_panic_path(def_path) {
         return true;
     }
-    let norm = heapguard_models::normalize_def_path_cow(def_path);
-    is_known_pure_normalized_stdlib(&norm)
+    match krate {
+        SysrootCrate::Core => match core_purity(def_path) {
+            CorePurity::BodyDecides => false,
+            CorePurity::Pure => true,
+            CorePurity::PureForCoreTypes => args.is_none_or(|generic_args| {
+                generic_args
+                    .types()
+                    .all(|t| is_pure_core_primitive_ty(tcx, t, 0))
+            }),
+        },
+        SysrootCrate::Alloc => is_pure_stdlib_path(def_path),
+        SysrootCrate::Std => {
+            is_pure_stdlib_path(def_path)
+                || is_pure_eager_storage(tcx, def_path, args)
+                || is_pure_dir_entry_query(tcx, def_path)
+        }
+        SysrootCrate::ProcMacro => false,
+    }
 }
 
-/// Pure trait-impl methods on concrete standard-library types (where normalizing `<T as Trait>::m`
-/// would erase `T`).
-fn is_known_pure_stdlib_trait_impl(def_path: &str) -> bool {
-    if matches!(
-        def_path,
-        "<std::fs::File as std::os::unix::fs::FileExt>::read_at"
-            | "<std::fs::File as std::os::unix::fs::FileExt>::write_at"
-            | "<std::sys::stdio::unix::Stdout as std::io::Write>::write"
-            | "<std::sys::stdio::unix::Stdout as std::io::Write>::write_vectored"
-            | "<std::sys::stdio::unix::Stderr as std::io::Write>::write"
-            | "<std::sys::stdio::unix::Stderr as std::io::Write>::write_vectored"
-    ) {
-        return true;
-    }
-    if (def_path.starts_with("<std::fs::File as ") || def_path.starts_with("<&std::fs::File as "))
-        && (def_path.ends_with("::write")
-            || def_path.ends_with("::write_all")
-            || def_path.ends_with("::write_vectored")
-            || def_path.ends_with("::flush")
-            || def_path.ends_with("::read")
-            || def_path.ends_with("::read_exact")
-            || def_path.ends_with("::read_vectored"))
-    {
-        return true;
-    }
-    if (def_path.starts_with("<std::net::TcpStream as ")
-        || def_path.starts_with("<&std::net::TcpStream as "))
-        && (def_path.ends_with("::read")
-            || def_path.ends_with("::read_exact")
-            || def_path.ends_with("::write")
-            || def_path.ends_with("::write_all")
-            || def_path.ends_with("::flush"))
-    {
-        return true;
-    }
-    if def_path.starts_with("<std::process::ChildStdin as ")
-        && (def_path.ends_with("::write")
-            || def_path.ends_with("::write_all")
-            || def_path.ends_with("::flush"))
-    {
-        return true;
-    }
-    if (def_path.starts_with("<std::process::ChildStdout as ")
-        || def_path.starts_with("<std::process::ChildStderr as "))
-        && (def_path.ends_with("::read") || def_path.ends_with("::read_exact"))
-    {
-        return true;
-    }
-    if (def_path.starts_with("<std::io::Stderr as ")
-        || def_path.starts_with("<std::io::StderrLock<")
-        || def_path.starts_with("<std::io::Stdout as ")
-        || def_path.starts_with("<std::io::StdoutLock<"))
-        && def_path.ends_with("::flush")
-    {
-        return true;
-    }
-    if (def_path.starts_with("<&std::string::String as ")
-        || def_path.starts_with("<&alloc::string::String as "))
-        && def_path.ends_with("::into_searcher")
-    {
-        return true;
-    }
-    false
-}
-
-fn is_known_pure_normalized_stdlib(norm: &str) -> bool {
-    if norm.starts_with("std::sys::cmath::") {
-        return true;
-    }
+/// Whether `ty`, behind references, is a closure, a coroutine, a function item or a function
+/// pointer.
+fn is_callable(ty: Ty<'_>) -> bool {
     matches!(
-        norm,
-        "alloc::vec::Vec::len"
-            | "alloc::vec::Vec::capacity"
-            | "alloc::vec::Vec::is_empty"
-            | "alloc::vec::Vec::as_slice"
-            | "alloc::vec::Vec::as_mut_slice"
-            | "alloc::vec::Vec::as_ptr"
-            | "alloc::vec::Vec::as_mut_ptr"
-            | "alloc::vec::Vec::deref"
-            | "alloc::vec::Vec::deref_mut"
-            | "alloc::string::String::len"
-            | "alloc::string::String::capacity"
-            | "alloc::string::String::is_empty"
-            | "alloc::string::String::as_str"
-            | "alloc::string::String::as_bytes"
-            | "alloc::string::String::deref"
-            | "alloc::string::Drain::as_str"
-            | "alloc::boxed::Box::deref"
-            | "alloc::boxed::Box::deref_mut"
-            | "alloc::sync::Arc::deref"
-            | "alloc::rc::Rc::deref"
-            | "alloc::ffi::c_str::CString::_from_vec_unchecked"
-            | "alloc::ffi::c_str::CString::into_bytes"
-            | "std::fs::File::set_times"
-            | "std::fs::File::try_clone"
-            | "std::sys::fs::windows::File::read_vectored"
-            | "std::os::windows::io::BorrowedHandle::try_clone_to_owned"
-            | "std::net::TcpListener::accept"
-            | "std::net::TcpListener::local_addr"
-            | "std::net::TcpStream::connect_timeout"
-            | "std::net::TcpStream::try_clone"
-            | "std::net::TcpStream::local_addr"
-            | "std::net::TcpStream::peer_addr"
-            | "std::net::TcpStream::peek"
-            | "std::net::TcpStream::read_timeout"
-            | "std::net::TcpStream::set_nonblocking"
-            | "std::net::TcpStream::set_read_timeout"
-            | "std::net::TcpStream::set_write_timeout"
-            | "std::net::TcpStream::shutdown"
-            | "std::net::TcpStream::write_timeout"
-            | "std::net::UdpSocket::local_addr"
-            | "std::net::UdpSocket::peek_from"
-            | "std::net::UdpSocket::recv"
-            | "std::net::UdpSocket::send"
-            | "std::sys::net::connection::socket::UdpSocket::send_to"
-            | "std::process::Child::kill"
-            | "std::process::Child::try_wait"
-            | "std::sync::Barrier::wait"
-            | "std::io::BufWriter::flush_buf::BufGuard::remaining"
-            | "std::hint::black_box"
-            | "std::thread::park"
-            | "std::thread::yield_now"
-            | "std::thread::Thread::unpark"
-            | "std::path::Path::new"
-            | "std::path::Path::parent"
-            | "std::path::Path::file_name"
-            | "std::path::Path::file_stem"
-            | "std::path::Path::file_prefix"
-            | "std::path::Path::extension"
-            | "std::path::Path::as_os_str"
-            | "std::path::Path::display"
-            | "std::path::Path::is_absolute"
-            | "std::path::Path::is_relative"
-            | "std::path::Path::has_root"
-            | "std::path::Path::components"
-            | "std::path::Path::ancestors"
-            | "std::path::Path::iter"
-            | "std::path::Path::_starts_with"
-            | "std::path::Path::_ends_with"
-            | "std::path::Path::_strip_prefix"
-            | "std::path::PathBuf::as_path"
-            | "std::path::PathBuf::deref"
-            | "std::ffi::OsStr::to_str"
-            | "std::ffi::OsStr::is_empty"
-            | "std::ffi::OsStr::len"
-            | "std::ffi::OsString::as_os_str"
-            | "std::ffi::OsString::deref"
+        ty.peel_refs().kind(),
+        TyKind::Closure(..)
+            | TyKind::Coroutine(..)
+            | TyKind::CoroutineClosure(..)
+            | TyKind::FnDef(..)
+            | TyKind::FnPtr(..)
     )
 }
 
-/// Pure leaf `core` modules whose functions never invoke user trait methods on generic types
-/// (excluding `mem::take`, which calls `Default::default`, and drop helpers — `drop_in_place` is
-/// already filtered out by the caller).
-fn is_always_pure_core_leaf(def_path: &str) -> bool {
-    if def_path.starts_with("core::hint::")
-        || def_path.starts_with("core::marker::")
-        || def_path.starts_with("core::any::")
-        || def_path.starts_with("core::sync::atomic::")
-        || def_path.starts_with("core::arch::")
-        || def_path.starts_with("core::simd::")
-        || def_path.starts_with("core::pin::")
-        || def_path.starts_with("core::ptr::")
-    {
-        return true;
-    }
-    if def_path.starts_with("core::mem::") {
-        return !matches!(
-            def_path,
-            "core::mem::take"
-                | "core::mem::drop"
-                | "core::mem::manually_drop::ManuallyDrop::drop"
-                | "core::mem::ManuallyDrop::drop"
-        );
-    }
-    false
+/// A method of the `const`-initialized thread-local `EagerStorage<T>`, which never allocates or
+/// registers a destructor when `!mem::needs_drop::<T>()` (guarded by
+/// `if const { mem::needs_drop::<T>() }`).
+fn is_pure_eager_storage<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_path: &str,
+    args: Option<GenericArgs<'tcx>>,
+) -> bool {
+    def_path.contains("::thread::local_impl::EagerStorage::")
+        && args
+            .and_then(|generic_args| generic_args.types().next())
+            .is_some_and(|ty| {
+                is_concrete_ty(ty) && !ty.needs_drop(tcx, TypingEnv::fully_monomorphized())
+            })
+}
+
+/// `DirEntry::metadata` and `DirEntry::file_type` on Linux with glibc: an `fstatat` of the entry
+/// name in the open directory, and the `d_type` of the entry or that metadata. Other targets
+/// build the path of the entry.
+fn is_pure_dir_entry_query(tcx: TyCtxt<'_>, def_path: &str) -> bool {
+    matches!(
+        def_path,
+        "std::fs::DirEntry::metadata" | "std::fs::DirEntry::file_type"
+    ) && tcx.sess.target.os == Os::Linux
+        && tcx.sess.target.env != Env::Musl
 }
 
 /// Whether `ty` is built solely from primitive types and pure `core` containers, so any `core`

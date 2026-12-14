@@ -2,6 +2,7 @@
 //! and Layer 2 standard library semantic models for HeapGuard.
 
 mod effects;
+mod pure;
 mod stdlib;
 mod terminals;
 mod types;
@@ -10,6 +11,8 @@ mod types;
 pub use effects::{
     EffectSummary, ExtendedEffects, HeapEffects, classify_extended_effects, is_stdlib_panic_path,
 };
+#[doc(inline)]
+pub use pure::{CorePurity, core_purity, is_pure_stdlib_path};
 #[doc(inline)]
 pub use stdlib::{
     CallTypeContext, CollectTarget, CollectionOp, CompanionKind, CompanionTiming, CountArg,

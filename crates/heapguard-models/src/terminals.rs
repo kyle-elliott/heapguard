@@ -97,6 +97,42 @@ pub fn normalize_def_path(raw: &str) -> String {
     normalize_def_path_cow(raw).into_owned()
 }
 
+/// The path of the trait method `def_path`, `<Type as Trait>::method`, by its self type instead
+/// of its trait, normalized like [`normalize_def_path`]: `std::fs::File::read` for
+/// `<std::fs::File as std::io::Read>::read`, and `&std::fs::File::read` for the implementation on
+/// a shared reference. `None` for another path or a `&mut` self type.
+pub(crate) fn normalize_impl_method(def_path: &str) -> Option<String> {
+    let trimmed = def_path.trim();
+    if !trimmed.starts_with('<') {
+        return None;
+    }
+    let (inside, rest) = split_leading_angle_group(trimmed)?;
+    let (self_ty, _) = inside.split_once(" as ")?;
+    let self_ty = self_ty.trim();
+    let (by_ref, self_ty) = match self_ty.strip_prefix('&') {
+        Some(referent) => {
+            // `&'a T`: the lifetime of the reference.
+            let referent = match referent.strip_prefix('\'') {
+                Some(lifetime) => lifetime.split_once(' ')?.1,
+                None => referent,
+            };
+            if referent.starts_with("mut ") {
+                return None;
+            }
+            (true, referent)
+        }
+        None => (false, self_ty),
+    };
+    let mut path = String::with_capacity(usize::from(by_ref) + self_ty.len() + rest.len());
+    write_stripped_no_spaces(self_ty, &mut path);
+    write_stripped_no_spaces(rest, &mut path);
+    let mut path = canonicalize_std_prefix_in_place(path);
+    if by_ref {
+        path.insert(0, '&');
+    }
+    Some(path)
+}
+
 fn normalize_def_path_owned(trimmed: &str) -> String {
     let mut buf = String::with_capacity(trimmed.len());
     write_stripped_no_spaces(trimmed, &mut buf);
