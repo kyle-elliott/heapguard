@@ -16,11 +16,11 @@ extern crate rustc_lint;
 extern crate rustc_session;
 extern crate rustc_span;
 
-use heapguard_analysis::{EdgeId, SitePriority, site_priority};
+use heapguard_analysis::NodeId;
 use heapguard_report::{
     COLD_PATH_NOTE, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
     ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, cache_file_name, project_site,
-    report_file_name,
+    report_file_name, select_diagnostic_sites,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, project_to_user_span};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
@@ -116,17 +116,28 @@ pub fn register_lints(sess: &Session, lint_store: &mut LintStore) {
     lint_store.register_late_lint_pass(Box::new(|_| Box::new(HeapGuardPass::new())));
 }
 
-/// Key uniquely identifying a deduplicated diagnostic anchor in source code.
+/// The user span of an expression: `check_expr` emits the diagnostic of that span at it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct AnchorKey {
     lo: BytePos,
     hi: BytePos,
 }
 
+impl AnchorKey {
+    fn of(span: Span) -> Self {
+        Self {
+            lo: span.lo(),
+            hi: span.hi(),
+        }
+    }
+}
+
+/// An expression diagnostic that waits for its expression or the end of the crate.
 struct PendingDiagnostic {
+    /// The local function whose body holds the call.
     owner: LocalDefId,
+    /// The user span of the call; dummy for a call without a location.
     span: Span,
-    priority: SitePriority,
     projected: ProjectedDiagnostic,
     emitted: bool,
 }
@@ -134,11 +145,11 @@ struct PendingDiagnostic {
 /// The late lint pass that analyzes the crate and emits the diagnostics.
 struct HeapGuardPass {
     config: LintRunConfig,
-    /// Deduplicated diagnostics keyed by `(enclosing_fn, projected_span)` so macro expansions
-    /// (e.g. `format!()`, `vec![]`) emit a single diagnostic at the macro invocation site.
-    pending: FxHashMap<AnchorKey, PendingDiagnostic>,
-    /// Deterministic emission order matching MIR / source order.
-    order: Vec<AnchorKey>,
+    /// The expression diagnostics ([`select_diagnostic_sites`]), in source order.
+    pending: Vec<PendingDiagnostic>,
+    /// The index in `pending` of the diagnostic at each user span: there is one per span, so a
+    /// macro expansion (`format!()`, `vec![]`) reports once at its invocation.
+    pending_at: FxHashMap<AnchorKey, usize>,
     /// Violations of in-source `alloc_free` markers to emit in `check_crate_post`.
     alloc_free_violations: Vec<(LocalDefId, Span, ProjectedDiagnostic)>,
     /// Structured JSON report prepared in `check_crate` and written in `check_crate_post`.
@@ -154,8 +165,8 @@ impl HeapGuardPass {
         config.overlay_env();
         Self {
             config,
-            pending: FxHashMap::default(),
-            order: Vec::new(),
+            pending: Vec::new(),
+            pending_at: FxHashMap::default(),
             alloc_free_violations: Vec::new(),
             report: None,
             summary_cache: None,
@@ -209,65 +220,9 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         let analysis = CrateAnalysis::analyze_crate(tcx, &extractor_cfg);
 
         let filter = self.config.filter();
+        let report_wanted = self.config.report_path.is_some() || self.config.report_dir.is_some();
 
-        // Index all non-free edges by `(owner, projected_span)` and deduplicate macro expansions
-        // only when terminal diagnostics are enabled.
-        if !self.config.quiet {
-            let mut edges: Vec<EdgeId> = analysis.edge_owners.keys().copied().collect();
-            edges.sort_by_key(|edge_id| {
-                let span = analysis.edge_spans[edge_id];
-                (span.lo(), span.hi(), edge_id.0)
-            });
-
-            for edge_id in edges {
-                let Some(site) = analysis.result.edge_sites.get(&edge_id) else {
-                    continue;
-                };
-                let owner = analysis.edge_owners[&edge_id];
-                if self.config.skip_derive_macros && analysis.derive_owners.contains(&owner) {
-                    continue;
-                }
-                let span = analysis.edge_spans[&edge_id];
-                if span.is_dummy() {
-                    continue;
-                }
-                if !filter.allows(LintCategory::from_allocation_kind(site.kind), site.cold) {
-                    continue;
-                }
-                let projected = project_site(site, &analysis.result.witnesses);
-                let key = AnchorKey {
-                    lo: span.lo(),
-                    hi: span.hi(),
-                };
-                let priority = site_priority(site);
-                match self.pending.get_mut(&key) {
-                    None => {
-                        self.order.push(key);
-                        self.pending.insert(
-                            key,
-                            PendingDiagnostic {
-                                owner,
-                                span,
-                                priority,
-                                projected,
-                                emitted: false,
-                            },
-                        );
-                    }
-                    Some(existing) => {
-                        // Macro expansion deduplication: keep the highest-signal allocation diagnostic
-                        // using the same canonical `site_priority` as `heapguard-report`.
-                        if priority < existing.priority {
-                            existing.owner = owner;
-                            existing.priority = priority;
-                            existing.projected = projected;
-                        }
-                    }
-                }
-            }
-        }
-
-        let skip_nodes: FxHashSet<heapguard_analysis::NodeId> = if self.config.skip_derive_macros {
+        let skip_nodes: FxHashSet<NodeId> = if self.config.skip_derive_macros {
             analysis
                 .derive_owners
                 .iter()
@@ -276,7 +231,37 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         } else {
             FxHashSet::default()
         };
-        let alloc_free_nodes: FxHashSet<heapguard_analysis::NodeId> = analysis
+        // The terminal and the report show the calls of the root body of each local function;
+        // an instance of a generic one reports its effects at the call that reaches it.
+        let diagnostic_sites = if self.config.quiet && !report_wanted {
+            Vec::new()
+        } else {
+            select_diagnostic_sites(&analysis.graph, &analysis.result, filter, |edge| {
+                analysis.edge_owners.contains_key(&edge.id) && !skip_nodes.contains(&edge.caller)
+            })
+        };
+        if !self.config.quiet {
+            self.pending = diagnostic_sites
+                .iter()
+                .map(|&(edge, site)| PendingDiagnostic {
+                    owner: analysis.edge_owners[&edge.id],
+                    span: analysis.edge_spans[&edge.id],
+                    projected: project_site(site, &analysis.result.witnesses),
+                    emitted: false,
+                })
+                .collect();
+            self.pending
+                .sort_by_key(|entry| (entry.span.lo(), entry.span.hi()));
+            self.pending_at = self
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !entry.span.is_dummy())
+                .map(|(index, entry)| (AnchorKey::of(entry.span), index))
+                .collect();
+        }
+
+        let alloc_free_nodes: FxHashSet<NodeId> = analysis
             .alloc_free_owners
             .iter()
             .filter_map(|owner| analysis.local_nodes.get(owner).copied())
@@ -320,8 +305,8 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
             }
         }
 
-        if self.config.report_path.is_some() || self.config.report_dir.is_some() {
-            let mut report = CrateReport::build_with_options(
+        if report_wanted {
+            let mut report = CrateReport::build(
                 crate_name,
                 &analysis.graph,
                 &analysis.result,
@@ -331,7 +316,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     async_bodies: &analysis.async_bodies,
                     polymorphic_body_instances: &analysis.polymorphic_body_instances,
                 },
-                filter,
+                &diagnostic_sites,
             );
             report.is_bin = tcx.entry_fn(()).is_some();
             self.report = Some(report);
@@ -357,11 +342,8 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         if proj.is_dummy() {
             return;
         }
-        let key = AnchorKey {
-            lo: proj.lo(),
-            hi: proj.hi(),
-        };
-        if let Some(entry) = self.pending.get_mut(&key)
+        if let Some(&index) = self.pending_at.get(&AnchorKey::of(proj))
+            && let entry = &mut self.pending[index]
             && !entry.emitted
             && entry.owner == expr.hir_id.owner.def_id
         {
@@ -372,15 +354,16 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
 
     fn check_crate_post(&mut self, cx: &LateContext<'tcx>) {
         if !self.config.quiet {
-            // `self.order` contains unique `AnchorKey { lo, hi }` entries inserted into `pending`.
-            for key in &self.order {
-                if let Some(entry) = self.pending.get_mut(key)
-                    && !entry.emitted
-                {
-                    entry.emitted = true;
-                    let owner_hir_id = cx.tcx.local_def_id_to_hir_id(entry.owner);
-                    emit_diagnostic(cx, owner_hir_id, entry.span, &entry.projected);
-                }
+            for entry in self.pending.iter_mut().filter(|entry| !entry.emitted) {
+                entry.emitted = true;
+                let owner_hir_id = cx.tcx.local_def_id_to_hir_id(entry.owner);
+                // A call without a location reports at its function.
+                let span = if entry.span.is_dummy() {
+                    cx.tcx.def_span(entry.owner)
+                } else {
+                    entry.span
+                };
+                emit_diagnostic(cx, owner_hir_id, span, &entry.projected);
             }
 
             for (owner, span, projected) in &self.alloc_free_violations {
@@ -501,7 +484,7 @@ fn error_chain(err: &dyn std::error::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use heapguard_report::{CrateReport, CrateSummaryCache};
+    use heapguard_report::{CrateReport, CrateSummaryCache, LintCategory};
     use std::fs;
     use std::path::Path;
     use std::process::Command;
@@ -567,7 +550,7 @@ mod tests {
 
         fs::write(
             ui_dir.join("sample.rs"),
-            r"//! A function that allocates, one that does not, and one that only frees.
+            r"//! A function that allocates, one that does not, one that only frees, and a generic one.
 
 fn alloc_u64() -> Box<u64> {
     Box::new(42u64)
@@ -581,10 +564,15 @@ fn drop_vec(v: Vec<u64>) -> usize {
     v.len()
 }
 
+fn dup<T: Clone>(x: &T) -> T {
+    x.clone()
+}
+
 fn main() {
     let _ = alloc_u64();
     let _ = free_fn(1);
     let _ = drop_vec(Vec::new());
+    let _ = dup(&String::new());
 }
 ",
         )
@@ -606,8 +594,20 @@ LL |     Box::new(42u64)
    = note: allocation size: 8 bytes
    = note: `#[warn(heap_allocation)]` on by default
 
+warning: Unknown · trait method of a type parameter
+  --> $DIR/sample.rs:16:5
+   |
+LL |     x.clone()
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           dup::<T>()
+             └─ <T as std::clone::Clone>::clone (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
 warning: Transitive allocation · 1 call edge
-  --> $DIR/sample.rs:16:13
+  --> $DIR/sample.rs:20:13
    |
 LL |     let _ = alloc_u64();
    |             ^^^^^^^^^^^
@@ -621,7 +621,21 @@ LL |     let _ = alloc_u64();
    = note: allocation size: 8 bytes
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
-warning: 2 warnings emitted
+warning: Transitive allocation · 1 call edge
+  --> $DIR/sample.rs:23:13
+   |
+LL |     let _ = dup(&String::new());
+   |             ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ dup::<std::string::String>()
+                  └─ <std::string::String as std::clone::Clone>::clone()
+                       └─ Vec::clone()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: 4 warnings emitted
 
 ",
         )
@@ -657,11 +671,24 @@ warning: 2 warnings emitted
         assert!(report.functions.iter().any(|f| f.display_name == "drop_vec"
             && f.effects.may_deallocate()
             && f.allocation_free));
-        assert!(
-            report
-                .diagnostics
-                .iter()
-                .any(|d| d.headline == "Heap allocation · 8 bytes")
+        // The JSON diagnostics are the ones of the terminal: the body of `dup` reports its unknown
+        // call, not the `String::clone` of its instance `dup::<String>` at the same span. The
+        // terminal hides deallocations (`heap_deallocation` is allowed by default).
+        let mut shown: Vec<(u32, u32, &str)> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.category != LintCategory::HeapDeallocation)
+            .map(|d| (d.span.line, d.span.col, d.headline.as_str()))
+            .collect();
+        shown.sort_unstable();
+        assert_eq!(
+            shown,
+            [
+                (4, 5, "Heap allocation · 8 bytes"),
+                (16, 5, "Unknown · trait method of a type parameter"),
+                (20, 13, "Transitive allocation · 1 call edge"),
+                (23, 13, "Transitive allocation · 1 call edge"),
+            ]
         );
 
         let cache = CrateSummaryCache::load_json(&cache_path).expect("load CrateSummaryCache");

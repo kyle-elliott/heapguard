@@ -5,8 +5,8 @@ use crate::config::{DiagnosticFilter, SCHEMA_VERSION};
 use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
-    AllocationSite, AnalysisResult, CallGraph, FunctionNode, FunctionSummary, IncompleteReason,
-    NodeId, SourceSpan, UnknownSite, Witness, site_priority,
+    AllocationSite, AnalysisResult, CallEdge, CallGraph, FunctionNode, FunctionSummary,
+    IncompleteReason, NodeId, SourceSpan, UnknownSite, Witness, site_priority,
 };
 use heapguard_models::{EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
@@ -115,7 +115,7 @@ impl FunctionReportEntry {
     }
 }
 
-/// The nodes of a crate analysis that shape its report ([`CrateReport::build_with_options`]).
+/// The nodes of a crate analysis that shape its report ([`CrateReport::build`]).
 #[derive(Debug, Clone, Copy)]
 pub struct ReportNodes<'a> {
     /// The local functions that the report leaves out.
@@ -275,40 +275,17 @@ impl CrateReport {
     }
 
     #[must_use]
-    /// The report of every local function of `graph`.
+    /// The report of the local functions of `graph` except `nodes.skip` and of the
+    /// `nodes.polymorphic_body_instances` of other crates' functions, marking those of
+    /// `nodes.asserted_alloc_free`, giving each `async fn` item the effects of its coroutine body
+    /// in `nodes.async_bodies` ([`FunctionEffects`]), with a diagnostic for each of
+    /// `diagnostic_sites`: those that [`crate::select_diagnostic_sites`] chose for the terminal.
     pub fn build(
         crate_name: impl Into<String>,
         graph: &CallGraph,
         result: &AnalysisResult,
-    ) -> Self {
-        let empty = rustc_hash::FxHashSet::default();
-        let nodes = ReportNodes {
-            skip: &empty,
-            asserted_alloc_free: &empty,
-            async_bodies: &FxHashMap::default(),
-            polymorphic_body_instances: &[],
-        };
-        Self::build_with_options(
-            crate_name,
-            graph,
-            result,
-            nodes,
-            DiagnosticFilter::default(),
-        )
-    }
-
-    #[must_use]
-    /// The report of the local functions of `graph` except `nodes.skip` and of the
-    /// `nodes.polymorphic_body_instances` of other crates' functions, marking those of
-    /// `nodes.asserted_alloc_free`, giving each `async fn` item the effects of its coroutine body
-    /// in `nodes.async_bodies` ([`FunctionEffects`]), and applying `filter` before span
-    /// deduplication so JSON/SARIF diagnostics match terminal emission identically.
-    pub fn build_with_options(
-        crate_name: impl Into<String>,
-        graph: &CallGraph,
-        result: &AnalysisResult,
         nodes: ReportNodes<'_>,
-        filter: DiagnosticFilter,
+        diagnostic_sites: &[(&CallEdge, &AllocationSite)],
     ) -> Self {
         let ReportNodes {
             skip: skip_nodes,
@@ -357,47 +334,8 @@ impl CrateReport {
             })
             .collect();
 
-        // Deduplicate macro-expanded call edges mapped to the same user span by keeping the
-        // highest-priority allocation site (using the same canonical `site_priority` ordering as
-        // `heapguard-analysis` and `heapguard-lint`).
-        let mut best_by_span: FxHashMap<(&str, u32, u32), usize> = FxHashMap::default();
-        let mut selected: Vec<(
-            &heapguard_analysis::CallEdge,
-            &heapguard_analysis::AllocationSite,
-        )> = Vec::new();
-        for edge in graph.edges() {
-            let caller = graph.node(edge.caller);
-            if !caller.is_local || skip_nodes.contains(&caller.id) {
-                continue;
-            }
-            let Some(site) = result.edge_sites.get(&edge.id) else {
-                continue;
-            };
-            if !filter.allows(LintCategory::from_allocation_kind(site.kind), site.cold) {
-                continue;
-            }
-            if site.span.is_dummy() {
-                selected.push((edge, site));
-                continue;
-            }
-            let key = (
-                site.span.file.as_str(),
-                site.span.byte_start,
-                site.span.byte_end,
-            );
-            if let Some(&slot) = best_by_span.get(&key) {
-                if site_priority(site) < site_priority(selected[slot].1) {
-                    selected[slot] = (edge, site);
-                }
-            } else {
-                let slot = selected.len();
-                best_by_span.insert(key, slot);
-                selected.push((edge, site));
-            }
-        }
-
-        let mut diagnostics = Vec::with_capacity(selected.len());
-        for (edge, site) in selected {
+        let mut diagnostics = Vec::with_capacity(diagnostic_sites.len());
+        for &(edge, site) in diagnostic_sites {
             let caller = graph.node(edge.caller);
             let proj: ProjectedDiagnostic = project_site(site, &result.witnesses);
             let (witness, witness_locations) = witness_entries(result.witnesses.get(site.witness));

@@ -1,8 +1,14 @@
-//! The diagnostics of allocation sites: their lint, headline and witness tree.
+//! The diagnostics of allocation sites: which sites become diagnostics, and their lint, headline
+//! and witness tree.
 
-use heapguard_analysis::{AllocationSite, Witness, WitnessStore};
+use crate::config::DiagnosticFilter;
+use heapguard_analysis::{
+    AllocationSite, AnalysisResult, CallEdge, CallGraph, Witness, WitnessStore, site_priority,
+};
 use heapguard_models::{AbstractPredicate, AbstractSize, AllocationKind};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::Entry;
 
 /// Explanatory note attached to diagnostics that execute only on cold paths.
 pub const COLD_PATH_NOTE: &str =
@@ -142,6 +148,57 @@ impl LintCategory {
     pub const fn blocks_deny_alloc(self) -> bool {
         self.is_allocation() || self.is_unknown()
     }
+}
+
+/// The allocation sites that become the expression diagnostics of a crate, in the terminal and in
+/// the reports alike: of the call edges that `in_scope` keeps, those whose site `filter` allows,
+/// one per source span, in the order of the first edge of each span in `graph`.
+///
+/// The edges of a macro expansion share the span of its invocation (`format!`, `vec![]`); the site
+/// that comes first by [`site_priority`] stands for the span, the first edge on a tie. A site
+/// without a location has no span to share and stays a diagnostic of its own.
+#[must_use]
+pub fn select_diagnostic_sites<'a>(
+    graph: &'a CallGraph,
+    result: &'a AnalysisResult,
+    filter: DiagnosticFilter,
+    in_scope: impl Fn(&CallEdge) -> bool,
+) -> Vec<(&'a CallEdge, &'a AllocationSite)> {
+    let mut slot_of_span: FxHashMap<(&str, u32, u32), usize> = FxHashMap::default();
+    let mut selected: Vec<(&CallEdge, &AllocationSite)> = Vec::new();
+    for edge in graph.edges() {
+        if !in_scope(edge) {
+            continue;
+        }
+        let Some(site) = result.edge_sites.get(&edge.id) else {
+            continue;
+        };
+        if !filter.allows(LintCategory::from_allocation_kind(site.kind), site.cold) {
+            continue;
+        }
+        if site.span.is_dummy() {
+            selected.push((edge, site));
+            continue;
+        }
+        let span = (
+            site.span.file.as_str(),
+            site.span.byte_start,
+            site.span.byte_end,
+        );
+        match slot_of_span.entry(span) {
+            Entry::Occupied(slot) => {
+                let best = &mut selected[*slot.get()];
+                if site_priority(site) < site_priority(best.1) {
+                    *best = (edge, site);
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(selected.len());
+                selected.push((edge, site));
+            }
+        }
+    }
+    selected
 }
 
 /// Projected diagnostic ready for emission via rustc/Dylint or an IDE extension.

@@ -17,6 +17,7 @@ pub use config::{
 #[doc(inline)]
 pub use diagnostic::{
     COLD_PATH_NOTE, LintCategory, ProjectedDiagnostic, project_site, render_witness_tree,
+    select_diagnostic_sites,
 };
 #[doc(inline)]
 pub use diff::{CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, diff_reports, render_diff};
@@ -521,9 +522,9 @@ decode_instruction()
         );
         let solved =
             heapguard_analysis::solve(&graph, &heapguard_analysis::SolverConfig::default());
-        let report = CrateReport::build("demo", &graph, &solved);
-        assert_eq!(report.diagnostics.len(), 1);
-        assert_eq!(report.diagnostics[0].category, LintCategory::HeapAllocation);
+        let sites = select_diagnostic_sites(&graph, &solved, DiagnosticFilter::default(), |_| true);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].1.kind, AllocationKind::Direct);
 
         // 2. diff_reports keeps lib + bin targets distinct and does not classify pure dealloc as Unknown.
         let mk_entry = |name: &str, effects: EffectSummary| FunctionReportEntry {
