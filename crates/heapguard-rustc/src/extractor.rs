@@ -365,7 +365,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         node_id: NodeId,
         lookup: ModelLookup,
         type_ctx: &CallTypeContext,
-    ) -> Option<(CollectionOp, AbstractSize)> {
+    ) {
         let node = self.graph.node_mut(node_id);
         node.is_model_derived = true;
         match lookup {
@@ -378,7 +378,6 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                     head_span: None,
                     witness_tail: vec![WitnessFrame::named(term.canonical_name)],
                 });
-                None
             }
             ModelLookup::Semantic(sem) => {
                 let op = sem.op;
@@ -405,11 +404,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                     node_id,
                     ModeledCallMeta {
                         op,
-                        elem_size: elem_size.clone(),
+                        elem_size,
                         companion: sem.companion,
                     },
                 );
-                Some((op, elem_size))
             }
         }
     }
