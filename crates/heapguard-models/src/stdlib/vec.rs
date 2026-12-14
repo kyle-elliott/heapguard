@@ -13,7 +13,7 @@ impl Query<'_> {
             self.norm,
             "alloc::vec::Vec::new" | "alloc::vec::Vec::new_in" | "alloc::vec::Vec::default"
         ) {
-            return Some(self.free(CollectionOp::VecNew));
+            return Some(Self::free(CollectionOp::VecNew));
         }
 
         if matches!(
@@ -27,7 +27,7 @@ impl Query<'_> {
         }
 
         if self.norm == "alloc::vec::Vec::push_within_capacity" {
-            return Some(self.free(CollectionOp::VecPushWithinCapacity));
+            return Some(Self::free(CollectionOp::VecPushWithinCapacity));
         }
 
         if matches!(
@@ -35,10 +35,10 @@ impl Query<'_> {
             "alloc::vec::Vec::push" | "alloc::vec::Vec::push_mut" | "alloc::vec::Vec::insert"
         ) {
             if self.zst {
-                return Some(self.free(CollectionOp::VecPush));
+                return Some(Self::free(CollectionOp::VecPush));
             }
             return Some(
-                self.conditional_grow(
+                Self::conditional_grow(
                     CollectionOp::VecPush,
                     self.elem_size(),
                     AbstractPredicate::CapacityExhausted,
@@ -65,7 +65,7 @@ impl Query<'_> {
             self.norm,
             "alloc::vec::Vec::pop" | "alloc::vec::Vec::swap_remove" | "alloc::vec::Vec::remove"
         ) {
-            return Some(self.free(CollectionOp::VecPop));
+            return Some(Self::free(CollectionOp::VecPop));
         }
 
         None
@@ -95,10 +95,10 @@ impl Query<'_> {
                 _ => (CollectionOp::VecExtend, CompanionKind::None),
             };
             if self.zst {
-                return Some(self.free(op).with_companion(companion));
+                return Some(Self::free(op).with_companion(companion));
             }
             return Some(
-                self.conditional_grow(op, self.elem_size(), AbstractPredicate::CapacityExhausted)
+                Self::conditional_grow(op, self.elem_size(), AbstractPredicate::CapacityExhausted)
                     .via(&["RawVec::reserve", "allocator::allocate"])
                     .with_companion(companion),
             );
@@ -120,10 +120,10 @@ impl Query<'_> {
                 }
             };
             if self.zst {
-                return Some(self.free(CollectionOp::VecResize).with_companion(companion));
+                return Some(Self::free(CollectionOp::VecResize).with_companion(companion));
             }
             return Some(
-                self.conditional_grow(
+                Self::conditional_grow(
                     CollectionOp::VecResize,
                     self.elem_size(),
                     AbstractPredicate::CapacityExhausted,
@@ -146,10 +146,10 @@ impl Query<'_> {
                 timing: CompanionTiming::IfModelFree,
             };
             if self.zst {
-                return Some(self.free(CollectionOp::VecClone).with_companion(companion));
+                return Some(Self::free(CollectionOp::VecClone).with_companion(companion));
             }
             return Some(
-                self.conditional_alloc(
+                Self::conditional_alloc(
                     CollectionOp::VecClone,
                     self.elem_size(),
                     AbstractPredicate::NonEmptyInput,
@@ -165,7 +165,7 @@ impl Query<'_> {
         ) {
             // `Box<[T]>::into_vec` transfers ownership of the existing heap buffer without
             // allocating.
-            return Some(self.free(CollectionOp::ZeroAllocMove));
+            return Some(Self::free(CollectionOp::ZeroAllocMove));
         }
 
         if self.norm == "alloc::vec::from_elem" {
@@ -174,14 +174,11 @@ impl Query<'_> {
                 timing: CompanionTiming::IfModelFree,
             };
             if self.zst {
-                return Some(
-                    self.free(CollectionOp::VecFromElem)
-                        .with_companion(companion),
-                );
+                return Some(Self::free(CollectionOp::VecFromElem).with_companion(companion));
             }
             // The walk refines a constant count at the call.
             return Some(
-                self.model(
+                Self::model(
                     CollectionOp::VecFromElem,
                     EffectSummary::conditional(HeapEffects::ALLOCATE),
                     self.elem_size(),
@@ -209,13 +206,10 @@ impl Query<'_> {
                 || self.norm.ends_with("::allocate_in"))
         {
             if self.zst {
-                return Some(
-                    self.free(CollectionOp::RawVecGrow)
-                        .implementation_specific(),
-                );
+                return Some(Self::free(CollectionOp::RawVecGrow).implementation_specific());
             }
             return Some(
-                self.conditional_grow(
+                Self::conditional_grow(
                     CollectionOp::RawVecGrow,
                     self.elem_size(),
                     AbstractPredicate::CapacityExhausted,
@@ -242,10 +236,10 @@ impl Query<'_> {
                 | "alloc::boxed::Box::try_new_uninit_in"
         ) {
             if self.zst {
-                return Some(self.free(CollectionOp::BoxNew));
+                return Some(Self::free(CollectionOp::BoxNew));
             }
             return Some(
-                self.definite_alloc(CollectionOp::BoxNew, self.elem_size())
+                Self::definite_alloc(CollectionOp::BoxNew, self.elem_size())
                     .via(&["alloc::alloc::exchange_malloc", "allocator::allocate"]),
             );
         }
@@ -256,10 +250,10 @@ impl Query<'_> {
                 timing: CompanionTiming::IfModelFree,
             };
             if self.zst {
-                return Some(self.free(CollectionOp::BoxNew).with_companion(companion));
+                return Some(Self::free(CollectionOp::BoxNew).with_companion(companion));
             }
             return Some(
-                self.definite_alloc(CollectionOp::BoxNew, self.elem_size())
+                Self::definite_alloc(CollectionOp::BoxNew, self.elem_size())
                     .via(&["alloc::boxed::Box::new", "allocator::allocate"])
                     .with_companion(companion),
             );

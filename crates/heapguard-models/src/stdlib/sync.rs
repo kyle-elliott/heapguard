@@ -16,7 +16,7 @@ impl Query<'_> {
                 | "std::sync::once::Once::call_once_force"
         ) {
             return Some(
-                self.free(CollectionOp::OnceInit)
+                Self::free(CollectionOp::OnceInit)
                     .with_companion(CompanionKind::FnOnceArg { arg_idx: 1 }),
             );
         }
@@ -33,8 +33,7 @@ impl Query<'_> {
             )
         {
             return Some(
-                self.free(CollectionOp::OnceInit)
-                    .with_companion(CompanionKind::LazyInit),
+                Self::free(CollectionOp::OnceInit).with_companion(CompanionKind::LazyInit),
             );
         }
 

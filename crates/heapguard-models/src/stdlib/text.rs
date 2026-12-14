@@ -11,7 +11,7 @@ impl Query<'_> {
             self.norm,
             "alloc::string::String::new" | "alloc::string::String::default"
         ) {
-            return Some(self.free(CollectionOp::StringNew));
+            return Some(Self::free(CollectionOp::StringNew));
         }
 
         if self.norm == "alloc::string::String::with_capacity" {
@@ -31,7 +31,7 @@ impl Query<'_> {
                 CollectionOp::StringPush
             };
             return Some(
-                self.conditional_grow(
+                Self::conditional_grow(
                     op,
                     self.op_elem_size(op),
                     AbstractPredicate::CapacityExhausted,
@@ -64,7 +64,7 @@ impl Query<'_> {
             "alloc::str::repeat" | "str::repeat" | "alloc::str::replace" | "str::replace"
         ) {
             return Some(
-                self.conditional_alloc(
+                Self::conditional_alloc(
                     CollectionOp::StringRepeat,
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
@@ -83,10 +83,10 @@ impl Query<'_> {
                 | "alloc::str::ToOwned::to_owned"
         ) {
             if self.norm == "alloc::string::String::from" && self.ctx.zero_alloc_buffer_move {
-                return Some(self.free(CollectionOp::StringClone));
+                return Some(Self::free(CollectionOp::StringClone));
             }
             return Some(
-                self.conditional_alloc(
+                Self::conditional_alloc(
                     CollectionOp::StringClone,
                     AbstractSize::Unknown,
                     AbstractPredicate::NonEmptyInput,
@@ -97,7 +97,7 @@ impl Query<'_> {
 
         if matches!(self.norm, "alloc::fmt::format" | "alloc::fmt::format_inner") {
             return Some(
-                self.conditional_alloc(
+                Self::conditional_alloc(
                     CollectionOp::Format,
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
@@ -116,7 +116,7 @@ impl Query<'_> {
                 && (self.norm.contains("ToString") || self.norm.contains("str::")))
         {
             return Some(
-                self.conditional_alloc(
+                Self::conditional_alloc(
                     CollectionOp::ToString,
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
@@ -154,7 +154,7 @@ impl Query<'_> {
                 | "std::ffi::OsStr::to_string_lossy"
         ) {
             return Some(
-                self.conditional_grow(
+                Self::conditional_grow(
                     CollectionOp::ToString,
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
@@ -278,7 +278,7 @@ impl Query<'_> {
                 && self.def_path.contains("Box<"))
         {
             return Some(
-                self.conditional_grow(
+                Self::conditional_grow(
                     CollectionOp::IoAlloc,
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
@@ -295,7 +295,7 @@ impl Query<'_> {
                 | "std::ffi::OsString::new"
                 | "std::ffi::OsString::default"
         ) {
-            return Some(self.free(CollectionOp::ZeroAllocMove));
+            return Some(Self::free(CollectionOp::ZeroAllocMove));
         }
 
         None
@@ -331,13 +331,13 @@ impl Query<'_> {
                 | "proc_macro::TokenStream::new"
                 | "proc_macro::TokenStream::is_empty"
         ) {
-            return Some(self.free(CollectionOp::ZeroAllocMove));
+            return Some(Self::free(CollectionOp::ZeroAllocMove));
         }
         if self.norm == "proc_macro::bridge::client::TokenStream::drop"
             || (self.def_path.starts_with("<proc_macro::") && self.def_path.ends_with("::drop"))
         {
             return Some(
-                self.model(
+                Self::model(
                     CollectionOp::IoAlloc,
                     EffectSummary::definite(HeapEffects::DEALLOCATE),
                     AbstractSize::Unknown,
@@ -349,7 +349,7 @@ impl Query<'_> {
             );
         }
         Some(
-            self.conditional_grow(
+            Self::conditional_grow(
                 CollectionOp::IoAlloc,
                 AbstractSize::Unknown,
                 AbstractPredicate::InputDependent,

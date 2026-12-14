@@ -98,9 +98,16 @@ mod tests {
         }
     }
 
+    /// The Layer 2 model of `path` under `ctx`.
+    fn semantic(path: &str, ctx: &CallTypeContext) -> Option<SemanticModelSummary> {
+        match ModelRegistry::default().lookup(path, None, ctx)? {
+            ModelLookup::Semantic(model) => Some(model),
+            ModelLookup::Terminal(_) => None,
+        }
+    }
+
     #[test]
     fn layer2_extended_stdlib_models() {
-        let reg = ModelRegistry::default();
         let ctx = CallTypeContext::default();
         for path in [
             "std::str::<impl str>::to_lowercase",
@@ -110,9 +117,8 @@ mod tests {
             "std::fs::DirEntry::path",
             "<std::fs::ReadDir as std::iter::Iterator>::next",
         ] {
-            let model = reg
-                .match_stdlib_model(path, &ctx)
-                .unwrap_or_else(|| panic!("expected stdlib model for {path}"));
+            let model =
+                semantic(path, &ctx).unwrap_or_else(|| panic!("expected stdlib model for {path}"));
             assert!(
                 model.effects.may_allocate(),
                 "expected {path} to may-allocate"
@@ -137,7 +143,7 @@ mod tests {
             ModelLookup::Terminal(t) if t.effects.may_reallocate()
         ));
 
-        let custom_reg = ModelRegistry::new("std-1.x", vec!["my_arena::arena_alloc".into()]);
+        let custom_reg = ModelRegistry::new(vec!["my_arena::arena_alloc".into()]);
         let custom = custom_reg
             .lookup("my_arena::arena_alloc", None, &ctx)
             .unwrap();
@@ -149,40 +155,35 @@ mod tests {
 
     #[test]
     fn layer2_stdlib_models_respect_zst_and_sizes() {
-        let reg = ModelRegistry::default();
-
         // Box::new(42u64) => 8 bytes direct allocation
-        let box_u64 = reg
-            .match_stdlib_model(
-                "alloc::boxed::Box::<u64>::new",
-                &CallTypeContext {
-                    elem_size: Some(8),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let box_u64 = semantic(
+            "alloc::boxed::Box::<u64>::new",
+            &CallTypeContext {
+                elem_size: Some(8),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(box_u64.effects.must_allocate());
         assert_eq!(box_u64.size, AbstractSize::Exact(8));
 
         // Box::new(()) => ZST => allocation-free!
-        let box_zst = reg
-            .match_stdlib_model(
-                "alloc::boxed::Box::<()>::new",
-                &CallTypeContext {
-                    elem_size: Some(0),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let box_zst = semantic(
+            "alloc::boxed::Box::<()>::new",
+            &CallTypeContext {
+                elem_size: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(box_zst.effects.is_allocation_free());
 
         // Arc::clone => allocation-free
-        let arc_clone = reg
-            .match_stdlib_model(
-                "<alloc::sync::Arc<String> as core::clone::Clone>::clone",
-                &CallTypeContext::default(),
-            )
-            .unwrap();
+        let arc_clone = semantic(
+            "<alloc::sync::Arc<String> as core::clone::Clone>::clone",
+            &CallTypeContext::default(),
+        )
+        .unwrap();
         assert!(arc_clone.effects.is_allocation_free());
 
         // Box<dyn Error> / Box<Path> / Box<str> / Vec / OsString / proc_macro models.
@@ -194,19 +195,18 @@ mod tests {
             "<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide",
             "<proc_macro::Ident as std::fmt::Display>::fmt",
         ] {
-            let m = reg
-                .match_stdlib_model(path, &CallTypeContext::default())
+            let m = semantic(path, &CallTypeContext::default())
                 .unwrap_or_else(|| panic!("expected model for {path}"));
             assert!(m.effects.may_allocate(), "{path} should may_allocate");
         }
         assert!(
-            reg.match_stdlib_model("proc_macro::Punct::new", &CallTypeContext::default())
+            semantic("proc_macro::Punct::new", &CallTypeContext::default())
                 .expect("proc_macro::Punct::new modeled")
                 .effects
                 .is_allocation_free()
         );
         assert_eq!(
-            reg.match_stdlib_model(
+            semantic(
                 "<proc_macro::bridge::client::TokenStream as std::ops::Drop>::drop",
                 &CallTypeContext::default()
             )

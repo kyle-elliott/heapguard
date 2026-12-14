@@ -232,7 +232,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
         Self {
             tcx,
-            models: ModelRegistry::new("nightly-2026", config.custom_allocators.clone()),
+            models: ModelRegistry::new(config.custom_allocators.clone()),
             names: Names::new(tcx),
             assume: AssumeRules::new(config.assume_alloc_free.iter().map(String::as_str)),
             cached_summaries,

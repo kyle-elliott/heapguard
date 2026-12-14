@@ -17,7 +17,7 @@ impl Query<'_> {
             } else {
                 CollectionOp::RcClone
             };
-            return Some(self.free(op));
+            return Some(Self::free(op));
         }
 
         if matches!(self.norm, "alloc::sync::Arc::new" | "alloc::rc::Rc::new") {
@@ -32,7 +32,7 @@ impl Query<'_> {
                 None => AbstractSize::Symbolic("2 * sizeof(usize) + sizeof(T)".into()),
             };
             return Some(
-                self.definite_alloc(op, size)
+                Self::definite_alloc(op, size)
                     .via(&["alloc::boxed::Box::new", "allocator::allocate"]),
             );
         }
@@ -44,7 +44,7 @@ impl Query<'_> {
             "alloc::sync::Arc::make_mut" | "alloc::rc::Rc::make_mut"
         ) {
             return Some(
-                self.conditional_alloc(
+                Self::conditional_alloc(
                     CollectionOp::ArcMakeMut,
                     self.elem_size(),
                     AbstractPredicate::InputDependent,
@@ -75,10 +75,10 @@ impl Query<'_> {
                 CollectionOp::CowIntoOwned
             };
             if self.zst {
-                return Some(self.free(op));
+                return Some(Self::free(op));
             }
             return Some(
-                self.conditional_alloc(
+                Self::conditional_alloc(
                     op,
                     AbstractSize::Unknown,
                     AbstractPredicate::BorrowedVariant,

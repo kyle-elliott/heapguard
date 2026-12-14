@@ -56,7 +56,7 @@ impl Query<'_> {
             } else {
                 CollectionOp::BTreeNew
             };
-            return Some(self.free(op));
+            return Some(Self::free(op));
         }
 
         if matches!(
@@ -76,10 +76,10 @@ impl Query<'_> {
                 | "alloc::collections::vec_deque::VecDeque::push_front"
         ) {
             if self.zst {
-                return Some(self.free(CollectionOp::VecDequePush));
+                return Some(Self::free(CollectionOp::VecDequePush));
             }
             return Some(
-                self.conditional_grow(
+                Self::conditional_grow(
                     CollectionOp::VecDequePush,
                     self.elem_size(),
                     AbstractPredicate::CapacityExhausted,
@@ -112,7 +112,7 @@ impl Query<'_> {
             "alloc::collections::vec_deque::VecDeque::pop_front"
                 | "alloc::collections::vec_deque::VecDeque::pop_back"
         ) {
-            return Some(self.free(CollectionOp::VecPop));
+            return Some(Self::free(CollectionOp::VecPop));
         }
 
         if matches!(
@@ -129,7 +129,7 @@ impl Query<'_> {
                 | "alloc::collections::btree::set::BTreeSet::insert"
         ) {
             return Some(
-                self.conditional_grow(
+                Self::conditional_grow(
                     CollectionOp::BTreeInsert,
                     AbstractSize::Unknown,
                     AbstractPredicate::CapacityExhausted,
@@ -154,7 +154,7 @@ impl Query<'_> {
                 | "std::collections::hash::set::HashSet::default"
                 | "std::collections::hash::set::HashSet::with_hasher"
         ) {
-            return Some(self.free(CollectionOp::HashMapNew));
+            return Some(Self::free(CollectionOp::HashMapNew));
         }
 
         if matches!(
@@ -193,7 +193,7 @@ impl Query<'_> {
                 | "std::collections::hash::set::HashSet::insert"
         ) {
             return Some(
-                self.conditional_grow(
+                Self::conditional_grow(
                     CollectionOp::HashMapInsert,
                     self.op_elem_size(CollectionOp::HashMapInsert),
                     AbstractPredicate::CapacityExhausted,
@@ -222,7 +222,7 @@ impl Query<'_> {
                 | "hashbrown::raw::RawTableInner::find_or_find_insert_slot_inner"
         ) {
             return Some(
-                self.free(CollectionOp::HashTableProbe)
+                Self::free(CollectionOp::HashTableProbe)
                     .implementation_specific()
                     .with_companion(CompanionKind::FnMutArg {
                         arg_idx: 2,
@@ -241,7 +241,7 @@ impl Query<'_> {
             drop_arg,
         };
         let grow = |companion| {
-            self.conditional_grow(
+            Self::conditional_grow(
                 CollectionOp::HashTableRehash,
                 AbstractSize::Unknown,
                 AbstractPredicate::CapacityExhausted,
@@ -257,7 +257,7 @@ impl Query<'_> {
             "hashbrown::raw::RawTableInner::reserve_rehash_inner" => Some(grow(rehash(3, Some(6)))),
             "hashbrown::raw::RawTableInner::resize_inner" => Some(grow(rehash(3, None))),
             "hashbrown::raw::RawTableInner::rehash_in_place" => Some(
-                self.free(CollectionOp::HashTableRehash)
+                Self::free(CollectionOp::HashTableRehash)
                     .implementation_specific()
                     .with_companion(rehash(1, Some(3))),
             ),
@@ -286,16 +286,13 @@ impl Query<'_> {
             let is_vec = self.norm.contains("Vec")
                 || (is_iter_collect && self.ctx.collect_target == Some(super::CollectTarget::Vec));
             if self.zst && is_vec {
-                return Some(
-                    self.free(CollectionOp::IterCollect)
-                        .with_companion(companion),
-                );
+                return Some(Self::free(CollectionOp::IterCollect).with_companion(companion));
             }
             if let Some(in_place) = &self.ctx.in_place_collect {
                 match in_place.reuse() {
                     Some(BufferReuse::Whole) => {
                         return Some(
-                            self.free(CollectionOp::IterCollect)
+                            Self::free(CollectionOp::IterCollect)
                                 .implementation_specific()
                                 .with_companion(companion),
                         );
@@ -309,7 +306,7 @@ impl Query<'_> {
                             HeapEffects::REALLOCATE
                         };
                         return Some(
-                            self.model(
+                            Self::model(
                                 CollectionOp::IterCollect,
                                 EffectSummary::conditional(shrink),
                                 AbstractSize::Unknown,
@@ -329,7 +326,7 @@ impl Query<'_> {
                 }
             }
             return Some(
-                self.model(
+                Self::model(
                     CollectionOp::IterCollect,
                     EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
                     AbstractSize::Unknown,
@@ -360,13 +357,10 @@ impl Query<'_> {
                 timing: CompanionTiming::IfModelFree,
             };
             if self.zst {
-                return Some(
-                    self.free(CollectionOp::SliceToVec)
-                        .with_companion(companion),
-                );
+                return Some(Self::free(CollectionOp::SliceToVec).with_companion(companion));
             }
             return Some(
-                self.conditional_alloc(
+                Self::conditional_alloc(
                     CollectionOp::SliceToVec,
                     self.elem_size(),
                     AbstractPredicate::NonEmptyInput,
