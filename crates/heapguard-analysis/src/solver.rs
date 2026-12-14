@@ -58,10 +58,23 @@ pub struct UnknownSite {
     pub cold: bool,
 }
 
+/// The order of unknown sites: lower comes first.
+type UnknownPriority = (bool, usize);
+
 impl UnknownSite {
-    /// Sort key: hot before cold, then fewer call edges.
-    const fn priority(&self) -> (bool, usize) {
-        (self.cold, self.call_edges)
+    /// The order of an unknown site with `cold` and `call_edges`: hot before cold, then fewer call
+    /// edges.
+    const fn priority_of(cold: bool, call_edges: usize) -> UnknownPriority {
+        (cold, call_edges)
+    }
+
+    const fn priority(&self) -> UnknownPriority {
+        Self::priority_of(self.cold, self.call_edges)
+    }
+
+    /// True if an unknown site of `priority` comes before `best`, if any.
+    fn comes_before(priority: UnknownPriority, best: Option<&Self>) -> bool {
+        best.is_none_or(|best| priority < best.priority())
     }
 }
 
@@ -237,9 +250,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                             site
                         };
                         if let Some(unknown) = unknown
-                            && best_unknown
-                                .as_ref()
-                                .is_none_or(|best| unknown.priority() < best.priority())
+                            && UnknownSite::comes_before(unknown.priority(), best_unknown.as_ref())
                         {
                             best_unknown = Some(unknown);
                         }
@@ -478,14 +489,16 @@ fn unknown_through_edge(
     config: &SolverConfig,
     best: Option<&UnknownSite>,
 ) -> Option<UnknownSite> {
-    let comes_first = |key: (bool, usize)| best.is_none_or(|best| key < best.priority());
     if let CallTarget::Unresolved(_) = edge.callee {
-        return comes_first((site.cold, 1)).then(|| UnknownSite {
-            witness: site.witness,
-            condition: site.condition.clone(),
-            call_edges: 1,
-            cold: site.cold,
-        });
+        // The unknown is the callee of the edge.
+        let call_edges = 1;
+        return UnknownSite::comes_before(UnknownSite::priority_of(site.cold, call_edges), best)
+            .then(|| UnknownSite {
+                witness: site.witness,
+                condition: site.condition.clone(),
+                call_edges,
+                cold: site.cold,
+            });
     }
     let (callee, unknown) = edge
         .callee
@@ -498,7 +511,7 @@ fn unknown_through_edge(
         .min_by_key(|(_, unknown)| unknown.priority())?;
     let cold = edge.is_cold || unknown.cold;
     let call_edges = unknown.call_edges + 1;
-    if !comes_first((cold, call_edges)) {
+    if !UnknownSite::comes_before(UnknownSite::priority_of(cold, call_edges), best) {
         return None;
     }
     // The site of a direct call already prepends the caller to the callee's primary witness.
