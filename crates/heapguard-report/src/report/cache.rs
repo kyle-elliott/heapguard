@@ -67,7 +67,7 @@ pub struct WorkspaceChaIndex {
     pub workspace_crates: BTreeSet<u64>,
     /// Map from canonical trait-method key to all concrete impls across the workspace.
     pub trait_impls: BTreeMap<String, Vec<TraitImplSummary>>,
-    /// Traits explicitly forced open via `--open-trait`.
+    /// The patterns of `--open-trait`, which keep traits open ([`Self::is_trait_open`]).
     #[serde(default)]
     pub open_traits: Vec<String>,
 }
@@ -99,7 +99,10 @@ impl WorkspaceChaIndex {
         }
     }
 
-    /// Returns true if the user keeps the trait open (`--open-trait` patterns).
+    /// Returns true if an `--open-trait` pattern keeps the trait open: the trait-method key or the
+    /// path of the trait holds the pattern as whole `::` segments, anywhere in it (not only as a
+    /// prefix). `Codec` and `lib::Codec` both keep `lib::Codec::encode` open, but not
+    /// `lib::CodecExtra::encode`.
     #[must_use]
     pub fn is_trait_open(&self, trait_method_cache_key: &str, trait_def_path: &str) -> bool {
         self.open_traits.iter().any(|pat| {
