@@ -3,7 +3,7 @@
 
 use super::{parse_location, witness_entries};
 use crate::config::SCHEMA_VERSION;
-use crate::json::{self, JsonFileError};
+use crate::json;
 use heapguard_analysis::{AnalysisResult, CallGraph, IncompleteReason, SourceSpan, WitnessFrame};
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
@@ -193,24 +193,6 @@ impl WorkspaceChaIndex {
             })
             .collect()
     }
-
-    /// Reads the JSON file of `path`.
-    ///
-    /// # Errors
-    ///
-    /// When the file cannot be read or does not hold this document.
-    pub fn load_json(path: &Path) -> Result<Self, JsonFileError> {
-        json::load(path)
-    }
-
-    /// Writes the document to `path` as JSON, creating its directory.
-    ///
-    /// # Errors
-    ///
-    /// When the directory or the file cannot be written.
-    pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
-        json::save(self, path)
-    }
 }
 
 /// Returns true if `needle` matches one or more complete `::`-delimited segments inside `path`.
@@ -382,22 +364,6 @@ impl CrateSummaryCache {
     pub fn load_dir(dir: &Path) -> Vec<Self> {
         json::load_dir_best_effort(dir)
     }
-
-    /// Reads the JSON file of `path`.
-    ///
-    /// # Errors
-    ///
-    /// When the file cannot be read or does not hold this document.
-    pub fn load_json(path: &Path) -> Result<Self, JsonFileError> {
-        json::load(path)
-    }
-
-    /// Writes the document to `path` as JSON, creating its directory.
-    ///
-    /// # Errors
-    ///
-    /// When the directory or the file cannot be written.
-    pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
-        json::save(self, path)
-    }
 }
+
+json::json_file_methods!(CrateSummaryCache, WorkspaceChaIndex);

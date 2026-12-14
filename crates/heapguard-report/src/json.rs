@@ -72,6 +72,37 @@ impl std::error::Error for JsonFileError {
     }
 }
 
+/// Implements `load_json` and `save_json` for each JSON document type of the list.
+macro_rules! json_file_methods {
+    ($($doc:ty),+ $(,)?) => {$(
+        impl $doc {
+            /// Reads the JSON file of `path`.
+            ///
+            /// # Errors
+            ///
+            /// When the file cannot be read or does not hold this document.
+            pub fn load_json(path: &std::path::Path) -> Result<Self, $crate::JsonFileError> {
+                $crate::json::load(path)
+            }
+
+            /// Writes the document to `path` as JSON, creating its directory.
+            ///
+            /// # Errors
+            ///
+            /// When the directory or the file cannot be written.
+            pub fn save_json(&self, path: &std::path::Path) -> Result<(), $crate::JsonFileError> {
+                $crate::json::save(self, path)
+            }
+        }
+    )+};
+}
+pub(crate) use json_file_methods;
+
+/// True if `path` names a `*.json` file.
+fn is_json(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "json")
+}
+
 /// Reads the JSON document of `path`.
 pub(crate) fn load<T: DeserializeOwned>(path: &Path) -> Result<T, JsonFileError> {
     let content = fs::read_to_string(path).map_err(|source| JsonFileError::Read {
@@ -115,7 +146,7 @@ pub(crate) fn load_dir<T: DeserializeOwned>(dir: &Path) -> Result<Vec<T>, JsonFi
             source,
         })?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        if is_json(&path) {
             out.push(load(&path)?);
         }
     }
@@ -128,7 +159,7 @@ pub(crate) fn load_dir_best_effort<T: DeserializeOwned>(dir: &Path) -> Vec<T> {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json")
+            if is_json(&path)
                 && let Ok(doc) = load(&path)
             {
                 out.push(doc);

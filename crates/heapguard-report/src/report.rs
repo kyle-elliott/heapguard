@@ -304,8 +304,10 @@ impl CrateReport {
     /// `nodes.asserted_alloc_free`, giving each `async fn` item the effects of its coroutine body
     /// in `nodes.async_bodies` ([`FunctionEffects`]), with a diagnostic for each of
     /// `diagnostic_sites`: those that [`crate::select_diagnostic_sites`] chose for the terminal.
+    /// `is_bin` tells a binary crate from a library.
     pub fn build(
         crate_name: impl Into<String>,
+        is_bin: bool,
         graph: &CallGraph,
         result: &AnalysisResult,
         nodes: ReportNodes<'_>,
@@ -381,7 +383,7 @@ impl CrateReport {
         Self {
             schema_version: SCHEMA_VERSION,
             crate_name: crate_name.into(),
-            is_bin: false,
+            is_bin,
             functions,
             instances,
             diagnostics,
@@ -401,24 +403,6 @@ impl CrateReport {
                 .then(a.is_bin.cmp(&b.is_bin))
         });
         Ok(crates)
-    }
-
-    /// Reads the JSON file of `path`.
-    ///
-    /// # Errors
-    ///
-    /// When the file cannot be read or does not hold this document.
-    pub fn load_json(path: &Path) -> Result<Self, JsonFileError> {
-        json::load(path)
-    }
-
-    /// Writes the document to `path` as JSON, creating its directory.
-    ///
-    /// # Errors
-    ///
-    /// When the directory or the file cannot be written.
-    pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
-        json::save(self, path)
     }
 }
 
@@ -632,22 +616,6 @@ impl WorkspaceReport {
             })
             .collect()
     }
-
-    /// Reads the JSON file of `path`.
-    ///
-    /// # Errors
-    ///
-    /// When the file cannot be read or does not hold this document.
-    pub fn load_json(path: &Path) -> Result<Self, JsonFileError> {
-        json::load(path)
-    }
-
-    /// Writes the document to `path` as JSON, creating its directory.
-    ///
-    /// # Errors
-    ///
-    /// When the directory or the file cannot be written.
-    pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
-        json::save(self, path)
-    }
 }
+
+json::json_file_methods!(CrateReport, WorkspaceReport);

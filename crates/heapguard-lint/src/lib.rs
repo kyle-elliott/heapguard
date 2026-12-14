@@ -306,8 +306,9 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         }
 
         if report_wanted {
-            let mut report = CrateReport::build(
+            self.report = Some(CrateReport::build(
                 crate_name,
+                tcx.entry_fn(()).is_some(),
                 &analysis.graph,
                 &analysis.result,
                 ReportNodes {
@@ -317,9 +318,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     polymorphic_body_instances: &analysis.polymorphic_body_instances,
                 },
                 &diagnostic_sites,
-            );
-            report.is_bin = tcx.entry_fn(()).is_some();
-            self.report = Some(report);
+            ));
         }
         if self.config.cache_out_path.is_some() || self.config.cache_dir.is_some() {
             let mut cache = CrateSummaryCache::from_analysis(

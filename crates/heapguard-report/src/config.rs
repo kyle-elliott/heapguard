@@ -1,7 +1,7 @@
 //! Shared run configuration, filtering options, and CLI ↔ lint IPC protocol.
 
 use crate::diagnostic::LintCategory;
-use crate::json::{self, JsonFileError};
+use crate::json;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -233,24 +233,6 @@ impl LintRunConfig {
         }
     }
 
-    /// Reads the JSON configuration file at `path`.
-    ///
-    /// # Errors
-    ///
-    /// When the file cannot be read or parsed.
-    pub fn load_json(path: &Path) -> Result<Self, JsonFileError> {
-        json::load(path)
-    }
-
-    /// Writes the configuration as JSON to `path`, creating its parent directory.
-    ///
-    /// # Errors
-    ///
-    /// When the directory or file cannot be written.
-    pub fn save_json(&self, path: &Path) -> Result<(), JsonFileError> {
-        json::save(self, path)
-    }
-
     /// Overlays `HEAPGUARD_CONFIG_PATH` (if set) and the [`LEGACY_ENV_VARS`] onto `self`.
     pub fn overlay_env(&mut self) {
         if let Some(cfg_path) = std::env::var_os(CONFIG_PATH_ENV)
@@ -266,22 +248,23 @@ impl LintRunConfig {
     }
 }
 
+json::json_file_methods!(LintRunConfig);
+
 /// Canonical filename for a per-crate JSON report inside a report directory.
 #[must_use]
 pub fn report_file_name(crate_name: &str, is_bin: bool) -> String {
-    if is_bin {
-        format!("{crate_name}.bin.report.json")
-    } else {
-        format!("{crate_name}.report.json")
-    }
+    crate_file_name(crate_name, is_bin, "report")
 }
 
 /// Canonical filename for a per-crate JSON summary cache inside a cache directory.
 #[must_use]
 pub fn cache_file_name(crate_name: &str, is_bin: bool) -> String {
-    if is_bin {
-        format!("{crate_name}.bin.cache.json")
-    } else {
-        format!("{crate_name}.cache.json")
-    }
+    crate_file_name(crate_name, is_bin, "cache")
+}
+
+/// The name of the `kind` JSON file of a crate (`report`, `cache`): the binary target of a
+/// package has its own, beside the one of its library of the same name.
+fn crate_file_name(crate_name: &str, is_bin: bool, kind: &str) -> String {
+    let target = if is_bin { ".bin" } else { "" };
+    format!("{crate_name}{target}.{kind}.json")
 }
