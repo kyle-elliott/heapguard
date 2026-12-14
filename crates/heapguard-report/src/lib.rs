@@ -185,6 +185,68 @@ decode_instruction()
     }
 
     #[test]
+    fn summary_and_hotspots_count_each_lint_in_the_same_column() {
+        let diag = |category, call_edges| ExprReportEntry {
+            function: "decode".into(),
+            span: SourceSpan::default(),
+            category,
+            headline: String::new(),
+            witness: Vec::new(),
+            witness_locations: Vec::new(),
+            witness_tree: String::new(),
+            condition: None,
+            size: None,
+            call_edges,
+            cold: false,
+        };
+        let ws = WorkspaceReport::from_crates(vec![CrateReport {
+            schema_version: SCHEMA_VERSION,
+            crate_name: "decoder".into(),
+            is_bin: false,
+            functions: Vec::new(),
+            instances: Vec::new(),
+            diagnostics: vec![
+                diag(LintCategory::HeapAllocation, 0),
+                diag(LintCategory::HeapReallocation, 0),
+                diag(LintCategory::HeapConditionalAllocation, 0),
+                diag(LintCategory::HeapTransitiveAllocation, 2),
+                diag(LintCategory::HeapUnknownEffect, 0),
+                diag(LintCategory::HeapDeallocation, 0),
+            ],
+        }]);
+        let columns = |table: &str, row_start: &str| -> Vec<String> {
+            table
+                .lines()
+                .find(|line| line.starts_with(row_start))
+                .unwrap_or_else(|| panic!("no row `{row_start}` in:\n{table}"))
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        let summary = render_workspace_summary(&ws, false);
+        assert_eq!(
+            columns(&summary, "Crate"),
+            [
+                "Crate", "Funcs", "Free", "Direct", "Cond", "Trans", "Unknown"
+            ]
+        );
+        assert_eq!(
+            columns(&summary, "decoder"),
+            ["decoder", "0", "0", "2", "1", "1", "1"]
+        );
+        let hotspots = render_hotspots(&ws, 10);
+        assert_eq!(
+            columns(&hotspots, "Sites"),
+            ["Sites", "Direct", "Cond", "Trans", "Depth", "Function"]
+        );
+        assert_eq!(
+            columns(&hotspots, "    4"),
+            ["4", "2", "1", "1", "2", "decoder::decode"]
+        );
+    }
+
+    #[test]
     fn workspace_cha_index_merge_open_and_blanket_guards() {
         // The stable crate ids: `core_lib` defines the traits and `plat_a` implements them, both in
         // the workspace; `ext_lib` is a dependency outside it.

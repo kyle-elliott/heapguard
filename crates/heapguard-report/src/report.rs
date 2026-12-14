@@ -251,53 +251,7 @@ pub struct CrateReport {
     pub diagnostics: Vec<ExprReportEntry>,
 }
 
-/// Per-crate diagnostic and function tallies shared by summary and diff reports.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct CrateCounts {
-    pub(crate) funcs: usize,
-    pub(crate) free: usize,
-    pub(crate) direct: usize,
-    pub(crate) cond: usize,
-    pub(crate) trans: usize,
-    pub(crate) unknown: usize,
-}
-
-impl CrateCounts {
-    pub(crate) const fn alloc_diags(self) -> usize {
-        self.direct + self.cond + self.trans
-    }
-
-    pub(crate) const fn direct_cond(self) -> usize {
-        self.direct + self.cond
-    }
-}
-
 impl CrateReport {
-    /// Tallies functions and diagnostics for this crate (evaluating `free` against hot paths when
-    /// `ignore_cold` is set).
-    #[must_use]
-    pub(crate) fn counts(&self, ignore_cold: bool) -> CrateCounts {
-        let mut c = CrateCounts {
-            funcs: self.functions.len(),
-            free: self
-                .functions
-                .iter()
-                .filter(|f| f.is_allocation_free(ignore_cold))
-                .count(),
-            ..CrateCounts::default()
-        };
-        for d in &self.diagnostics {
-            match d.category {
-                LintCategory::HeapAllocation | LintCategory::HeapReallocation => c.direct += 1,
-                LintCategory::HeapConditionalAllocation => c.cond += 1,
-                LintCategory::HeapTransitiveAllocation => c.trans += 1,
-                LintCategory::HeapUnknownEffect => c.unknown += 1,
-                LintCategory::HeapDeallocation => {}
-            }
-        }
-        c
-    }
-
     #[must_use]
     /// The report of the local functions of `graph` except `nodes.skip` and of the
     /// `nodes.polymorphic_body_instances` of other crates' functions, marking those of

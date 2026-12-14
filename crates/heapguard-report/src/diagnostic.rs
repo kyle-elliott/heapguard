@@ -114,34 +114,30 @@ impl LintCategory {
         }
     }
 
-    #[must_use]
-    /// True for concrete allocation/reallocation diagnostics (excludes deallocations and unknowns).
-    pub const fn is_allocation(self) -> bool {
+    /// The column of the tables that counts a diagnostic of the lint.
+    pub(crate) const fn bucket(self) -> CategoryBucket {
         match self {
-            Self::HeapAllocation
-            | Self::HeapReallocation
-            | Self::HeapConditionalAllocation
-            | Self::HeapTransitiveAllocation => true,
-            Self::HeapDeallocation | Self::HeapUnknownEffect => false,
+            Self::HeapAllocation | Self::HeapReallocation => CategoryBucket::Direct,
+            Self::HeapConditionalAllocation => CategoryBucket::Conditional,
+            Self::HeapTransitiveAllocation => CategoryBucket::Transitive,
+            Self::HeapUnknownEffect => CategoryBucket::Unknown,
+            Self::HeapDeallocation => CategoryBucket::Deallocation,
         }
     }
 
     #[must_use]
-    /// True for direct, reallocation, or conditional allocation sites originating in the current
-    /// function.
-    pub const fn is_direct_or_conditional(self) -> bool {
-        match self {
-            Self::HeapAllocation | Self::HeapReallocation | Self::HeapConditionalAllocation => true,
-            Self::HeapTransitiveAllocation | Self::HeapDeallocation | Self::HeapUnknownEffect => {
-                false
-            }
-        }
+    /// True for concrete allocation/reallocation diagnostics (excludes deallocations and unknowns).
+    pub const fn is_allocation(self) -> bool {
+        matches!(
+            self.bucket(),
+            CategoryBucket::Direct | CategoryBucket::Conditional | CategoryBucket::Transitive
+        )
     }
 
     #[must_use]
     /// True for unresolved/unknown effect diagnostics.
     pub const fn is_unknown(self) -> bool {
-        matches!(self, Self::HeapUnknownEffect)
+        matches!(self.bucket(), CategoryBucket::Unknown)
     }
 
     #[must_use]
@@ -150,6 +146,22 @@ impl LintCategory {
     pub const fn blocks_deny_alloc(self) -> bool {
         self.is_allocation() || self.is_unknown()
     }
+}
+
+/// The column that counts a diagnostic in the tables of a workspace report: the summary, the
+/// hotspots and the diff ([`LintCategory::bucket`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CategoryBucket {
+    /// `Direct`: an allocation or a reallocation in the function itself.
+    Direct,
+    /// `Cond`: an allocation under a condition in the function itself.
+    Conditional,
+    /// `Trans`: an allocation in a callee.
+    Transitive,
+    /// `Unknown`: an effect that the analysis cannot resolve.
+    Unknown,
+    /// A deallocation, which no table counts.
+    Deallocation,
 }
 
 /// The allocation sites that become the expression diagnostics of a crate, in the terminal and in

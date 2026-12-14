@@ -1,6 +1,7 @@
 //! The comparison of two workspace reports: regressions and improvements by function.
 
 use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
+use crate::summary::{CrateCounts, crate_label};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -31,6 +32,25 @@ pub struct CrateDiff {
     pub unknown_before: usize,
     /// Unknown-effect diagnostics after.
     pub unknown_after: usize,
+}
+
+impl CrateDiff {
+    /// The row of `crate_name` with its counts `before` and `after`.
+    fn new(crate_name: String, before: CrateCounts, after: CrateCounts) -> Self {
+        Self {
+            crate_name,
+            funcs_before: before.funcs,
+            funcs_after: after.funcs,
+            free_before: before.free,
+            free_after: after.free,
+            alloc_diags_before: before.diagnostics.allocations(),
+            alloc_diags_after: after.diagnostics.allocations(),
+            direct_cond_before: before.diagnostics.direct_cond(),
+            direct_cond_after: after.diagnostics.direct_cond(),
+            unknown_before: before.diagnostics.unknown,
+            unknown_after: after.diagnostics.unknown,
+        }
+    }
 }
 
 /// Classification of a per-function allocation change between two reports.
@@ -101,8 +121,8 @@ impl ReportDiff {
     }
 }
 
-fn crate_counts(cr: Option<&CrateReport>) -> crate::report::CrateCounts {
-    cr.map_or_else(crate::report::CrateCounts::default, |c| c.counts(false))
+fn crate_counts(cr: Option<&CrateReport>) -> CrateCounts {
+    cr.map_or_else(CrateCounts::default, |c| CrateCounts::of(c, false))
 }
 
 fn diag_counts_by_fn<'a>(cr: &'a CrateReport) -> FxHashMap<&'a str, usize> {
@@ -142,10 +162,8 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
     all_keys.extend(after_map.keys().copied());
 
     let mut crates = Vec::with_capacity(all_keys.len());
-    let mut totals = CrateDiff {
-        crate_name: "TOTAL".to_owned(),
-        ..CrateDiff::default()
-    };
+    let mut total_before = CrateCounts::default();
+    let mut total_after = CrateCounts::default();
     let mut regressions = Vec::new();
     let mut improvements = Vec::new();
 
@@ -154,53 +172,10 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
         let a_cr = after_map.get(&key).copied();
         let cb = crate_counts(b_cr);
         let ca = crate_counts(a_cr);
-        let (fb, frb, adb, dcb, ub) = (
-            cb.funcs,
-            cb.free,
-            cb.alloc_diags(),
-            cb.direct_cond(),
-            cb.unknown,
-        );
-        let (fa, fra, ada, dca, ua) = (
-            ca.funcs,
-            ca.free,
-            ca.alloc_diags(),
-            ca.direct_cond(),
-            ca.unknown,
-        );
-
-        let has_both_targets =
-            all_keys.contains(&(name, false)) && all_keys.contains(&(name, true));
-        let label = if is_bin && has_both_targets {
-            format!("{name} (bin)")
-        } else {
-            name.to_owned()
-        };
-
-        let cd = CrateDiff {
-            crate_name: label.clone(),
-            funcs_before: fb,
-            funcs_after: fa,
-            free_before: frb,
-            free_after: fra,
-            alloc_diags_before: adb,
-            alloc_diags_after: ada,
-            direct_cond_before: dcb,
-            direct_cond_after: dca,
-            unknown_before: ub,
-            unknown_after: ua,
-        };
-        totals.funcs_before += fb;
-        totals.funcs_after += fa;
-        totals.free_before += frb;
-        totals.free_after += fra;
-        totals.alloc_diags_before += adb;
-        totals.alloc_diags_after += ada;
-        totals.direct_cond_before += dcb;
-        totals.direct_cond_after += dca;
-        totals.unknown_before += ub;
-        totals.unknown_after += ua;
-        crates.push(cd);
+        total_before += cb;
+        total_after += ca;
+        let label = crate_label(name, is_bin, || all_keys.contains(&(name, false)));
+        crates.push(CrateDiff::new(label.clone(), cb, ca));
 
         if let (Some(bc), Some(ac)) = (b_cr, a_cr) {
             let b_fns: FxHashMap<&str, &FunctionReportEntry> =
@@ -284,7 +259,7 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
 
     ReportDiff {
         crates,
-        totals,
+        totals: CrateDiff::new("TOTAL".to_owned(), total_before, total_after),
         regressions,
         improvements,
     }
