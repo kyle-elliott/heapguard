@@ -124,6 +124,16 @@ Witnesses in the JSON report (`witness_locations`, `primary_witness_locations`) 
 
 An incomplete function (`effects.incomplete`) also carries `unknown_witness` in the JSON report: the frames and locations of the shortest path to a call whose effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`). Its primary witness shows a known allocation first, so the effect card of a failed assertion prints both. When the unknown lies in another crate below a known allocation of its summary, the path ends at that crate's function, whose own entry names the call.
 
+### Close the traits of the workspace
+```bash
+# Resolve the `dyn` calls of the workspace's traits through their implementations in the workspace
+cargo-heapguard check --closed-world --workspace
+# Keep the methods of every trait named `Plugin` open
+cargo-heapguard check --closed-world --open-trait Plugin --workspace
+```
+
+`--closed-world` (`closed_world = true` in `heapguard.toml`) resolves a `dyn` call of a trait that a workspace member defines through the implementations of that trait in the workspace; the traits of dependencies stay open, as crates outside the workspace may implement them. `--open-trait` (`open_traits`) keeps traits open: its path matches whole `::` segments anywhere in the path of a trait method, so `Codec` keeps every method of `codec::Codec` and of `plugin::Codec` open but none of `Codecs`, and `Codec::encode` keeps only that method open.
+
 ### Inspect full inferred effects for any function
 ```bash
 cargo-heapguard inspect solver::solve -p heapguard-analysis

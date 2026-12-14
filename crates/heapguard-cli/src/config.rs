@@ -40,7 +40,7 @@ pub struct HeapGuardFileConfig {
     /// Callees trusted as allocation-free (`--assume-alloc-free`): functions, instances and call
     /// sites.
     pub assume_alloc_free: Vec<String>,
-    /// Trait path prefixes to keep open under `--closed-world`.
+    /// Traits to keep open under `--closed-world`, matched as `--open-trait` matches them.
     pub open_traits: Vec<String>,
     /// Function paths enforced as allocation-free on every `check` (`--assert-alloc-free`).
     pub assert_alloc_free: Vec<String>,

@@ -132,8 +132,10 @@ pub(crate) struct CommonArgs {
     #[arg(long)]
     pub(crate) closed_world: bool,
 
-    /// Trait path prefix(es) to keep open (unresolved) even under `--closed-world`
-    /// (e.g., dynamic plugin / SDK boundary traits).
+    /// Trait path(s) to keep open (unresolved) even under `--closed-world`, such as the traits of
+    /// a plugin or SDK boundary. The path matches whole `::` segments anywhere in the path of a
+    /// trait method: `Codec` keeps every method of `codec::Codec` and of `plugin::Codec` open but
+    /// none of `Codecs`, and `Codec::encode` keeps only that method open.
     #[arg(long = "open-trait")]
     pub(crate) open_traits: Vec<String>,
 
