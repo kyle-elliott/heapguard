@@ -369,19 +369,16 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         max_call_depth: common.resolved_max_depth(),
         max_fn_targets: common.resolved_max_fn_targets(),
         include_unwind_paths: common.include_unwind,
-        include_drops: true,
         skip_derive_macros: !common.include_derives,
         ignore_cold: filter.ignore_cold,
         no_unknown: filter.no_unknown,
         quiet: quiet_compiler,
         custom_allocators: common.custom_allocators.clone(),
         assume_alloc_free: common.assume_alloc_free.clone(),
-        report_path: None,
         report_dir: Some(report_dir.to_path_buf()),
-        cache_out_path: None,
         cache_dir: cache_dir.map(Path::to_path_buf),
-        summary_cache_paths: Vec::new(),
         cha_index_path: cha_index_path.map(Path::to_path_buf),
+        ..LintRunConfig::default()
     };
     let run_config_path = target_dir.join("run_config.json");
     run_config.save_json(&run_config_path)?;

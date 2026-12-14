@@ -9,9 +9,7 @@ mod runtime;
 
 use analysis::execute_analysis;
 use anyhow::{Context, Result};
-use args::{
-    CheckArgs, CommonArgs, DiffArgs, HotspotsArgs, InspectArgs, SummaryArgs, extend_unique,
-};
+use args::{CheckArgs, CommonArgs, DiffArgs, FilterArgs, HotspotsArgs, InspectArgs, SummaryArgs};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::HeapGuardFileConfig;
 use heapguard_report::{
@@ -136,31 +134,16 @@ fn run() -> Result<ExitCode> {
     }
 }
 
-fn load_and_merge_config(common: &mut CommonArgs) -> Result<Option<HeapGuardFileConfig>> {
-    if let Some((_path, cfg)) =
-        HeapGuardFileConfig::load(common.config.as_deref(), common.manifest_path.as_deref())?
-    {
-        common.merge_file_config(&cfg);
-        return Ok(Some(cfg));
-    }
-    Ok(None)
+/// The `heapguard.toml` of a command: `--config`, else the one beside the manifest.
+fn load_file_config(common: &CommonArgs) -> Result<Option<HeapGuardFileConfig>> {
+    HeapGuardFileConfig::load(common.config.as_deref(), common.manifest_path.as_deref())
 }
 
 fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
-    if let Some(cfg) = load_and_merge_config(&mut args.common)? {
-        args.deny_alloc |= cfg.deny_alloc;
-        args.no_unknown |= cfg.no_unknown;
-        args.ignore_cold |= cfg.ignore_cold;
-        extend_unique(&mut args.assert_alloc_free, cfg.assert_alloc_free);
-        extend_unique(
-            &mut args.assert_alloc_free_prefix,
-            cfg.assert_alloc_free_prefix,
-        );
+    if let Some(cfg) = load_file_config(&args.common)? {
+        args.merge_file_config(cfg);
     }
-    let filter = DiagnosticFilter {
-        ignore_cold: args.ignore_cold,
-        no_unknown: args.no_unknown,
-    };
+    let filter = args.filter.diagnostic_filter();
     let quiet = matches!(args.format, OutputFormat::Json | OutputFormat::Sarif);
     let report = execute_analysis(&args.common, filter, quiet)?;
 
@@ -319,11 +302,15 @@ fn holds_alloc_free<'a>(
     false
 }
 
-fn run_quiet_analysis(
-    common: &mut args::CommonArgs,
-) -> Result<(DiagnosticFilter, WorkspaceReport)> {
-    let filter =
-        load_and_merge_config(common)?.map_or_else(DiagnosticFilter::default, |cfg| cfg.filter());
+/// Runs the analysis of a command without diagnostics on the terminal, with the options of the
+/// command line and of `heapguard.toml`: only that one sets the filter of such a command.
+fn run_quiet_analysis(common: &mut CommonArgs) -> Result<(DiagnosticFilter, WorkspaceReport)> {
+    let mut filter = FilterArgs::default();
+    if let Some(cfg) = load_file_config(common)? {
+        filter.merge_file_config(&cfg);
+        common.merge_file_config(cfg);
+    }
+    let filter = filter.diagnostic_filter();
     let report = execute_analysis(common, filter, true)?;
     Ok((filter, report))
 }

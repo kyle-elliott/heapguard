@@ -2,9 +2,29 @@
 
 use crate::config::HeapGuardFileConfig;
 use crate::{AnalysisMode, DiffFormat, OutputFormat};
-use clap::Args;
-use heapguard_report::{DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_FN_TARGETS};
+use clap::{Args, ValueEnum};
+use heapguard_report::{DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_FN_TARGETS, DiagnosticFilter};
+use std::fmt::Display;
+use std::mem;
 use std::path::PathBuf;
+
+/// The Cargo profile of a run without `--profile` and without `profile` in `heapguard.toml`:
+/// the one `cargo check` builds when it gets no `--profile`.
+pub(crate) const DEFAULT_PROFILE: &str = "dev";
+
+/// The help of an option that `heapguard.toml` can also set: `text`, then the default that holds
+/// when neither sets it.
+fn help_with_default(text: &str, default: impl Display) -> String {
+    format!("{text} ({default} by default, or `heapguard.toml`)")
+}
+
+/// The help of `--mode`, with [`AnalysisMode::DEFAULT`] as the command line names it.
+fn mode_help() -> String {
+    let default = AnalysisMode::DEFAULT
+        .to_possible_value()
+        .expect("`AnalysisMode` skips no variant");
+    help_with_default("Analysis mode", format_args!("`{}`", default.get_name()))
+}
 
 /// Appends items from `items` into `dst` without introducing duplicates.
 pub(crate) fn extend_unique(dst: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
@@ -21,8 +41,7 @@ pub(crate) fn extend_unique(dst: &mut Vec<String>, items: impl IntoIterator<Item
     reason = "each bool is an independent command-line flag"
 )]
 pub(crate) struct CommonArgs {
-    /// Analysis mode (`fast`, `cached`, or `deep`). Defaults to `cached` (or `heapguard.toml`).
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help = mode_help())]
     pub(crate) mode: Option<AnalysisMode>,
 
     /// Path to target `Cargo.toml`.
@@ -69,9 +88,11 @@ pub(crate) struct CommonArgs {
     #[arg(long)]
     pub(crate) examples: bool,
 
-    /// The Cargo profile to analyze (`dev` by default, or `heapguard.toml`). `release` analyzes
-    /// the code that ships: `cfg(debug_assertions)` code is left out.
-    #[arg(long)]
+    #[arg(long, help = help_with_default(
+        "The Cargo profile to analyze: `release` analyzes the code that ships, without its \
+         `cfg(debug_assertions)` code",
+        format_args!("`{DEFAULT_PROFILE}`"),
+    ))]
     pub(crate) profile: Option<String>,
 
     /// Include compiler-generated `#[derive(...)]` macro implementations in diagnostics.
@@ -82,13 +103,17 @@ pub(crate) struct CommonArgs {
     #[arg(long)]
     pub(crate) include_unwind: bool,
 
-    /// Maximum interprocedural call depth (defaults to 32 or `heapguard.toml`).
-    #[arg(long)]
+    #[arg(long, help = help_with_default(
+        "Maximum interprocedural call depth",
+        DEFAULT_MAX_CALL_DEPTH,
+    ))]
     pub(crate) max_depth: Option<usize>,
 
-    /// The number of functions that one value may point to (defaults to 64 or
-    /// `heapguard.toml`): a call through a function pointer of a larger table stays unknown.
-    #[arg(long)]
+    #[arg(long, help = help_with_default(
+        "The number of functions that one value may point to: a call through a function pointer \
+         of a larger table stays unknown",
+        DEFAULT_MAX_FN_TARGETS,
+    ))]
     pub(crate) max_fn_targets: Option<usize>,
 
     /// Additional custom allocator function path(s) to treat as Layer 1 terminals.
@@ -141,14 +166,16 @@ impl CommonArgs {
     /// The directory of the analyzed profile under a target directory, as Cargo names it:
     /// `debug` for `dev` and `test`, `release` for `release` and `bench`, else the profile name.
     pub(crate) fn profile_dir(&self) -> &str {
-        match self.profile.as_deref() {
-            None | Some("dev" | "test") => "debug",
-            Some("release" | "bench") => "release",
-            Some(other) => other,
+        match self.profile.as_deref().unwrap_or(DEFAULT_PROFILE) {
+            "dev" | "test" => "debug",
+            "release" | "bench" => "release",
+            other => other,
         }
     }
 
-    pub(crate) fn merge_file_config(&mut self, cfg: &HeapGuardFileConfig) {
+    /// Merges the options of `heapguard.toml` that every command has; the command line takes
+    /// precedence, and the lists add up.
+    pub(crate) fn merge_file_config(&mut self, cfg: HeapGuardFileConfig) {
         if self.mode.is_none() {
             self.mode = cfg.mode;
         }
@@ -159,23 +186,49 @@ impl CommonArgs {
             self.max_fn_targets = cfg.max_fn_targets;
         }
         if self.profile.is_none() {
-            self.profile.clone_from(&cfg.profile);
+            self.profile = cfg.profile;
         }
         self.closed_world |= cfg.closed_world;
         self.include_derives |= cfg.include_derives;
         self.include_unwind |= cfg.include_unwind;
         self.all_features |= cfg.all_features;
         self.no_default_features |= cfg.no_default_features;
-        extend_unique(&mut self.features, cfg.features.iter().cloned());
-        extend_unique(
-            &mut self.custom_allocators,
-            cfg.custom_allocators.iter().cloned(),
-        );
-        extend_unique(
-            &mut self.assume_alloc_free,
-            cfg.assume_alloc_free.iter().cloned(),
-        );
-        extend_unique(&mut self.open_traits, cfg.open_traits.iter().cloned());
+        extend_unique(&mut self.features, cfg.features);
+        extend_unique(&mut self.custom_allocators, cfg.custom_allocators);
+        extend_unique(&mut self.assume_alloc_free, cfg.assume_alloc_free);
+        extend_unique(&mut self.open_traits, cfg.open_traits);
+    }
+}
+
+/// The options that leave diagnostics out of the report and the gates: flags of `check`, and
+/// options of `heapguard.toml` for every command.
+#[derive(Args, Debug, Clone, Copy, Default)]
+pub(crate) struct FilterArgs {
+    /// Exclude `heap_unknown_effect` diagnostics from reports and `--deny-alloc` gates.
+    #[arg(long)]
+    pub(crate) no_unknown: bool,
+
+    /// Leave out cold effects: those that run only on the way to a panic or an `Err` return
+    /// (`return Err(..)`, `?`, `map_err`/`ok_or_else` closures), or in a `#[cold]` function of a
+    /// non-standard crate. They drop out of the report, `--deny-alloc` and the allocation-free
+    /// assertions.
+    #[arg(long)]
+    pub(crate) ignore_cold: bool,
+}
+
+impl FilterArgs {
+    /// Merges the filter options of `heapguard.toml`.
+    pub(crate) const fn merge_file_config(&mut self, cfg: &HeapGuardFileConfig) {
+        self.no_unknown |= cfg.no_unknown;
+        self.ignore_cold |= cfg.ignore_cold;
+    }
+
+    /// The filter that the lint and the gates apply.
+    pub(crate) const fn diagnostic_filter(self) -> DiagnosticFilter {
+        DiagnosticFilter {
+            ignore_cold: self.ignore_cold,
+            no_unknown: self.no_unknown,
+        }
     }
 }
 
@@ -208,16 +261,26 @@ pub(crate) struct CheckArgs {
     #[arg(long)]
     pub(crate) deny_alloc: bool,
 
-    /// Exclude `heap_unknown_effect` diagnostics from reports and `--deny-alloc` gates.
-    #[arg(long)]
-    pub(crate) no_unknown: bool,
+    #[command(flatten)]
+    pub(crate) filter: FilterArgs,
+}
 
-    /// Leave out cold effects: those that run only on the way to a panic or an `Err` return
-    /// (`return Err(..)`, `?`, `map_err`/`ok_or_else` closures), or in a `#[cold]` function of a
-    /// non-standard crate. They drop out of the report, `--deny-alloc` and the allocation-free
-    /// assertions.
-    #[arg(long)]
-    pub(crate) ignore_cold: bool,
+impl CheckArgs {
+    /// Merges the options of `heapguard.toml`; the command line takes precedence, and the lists
+    /// add up.
+    pub(crate) fn merge_file_config(&mut self, mut cfg: HeapGuardFileConfig) {
+        self.filter.merge_file_config(&cfg);
+        self.deny_alloc |= cfg.deny_alloc;
+        extend_unique(
+            &mut self.assert_alloc_free,
+            mem::take(&mut cfg.assert_alloc_free),
+        );
+        extend_unique(
+            &mut self.assert_alloc_free_prefix,
+            mem::take(&mut cfg.assert_alloc_free_prefix),
+        );
+        self.common.merge_file_config(cfg);
+    }
 }
 
 #[derive(Args, Debug)]

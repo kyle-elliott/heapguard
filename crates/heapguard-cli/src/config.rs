@@ -2,7 +2,6 @@
 
 use crate::AnalysisMode;
 use anyhow::{Context, Result};
-use heapguard_report::DiagnosticFilter;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +14,7 @@ use std::path::{Path, PathBuf};
     reason = "each bool is an independent option of `heapguard.toml`"
 )]
 pub struct HeapGuardFileConfig {
-    /// Default analysis mode: `"fast"`, `"cached"`, or `"deep"`.
+    /// The analysis mode (`--mode`): `"fast"`, `"cached"`, or `"deep"`.
     pub mode: Option<AnalysisMode>,
     /// Enable workspace `--closed-world` CHA by default.
     pub closed_world: bool,
@@ -34,7 +33,7 @@ pub struct HeapGuardFileConfig {
     pub all_features: bool,
     /// Disable default Cargo features.
     pub no_default_features: bool,
-    /// The Cargo profile to analyze (`--profile`), `dev` when unset.
+    /// The Cargo profile to analyze (`--profile`, with its default when unset).
     pub profile: Option<String>,
     /// Additional custom allocator function paths (Layer 1 terminals).
     pub custom_allocators: Vec<String>,
@@ -57,21 +56,9 @@ pub struct HeapGuardFileConfig {
 }
 
 impl HeapGuardFileConfig {
-    /// Diagnostic filter implied by `ignore_cold` and `no_unknown`.
-    #[must_use]
-    pub const fn filter(&self) -> DiagnosticFilter {
-        DiagnosticFilter {
-            ignore_cold: self.ignore_cold,
-            no_unknown: self.no_unknown,
-        }
-    }
-
     /// Load configuration from an explicit `--config` path, or auto-discover `heapguard.toml`
     /// in the manifest directory / workspace root.
-    pub fn load(
-        explicit: Option<&Path>,
-        manifest_path: Option<&Path>,
-    ) -> Result<Option<(PathBuf, Self)>> {
+    pub fn load(explicit: Option<&Path>, manifest_path: Option<&Path>) -> Result<Option<Self>> {
         let path = if let Some(p) = explicit {
             p.to_path_buf()
         } else {
@@ -93,6 +80,6 @@ impl HeapGuardFileConfig {
             .with_context(|| format!("failed to read config file `{}`", path.display()))?;
         let cfg: Self = toml::from_str(&content)
             .with_context(|| format!("failed to parse TOML config `{}`", path.display()))?;
-        Ok(Some((path, cfg)))
+        Ok(Some(cfg))
     }
 }
