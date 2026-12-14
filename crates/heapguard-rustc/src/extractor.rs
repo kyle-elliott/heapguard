@@ -20,7 +20,7 @@ use crate::cold::mark_cold_only_closures;
 use crate::indirect::{CrateIndirectIndex, ParamSpec, SpecContext, format_spec_suffix};
 use crate::rustc_util::{
     apply_cached_summary, canonical_def_key, is_analyzable_body_owner, is_proc_macro_crate,
-    is_stdlib_crate,
+    is_stdlib_crate, polymorphic_instance,
 };
 use crate::span::to_source_span;
 use facts::{build_call_type_context, has_alloc_free_marker, is_known_pure_stdlib};
@@ -44,7 +44,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{CoroutineKind, CoroutineSource};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::ty::{GenericArgs, Instance, InstanceKind, TyCtxt, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{Instance, InstanceKind, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::Span;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -268,9 +268,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 self.alloc_free_owners.insert(local_def_id);
             }
 
-            let args = GenericArgs::identity_for_item(self.tcx, def_id);
-            let instance = Instance::new_raw(def_id, args);
-            let typing_env = TypingEnv::non_body_analysis(self.tcx, def_id);
+            let (instance, typing_env) = polymorphic_instance(self.tcx, def_id);
             let node_id = self.register_instance(instance, typing_env, true, &[]);
             self.local_nodes.insert(local_def_id, node_id);
             self.enqueue(node_id, instance, typing_env, 0, SpecContext::new(), 0);

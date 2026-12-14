@@ -18,8 +18,8 @@ use crate::indirect::{
     format_spec_suffix, lazy_static_init_fns,
 };
 use crate::rustc_util::{
-    apply_cached_summary, canonical_def_key, instantiate_ty, is_concrete_monomorphic,
-    operand_plain_local, resolve_env,
+    apply_cached_summary, canonical_def_key, identity_instance_env, instantiate_ty,
+    is_concrete_monomorphic, operand_plain_local, resolve_env,
 };
 use heapguard_analysis::{CallTarget, NodeId};
 use heapguard_models::{
@@ -123,18 +123,15 @@ impl Resolved<'_> {
     }
 }
 
-/// The typing environment of an instance: monomorphized when its arguments are concrete.
+/// The typing environment of an instance that a function pointer reaches: that of its declaration
+/// for a polymorphic instance (the indirect index normalizes the polymorphic functions of its
+/// tables to them), otherwise monomorphized when its arguments are concrete.
 fn instance_env<'tcx>(
     tcx: TyCtxt<'tcx>,
     inst: Instance<'tcx>,
     caller_env: TypingEnv<'tcx>,
 ) -> TypingEnv<'tcx> {
-    // Whole-crate indirect-index entries normalize polymorphic fn items to their own identity
-    // `GenericArgs`, whose parameters belong to `inst`'s own `ParamEnv` rather than `caller_env`.
-    if inst.args.has_param() && inst.args == GenericArgs::identity_for_item(tcx, inst.def_id()) {
-        return TypingEnv::non_body_analysis(tcx, inst.def_id());
-    }
-    resolve_env(inst.args, caller_env).0
+    identity_instance_env(tcx, inst).unwrap_or_else(|| resolve_env(inst.args, caller_env).0)
 }
 
 impl<'tcx> MirExtractor<'_, 'tcx> {

@@ -12,7 +12,7 @@
 
 use crate::rustc_util::{
     canonical_def_key, is_private_in_defining_crate, is_smart_ptr_adt, is_sysroot_crate,
-    resolve_env,
+    polymorphic_instance, resolve_env,
 };
 use heapguard_analysis::{AnalysisResult, CallGraph, IncompleteReason, NodeId};
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
@@ -405,7 +405,7 @@ pub fn resolve_visible_cha_targets<'tcx>(
         ) {
             ImplMethod::Resolved(inst, env, _) => (inst, env),
             ImplMethod::Incompatible => continue,
-            ImplMethod::Unconstrained => polymorphic_method(
+            ImplMethod::Unconstrained => polymorphic_instance(
                 tcx,
                 tcx.impl_item_implementor_ids(impl_def_id)
                     .get(&callee_def_id)
@@ -422,16 +422,6 @@ pub fn resolve_visible_cha_targets<'tcx>(
         }
     }
     VisibleChaTargets::Resolved { targets, crates }
-}
-
-/// The polymorphic method `method` with its own parameters, and its typing environment: the
-/// method of a generic impl whose parameters a call does not determine, or the default method of
-/// a trait for every impl that inherits it.
-fn polymorphic_method(tcx: TyCtxt<'_>, method: DefId) -> (Instance<'_>, TypingEnv<'_>) {
-    (
-        Instance::new_raw(method, GenericArgs::identity_for_item(tcx, method)),
-        TypingEnv::non_body_analysis(tcx, method),
-    )
 }
 
 /// The trait default methods that the local impls of non-stdlib traits inherit, by the key of the
@@ -511,7 +501,7 @@ pub fn discover_inherited_default_methods(
                     .filter(|inst| !matches!(inst.def, InstanceKind::Virtual(_, _)));
                 let (inst, env) = match instance {
                     Some(inst) => (inst, env),
-                    None => polymorphic_method(tcx, tm.def_id),
+                    None => polymorphic_instance(tcx, tm.def_id),
                 };
                 out.push((canonical_def_key(tcx, tm.def_id), impl_def_id, inst, env));
             }

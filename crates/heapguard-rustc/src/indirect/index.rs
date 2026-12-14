@@ -10,7 +10,7 @@ use super::{
 };
 use crate::rustc_util::{
     call_fn_def_id, instantiate_ty, is_analyzable_body_kind, is_analyzable_body_owner,
-    is_concrete_monomorphic, is_private_in_defining_crate, is_sysroot_crate,
+    is_concrete_monomorphic, is_private_in_defining_crate, is_sysroot_crate, polymorphic_instance,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
@@ -20,7 +20,7 @@ use rustc_middle::mir::{
     self, AggregateKind, BasicBlockData, Body, ConstOperand, InlineAsmOperand, Local, Location,
     Operand, Place, Rvalue, StatementKind, Terminator, TerminatorKind,
 };
-use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::{Span, sym};
 use std::cell::RefCell;
 
@@ -359,9 +359,9 @@ impl<'tcx> IndexBuilder<'tcx> {
         }
     }
 
-    /// Normalizes fn instances stored in whole-crate tables so polymorphic non-closure items
-    /// carry their own identity `GenericArgs` (pairing cleanly with
-    /// `TypingEnv::non_body_analysis(tcx, def_id)`).
+    /// Normalizes fn instances stored in whole-crate tables so a polymorphic item other than a
+    /// closure is its [`polymorphic_instance`], which a call through the table resolves in the
+    /// environment of its declaration; a polymorphic closure makes the entry unknown.
     pub(super) fn join_table_fns<K: Eq + std::hash::Hash>(
         tcx: TyCtxt<'tcx>,
         map: &mut FxHashMap<K, FnPtrLattice<'tcx>>,
@@ -376,12 +376,7 @@ impl<'tcx> IndexBuilder<'tcx> {
             } else if let ty::InstanceKind::Item(def_id) = inst.def
                 && !tcx.is_closure_like(def_id)
             {
-                // `GenericArgs::identity_for_item` on a closure replaces its signature slot with
-                // a raw `TyKind::Param`, so never normalize closure instances that way.
-                normalized.push(Instance::new_raw(
-                    def_id,
-                    GenericArgs::identity_for_item(tcx, def_id),
-                ));
+                normalized.push(polymorphic_instance(tcx, def_id).0);
             } else {
                 map.insert(key, FnPtrLattice::Unknown);
                 return;
@@ -428,8 +423,7 @@ impl<'tcx> IndexBuilder<'tcx> {
     /// closed struct fields.
     fn scan_mir_body(&mut self, def_id: DefId, body: &Body<'tcx>, is_const_like: bool) {
         let tcx = self.tcx;
-        let instance = Instance::new_raw(def_id, GenericArgs::identity_for_item(tcx, def_id));
-        let typing_env = TypingEnv::non_body_analysis(tcx, def_id);
+        let (instance, typing_env) = polymorphic_instance(tcx, def_id);
         let scanned = ScannedBody {
             instance,
             typing_env,

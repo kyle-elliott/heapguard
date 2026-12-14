@@ -257,6 +257,34 @@ pub(crate) fn instantiate_ty<'tcx>(
         .ok()
 }
 
+/// The polymorphic instance of `def_id`, whose arguments are its own parameters
+/// (`GenericArgs::identity_for_item`), and the typing environment of its declaration, where those
+/// parameters are in scope: the instance that stands for every instance of a generic function, a
+/// generic impl's method that a call does not determine, or a trait's default method.
+///
+/// On a closure, the identity arguments make its kind, signature and upvar types raw parameters:
+/// such an instance serves the analysis of the closure's own body, but not as a function value
+/// whose signature a call matches.
+pub(crate) fn polymorphic_instance(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+) -> (Instance<'_>, TypingEnv<'_>) {
+    (
+        Instance::new_raw(def_id, GenericArgs::identity_for_item(tcx, def_id)),
+        TypingEnv::non_body_analysis(tcx, def_id),
+    )
+}
+
+/// The typing environment of `inst` when it is a [`polymorphic_instance`] of a generic item: its
+/// parameters belong to the declaration of `inst`, not to a caller's environment.
+pub(crate) fn identity_instance_env<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    inst: Instance<'tcx>,
+) -> Option<TypingEnv<'tcx>> {
+    (inst.args.has_param() && inst.args == GenericArgs::identity_for_item(tcx, inst.def_id()))
+        .then(|| TypingEnv::non_body_analysis(tcx, inst.def_id()))
+}
+
 /// Selects `TypingEnv::fully_monomorphized()` when `args` is concrete/monomorphic, otherwise
 /// `fallback_env`. Also returns whether `args` is monomorphic.
 pub(crate) fn resolve_env<'tcx>(
