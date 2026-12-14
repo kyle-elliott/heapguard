@@ -92,6 +92,16 @@ impl AddAssign for CrateCounts {
     }
 }
 
+/// The label of the crate `name` of `report` ([`crate_label`]).
+fn workspace_crate_label(report: &WorkspaceReport, name: &str, is_bin: bool) -> String {
+    crate_label(name, is_bin, || {
+        report
+            .crates
+            .iter()
+            .any(|c| c.crate_name == name && !c.is_bin)
+    })
+}
+
 /// The name of a crate in the tables: `name (bin)` for a binary crate when `has_library` says
 /// that the report also holds a library crate of the same name, else `name`.
 pub(crate) fn crate_label(name: &str, is_bin: bool, has_library: impl FnOnce() -> bool) -> String {
@@ -267,12 +277,7 @@ pub fn render_workspace_summary(report: &WorkspaceReport, ignore_cold: bool) -> 
 
     let mut total = CrateCounts::default();
     for c in &report.crates {
-        let label = crate_label(&c.crate_name, c.is_bin, || {
-            report
-                .crates
-                .iter()
-                .any(|other| other.crate_name == c.crate_name && !other.is_bin)
-        });
+        let label = workspace_crate_label(report, &c.crate_name, c.is_bin);
         let counts = CrateCounts::of(c, ignore_cold);
         total += counts;
         row(&mut out, &label, counts);
@@ -328,10 +333,11 @@ pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
         out,
         "--------------------------------------------------------------------------------"
     );
-    for ((krate, _, func), (counts, max_depth)) in ranked.into_iter().take(top_n) {
+    for ((krate, is_bin, func), (counts, max_depth)) in ranked.into_iter().take(top_n) {
+        let label = workspace_crate_label(report, krate, is_bin);
         let _ = writeln!(
             out,
-            "{:>5}  {:>6}  {:>6}  {:>6}  {max_depth:>5}  {krate}::{func}",
+            "{:>5}  {:>6}  {:>6}  {:>6}  {max_depth:>5}  {label}::{func}",
             counts.allocations(),
             counts.direct,
             counts.cond,
