@@ -14,7 +14,7 @@ use crate::indirect::{
 };
 use crate::rustc_util::{
     apply_cached_summary, canonical_def_key, identity_instance_env, instantiate_ty,
-    is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
+    instantiated_fn_sig, is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
 };
 use heapguard_analysis::{CallTarget, NodeId};
 use heapguard_models::{
@@ -26,7 +26,7 @@ use rustc_middle::mir::{Body, Operand};
 use rustc_middle::ty::{
     self, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
 };
-use rustc_span::{Span, Spanned};
+use rustc_span::{Span, Spanned, sym};
 
 /// One call terminator of a body that the walk resolves.
 pub(super) struct CallSite<'a, 'tcx> {
@@ -558,6 +558,20 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         callee_env: TypingEnv<'tcx>,
     ) -> Resolved<'tcx> {
         if is_intrinsic(callee_inst) {
+            // `catch_unwind(try_fn, data, catch_fn)` calls `try_fn(data)`, the function that
+            // calls the closure of `std::panic::catch_unwind`. `catch_fn` only takes the payload
+            // of a panic, like the rest of the unwind machinery of `std::panicking`.
+            if self
+                .tcx
+                .intrinsic(callee_inst.def_id())
+                .is_some_and(|intrinsic| intrinsic.name == ty::Intrinsic::Rustc(sym::catch_unwind))
+                && let Some(try_fn) = site.args.first()
+                && let Some(&try_fn_ty) =
+                    instantiated_fn_sig(self.tcx, callee_inst).inputs().first()
+            {
+                let try_site = CallSite { args: &[], ..*site };
+                return self.resolve_fn_pointer(&try_site, &try_fn.node, try_fn_ty);
+            }
             let def_path = self.names.model_path(callee_inst.def_id());
             let ext = classify_extended_effects(
                 &def_path,

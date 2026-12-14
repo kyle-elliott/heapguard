@@ -264,6 +264,22 @@ LL |     std::sync::Arc::make_mut(a).len()
    = note: condition: input-dependent
    = note: allocation size: 24 bytes
 
+warning: Transitive allocation · 3 call edges
+  --> $DIR/core_and_callback_soundness.rs:106:5
+   |
+LL |     std::panic::catch_unwind(|| Box::new(x))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           catch_unwind_boxes()
+             └─ std::panic::catch_unwind::<{closure@$DIR/core_and_callback_soundness.rs:106:30: 106:32}, std::boxed::Box<u64>>()
+                  └─ std::panicking::catch_unwind::do_call::<{closure@$DIR/core_and_callback_soundness.rs:106:30: 106:32}, std::boxed::Box<u64>>()
+                       └─ catch_unwind_boxes::{closure#0}()
+                            └─ std::boxed::Box::<u64>::new()
+                                 └─ alloc::alloc::exchange_malloc()
+                                      └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
 warning: Heap allocation · 8 bytes
   --> $DIR/core_and_callback_soundness.rs:30:24
    |
@@ -316,5 +332,18 @@ LL |     v.resize_with(4, || Box::new(1u64));
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: 22 warnings emitted
+warning: Heap allocation · 8 bytes
+  --> $DIR/core_and_callback_soundness.rs:106:33
+   |
+LL |     std::panic::catch_unwind(|| Box::new(x))
+   |                                 ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           catch_unwind_boxes::{closure#0}()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: 24 warnings emitted
 

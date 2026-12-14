@@ -1,6 +1,6 @@
 //! Soundness of generic `core` calls (`Into`, `Default`, `mem::take`, `Iterator::count`,
-//! `FromResidual`, `fmt::Write`) and modeled stdlib callbacks/clones (`in_place_collect`, ZST
-//! `Vec<()>` ops, preallocated `resize` / `resize_with` / `extend_from_slice`, `Arc::make_mut`).
+//! `FromResidual`, `fmt::Write`) and stdlib callbacks/clones (`in_place_collect`, ZST `Vec<()>`
+//! ops, preallocated `resize`/`resize_with`/`extend_from_slice`, `Arc::make_mut`, `catch_unwind`).
 #![crate_type = "lib"]
 
 use core::fmt::Write as _;
@@ -98,4 +98,10 @@ pub fn write_into_string(s: &mut String, x: u32) {
 /// the call.
 pub fn make_mut_clones_shared_payload(a: &mut std::sync::Arc<Vec<String>>) -> usize {
     std::sync::Arc::make_mut(a).len()
+}
+
+/// `catch_unwind` calls its closure through the function pointer that it passes to the
+/// `catch_unwind` intrinsic: the `Box` of the closure is an allocation of the caller.
+pub fn catch_unwind_boxes(x: u64) -> std::thread::Result<Box<u64>> {
+    std::panic::catch_unwind(|| Box::new(x))
 }
