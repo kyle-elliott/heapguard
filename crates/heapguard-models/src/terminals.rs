@@ -80,6 +80,9 @@ pub fn normalize_def_path_cow(raw: &str) -> Cow<'_, str> {
         && !trimmed.contains(['<', '>', ' '])
         && !trimmed.contains("::_private::")
         && !trimmed.contains(":::")
+        && !ALLOC_REEXPORTS
+            .iter()
+            .any(|(reexport, _)| trimmed.starts_with(reexport))
     {
         return Cow::Borrowed(trimmed);
     }
@@ -124,58 +127,88 @@ fn canonicalize_std_prefix_in_place(mut path: String) -> String {
 
     // Rustc's `def_path_str` prints `std::` re-exports when compiling against `std`,
     // whereas `no_std` / `alloc` crates print `alloc::` / `core::`. Canonicalize both.
-    if path.starts_with("std::") {
-        for (from, to) in [
-            ("std::boxed::", "alloc::boxed::"),
-            ("std::vec::", "alloc::vec::"),
-            ("std::string::", "alloc::string::"),
-            ("std::sync::Arc::", "alloc::sync::Arc::"),
-            ("std::rc::Rc::", "alloc::rc::Rc::"),
-            ("std::borrow::Cow::", "alloc::borrow::Cow::"),
-            (
-                "std::collections::VecDeque::",
-                "alloc::collections::vec_deque::VecDeque::",
-            ),
-            (
-                "std::collections::BTreeMap::",
-                "alloc::collections::btree::map::BTreeMap::",
-            ),
-            (
-                "std::collections::BTreeSet::",
-                "alloc::collections::btree::set::BTreeSet::",
-            ),
-            (
-                "std::collections::BinaryHeap::",
-                "alloc::collections::binary_heap::BinaryHeap::",
-            ),
-            (
-                "std::collections::HashMap::",
-                "std::collections::hash::map::HashMap::",
-            ),
-            (
-                "std::collections::HashSet::",
-                "std::collections::hash::set::HashSet::",
-            ),
-            ("std::ffi::c_str::", "alloc::ffi::c_str::"),
-            ("std::str::", "alloc::str::"),
-            ("std::slice::", "alloc::slice::"),
-            ("std::alloc::Global::", "alloc::alloc::Global::"),
-            ("std::alloc::Allocator::", "core::alloc::Allocator::"),
-            ("std::alloc::GlobalAlloc::", "core::alloc::GlobalAlloc::"),
-            (
-                "std::iter::Iterator::",
-                "core::iter::traits::iterator::Iterator::",
-            ),
-            ("std::fmt::format", "alloc::fmt::format"),
-        ] {
-            if path.starts_with(from) {
-                path.replace_range(..from.len(), to);
-                return path;
-            }
-        }
+    let reexports: &[(&str, &str)] = if path.starts_with("std::") {
+        &STD_REEXPORTS
+    } else {
+        &ALLOC_REEXPORTS
+    };
+    if let Some(&(reexport, defining)) = reexports
+        .iter()
+        .find(|(reexport, _)| path.starts_with(reexport))
+    {
+        path.replace_range(..reexport.len(), defining);
     }
     path
 }
+
+/// The re-exports of the `std` facade that a `std` crate prints for items of `alloc`, `core` and
+/// private modules of `std`, each with the defining path that the models name.
+const STD_REEXPORTS: [(&str, &str); 21] = [
+    ("std::boxed::", "alloc::boxed::"),
+    ("std::vec::", "alloc::vec::"),
+    ("std::string::", "alloc::string::"),
+    ("std::sync::Arc::", "alloc::sync::Arc::"),
+    ("std::rc::Rc::", "alloc::rc::Rc::"),
+    ("std::borrow::Cow::", "alloc::borrow::Cow::"),
+    (
+        "std::collections::VecDeque::",
+        "alloc::collections::vec_deque::VecDeque::",
+    ),
+    (
+        "std::collections::BTreeMap::",
+        "alloc::collections::btree::map::BTreeMap::",
+    ),
+    (
+        "std::collections::BTreeSet::",
+        "alloc::collections::btree::set::BTreeSet::",
+    ),
+    (
+        "std::collections::BinaryHeap::",
+        "alloc::collections::binary_heap::BinaryHeap::",
+    ),
+    (
+        "std::collections::HashMap::",
+        "std::collections::hash::map::HashMap::",
+    ),
+    (
+        "std::collections::HashSet::",
+        "std::collections::hash::set::HashSet::",
+    ),
+    ("std::ffi::c_str::", "alloc::ffi::c_str::"),
+    ("std::ffi::CString::", "alloc::ffi::c_str::CString::"),
+    ("std::str::", "alloc::str::"),
+    ("std::slice::", "alloc::slice::"),
+    ("std::alloc::Global::", "alloc::alloc::Global::"),
+    ("std::alloc::Allocator::", "core::alloc::Allocator::"),
+    ("std::alloc::GlobalAlloc::", "core::alloc::GlobalAlloc::"),
+    (
+        "std::iter::Iterator::",
+        "core::iter::traits::iterator::Iterator::",
+    ),
+    ("std::fmt::format", "alloc::fmt::format"),
+];
+
+/// The re-exports of the `alloc` facade that a `no_std` crate prints for the items of
+/// [`STD_REEXPORTS`] whose defining path differs, each with that defining path.
+const ALLOC_REEXPORTS: [(&str, &str); 5] = [
+    (
+        "alloc::collections::VecDeque::",
+        "alloc::collections::vec_deque::VecDeque::",
+    ),
+    (
+        "alloc::collections::BTreeMap::",
+        "alloc::collections::btree::map::BTreeMap::",
+    ),
+    (
+        "alloc::collections::BTreeSet::",
+        "alloc::collections::btree::set::BTreeSet::",
+    ),
+    (
+        "alloc::collections::BinaryHeap::",
+        "alloc::collections::binary_heap::BinaryHeap::",
+    ),
+    ("alloc::ffi::CString::", "alloc::ffi::c_str::CString::"),
+];
 
 fn push_char_collapsed(out: &mut String, ch: char) {
     if ch == ' ' {

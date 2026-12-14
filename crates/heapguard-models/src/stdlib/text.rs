@@ -250,7 +250,6 @@ impl Query<'_> {
                 | "std::io::_eprint"
                 | "std::io::stdio::_print"
                 | "std::io::stdio::_eprint"
-                | "std::ffi::CString::new"
                 | "alloc::ffi::c_str::CString::new"
         ) || (self.def_path.starts_with("<std::fs::ReadDir as ")
             && self.def_path.ends_with("::next"))

@@ -651,12 +651,7 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
     if krate == Some(SysrootCrate::Alloc)
         && matches!(
             def_path,
-            "alloc::ffi::c_str::CString::_from_vec_unchecked"
-                | "alloc::ffi::CString::_from_vec_unchecked"
-                | "alloc::ffi::c_str::CString::into_bytes"
-                | "alloc::ffi::CString::into_bytes"
-                | "alloc::wtf8::Wtf8Buf::into_string"
-                | "alloc::raw_vec::handle_error"
+            "alloc::wtf8::Wtf8Buf::into_string" | "alloc::raw_vec::handle_error"
         )
     {
         return true;
@@ -811,6 +806,8 @@ fn is_known_pure_normalized_stdlib(norm: &str) -> bool {
             | "alloc::boxed::Box::deref_mut"
             | "alloc::sync::Arc::deref"
             | "alloc::rc::Rc::deref"
+            | "alloc::ffi::c_str::CString::_from_vec_unchecked"
+            | "alloc::ffi::c_str::CString::into_bytes"
             | "std::fs::File::set_times"
             | "std::fs::File::try_clone"
             | "std::sys::fs::windows::File::read_vectored"

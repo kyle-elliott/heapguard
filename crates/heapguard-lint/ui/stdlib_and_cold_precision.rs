@@ -99,3 +99,9 @@ impl PartialEq for BoxedKey {
 pub fn get_boxed_key(map: &std::collections::HashMap<BoxedKey, u64>, key: u64) -> Option<u64> {
     map.get(&BoxedKey(key)).copied()
 }
+
+/// `CString::into_bytes` hands out the buffer of the string without its nul byte: the
+/// re-export path that a `std` crate prints names the same function as the one of `alloc`.
+pub fn cstring_into_bytes(c: std::ffi::CString) -> Vec<u8> {
+    c.into_bytes()
+}

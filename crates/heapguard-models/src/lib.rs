@@ -76,6 +76,23 @@ mod tests {
             normalize_def_path("std::str::<impl str>::to_lowercase"),
             "alloc::str::to_lowercase"
         );
+        // A `std` crate prints an item of `alloc` under the re-export of `std`, a `no_std` crate
+        // under the re-export of `alloc`: both name the defining path.
+        for (std_facade, alloc_facade, defining) in [
+            (
+                "std::ffi::CString::into_bytes",
+                "alloc::ffi::CString::into_bytes",
+                "alloc::ffi::c_str::CString::into_bytes",
+            ),
+            (
+                "std::collections::VecDeque::<T>::new",
+                "alloc::collections::VecDeque::<T>::new",
+                "alloc::collections::vec_deque::VecDeque::new",
+            ),
+        ] {
+            assert_eq!(normalize_def_path(std_facade), defining);
+            assert_eq!(normalize_def_path(alloc_facade), defining);
+        }
     }
 
     #[test]
