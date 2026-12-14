@@ -18,7 +18,7 @@ extern crate rustc_span;
 
 use heapguard_analysis::{IncompleteReason, NodeId};
 use heapguard_report::{
-    COLD_PATH_NOTE, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
+    CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
     ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, cache_file_name, holds_through_instances,
     project_site, report_file_name, select_diagnostic_sites,
 };
@@ -294,8 +294,8 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                                 function.summary.display_name
                             ),
                             witness_tree: String::new(),
-                            condition_note: None,
-                            size_note: None,
+                            condition: None,
+                            size: None,
                             call_edges: 0,
                             cold: false,
                         }
@@ -442,17 +442,8 @@ struct HeapGuardDiag<'b>(&'b ProjectedDiagnostic);
 impl<'a> Diagnostic<'a> for HeapGuardDiag<'_> {
     fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: rustc_errors::Level) -> Diag<'a> {
         let mut diag = Diag::new(dcx, level, self.0.headline.clone());
-        if !self.0.witness_tree.is_empty() {
-            diag.note(format!("allocation witness:\n{}", self.0.witness_tree));
-        }
-        if let Some(cond) = &self.0.condition_note {
-            diag.note(cond.clone());
-        }
-        if let Some(size) = &self.0.size_note {
-            diag.note(size.clone());
-        }
-        if self.0.cold {
-            diag.note(COLD_PATH_NOTE);
+        for note in self.0.notes() {
+            diag.note(note.into_owned());
         }
         diag
     }
@@ -693,8 +684,8 @@ warning: 4 warnings emitted
         let mut shown: Vec<(u32, u32, &str)> = report
             .diagnostics
             .iter()
-            .filter(|d| d.category != LintCategory::HeapDeallocation)
-            .map(|d| (d.span.line, d.span.col, d.headline.as_str()))
+            .filter(|d| d.diagnostic.category != LintCategory::HeapDeallocation)
+            .map(|d| (d.span.line, d.span.col, d.diagnostic.headline.as_str()))
             .collect();
         shown.sort_unstable();
         assert_eq!(

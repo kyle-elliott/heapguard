@@ -128,7 +128,7 @@ fn crate_counts(cr: Option<&CrateReport>) -> CrateCounts {
 fn diag_counts_by_fn<'a>(cr: &'a CrateReport) -> FxHashMap<&'a str, usize> {
     let mut map: FxHashMap<&'a str, usize> = FxHashMap::default();
     for d in &cr.diagnostics {
-        if d.category.is_allocation() {
+        if d.diagnostic.category.is_allocation() {
             *map.entry(d.function.as_str()).or_insert(0) += 1;
         }
     }

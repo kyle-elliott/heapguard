@@ -1,6 +1,6 @@
 //! The SARIF 2.1.0 form of a workspace report.
 
-use crate::diagnostic::{COLD_PATH_NOTE, LintCategory};
+use crate::diagnostic::LintCategory;
 use crate::report::WorkspaceReport;
 use serde_json::{Value, json};
 
@@ -21,26 +21,16 @@ pub fn to_sarif(report: &WorkspaceReport) -> Value {
 
     let mut results = Vec::new();
     for crate_rep in &report.crates {
-        for diag in &crate_rep.diagnostics {
+        for entry in &crate_rep.diagnostics {
+            let diag = &entry.diagnostic;
+            // The headline, a blank line, and each note on lines of its own.
             let mut full_msg = diag.headline.clone();
-            if !diag.witness_tree.is_empty() {
-                full_msg.push_str("\n\nAllocation witness:\n");
-                full_msg.push_str(&diag.witness_tree);
-            }
-            if let Some(cond) = &diag.condition {
-                full_msg.push('\n');
-                full_msg.push_str(cond);
-            }
-            if let Some(size) = &diag.size {
-                full_msg.push('\n');
-                full_msg.push_str(size);
-            }
-            if diag.cold {
-                full_msg.push('\n');
-                full_msg.push_str(COLD_PATH_NOTE);
+            for (idx, note) in diag.notes().enumerate() {
+                full_msg.push_str(if idx == 0 { "\n\n" } else { "\n" });
+                full_msg.push_str(&note);
             }
 
-            let uri = diag.span.file.replace('\\', "/");
+            let uri = entry.span.file.replace('\\', "/");
             results.push(json!({
                 "ruleId": diag.category.lint_name(),
                 "level": diag.category.sarif_level(),
@@ -49,20 +39,20 @@ pub fn to_sarif(report: &WorkspaceReport) -> Value {
                     "physicalLocation": {
                         "artifactLocation": { "uri": uri },
                         "region": {
-                            "startLine": diag.span.line.max(1),
-                            "startColumn": diag.span.col.max(1)
+                            "startLine": entry.span.line.max(1),
+                            "startColumn": entry.span.col.max(1)
                         }
                     },
                     "logicalLocations": [{
-                        "fullyQualifiedName": format!("{}::{}", crate_rep.crate_name, diag.function),
+                        "fullyQualifiedName": format!("{}::{}", crate_rep.crate_name, entry.function),
                         "kind": "function"
                     }]
                 }],
                 "properties": {
                     "crate": crate_rep.crate_name,
                     "callEdges": diag.call_edges,
-                    "witness": diag.witness,
-                    "witnessLocations": diag.witness_locations,
+                    "witness": entry.witness,
+                    "witnessLocations": entry.witness_locations,
                     "cold": diag.cold
                 }
             }));

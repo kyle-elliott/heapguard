@@ -8,6 +8,7 @@ use heapguard_analysis::{
 use heapguard_models::{AbstractPredicate, AbstractSize, AllocationKind};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 
 /// Explanatory note attached to diagnostics that execute only on cold paths.
@@ -224,16 +225,31 @@ pub struct ProjectedDiagnostic {
     pub headline: String,
     /// The witness as an indented tree.
     pub witness_tree: String,
-    /// The condition of the allocation, when it has one.
-    pub condition_note: Option<String>,
-    /// The size of the allocation, when it is known.
-    pub size_note: Option<String>,
+    /// The note of the condition of the allocation (`condition: ...`), when it has one.
+    pub condition: Option<String>,
+    /// The note of the size of the allocation (`allocation size: ...`), when it is known.
+    pub size: Option<String>,
     /// The call edges between the site and the allocation.
     pub call_edges: usize,
-    /// True if the site runs only on the way to a panic or an `Err` return, or calls a `#[cold]`
-    /// function.
+    /// True if the site is cold: it runs only on the way to a panic or an `Err` return, or calls
+    /// a `#[cold]` function (`--ignore-cold` leaves it out).
     #[serde(default)]
     pub cold: bool,
+}
+
+impl ProjectedDiagnostic {
+    /// The notes below the headline, in the order that every output shows them: the witness tree
+    /// after `allocation witness:`, the condition, the size, and [`COLD_PATH_NOTE`] for a cold
+    /// site.
+    pub fn notes(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        let witness = (!self.witness_tree.is_empty())
+            .then(|| Cow::Owned(format!("allocation witness:\n{}", self.witness_tree)));
+        witness
+            .into_iter()
+            .chain(self.condition.as_deref().map(Cow::Borrowed))
+            .chain(self.size.as_deref().map(Cow::Borrowed))
+            .chain(self.cold.then_some(Cow::Borrowed(COLD_PATH_NOTE)))
+    }
 }
 
 /// Format witness frames into `out` as an indented Unicode tree, shared by both
@@ -360,8 +376,8 @@ pub fn project_site(site: &AllocationSite, witnesses: &WitnessStore) -> Projecte
         category,
         headline,
         witness_tree,
-        condition_note,
-        size_note,
+        condition: condition_note,
+        size: size_note,
         call_edges: site.call_edges,
         cold: site.cold,
     }

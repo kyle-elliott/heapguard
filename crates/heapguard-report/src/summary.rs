@@ -70,7 +70,7 @@ impl CrateCounts {
     pub(crate) fn of(report: &CrateReport, ignore_cold: bool) -> Self {
         let mut diagnostics = DiagnosticCounts::default();
         for d in &report.diagnostics {
-            diagnostics.add(d.category);
+            diagnostics.add(d.diagnostic.category);
         }
         Self {
             funcs: report.functions.len(),
@@ -294,12 +294,13 @@ pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
         FxHashMap::default();
     for c in &report.crates {
         for d in &c.diagnostics {
-            if d.category.is_allocation() {
+            let diagnostic = &d.diagnostic;
+            if diagnostic.category.is_allocation() {
                 let (counts, max_depth) = by_function
                     .entry((c.crate_name.as_str(), c.is_bin, d.function.as_str()))
                     .or_default();
-                counts.add(d.category);
-                *max_depth = (*max_depth).max(d.call_edges);
+                counts.add(diagnostic.category);
+                *max_depth = (*max_depth).max(diagnostic.call_edges);
             }
         }
     }

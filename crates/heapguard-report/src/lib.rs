@@ -164,15 +164,17 @@ decode_instruction()
                     byte_start: 100,
                     byte_end: 120,
                 },
-                category: LintCategory::HeapTransitiveAllocation,
-                headline: "Transitive allocation · 2 call edges".into(),
+                diagnostic: ProjectedDiagnostic {
+                    category: LintCategory::HeapTransitiveAllocation,
+                    headline: "Transitive allocation · 2 call edges".into(),
+                    witness_tree: "decode_instruction()\n  └─ decode_operands()".into(),
+                    condition: Some("condition: capacity exhausted".into()),
+                    size: None,
+                    call_edges: 2,
+                    cold: false,
+                },
                 witness: vec!["decode_instruction".into(), "decode_operands".into()],
                 witness_locations: vec![Some("src/decoder.rs:12:5".into()), None],
-                witness_tree: "decode_instruction()\n  └─ decode_operands()".into(),
-                condition: Some("condition: capacity exhausted".into()),
-                size: None,
-                call_edges: 2,
-                cold: false,
             }],
         }]);
 
@@ -189,15 +191,17 @@ decode_instruction()
         let diag = |category, call_edges| ExprReportEntry {
             function: "decode".into(),
             span: SourceSpan::default(),
-            category,
-            headline: String::new(),
+            diagnostic: ProjectedDiagnostic {
+                category,
+                headline: String::new(),
+                witness_tree: String::new(),
+                condition: None,
+                size: None,
+                call_edges,
+                cold: false,
+            },
             witness: Vec::new(),
             witness_locations: Vec::new(),
-            witness_tree: String::new(),
-            condition: None,
-            size: None,
-            call_edges,
-            cold: false,
         };
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
             schema_version: SCHEMA_VERSION,
@@ -413,15 +417,17 @@ decode_instruction()
         let mk_diag = |func: &str| ExprReportEntry {
             function: func.into(),
             span: SourceSpan::default(),
-            category: LintCategory::HeapAllocation,
-            headline: "Heap allocation".into(),
+            diagnostic: ProjectedDiagnostic {
+                category: LintCategory::HeapAllocation,
+                headline: "Heap allocation".into(),
+                witness_tree: String::new(),
+                condition: None,
+                size: None,
+                call_edges: 1,
+                cold: false,
+            },
             witness: vec![func.into(), "Box::new".into()],
             witness_locations: Vec::new(),
-            witness_tree: String::new(),
-            condition: None,
-            size: None,
-            call_edges: 1,
-            cold: false,
         };
 
         let before = WorkspaceReport::from_crates(vec![CrateReport {

@@ -231,7 +231,7 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
             .crates
             .iter()
             .flat_map(|c| c.diagnostics.iter())
-            .filter(|d| d.category.blocks_deny_alloc())
+            .filter(|d| d.diagnostic.category.blocks_deny_alloc())
             .count();
         if alloc_diags > 0 {
             eprintln!(

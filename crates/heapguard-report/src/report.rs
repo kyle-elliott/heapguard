@@ -2,7 +2,7 @@
 //! index of trait implementations.
 
 use crate::config::SCHEMA_VERSION;
-use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
+use crate::diagnostic::{ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
     AllocationSite, AnalysisResult, CallEdge, CallGraph, FunctionNode, FunctionSummary,
@@ -27,28 +27,15 @@ pub struct ExprReportEntry {
     pub function: String,
     /// The location of the expression.
     pub span: SourceSpan,
-    /// The lint of the diagnostic.
-    pub category: LintCategory,
-    /// The first line of the diagnostic.
-    pub headline: String,
+    /// The diagnostic as the terminal shows it, its fields inline in the JSON entry.
+    #[serde(flatten)]
+    pub diagnostic: ProjectedDiagnostic,
     /// The frames of the witness, from the function to the allocation.
     pub witness: Vec<String>,
     /// The source location (`file:line:col`) of each frame of `witness`: where it calls the next
     /// frame. `None` for frames without one (allocator models, opaque callees).
     #[serde(default)]
     pub witness_locations: Vec<Option<String>>,
-    /// The witness as an indented tree.
-    pub witness_tree: String,
-    /// The condition of the allocation, when it has one.
-    pub condition: Option<String>,
-    /// The size of the allocation, when it is known.
-    pub size: Option<String>,
-    /// The call edges between the expression and the allocation.
-    pub call_edges: usize,
-    /// True if the site is cold: it runs only on the way to a panic or an `Err` return, or calls
-    /// a `#[cold]` function (`--ignore-cold` leaves it out).
-    #[serde(default)]
-    pub cold: bool,
 }
 
 /// Structured per-function effect summary entry.
@@ -314,25 +301,20 @@ impl CrateReport {
             })
             .collect();
 
-        let mut diagnostics = Vec::with_capacity(diagnostic_sites.len());
-        for &(edge, site) in diagnostic_sites {
-            let caller = graph.node(edge.caller);
-            let proj: ProjectedDiagnostic = project_site(site, &result.witnesses);
-            let (witness, witness_locations) = witness_entries(result.witnesses.get(site.witness));
-            diagnostics.push(ExprReportEntry {
-                function: caller.display_name.clone(),
-                span: site.span.clone(),
-                category: proj.category,
-                headline: proj.headline,
-                witness,
-                witness_locations,
-                witness_tree: proj.witness_tree,
-                condition: proj.condition_note,
-                size: proj.size_note,
-                call_edges: proj.call_edges,
-                cold: site.cold,
-            });
-        }
+        let diagnostics = diagnostic_sites
+            .iter()
+            .map(|&(edge, site)| {
+                let (witness, witness_locations) =
+                    witness_entries(result.witnesses.get(site.witness));
+                ExprReportEntry {
+                    function: graph.node(edge.caller).display_name.clone(),
+                    span: site.span.clone(),
+                    diagnostic: project_site(site, &result.witnesses),
+                    witness,
+                    witness_locations,
+                }
+            })
+            .collect();
 
         Self {
             schema_version: SCHEMA_VERSION,
