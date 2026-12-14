@@ -42,8 +42,8 @@ mod tests {
         AllocationSite, SourceSpan, Witness, WitnessFrame, WitnessId, WitnessStore,
     };
     use heapguard_models::{
-        AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, EffectSummary,
-        ExtendedEffects, HeapEffects,
+        AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects,
+        HeapEffects,
     };
 
     #[test]
@@ -81,7 +81,6 @@ decode_instruction()
             effects: EffectSummary::definite(HeapEffects::ALLOCATE),
             size: AbstractSize::Exact(8),
             condition: AbstractPredicate::Always,
-            multiplicity: AbstractCount::One,
             witness: wid,
             span: SourceSpan::default(),
             target_name: "Box::<u64>::new".into(),

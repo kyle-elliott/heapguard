@@ -2,7 +2,7 @@
 
 use super::{CollectionOp, Query, SemanticModelSummary};
 use crate::effects::{EffectSummary, HeapEffects};
-use crate::types::{AbstractCount, AbstractPredicate, AbstractSize};
+use crate::types::{AbstractPredicate, AbstractSize};
 
 impl Query<'_> {
     /// `String` constructors, growth and conversions.
@@ -102,7 +102,6 @@ impl Query<'_> {
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
                 )
-                .implementation_specific()
                 .via(&[
                     "alloc::fmt::format",
                     "String::push_str",
@@ -121,7 +120,6 @@ impl Query<'_> {
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
                 )
-                .implementation_specific()
                 .via(&["String::from", "allocator::allocate"]),
             );
         }
@@ -283,7 +281,6 @@ impl Query<'_> {
                     AbstractSize::Unknown,
                     AbstractPredicate::InputDependent,
                 )
-                .implementation_specific()
                 .via(&["allocator::allocate"]),
             );
         }
@@ -342,9 +339,7 @@ impl Query<'_> {
                     EffectSummary::definite(HeapEffects::DEALLOCATE),
                     AbstractSize::Unknown,
                     AbstractPredicate::Always,
-                    AbstractCount::One,
                 )
-                .implementation_specific()
                 .via(&["proc_macro::bridge", "allocator::deallocate"]),
             );
         }
@@ -354,7 +349,6 @@ impl Query<'_> {
                 AbstractSize::Unknown,
                 AbstractPredicate::InputDependent,
             )
-            .implementation_specific()
             .via(&["proc_macro::bridge", "allocator::allocate"]),
         )
     }

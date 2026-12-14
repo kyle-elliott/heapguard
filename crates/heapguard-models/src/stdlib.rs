@@ -12,7 +12,7 @@ mod vec;
 
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::terminals::{AllocatorTerminal, match_terminal_or_normalize, normalize_def_path};
-use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
+use crate::types::{AbstractPredicate, AbstractSize, AllocationKind};
 use serde::{Deserialize, Serialize};
 
 /// The crates outside the sysroot (`core`, `alloc`, `std`, `proc_macro`) whose functions a model
@@ -28,16 +28,6 @@ const MODELED_DEPENDENCIES: [&str; 5] = ["hashbrown", "http", "tonic", "allocato
 #[must_use]
 pub fn has_dependency_models(krate: &str) -> bool {
     MODELED_DEPENDENCIES.contains(&krate)
-}
-
-/// Distinguishes genuine Rust standard-library semantic guarantees from
-/// implementation-specific behavior (Section 6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ModelGuarantee {
-    /// Guaranteed by the Rust standard library specification (e.g., `Vec::new()` never allocates).
-    SemanticGuarantee,
-    /// True of the current standard library implementation, though not strictly guaranteed forever.
-    ImplementationSpecific,
 }
 
 /// Identifies a modeled standard library collection / allocation operation
@@ -538,10 +528,6 @@ pub struct SemanticModelSummary {
     pub size: AbstractSize,
     /// When the call allocates.
     pub predicate: AbstractPredicate,
-    /// How many allocations one call makes.
-    pub count: AbstractCount,
-    /// Whether the standard library guarantees the model.
-    pub guarantee: ModelGuarantee,
     /// Synthetic internal witness frames appended to explain the underlying allocator path
     /// (e.g., `RawVec::grow_one` -> `allocator::allocate`).
     pub witness_tail: Vec<String>,
@@ -646,21 +632,18 @@ impl Query<'_> {
         op.fixed_elem_size().unwrap_or_else(|| self.elem_size())
     }
 
-    /// A model that the standard library guarantees, with no internal witness frames.
+    /// A model without internal witness frames or a companion.
     fn model(
         op: CollectionOp,
         effects: EffectSummary,
         size: AbstractSize,
         predicate: AbstractPredicate,
-        count: AbstractCount,
     ) -> SemanticModelSummary {
         SemanticModelSummary {
             op,
             effects,
             size,
             predicate,
-            count,
-            guarantee: ModelGuarantee::SemanticGuarantee,
             witness_tail: Vec::new(),
             companion: CompanionKind::None,
         }
@@ -673,7 +656,6 @@ impl Query<'_> {
             EffectSummary::bottom(),
             AbstractSize::Zero,
             AbstractPredicate::Never,
-            AbstractCount::Zero,
         )
     }
 
@@ -684,7 +666,6 @@ impl Query<'_> {
             EffectSummary::definite(HeapEffects::ALLOCATE),
             size,
             AbstractPredicate::Always,
-            AbstractCount::One,
         )
     }
 
@@ -699,7 +680,6 @@ impl Query<'_> {
             EffectSummary::conditional(HeapEffects::ALLOCATE),
             size,
             predicate,
-            AbstractCount::Bounded { min: 0, max: 1 },
         )
     }
 
@@ -714,7 +694,6 @@ impl Query<'_> {
             EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
             size,
             predicate,
-            AbstractCount::Bounded { min: 0, max: 1 },
         )
     }
 
@@ -759,9 +738,7 @@ impl Query<'_> {
             EffectSummary::conditional(HeapEffects::REALLOCATE | HeapEffects::DEALLOCATE),
             AbstractSize::Unknown,
             AbstractPredicate::CapacityExhausted,
-            AbstractCount::Bounded { min: 0, max: 1 },
         )
-        .implementation_specific()
         .via(&["RawVec::shrink", "allocator::reallocate"])
     }
 }
@@ -771,12 +748,6 @@ impl SemanticModelSummary {
     #[must_use]
     pub const fn allocation_kind(&self) -> AllocationKind {
         self.effects.classify(false)
-    }
-
-    /// The model holds for the current implementation only.
-    fn implementation_specific(mut self) -> Self {
-        self.guarantee = ModelGuarantee::ImplementationSpecific;
-        self
     }
 
     /// The internal frames that explain the allocator path, such as `RawVec::grow_one`.

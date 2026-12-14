@@ -4,7 +4,7 @@ use super::{
     CollectionOp, CompanionKind, CompanionTiming, ElemCloneSource, Query, SemanticModelSummary,
 };
 use crate::effects::{EffectSummary, HeapEffects};
-use crate::types::{AbstractCount, AbstractPredicate};
+use crate::types::AbstractPredicate;
 
 impl Query<'_> {
     /// `Vec<T>` constructors, `push`, `reserve` and the operations that keep the buffer.
@@ -183,7 +183,6 @@ impl Query<'_> {
                     EffectSummary::conditional(HeapEffects::ALLOCATE),
                     self.elem_size(),
                     AbstractPredicate::InputDependent,
-                    AbstractCount::One,
                 )
                 .via(&["allocator::allocate"])
                 .with_companion(companion),
@@ -206,7 +205,7 @@ impl Query<'_> {
                 || self.norm.ends_with("::allocate_in"))
         {
             if self.zst {
-                return Some(Self::free(CollectionOp::RawVecGrow).implementation_specific());
+                return Some(Self::free(CollectionOp::RawVecGrow));
             }
             return Some(
                 Self::conditional_grow(
@@ -214,7 +213,6 @@ impl Query<'_> {
                     self.elem_size(),
                     AbstractPredicate::CapacityExhausted,
                 )
-                .implementation_specific()
                 .via(&["allocator::allocate"]),
             );
         }

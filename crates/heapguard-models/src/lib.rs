@@ -16,8 +16,8 @@ pub use pure::{CorePurity, core_purity, is_pure_stdlib_path};
 #[doc(inline)]
 pub use stdlib::{
     CallTypeContext, CollectTarget, CollectionOp, CompanionKind, CompanionTiming, CountArg,
-    CountRole, ElemCloneSource, ElementLayout, InPlaceCollect, ModelGuarantee, ModelLookup,
-    ModelRegistry, SemanticModelSummary, has_dependency_models,
+    CountRole, ElemCloneSource, ElementLayout, InPlaceCollect, ModelLookup, ModelRegistry,
+    SemanticModelSummary, has_dependency_models,
 };
 #[doc(inline)]
 pub use terminals::{
@@ -25,7 +25,7 @@ pub use terminals::{
     normalize_def_path, normalize_def_path_cow, path_ends_with,
 };
 #[doc(inline)]
-pub use types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, UnresolvedReason};
+pub use types::{AbstractPredicate, AbstractSize, AllocationKind, UnresolvedReason};
 
 #[cfg(test)]
 mod tests {

@@ -7,8 +7,8 @@ use crate::graph::{
 };
 use crate::witness::{WitnessFrame, WitnessStore};
 use heapguard_models::{
-    AbstractCount, AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects,
-    HeapEffects, UnresolvedReason,
+    AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects, HeapEffects,
+    UnresolvedReason,
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,6 @@ pub struct AllocationSite {
     pub size: AbstractSize,
     /// When the site allocates.
     pub condition: AbstractPredicate,
-    /// How many allocations one execution makes.
-    pub multiplicity: AbstractCount,
     /// The call chain from the site to the allocation.
     pub witness: crate::graph::WitnessId,
     /// The location of the site.
@@ -340,7 +338,6 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
                 effects: node.local_effects,
                 size: fact.size.clone(),
                 condition: fact.predicate.clone(),
-                multiplicity: AbstractCount::One,
                 witness: w_id,
                 span: node.span.clone(),
                 target_name: node.display_name.clone(),
@@ -362,7 +359,6 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
             effects: node.local_effects,
             size: AbstractSize::Unknown,
             condition: AbstractPredicate::OpaqueExternal,
-            multiplicity: AbstractCount::One,
             witness: w_id,
             span: node.span.clone(),
             target_name: node.display_name.clone(),
@@ -556,7 +552,6 @@ fn unknowns_of(site: AllocationSite, unknown: Option<&UnknownSite>) -> Option<Al
         effects: EffectSummary::unknown(),
         size: AbstractSize::Unknown,
         condition: unknown.map_or(AbstractPredicate::Unknown, |u| u.condition.clone()),
-        multiplicity: AbstractCount::One,
         witness: unknown.map_or(site.witness, |u| u.witness),
         call_edges: unknown.map_or(site.call_edges, |u| u.call_edges),
         detail: None,
@@ -603,7 +598,6 @@ fn evaluate_callee(
                 effects: EffectSummary::unknown(),
                 size: AbstractSize::Unknown,
                 condition: reason.to_predicate(),
-                multiplicity: AbstractCount::One,
                 witness: w_id,
                 span: edge.span.clone(),
                 target_name: edge.callee_display.clone(),
@@ -746,7 +740,6 @@ fn evaluate_direct_callee(
         effects,
         size,
         condition,
-        multiplicity: callee_primary.map_or(AbstractCount::One, |p| p.multiplicity),
         witness: base_witness,
         span: edge.span.clone(),
         target_name: callee_sum.display_name.clone(),

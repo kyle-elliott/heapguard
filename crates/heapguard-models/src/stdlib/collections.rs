@@ -5,7 +5,7 @@ use super::{
     SemanticModelSummary,
 };
 use crate::effects::{EffectSummary, HeapEffects};
-use crate::types::{AbstractCount, AbstractPredicate, AbstractSize};
+use crate::types::{AbstractPredicate, AbstractSize};
 
 /// What a `collect` in place does with the buffer of its source.
 enum BufferReuse {
@@ -134,7 +134,6 @@ impl Query<'_> {
                     AbstractSize::Unknown,
                     AbstractPredicate::CapacityExhausted,
                 )
-                .implementation_specific()
                 .via(&["allocator::allocate"]),
             );
         }
@@ -164,13 +163,10 @@ impl Query<'_> {
                 | "std::collections::hash::set::HashSet::with_capacity"
                 | "std::collections::hash::set::HashSet::with_capacity_and_hasher"
         ) {
-            return Some(
-                self.with_capacity(
-                    CollectionOp::HashMapWithCapacity,
-                    &["hashbrown::RawTable::with_capacity", "allocator::allocate"],
-                )
-                .implementation_specific(),
-            );
+            return Some(self.with_capacity(
+                CollectionOp::HashMapWithCapacity,
+                &["hashbrown::RawTable::with_capacity", "allocator::allocate"],
+            ));
         }
 
         if matches!(
@@ -178,13 +174,10 @@ impl Query<'_> {
             "std::collections::hash::map::HashMap::reserve"
                 | "std::collections::hash::set::HashSet::reserve"
         ) {
-            return Some(
-                self.reserve(
-                    CollectionOp::HashMapReserve,
-                    &["hashbrown::RawTable::reserve_rehash", "allocator::allocate"],
-                )
-                .implementation_specific(),
-            );
+            return Some(self.reserve(
+                CollectionOp::HashMapReserve,
+                &["hashbrown::RawTable::reserve_rehash", "allocator::allocate"],
+            ));
         }
 
         if matches!(
@@ -198,7 +191,6 @@ impl Query<'_> {
                     self.op_elem_size(CollectionOp::HashMapInsert),
                     AbstractPredicate::CapacityExhausted,
                 )
-                .implementation_specific()
                 .via(&["hashbrown::RawTable::reserve_rehash", "allocator::allocate"]),
             );
         }
@@ -221,14 +213,12 @@ impl Query<'_> {
                 | "hashbrown::raw::RawTableInner::find_or_find_insert_index_inner"
                 | "hashbrown::raw::RawTableInner::find_or_find_insert_slot_inner"
         ) {
-            return Some(
-                Self::free(CollectionOp::HashTableProbe)
-                    .implementation_specific()
-                    .with_companion(CompanionKind::FnMutArg {
-                        arg_idx: 2,
-                        timing: CompanionTiming::IfModelFree,
-                    }),
-            );
+            return Some(Self::free(CollectionOp::HashTableProbe).with_companion(
+                CompanionKind::FnMutArg {
+                    arg_idx: 2,
+                    timing: CompanionTiming::IfModelFree,
+                },
+            ));
         }
 
         // The rehash: `reserve_rehash_inner(&mut self, alloc, additional, hasher, fallibility,
@@ -246,7 +236,6 @@ impl Query<'_> {
                 AbstractSize::Unknown,
                 AbstractPredicate::CapacityExhausted,
             )
-            .implementation_specific()
             .via(&[
                 "hashbrown::raw::RawTableInner::prepare_resize",
                 "allocator::allocate",
@@ -256,11 +245,9 @@ impl Query<'_> {
         match self.norm {
             "hashbrown::raw::RawTableInner::reserve_rehash_inner" => Some(grow(rehash(3, Some(6)))),
             "hashbrown::raw::RawTableInner::resize_inner" => Some(grow(rehash(3, None))),
-            "hashbrown::raw::RawTableInner::rehash_in_place" => Some(
-                Self::free(CollectionOp::HashTableRehash)
-                    .implementation_specific()
-                    .with_companion(rehash(1, Some(3))),
-            ),
+            "hashbrown::raw::RawTableInner::rehash_in_place" => {
+                Some(Self::free(CollectionOp::HashTableRehash).with_companion(rehash(1, Some(3))))
+            }
             _ => None,
         }
     }
@@ -289,12 +276,12 @@ impl Query<'_> {
                 return Some(Self::free(CollectionOp::IterCollect).with_companion(companion));
             }
             if let Some(in_place) = &self.ctx.in_place_collect {
+                // The reuse of the source buffer is an optimization of the current standard
+                // library, which it does not promise.
                 match in_place.reuse() {
                     Some(BufferReuse::Whole) => {
                         return Some(
-                            Self::free(CollectionOp::IterCollect)
-                                .implementation_specific()
-                                .with_companion(companion),
+                            Self::free(CollectionOp::IterCollect).with_companion(companion),
                         );
                     }
                     // A destination item that merges several source items can leave no whole
@@ -311,9 +298,7 @@ impl Query<'_> {
                                 EffectSummary::conditional(shrink),
                                 AbstractSize::Unknown,
                                 AbstractPredicate::Custom("capacity shrink".to_owned()),
-                                AbstractCount::Bounded { min: 0, max: 1 },
                             )
-                            .implementation_specific()
                             .via(&[
                                 "from_iter_in_place",
                                 "Global::shrink",
@@ -331,9 +316,7 @@ impl Query<'_> {
                     EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
                     AbstractSize::Unknown,
                     AbstractPredicate::IteratorDependent,
-                    AbstractCount::Unbounded,
                 )
-                .implementation_specific()
                 .via(&[
                     "FromIterator::from_iter",
                     "RawVec::grow_one",

@@ -16,13 +16,10 @@ impl Query<'_> {
                 | "tonic::metadata::MetadataMap::with_capacity"
                 | "tonic::metadata::map::MetadataMap::with_capacity"
         ) {
-            return Some(
-                self.with_capacity(
-                    CollectionOp::HashMapWithCapacity,
-                    &["http::HeaderMap::try_with_capacity", "allocator::allocate"],
-                )
-                .implementation_specific(),
-            );
+            return Some(self.with_capacity(
+                CollectionOp::HashMapWithCapacity,
+                &["http::HeaderMap::try_with_capacity", "allocator::allocate"],
+            ));
         }
 
         None

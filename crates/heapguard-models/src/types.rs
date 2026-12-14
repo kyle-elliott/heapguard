@@ -1,5 +1,5 @@
-//! The abstract domain of one allocation: its kind, size, condition and multiplicity, and why a
-//! call stays unresolved.
+//! The abstract domain of one allocation: its kind, size and condition, and why a call stays
+//! unresolved.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -206,37 +206,6 @@ impl AbstractPredicate {
 impl fmt::Display for AbstractPredicate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.short_label())
-    }
-}
-
-/// Abstract allocation multiplicity (how many allocator calls may execute).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub enum AbstractCount {
-    /// No allocation.
-    Zero,
-    #[default]
-    /// Exactly one allocation.
-    One,
-    /// Between `min` and `max` allocations.
-    Bounded {
-        /// The fewest allocations.
-        min: u64,
-        /// The most allocations.
-        max: u64,
-    },
-    /// Any number of allocations.
-    Unbounded,
-}
-
-impl fmt::Display for AbstractCount {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Zero => f.write_str("0"),
-            Self::One => f.write_str("1"),
-            Self::Bounded { min, max } if min == max => write!(f, "{min}"),
-            Self::Bounded { min, max } => write!(f, "{min}..={max}"),
-            Self::Unbounded => f.write_str("unbounded"),
-        }
     }
 }
 
