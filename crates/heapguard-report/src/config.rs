@@ -3,6 +3,7 @@
 use crate::diagnostic::LintCategory;
 use crate::json::{self, JsonFileError};
 use serde::{Deserialize, Serialize};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Current JSON schema version for reports, caches, and workspace CHA indices.
@@ -14,39 +15,129 @@ pub const DEFAULT_MAX_FN_TARGETS: usize = 64;
 /// Environment variable pointing the lint pass to a serialized [`LintRunConfig`] JSON file.
 pub const CONFIG_PATH_ENV: &str = "HEAPGUARD_CONFIG_PATH";
 
-const ENV_MAX_DEPTH: &str = "HEAPGUARD_MAX_DEPTH";
-const ENV_MAX_FN_TARGETS: &str = "HEAPGUARD_MAX_FN_TARGETS";
-const ENV_INCLUDE_UNWIND: &str = "HEAPGUARD_INCLUDE_UNWIND";
-const ENV_INCLUDE_DERIVES: &str = "HEAPGUARD_INCLUDE_DERIVES";
-const ENV_IGNORE_COLD: &str = "HEAPGUARD_IGNORE_COLD";
-const ENV_NO_UNKNOWN: &str = "HEAPGUARD_NO_UNKNOWN";
-const ENV_QUIET: &str = "HEAPGUARD_QUIET";
-const ENV_CUSTOM_ALLOCATORS: &str = "HEAPGUARD_CUSTOM_ALLOCATORS";
-const ENV_ASSUME_ALLOC_FREE: &str = "HEAPGUARD_ASSUME_ALLOC_FREE";
-const ENV_REPORT_DIR: &str = "HEAPGUARD_REPORT_DIR";
-const ENV_REPORT_PATH: &str = "HEAPGUARD_REPORT_PATH";
-const ENV_CACHE_DIR: &str = "HEAPGUARD_CACHE_DIR";
-const ENV_CACHE_OUT: &str = "HEAPGUARD_CACHE_OUT";
-const ENV_CHA_INDEX: &str = "HEAPGUARD_CHA_INDEX";
+/// A legacy `HEAPGUARD_*` variable of a direct Dylint run, and how [`LintRunConfig::overlay_env`]
+/// applies its value.
+struct EnvVar {
+    name: &'static str,
+    apply: fn(&mut LintRunConfig, OsString),
+}
 
-/// Legacy environment variable names recognized by the lint pass when invoked directly via Dylint
-/// (cleared by `cargo heapguard` so ambient variables cannot leak into a CLI run).
-pub const LEGACY_ENV_VARS: &[&str] = &[
-    ENV_MAX_DEPTH,
-    ENV_MAX_FN_TARGETS,
-    ENV_INCLUDE_UNWIND,
-    ENV_INCLUDE_DERIVES,
-    ENV_IGNORE_COLD,
-    ENV_NO_UNKNOWN,
-    ENV_QUIET,
-    ENV_CUSTOM_ALLOCATORS,
-    ENV_ASSUME_ALLOC_FREE,
-    ENV_REPORT_DIR,
-    ENV_REPORT_PATH,
-    ENV_CACHE_DIR,
-    ENV_CACHE_OUT,
-    ENV_CHA_INDEX,
+/// The legacy variables that [`LintRunConfig::overlay_env`] reads, in the order that it applies
+/// them. A number or a path replaces the configured one, except that `HEAPGUARD_REPORT_PATH` and
+/// `HEAPGUARD_CACHE_OUT` only fill a file that the configuration leaves unset; a flag is on for
+/// `1`; a list adds to the configured one.
+const ENV_VARS: [EnvVar; 14] = [
+    EnvVar {
+        name: "HEAPGUARD_MAX_DEPTH",
+        apply: |config, value| {
+            if let Some(n) = parse_count(&value) {
+                config.max_call_depth = n;
+            }
+        },
+    },
+    EnvVar {
+        name: "HEAPGUARD_MAX_FN_TARGETS",
+        apply: |config, value| {
+            if let Some(n) = parse_count(&value) {
+                config.max_fn_targets = n;
+            }
+        },
+    },
+    EnvVar {
+        name: "HEAPGUARD_INCLUDE_UNWIND",
+        apply: |config, value| config.include_unwind_paths |= is_on(&value),
+    },
+    EnvVar {
+        name: "HEAPGUARD_INCLUDE_DERIVES",
+        apply: |config, value| config.skip_derive_macros &= !is_on(&value),
+    },
+    EnvVar {
+        name: "HEAPGUARD_IGNORE_COLD",
+        apply: |config, value| config.ignore_cold |= is_on(&value),
+    },
+    EnvVar {
+        name: "HEAPGUARD_NO_UNKNOWN",
+        apply: |config, value| config.no_unknown |= is_on(&value),
+    },
+    EnvVar {
+        name: "HEAPGUARD_QUIET",
+        apply: |config, value| config.quiet |= is_on(&value),
+    },
+    EnvVar {
+        name: "HEAPGUARD_CUSTOM_ALLOCATORS",
+        apply: |config, value| {
+            if let Some(list) = value.to_str() {
+                config.custom_allocators.extend(list_items(list.split(',')));
+            }
+        },
+    },
+    EnvVar {
+        name: "HEAPGUARD_ASSUME_ALLOC_FREE",
+        apply: |config, value| {
+            if let Some(list) = value.to_str() {
+                config.assume_alloc_free.extend(list_items(list.lines()));
+            }
+        },
+    },
+    EnvVar {
+        name: "HEAPGUARD_REPORT_DIR",
+        apply: |config, value| config.report_dir = Some(value.into()),
+    },
+    EnvVar {
+        name: "HEAPGUARD_REPORT_PATH",
+        apply: |config, value| {
+            config.report_path.get_or_insert_with(|| value.into());
+        },
+    },
+    EnvVar {
+        name: "HEAPGUARD_CACHE_DIR",
+        apply: |config, value| config.cache_dir = Some(value.into()),
+    },
+    EnvVar {
+        name: "HEAPGUARD_CACHE_OUT",
+        apply: |config, value| {
+            config.cache_out_path.get_or_insert_with(|| value.into());
+        },
+    },
+    EnvVar {
+        name: "HEAPGUARD_CHA_INDEX",
+        apply: |config, value| config.cha_index_path = Some(value.into()),
+    },
 ];
+
+/// The value of a count variable, when it is one.
+fn parse_count(value: &OsStr) -> Option<usize> {
+    value.to_str()?.parse().ok()
+}
+
+/// True if a flag variable turns its flag on.
+fn is_on(value: &OsStr) -> bool {
+    value == "1"
+}
+
+/// The non-empty trimmed items of a list variable.
+fn list_items<'a>(items: impl Iterator<Item = &'a str>) -> impl Iterator<Item = String> {
+    items
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+}
+
+/// The names of [`ENV_VARS`].
+const ENV_VAR_NAMES: [&str; ENV_VARS.len()] = {
+    let mut names = [""; ENV_VARS.len()];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = ENV_VARS[i].name;
+        i += 1;
+    }
+    names
+};
+
+/// The legacy `HEAPGUARD_*` variables that the lint pass reads when Dylint runs it directly
+/// ([`LintRunConfig::overlay_env`]); `cargo heapguard` clears them so ambient variables cannot
+/// leak into a CLI run.
+pub const LEGACY_ENV_VARS: &[&str] = &ENV_VAR_NAMES;
 
 /// Filter controlling which diagnostics and cold effects are excluded from output and gates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,67 +251,17 @@ impl LintRunConfig {
         json::save(self, path)
     }
 
-    /// Overlays `HEAPGUARD_CONFIG_PATH` (if set) and legacy `HEAPGUARD_*` environment variables
-    /// onto `self`.
+    /// Overlays `HEAPGUARD_CONFIG_PATH` (if set) and the [`LEGACY_ENV_VARS`] onto `self`.
     pub fn overlay_env(&mut self) {
         if let Some(cfg_path) = std::env::var_os(CONFIG_PATH_ENV)
             && let Ok(loaded) = Self::load_json(Path::new(&cfg_path))
         {
             *self = loaded;
         }
-        if let Ok(v) = std::env::var(ENV_MAX_DEPTH)
-            && let Ok(n) = v.parse::<usize>()
-        {
-            self.max_call_depth = n;
-        }
-        if let Ok(v) = std::env::var(ENV_MAX_FN_TARGETS)
-            && let Ok(n) = v.parse::<usize>()
-        {
-            self.max_fn_targets = n;
-        }
-        if std::env::var_os(ENV_INCLUDE_UNWIND).is_some_and(|v| v == "1") {
-            self.include_unwind_paths = true;
-        }
-        if std::env::var_os(ENV_INCLUDE_DERIVES).is_some_and(|v| v == "1") {
-            self.skip_derive_macros = false;
-        }
-        if std::env::var_os(ENV_IGNORE_COLD).is_some_and(|v| v == "1") {
-            self.ignore_cold = true;
-        }
-        if std::env::var_os(ENV_NO_UNKNOWN).is_some_and(|v| v == "1") {
-            self.no_unknown = true;
-        }
-        if std::env::var_os(ENV_QUIET).is_some_and(|v| v == "1") {
-            self.quiet = true;
-        }
-        if let Ok(v) = std::env::var(ENV_CUSTOM_ALLOCATORS) {
-            for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                self.custom_allocators.push(item.to_owned());
+        for var in &ENV_VARS {
+            if let Some(value) = std::env::var_os(var.name) {
+                (var.apply)(self, value);
             }
-        }
-        if let Ok(v) = std::env::var(ENV_ASSUME_ALLOC_FREE) {
-            for item in v.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                self.assume_alloc_free.push(item.to_owned());
-            }
-        }
-        if let Some(dir) = std::env::var_os(ENV_REPORT_DIR) {
-            self.report_dir = Some(PathBuf::from(dir));
-        }
-        if self.report_path.is_none()
-            && let Some(path) = std::env::var_os(ENV_REPORT_PATH)
-        {
-            self.report_path = Some(PathBuf::from(path));
-        }
-        if let Some(dir) = std::env::var_os(ENV_CACHE_DIR) {
-            self.cache_dir = Some(PathBuf::from(dir));
-        }
-        if self.cache_out_path.is_none()
-            && let Some(path) = std::env::var_os(ENV_CACHE_OUT)
-        {
-            self.cache_out_path = Some(PathBuf::from(path));
-        }
-        if let Some(path) = std::env::var_os(ENV_CHA_INDEX) {
-            self.cha_index_path = Some(PathBuf::from(path));
         }
     }
 }
