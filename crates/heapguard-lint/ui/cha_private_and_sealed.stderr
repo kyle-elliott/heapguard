@@ -52,7 +52,7 @@ LL |         let b = Box::new(self.value());
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: Unknown · unresolved dynamic dispatch
+warning: Transitive allocation · 1 call edge
   --> $DIR/cha_private_and_sealed.rs:149:5
    |
 LL |     d.provided()
@@ -60,11 +60,54 @@ LL |     d.provided()
    |
    = note: allocation witness:
            call_delegated_default()
-             └─ Delegated::provided (unresolved dynamic dispatch)
-   = note: condition: unresolved dynamic dispatch
+             └─ <Self as Delegated>::provided()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/cha_private_and_sealed.rs:168:17
+   |
+LL |         let b = Box::new((**self).get());
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <&T as Forwarded>::get()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cha_private_and_sealed.rs:168:26
+   |
+LL |         let b = Box::new((**self).get());
+   |                          ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <&T as Forwarded>::get()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cha_private_and_sealed.rs:174:5
+   |
+LL |     f.get()
+   |     ^^^^^^^
+   |
+   = note: allocation witness:
+           call_forwarded()
+             └─ <&T as Forwarded>::get()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
 
 warning: Transitive allocation · 2 call edges
-  --> $DIR/cha_private_and_sealed.rs:161:13
+  --> $DIR/cha_private_and_sealed.rs:186:13
    |
 LL |     let _ = call_mixed_engine(&al, 4);
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -78,5 +121,5 @@ LL |     let _ = call_mixed_engine(&al, 4);
                                  └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: 6 warnings emitted
+warning: 9 warnings emitted
 

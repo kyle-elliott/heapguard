@@ -117,9 +117,9 @@ fn call_unsized_default(u: &dyn UnsizedDefault) -> usize {
     u.tag()
 }
 
-// 6. A delegating impl forwards only the methods it overrides: the default method it inherits
-// runs the trait's default body with `Self = &T`, which allocates, so the `&dyn` call of that
-// method stays Unknown although the one concrete impl overrides it allocation-free.
+// 6. The default method that a forwarding impl inherits runs the trait's default body with
+// `Self = &T`, which allocates, so the `&dyn` call of that method allocates although the one
+// concrete impl overrides it allocation-free.
 trait Delegated {
     fn value(&self) -> u64;
     fn provided(&self) -> u64 {
@@ -149,6 +149,31 @@ fn call_delegated_default(d: &dyn Delegated) -> u64 {
     d.provided()
 }
 
+// 7. An override of a forwarding impl runs its own body: the override of `&T` allocates before it
+// forwards, so the `&dyn` call allocates although the one concrete impl does not.
+trait Forwarded {
+    fn get(&self) -> u64;
+}
+
+struct ForwardedImpl;
+
+impl Forwarded for ForwardedImpl {
+    fn get(&self) -> u64 {
+        3
+    }
+}
+
+impl<T: Forwarded + ?Sized> Forwarded for &T {
+    fn get(&self) -> u64 {
+        let b = Box::new((**self).get());
+        *b
+    }
+}
+
+fn call_forwarded(f: &dyn Forwarded) -> u64 {
+    f.get()
+}
+
 fn main() {
     let a = EngineA;
     let b = EngineB;
@@ -170,4 +195,8 @@ fn main() {
     let di = DelegatedImpl;
     let _ = call_delegated_default(&di);
     let _ = call_delegated_default(&&di);
+
+    let fi = ForwardedImpl;
+    let _ = call_forwarded(&fi);
+    let _ = call_forwarded(&&fi);
 }

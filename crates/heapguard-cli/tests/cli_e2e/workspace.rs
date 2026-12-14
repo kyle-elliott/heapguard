@@ -330,8 +330,9 @@ fn main() {
 /// `--closed-world` closes only the traits of workspace members: `ext` is a path dependency outside
 /// the workspace, and its own impl of `Sink` allocates. The impls of the crate under analysis join
 /// its call graph, so a cycle through a workspace trait closes from below, also through a generic
-/// impl. napbat/heapguard#28: the index holds the default methods that the impls of another crate
-/// inherit, also those of a generic impl and those with type parameters of their own.
+/// impl and a forwarding impl for `&T`, whose overrides run their own bodies. napbat/heapguard#28:
+/// the index holds the default methods that the impls of another crate inherit, also those of a
+/// generic impl and those with type parameters of their own.
 #[test]
 fn cli_closed_world_external_traits_and_impl_cycles() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -405,6 +406,8 @@ impl<R: Src> Src for Enc<R> {
     }
 }
 
+impl<T: Src + ?Sized> Src for &T { fn len(&self) -> usize { (**self).len() } }
+
 pub fn total(s: &Shared) -> usize {
     s.len()
 }
@@ -444,6 +447,19 @@ pub fn total_padded(f: &dyn Fmt) -> usize {
 
 pub fn total_scaled<M: Map>(m: &M) -> usize {
     m.scaled::<u64>()
+}
+
+pub trait Probe { fn probe(&self) -> usize; }
+impl Probe for Plain { fn probe(&self) -> usize { 0 } }
+
+impl<T: Probe + ?Sized> Probe for &T {
+    fn probe(&self) -> usize {
+        vec![0u8; 2].len() + (**self).probe()
+    }
+}
+
+pub fn total_probe(p: &dyn Probe) -> usize {
+    p.probe()
 }
 ",
     );
@@ -519,8 +535,9 @@ impl cw_a::Map for Wide {
         send["allocation_free"], false,
         "`ext::Sink` has impls outside the workspace: {send}"
     );
-    // `Shared::len -> <dyn Src>::len -> {Leaf, Shared, Enc<R>}::len`, and
-    // `Enc<R>::len -> <R as Src>::len` back into the same impls: no impl allocates.
+    // `Shared::len -> <dyn Src>::len -> {Leaf, Shared, Enc<R>, &T}::len`, and
+    // `Enc<R>::len -> <R as Src>::len`, `<&T>::len -> <T as Src>::len` back into the same impls:
+    // no impl allocates.
     let total = function("cw_a", "total");
     assert_eq!(
         total["allocation_free"], true,
@@ -535,6 +552,11 @@ impl cw_a::Map for Wide {
             "an inherited default method of `cw_b` allocates: {f}"
         );
     }
+    let probe = function("cw_a", "total_probe");
+    assert_eq!(
+        probe["allocation_free"], false,
+        "the override of the forwarding impl `&T` allocates: {probe}"
+    );
 }
 
 #[test]

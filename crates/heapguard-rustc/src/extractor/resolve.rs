@@ -511,10 +511,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if let Some(cha_targets) =
             resolve_local_cha_targets(self.tcx, callee_def_id, callee_args, site.typing_env)
         {
-            let (targets, extended) = self.resolve_each(
-                site,
-                cha_targets.into_iter().map(|(inst, env, _)| (inst, env)),
-            );
+            let (targets, extended) = self.resolve_each(site, cha_targets);
             if let Some(resolved) = Resolved::of_targets(targets, virt_path, extended) {
                 return Some(resolved);
             }
