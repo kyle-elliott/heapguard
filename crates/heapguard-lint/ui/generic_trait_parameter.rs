@@ -69,3 +69,21 @@ pub fn add_free(o: Option<u32>) -> Option<u32> {
 pub fn add_alloc(o: Option<u32>) -> Option<u32> {
     add_in_closure!(o, *Box::new(1))
 }
+
+/// Collects into `Vec<()>`, which never allocates: the model of `collect` reads the target
+/// type of a call through a type parameter too, and the `next` of the iterator stays unknown.
+pub fn collect_units<I: Iterator<Item = ()>>(iter: I) -> Vec<()> {
+    iter.collect()
+}
+
+/// Collects into `Vec<u8>`, which may allocate: the witness names the call through the type
+/// parameter with its arguments, as it names any other callee.
+pub fn collect_bytes<I: Iterator<Item = u8>>(iter: I) -> Vec<u8> {
+    iter.collect()
+}
+
+/// Collects into `()`, which the model leaves to the `FromIterator` of the target: the call
+/// through the type parameter is unknown.
+pub fn drain_units<I: Iterator<Item = ()>>(iter: I) {
+    iter.collect::<()>()
+}

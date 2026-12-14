@@ -15,7 +15,8 @@ use rustc_middle::ty::{GenericArgs, Instance, Ty, TyCtxt};
 pub(crate) struct InstanceKey {
     /// The path of the instance with its generic arguments, then `#` and a hash of the
     /// arguments whose identity the path leaves out, when it leaves out any: each instance has a
-    /// key of its own.
+    /// key of its own. The key of a 1-CFA specialization of the instance goes on with the suffix
+    /// of the specialization.
     pub(crate) key: String,
     /// The length of the path at the start of `key`.
     name_len: usize,

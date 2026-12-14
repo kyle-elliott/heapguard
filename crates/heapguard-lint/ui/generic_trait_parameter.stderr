@@ -86,6 +86,43 @@ LL |     add_in_closure!(o, *Box::new(1))
    = note: allocation size: 4 bytes
 
 warning: Unknown · trait method of a type parameter
+  --> $DIR/generic_trait_parameter.rs:76:5
+   |
+LL |     iter.collect()
+   |     ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           collect_units::<I>()
+             └─ <I as std::iter::Iterator>::next (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+
+warning: Potential allocation · iterator-dependent
+  --> $DIR/generic_trait_parameter.rs:82:5
+   |
+LL |     iter.collect()
+   |     ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           collect_bytes::<I>()
+             └─ <I as std::iter::Iterator>::collect::<std::vec::Vec<u8>>()
+                  └─ FromIterator::from_iter()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: iterator-dependent
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Unknown · trait method of a type parameter
+  --> $DIR/generic_trait_parameter.rs:88:5
+   |
+LL |     iter.collect::<()>()
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           drain_units::<I>()
+             └─ <I as std::iter::Iterator>::collect::<()> (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+
+warning: Unknown · trait method of a type parameter
   --> $DIR/generic_trait_parameter.rs:43:15
    |
 LL |     o.map(|x| f(x))
@@ -122,5 +159,5 @@ LL |     add_in_closure!(o, *Box::new(1))
                        └─ allocator::allocate()
    = note: allocation size: 4 bytes
 
-warning: 9 warnings emitted
+warning: 12 warnings emitted
 

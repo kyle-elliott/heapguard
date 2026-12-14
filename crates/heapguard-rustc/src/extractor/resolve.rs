@@ -3,9 +3,9 @@
 //! closes, and the calls that stay unresolved.
 
 use super::MirExtractor;
-use super::facts::{CompanionCall, is_known_pure_stdlib, modeled_companion_callees};
-use super::names::strip_global_alloc_suffix;
-use crate::assume::CalleeNames;
+use super::callee::{Bodyless, Callee, Summaries};
+use super::facts::{CompanionCall, modeled_companion_callees};
+use super::names::InstanceKey;
 use crate::cha::{VisibleChaTargets, resolve_local_cha_targets, resolve_visible_cha_targets};
 use crate::indirect::{
     LocalIndirectFacts, MAX_SPEC_DEPTH, MAX_SPECS_PER_NODE, SpecCall, SpecContext,
@@ -13,15 +13,14 @@ use crate::indirect::{
     format_spec_suffix, lazy_static_init_fns,
 };
 use crate::rustc_util::{
-    SysrootCrate, apply_cached_summary, canonical_def_key, identity_instance_env, instantiate_ty,
+    apply_cached_summary, canonical_def_key, identity_instance_env, instantiate_ty,
     is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
 };
 use heapguard_analysis::{CallTarget, NodeId};
 use heapguard_models::{
-    AbstractSize, CallTypeContext, CollectionOp, CompanionKind, CompanionTiming, ExtendedEffects,
-    UnresolvedReason, classify_extended_effects,
+    AbstractSize, CollectionOp, CompanionKind, CompanionTiming, ExtendedEffects, UnresolvedReason,
+    classify_extended_effects,
 };
-use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Body, Operand};
 use rustc_middle::ty::{
@@ -299,7 +298,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 resolved
             }
             Ok(Some(callee_inst)) => self.finalize_resolved_instance(site, callee_inst, callee_env),
-            Ok(None) => self.resolve_without_instance(site, callee_def_id, callee_args),
+            Ok(None) => self.resolve_without_instance(site, callee_def_id, callee_args, callee_env),
             Err(_) => Resolved::unresolved(
                 UnresolvedReason::MissingMir,
                 self.names.def_path(callee_def_id),
@@ -394,62 +393,36 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
     }
 
-    /// A call of a function item without an instance: a model of the standard library, an
-    /// allocation-free function, a `dyn Trait` or type-parameter call that class hierarchy
-    /// analysis may close, or a function without MIR.
+    /// A call of a trait method that no instance resolves, with the arguments `callee_args` under
+    /// `callee_env`: a rule that needs no body ([`MirExtractor::bodyless`]), a `dyn Trait` or
+    /// type-parameter call that class hierarchy analysis may close, or a function without MIR.
     fn resolve_without_instance(
         &mut self,
         site: &CallSite<'_, 'tcx>,
         callee_def_id: DefId,
         callee_args: GenericArgs<'tcx>,
+        callee_env: TypingEnv<'tcx>,
     ) -> Resolved<'tcx> {
-        let def_path = self.names.model_path(callee_def_id);
-        let is_foreign = self.tcx.is_foreign_item(callee_def_id);
-        let ext = classify_extended_effects(&def_path, is_foreign);
-        let cache_key = canonical_def_key(self.tcx, callee_def_id);
-        let display_with_args =
-            strip_global_alloc_suffix(self.names.with_args(callee_def_id, callee_args));
-        if self.assume.trusts_callee(&CalleeNames {
-            def_path: &def_path,
-            cache_key: &cache_key,
-            display: &display_with_args,
-            link_symbol: None,
-        }) {
-            return Resolved::omitted(ext);
+        // The rules read the trait method with the arguments of the call, as they read a provided
+        // method that an instance resolves to.
+        let item = Instance::new_raw(callee_def_id, callee_args);
+        let key = self.names.instance_key(item);
+        let callee = self.callee(item, callee_env, key);
+        let ext = callee.extended;
+        match self.bodyless(&callee, Summaries::None) {
+            Some(Bodyless::Free) => return Resolved::omitted(ext),
+            Some(rule) => {
+                let node_id = self.insert_callee_node(callee, false);
+                self.apply_bodyless(node_id, rule);
+                return self.described_call(node_id, item, callee_env);
+            }
+            None => {}
         }
-        let default_ctx = CallTypeContext::default();
-        if self.may_have_model(
-            callee_def_id,
-            SysrootCrate::of(self.tcx, callee_def_id.krate),
-            is_foreign,
-            false,
-        ) && let Some(lookup) = self.models.lookup(&def_path, None, &default_ctx)
-        {
-            let node_id = self.graph.get_or_insert_node(
-                display_with_args,
-                def_path.clone(),
-                def_path.clone(),
-                false,
-            );
-            let node = self.graph.node_mut(node_id);
-            node.cache_key = cache_key;
-            node.local_extended |= ext;
-            let (op, elem_size) = match self.apply_model_lookup(node_id, lookup, &default_ctx) {
-                Some((op, elem_size)) => (Some(op), elem_size),
-                None => (None, AbstractSize::Unknown),
-            };
-            return Resolved {
-                op,
-                elem_size,
-                ..Resolved::new(CallTarget::Direct(node_id), def_path, ext)
-            };
-        }
-
-        if matches!(self.tcx.def_kind(callee_def_id), DefKind::Ctor(..))
-            || is_known_pure_stdlib(self.tcx, callee_def_id, &def_path, Some(callee_args))
-        {
-            return Resolved::omitted(ext);
-        }
+        let Callee {
+            def_path,
+            display: display_with_args,
+            ..
+        } = callee;
 
         let is_dyn = callee_args
             .types()
@@ -577,7 +550,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
     /// The node of `callee_inst`, with a bounded 1-CFA specialization for `&dyn Trait`,
     /// `&mut dyn FnMut`, `fn(..)` and `&'static LocalKey<T>` arguments when the callee has MIR;
-    /// the walk enters it unless a model or a summary gives its effects.
+    /// the walk enters it unless a rule gives its effects without its body.
     fn finalize_resolved_instance(
         &mut self,
         site: &CallSite<'_, 'tcx>,
@@ -593,41 +566,18 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             return Resolved::omitted(ext);
         }
 
-        let (spec_ctx, next_spec_depth) = self.specialize(site, callee_inst, callee_env);
+        let (spec, next_spec_depth) = self.specialize(site, callee_inst, callee_env);
+        let (spec_ctx, spec_key) =
+            spec.map_or((SpecContext::new(), None), |(ctx, key)| (ctx, Some(key)));
         let is_local = callee_inst.def_id().is_local();
-        let callee_node = self.register_instance(callee_inst, callee_env, is_local, &spec_ctx);
+        let callee_node = self.register_instance(callee_inst, callee_env, is_local, spec_key);
         let node = self.graph.node(callee_node);
+        if node.is_model_derived {
+            return self.described_call(callee_node, callee_inst, callee_env);
+        }
         let display = node.display_name.clone();
         let ext = node.local_extended;
-        let is_model_derived = node.is_model_derived;
-        let local_effects = node.local_effects;
-        let (op, elem_size, companion) = self
-            .modeled_meta
-            .get(&callee_node)
-            .map_or((None, AbstractSize::Unknown, CompanionKind::None), |meta| {
-                (Some(meta.op), meta.elem_size.clone(), meta.companion)
-            });
-
-        let mut companions = Vec::new();
-        let mut companion_join = CompanionJoin::Full;
-        let mut target = CallTarget::Direct(callee_node);
-        if is_model_derived {
-            if companion != CompanionKind::None {
-                // Only a model that may allocate a block can stand for the allocations of its
-                // companions: one that at most reallocates or frees, or an unknown one, counts as
-                // free here, so its companions join in full.
-                let model_free = !local_effects.may_allocate();
-                companion_join = match companion.timing() {
-                    CompanionTiming::IfProvenFree if !model_free => CompanionJoin::FullIfProvenFree,
-                    CompanionTiming::IfModelFree if !model_free => CompanionJoin::UnknownsOnly,
-                    CompanionTiming::IfModelFree
-                    | CompanionTiming::IfProvenFree
-                    | CompanionTiming::Always => CompanionJoin::Full,
-                };
-                companions =
-                    modeled_companion_callees(self.tcx, callee_env, callee_inst, companion);
-            }
-        } else if site.depth < self.max_call_depth {
+        let target = if site.depth < self.max_call_depth {
             self.enqueue(
                 callee_node,
                 callee_inst,
@@ -636,30 +586,61 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 spec_ctx,
                 next_spec_depth,
             );
+            CallTarget::Direct(callee_node)
         } else {
-            target = CallTarget::Unresolved(UnresolvedReason::RecursionDepthLimit);
-        }
-
-        Resolved {
-            target,
-            display,
-            op,
-            elem_size,
-            extended: ext,
-            companions,
-            companion_join,
-        }
+            CallTarget::Unresolved(UnresolvedReason::RecursionDepthLimit)
+        };
+        Resolved::new(target, display, ext)
     }
 
-    /// The 1-CFA specialization of the call of `callee_inst` at `site` and the specialization
-    /// depth of the callee; none past the depth limits or the specializations of one node.
+    /// The call of the node `callee_node`, whose effects a rule gives without its body, as
+    /// `instance` under `typing_env`: the modeled collection operation and the companion calls of
+    /// its model.
+    fn described_call(
+        &self,
+        callee_node: NodeId,
+        instance: Instance<'tcx>,
+        typing_env: TypingEnv<'tcx>,
+    ) -> Resolved<'tcx> {
+        let node = self.graph.node(callee_node);
+        let mut resolved = Resolved::new(
+            CallTarget::Direct(callee_node),
+            node.display_name.clone(),
+            node.local_extended,
+        );
+        let Some(meta) = self.modeled_meta.get(&callee_node) else {
+            return resolved;
+        };
+        resolved.op = Some(meta.op);
+        resolved.elem_size = meta.elem_size.clone();
+        if meta.companion != CompanionKind::None {
+            // Only a model that may allocate a block can stand for the allocations of its
+            // companions: one that at most reallocates or frees, or an unknown one, counts as
+            // free here, so its companions join in full.
+            let model_free = !node.local_effects.may_allocate();
+            resolved.companion_join = match meta.companion.timing() {
+                CompanionTiming::IfProvenFree if !model_free => CompanionJoin::FullIfProvenFree,
+                CompanionTiming::IfModelFree if !model_free => CompanionJoin::UnknownsOnly,
+                CompanionTiming::IfModelFree
+                | CompanionTiming::IfProvenFree
+                | CompanionTiming::Always => CompanionJoin::Full,
+            };
+            resolved.companions =
+                modeled_companion_callees(self.tcx, typing_env, instance, meta.companion);
+        }
+        resolved
+    }
+
+    /// The 1-CFA specialization of the call of `callee_inst` at `site` with the key of its node,
+    /// and the specialization depth of the callee; none past the depth limits or the
+    /// specializations of one node.
     fn specialize(
         &mut self,
         site: &CallSite<'_, 'tcx>,
         callee_inst: Instance<'tcx>,
         callee_env: TypingEnv<'tcx>,
-    ) -> (SpecContext<'tcx>, usize) {
-        let none = (SpecContext::new(), site.spec_depth);
+    ) -> (Option<(SpecContext<'tcx>, InstanceKey)>, usize) {
+        let none = (None, site.spec_depth);
         if site.spec_depth >= MAX_SPEC_DEPTH || site.depth >= self.max_call_depth {
             return none;
         }
@@ -686,19 +667,20 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if candidate_spec.is_empty() {
             return none;
         }
-        let base_key = self.names.instance_key(callee_inst).key;
-        let full_key = format!(
-            "{base_key}{}",
-            format_spec_suffix(self.tcx, &candidate_spec)
-        );
-        let already_exists = self.graph.get_node_by_key(&full_key).is_some();
-        let count = self.spec_counts.get(&base_key).copied().unwrap_or(0);
-        if !already_exists && count >= MAX_SPECS_PER_NODE {
-            return none;
+        let mut key = self.names.instance_key(callee_inst);
+        let base_len = key.key.len();
+        key.key
+            .push_str(&format_spec_suffix(self.tcx, &candidate_spec));
+        if self.graph.get_node_by_key(&key.key).is_none() {
+            let base_key = &key.key[..base_len];
+            match self.spec_counts.get_mut(base_key) {
+                Some(count) if *count >= MAX_SPECS_PER_NODE => return none,
+                Some(count) => *count += 1,
+                None => {
+                    self.spec_counts.insert(base_key.to_owned(), 1);
+                }
+            }
         }
-        if !already_exists {
-            self.spec_counts.insert(base_key, count + 1);
-        }
-        (candidate_spec, site.spec_depth + 1)
+        (Some((candidate_spec, key)), site.spec_depth + 1)
     }
 }

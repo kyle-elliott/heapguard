@@ -2,49 +2,45 @@
 //! reach, and the solve of their allocation effects.
 //!
 //! [`MirExtractor`] registers each function instance as a node ([`register_instance`]) whose
-//! effects come from a model, a cached summary or an assumption, or from its body
-//! ([`body`]); [`resolve`] finds the callee of each call.
+//! effects come from a rule that needs no body ([`callee`]: a model, a cached summary or an
+//! assumption), or from its body ([`body`]); [`resolve`] finds the callee of each call.
 //!
 //! [`register_instance`]: MirExtractor::register_instance
 
 mod body;
+mod callee;
 mod drops;
 mod facts;
 mod in_place;
 mod names;
 mod resolve;
 
-use crate::assume::{AssumeRules, CalleeNames};
+use crate::assume::AssumeRules;
 use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_methods};
 use crate::cold::mark_cold_only_closures;
-use crate::indirect::{CrateIndirectIndex, ParamSpec, SpecContext, format_spec_suffix};
-use crate::rustc_util::{
-    SysrootCrate, apply_cached_summary, canonical_def_key, is_analyzable_body_owner, is_intrinsic,
-    polymorphic_instance,
-};
-use crate::span::to_source_span;
-use facts::{build_call_type_context, has_alloc_free_marker, is_known_pure_stdlib};
+use crate::indirect::{CrateIndirectIndex, SpecContext};
+use crate::rustc_util::{canonical_def_key, is_analyzable_body_owner, polymorphic_instance};
+use callee::Summaries;
+use facts::has_alloc_free_marker;
 use heapguard_analysis::{
     AnalysisResult, CallGraph, EdgeId, IncompleteReason, LocalEffectFact, NodeId, SolverConfig,
     WitnessFrame, solve,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
-    EffectSummary, ModelLookup, ModelRegistry, classify_extended_effects, has_dependency_models,
-    is_pure_foreign_function,
+    EffectSummary, ModelLookup, ModelRegistry,
 };
 use heapguard_report::{
     CachedFunctionSummary, CrateSummaryCache, DEFAULT_MAX_FN_TARGETS, TraitImplSummary,
     UnresolvedTraitMethod, WorkspaceChaIndex,
 };
-use in_place::{InPlaceItems, is_vec_collect};
-use names::{Names, strip_global_alloc_suffix};
+use in_place::InPlaceItems;
+use names::{InstanceKey, Names};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{CoroutineKind, CoroutineSource};
-use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::ty::{Instance, TyCtxt, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{Instance, TyCtxt, TypingEnv};
 use rustc_span::Span;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -181,8 +177,8 @@ struct WorkItem<'tcx> {
     spec_depth: usize,
 }
 
-/// Metadata cached per modeled `CallGraph` node so `finalize_resolved_instance` never repeats
-/// `build_call_type_context` or `models.lookup`.
+/// The modeled collection operation of a modeled `CallGraph` node and the companion calls of its
+/// model, so a call of the node never repeats `build_call_type_context` or `models.lookup`.
 #[derive(Debug, Clone)]
 pub(super) struct ModeledCallMeta {
     pub(super) op: CollectionOp,
@@ -277,7 +273,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             }
 
             let (instance, typing_env) = polymorphic_instance(self.tcx, def_id);
-            let node_id = self.register_instance(instance, typing_env, true, &[]);
+            let node_id = self.register_instance(instance, typing_env, true, None);
             self.local_nodes.insert(local_def_id, node_id);
             self.enqueue(node_id, instance, typing_env, 0, SpecContext::new(), 0);
         }
@@ -296,7 +292,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         for (trait_method_key, impl_def_id, inst, env) in
             discover_inherited_default_methods(self.tcx)
         {
-            let node_id = self.register_instance(inst, env, false, &[]);
+            let node_id = self.register_instance(inst, env, false, None);
             self.inherited_default_nodes
                 .push((trait_method_key, impl_def_id, node_id));
             if !self.graph.node(node_id).is_model_derived {
@@ -418,190 +414,64 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
     }
 
-    /// Whether a model or an allocator terminal of [`ModelRegistry::lookup`] may describe the
-    /// function `def_id` of the sysroot crate `sysroot`: a function of a sysroot crate, a foreign
-    /// function, one with a link symbol, one of a dependency crate with models, or any function
-    /// when the user names allocators. Elsewhere a path that happens to match a model is the
-    /// user's own function, whose body the walk analyzes.
-    fn may_have_model(
-        &self,
-        def_id: DefId,
-        sysroot: Option<SysrootCrate>,
-        is_foreign: bool,
-        has_link_symbol: bool,
-    ) -> bool {
-        sysroot.is_some()
-            || is_foreign
-            || has_link_symbol
-            || !self.models.custom_allocators.is_empty()
-            || (!def_id.is_local()
-                && has_dependency_models(self.tcx.crate_name(def_id.krate).as_str()))
-    }
-
+    /// The node of `instance` under `typing_env`, a local root when `is_local`, or of its 1-CFA
+    /// specialization whose key is `spec_key`. A new node gets the effects of the rule that
+    /// describes the instance without its body ([`MirExtractor::bodyless`]), else of a foreign
+    /// function, else none yet: the walk enters its body.
     fn register_instance(
         &mut self,
         instance: Instance<'tcx>,
         typing_env: TypingEnv<'tcx>,
         is_local: bool,
-        spec_ctx: &[(usize, ParamSpec<'tcx>)],
+        spec_key: Option<InstanceKey>,
     ) -> NodeId {
-        if spec_ctx.is_empty()
-            && let Some(&existing) = self.instance_nodes.get(&instance)
-        {
+        let specialized = spec_key.is_some();
+        let key = if let Some(key) = spec_key {
+            key
+        } else if let Some(&existing) = self.instance_nodes.get(&instance) {
             return existing;
-        }
-        let base = self.names.instance_key(instance);
-        let spec_key = (!spec_ctx.is_empty())
-            .then(|| format!("{}{}", base.key, format_spec_suffix(self.tcx, spec_ctx)));
-        let key: &str = spec_key.as_deref().unwrap_or(&base.key);
-
-        if let Some(existing) = self.graph.get_node_by_key(key) {
-            if spec_ctx.is_empty() {
+        } else {
+            self.names.instance_key(instance)
+        };
+        if let Some(existing) = self.graph.get_node_by_key(&key.key) {
+            if !specialized {
                 self.instance_nodes.insert(instance, existing);
             }
             return existing;
         }
 
-        let def_id = instance.def_id();
-        let def_path = self.names.model_path(def_id);
-        let display_name = strip_global_alloc_suffix(base.name().to_owned());
+        let callee = self.callee(instance, typing_env, key);
+        let summaries = if is_local {
+            Summaries::None
+        } else {
+            Summaries::Instance { specialized }
+        };
+        let rule = self.bodyless(&callee, summaries);
+        let is_foreign = callee.is_foreign;
         // Never mark 1-CFA specialized clones as local roots so `CrateReport.functions`
         // counts each local function exactly once.
-        let effective_local = is_local && spec_ctx.is_empty();
-
-        let node_id = self.graph.get_or_insert_node(
-            key,
-            display_name.as_str(),
-            def_path.as_str(),
-            effective_local,
-        );
-        if spec_ctx.is_empty() {
+        let node_id = self.insert_callee_node(callee, is_local && !specialized);
+        if !specialized {
             self.instance_nodes.insert(instance, node_id);
         }
-        let cache_key = canonical_def_key(self.tcx, def_id);
-        let span = self.tcx.def_span(def_id);
-        let is_foreign_ffi = self.tcx.is_foreign_item(def_id);
-        let fn_attrs = self.tcx.codegen_fn_attrs(def_id);
-        let sysroot = SysrootCrate::of(self.tcx, def_id.krate);
-        let in_std = sysroot.is_some_and(SysrootCrate::is_stdlib);
-        let is_generic =
-            instance.args.types().next().is_some() || instance.args.consts().next().is_some();
-
-        {
-            let node = self.graph.node_mut(node_id);
-            node.span = to_source_span(self.tcx, span);
-            node.is_generic = is_generic;
-            node.is_polymorphic = instance.args.has_non_region_param();
-            // Classify auxiliary non-heap effects (atomics, locks, blocking, panics, I/O, FFI)
-            node.local_extended = classify_extended_effects(&def_path, is_foreign_ffi);
-            // Calls into a `#[cold]` function are cold. Not those of the standard library: its cold
-            // functions are the amortized growth of collections (`finish_grow`), which a hot path
-            // pays; its panics are cold anyway, as diverging calls.
-            node.is_cold = sysroot.is_none() && fn_attrs.flags.contains(CodegenFnAttrFlags::COLD);
-        }
-
-        // 1. Check Layer 1 allocator terminals & Layer 2 stdlib semantic models
-        let link_sym = fn_attrs
-            .symbol_name
-            .as_ref()
-            .map(rustc_span::Symbol::as_str);
-
-        // 0. The user's trust (`--assume-alloc-free` / `heapguard.toml`) overrides the models.
-        if self.assume.trusts_callee(&CalleeNames {
-            def_path: &def_path,
-            cache_key: &cache_key,
-            display: &display_name,
-            link_symbol: link_sym,
-        }) {
-            let node = self.graph.node_mut(node_id);
-            node.cache_key = cache_key;
-            node.is_model_derived = true;
-            node.local_effects = EffectSummary::bottom();
-            return node_id;
-        }
-
-        if self.may_have_model(def_id, sysroot, is_foreign_ffi, link_sym.is_some()) {
-            let mut type_ctx = if in_std {
-                build_call_type_context(self.tcx, &self.names, typing_env, instance, &def_path)
-            } else {
-                CallTypeContext::default()
-            };
-            if in_std
-                && is_vec_collect(self.tcx, def_id)
-                && let Some(items) = self
-                    .in_place_items
-                    .get_or_init(|| InPlaceItems::find(self.tcx))
-            {
-                type_ctx.in_place_collect = items.facts(self.tcx, typing_env, instance);
-            }
-
-            if let Some(lookup) = self.models.lookup(&def_path, link_sym, &type_ctx) {
-                self.graph.node_mut(node_id).cache_key = cache_key;
-                self.apply_model_lookup(node_id, lookup, &type_ctx);
-                return node_id;
-            }
-        }
-
-        // 2. Check cross-crate cached summaries (only for external/upstream crates, and skip
-        //    when we have a 1-CFA specialization with available MIR so we analyze the
-        //    specialized body instead of using an unspecialized summary!). The summary of a
-        //    generic function under its path is the polymorphic one, where calls through its type
-        //    parameters are unknown: an instance with MIR is analyzed with its own arguments.
-        let mir_available = self.tcx.is_mir_available(def_id);
-        let generic_with_mir = mir_available && is_generic;
-        if !is_local && (spec_ctx.is_empty() || !mir_available) {
-            let by_instance = self.cached_summaries.get(key);
-            let cached_opt = if generic_with_mir {
-                by_instance
-            } else {
-                self.cached_summaries
-                    .get(cache_key.as_str())
-                    .or(by_instance)
-                    .or_else(|| self.cached_summaries.get(def_path.as_str()))
-            }
-            .copied();
-            if let Some(cached) = cached_opt {
+        match rule {
+            Some(rule) => self.apply_bodyless(node_id, rule),
+            // An `extern "C"` function without a rule: unknown, as no body tells its effects.
+            None if is_foreign => {
                 let node = self.graph.node_mut(node_id);
-                node.cache_key = cache_key;
-                apply_cached_summary(node, cached);
-                return node_id;
+                let witness = WitnessFrame::named(format!("{} (FFI)", node.def_path));
+                node.has_body = false;
+                node.local_effects = EffectSummary::unknown();
+                node.local_fact = Some(LocalEffectFact {
+                    kind: AllocationKind::Unknown,
+                    size: AbstractSize::Unknown,
+                    predicate: AbstractPredicate::ForeignFunction,
+                    head_span: None,
+                    witness_tail: vec![witness],
+                });
             }
+            None => {}
         }
-
-        self.graph.node_mut(node_id).cache_key = cache_key;
-
-        // 3. Check compiler intrinsics, tuple-struct/enum variant constructors, and known pure
-        //    stdlib primitives
-        if is_intrinsic(instance)
-            || matches!(self.tcx.def_kind(def_id), DefKind::Ctor(..))
-            || is_known_pure_stdlib(self.tcx, def_id, &def_path, Some(instance.args))
-            || (is_foreign_ffi
-                && is_pure_foreign_function(
-                    self.tcx.crate_name(def_id.krate).as_str(),
-                    self.tcx.item_name(def_id).as_str(),
-                ))
-        {
-            let node = self.graph.node_mut(node_id);
-            node.is_model_derived = true;
-            node.local_effects = EffectSummary::bottom();
-            return node_id;
-        }
-
-        // 4. Mark `extern "C"` FFI items with ForeignFunction predicate cleanly
-        if is_foreign_ffi {
-            let node = self.graph.node_mut(node_id);
-            node.has_body = false;
-            node.local_effects = EffectSummary::unknown();
-            node.local_fact = Some(LocalEffectFact {
-                kind: AllocationKind::Unknown,
-                size: AbstractSize::Unknown,
-                predicate: AbstractPredicate::ForeignFunction,
-                head_span: None,
-                witness_tail: vec![WitnessFrame::named(format!("{def_path} (FFI)"))],
-            });
-            return node_id;
-        }
-
         node_id
     }
 }
