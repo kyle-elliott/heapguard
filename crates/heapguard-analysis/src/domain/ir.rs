@@ -135,7 +135,8 @@ pub enum MiniOp {
         arg_int: Option<LocalId>,
         /// The constant length or capacity argument.
         const_arg: Option<u64>,
-        /// The size of one element.
+        /// The size of one element: the one that the operation fixes
+        /// ([`CollectionOp::fixed_elem_size`]), else the one of the element type.
         elem_size: AbstractSize,
     },
     /// Unknown mutation/escape of a local: conservatively invalidates its abstract state.

@@ -22,8 +22,6 @@ impl Query<'_> {
         ) {
             return Some(self.with_capacity(
                 CollectionOp::VecWithCapacity,
-                true,
-                None,
                 &["RawVec::with_capacity_in", "allocator::allocate"],
             ));
         }
@@ -55,8 +53,6 @@ impl Query<'_> {
         ) {
             return Some(self.reserve(
                 CollectionOp::VecReserve,
-                true,
-                None,
                 &["RawVec::reserve", "allocator::allocate"],
             ));
         }

@@ -17,8 +17,6 @@ impl Query<'_> {
         if self.norm == "alloc::string::String::with_capacity" {
             return Some(self.with_capacity(
                 CollectionOp::StringWithCapacity,
-                false,
-                Some(AbstractSize::Exact(1)),
                 &["Vec::with_capacity", "allocator::allocate"],
             ));
         }
@@ -35,7 +33,7 @@ impl Query<'_> {
             return Some(
                 self.conditional_grow(
                     op,
-                    AbstractSize::Unknown,
+                    self.op_elem_size(op),
                     AbstractPredicate::CapacityExhausted,
                 )
                 .via(&["Vec::reserve", "RawVec::grow_one", "allocator::allocate"]),
@@ -51,8 +49,6 @@ impl Query<'_> {
         ) {
             return Some(self.reserve(
                 CollectionOp::StringReserve,
-                false,
-                Some(AbstractSize::Unknown),
                 &["Vec::reserve", "allocator::allocate"],
             ));
         }

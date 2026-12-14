@@ -424,16 +424,6 @@ fn prove_free(
     }
 }
 
-fn collection_elem_size(op: CollectionOp, elem_size: &AbstractSize) -> AbstractSize {
-    if op.is_byte_buffer() {
-        AbstractSize::Exact(1)
-    } else if op.is_hash_table() {
-        AbstractSize::Unknown
-    } else {
-        elem_size.clone()
-    }
-}
-
 fn handle_collection_call(
     call: &CollectionCall<'_>,
     loop_trips: Option<Interval>,
@@ -455,9 +445,8 @@ fn handle_collection_call(
         | CollectionOp::VecDequeNew
         | CollectionOp::HashMapNew => {
             if let Some(d) = dest {
-                let es = collection_elem_size(op, elem_size);
                 env.values
-                    .insert(d, AbstractValue::Vec(AbstractVec::new(es)));
+                    .insert(d, AbstractValue::Vec(AbstractVec::new(elem_size.clone())));
             }
             prove_free(refinements, edge_id, "empty collection construction");
         }
@@ -654,10 +643,7 @@ fn handle_reserve(
     let value = env.values.entry(root).or_default();
     let untracked = !matches!(value, AbstractValue::Vec(_));
     if untracked {
-        *value = AbstractValue::Vec(AbstractVec::unknown(collection_elem_size(
-            call.op,
-            call.elem_size,
-        )));
+        *value = AbstractValue::Vec(AbstractVec::unknown(call.elem_size.clone()));
     }
     let AbstractValue::Vec(vec_state) = value else {
         return;
@@ -685,8 +671,7 @@ fn handle_with_capacity(
     else {
         return;
     };
-    let is_hash = call.op.is_hash_table();
-    let es = collection_elem_size(call.op, call.elem_size);
+    let es = call.elem_size;
     if let Some(d) = call.dest {
         let mut av = if let Some(exact) = cap_iv.as_exact() {
             AbstractVec::with_exact_capacity_hint(exact, es.clone())
@@ -696,7 +681,7 @@ fn handle_with_capacity(
         av.spare = counted_by.map(SpareCapacity::AtLeast);
         env.values.insert(d, AbstractValue::Vec(av));
     }
-    if cap_iv.definitely_zero() || (!is_hash && es == AbstractSize::Zero) {
+    if cap_iv.definitely_zero() || *es == AbstractSize::Zero {
         prove_free(refinements, call.edge_id, "zero capacity or ZST");
     } else if let Some(exact) = cap_iv.as_exact()
         && let Some(map) = refinements
@@ -704,11 +689,7 @@ fn handle_with_capacity(
         map.insert(
             call.edge_id,
             RefinedCallEffect::DefiniteAllocation {
-                size: if is_hash {
-                    AbstractSize::Unknown
-                } else {
-                    es.mul_const(exact)
-                },
+                size: es.mul_const(exact),
                 predicate: AbstractPredicate::Always,
             },
         );

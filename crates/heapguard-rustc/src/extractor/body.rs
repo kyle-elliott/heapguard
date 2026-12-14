@@ -539,36 +539,27 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let arg_idx = op.capacity_arg_index()?;
         let arg = &args.get(arg_idx)?.node;
         if let Some(const_n) = operand_const_u64(self.tcx, walk.item.typing_env, arg) {
-            return Some(
-                if const_n == 0 || (!op.is_hash_table() && *elem_size == AbstractSize::Zero) {
-                    RefinedCallEffect::ProvenAllocationFree {
-                        reason: "zero capacity or ZST".into(),
-                    }
-                } else {
-                    RefinedCallEffect::DefiniteAllocation {
-                        size: if op.is_hash_table() {
-                            AbstractSize::Unknown
-                        } else {
-                            elem_size.mul_const(const_n)
-                        },
-                        predicate: AbstractPredicate::Always,
-                    }
-                },
-            );
+            return Some(if const_n == 0 || *elem_size == AbstractSize::Zero {
+                RefinedCallEffect::ProvenAllocationFree {
+                    reason: "zero capacity or ZST".into(),
+                }
+            } else {
+                RefinedCallEffect::DefiniteAllocation {
+                    size: elem_size.mul_const(const_n),
+                    predicate: AbstractPredicate::Always,
+                }
+            });
         }
         // A symbolic size when the capacity comes from a named parameter.
         let param_local = operand_plain_local(arg)?;
         let param_name = local_debug_name(walk.body, param_local)?;
-        let size = if op.is_hash_table() {
-            AbstractSize::Unknown
-        } else {
-            match elem_size {
-                AbstractSize::Exact(1) => AbstractSize::Symbolic(format!("{param_name} bytes")),
-                AbstractSize::Exact(b) => {
-                    AbstractSize::Symbolic(format!("{param_name} * {b} bytes"))
-                }
-                AbstractSize::Symbolic(s) => AbstractSize::Symbolic(format!("{param_name} * {s}")),
-                _ => AbstractSize::Symbolic(param_name),
+        let size = match elem_size {
+            AbstractSize::Exact(1) => AbstractSize::Symbolic(format!("{param_name} bytes")),
+            AbstractSize::Exact(b) => AbstractSize::Symbolic(format!("{param_name} * {b} bytes")),
+            AbstractSize::Symbolic(s) => AbstractSize::Symbolic(format!("{param_name} * {s}")),
+            AbstractSize::Unknown => AbstractSize::Unknown,
+            AbstractSize::Zero | AbstractSize::Interval { .. } => {
+                AbstractSize::Symbolic(param_name)
             }
         };
         Some(RefinedCallEffect::ConditionalAllocation {

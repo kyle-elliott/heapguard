@@ -210,30 +210,24 @@ impl CollectionOp {
         }
     }
 
-    /// Returns true if this operation operates on a byte buffer (`String`) whose element size is 1.
+    /// The size of one element of the buffer of this operation when the operation fixes it,
+    /// whatever its type arguments: one byte for a byte buffer (`String`), and unknown for a hash
+    /// table, whose allocation holds control bytes and spare buckets besides the entries, so a
+    /// zero-sized key never makes it free. `None` when the element type gives the size.
     #[must_use]
-    pub const fn is_byte_buffer(self) -> bool {
-        matches!(
-            self,
+    pub const fn fixed_elem_size(self) -> Option<AbstractSize> {
+        match self {
             Self::StringNew
-                | Self::StringWithCapacity
-                | Self::StringPush
-                | Self::StringPushStr
-                | Self::StringReserve
-        )
-    }
-
-    /// Returns true if this operation operates on a hash table (`HashMap`/`HashSet`) whose exact
-    /// backing table allocation size depends on load-factor / control bytes.
-    #[must_use]
-    pub const fn is_hash_table(self) -> bool {
-        matches!(
-            self,
+            | Self::StringWithCapacity
+            | Self::StringPush
+            | Self::StringPushStr
+            | Self::StringReserve => Some(AbstractSize::Exact(1)),
             Self::HashMapNew
-                | Self::HashMapWithCapacity
-                | Self::HashMapInsert
-                | Self::HashMapReserve
-        )
+            | Self::HashMapWithCapacity
+            | Self::HashMapInsert
+            | Self::HashMapReserve => Some(AbstractSize::Unknown),
+            _ => None,
+        }
     }
 }
 
@@ -338,10 +332,9 @@ impl CompanionKind {
 /// when querying a semantic model.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallTypeContext {
-    /// Byte size of the primary allocated element / payload type `T` (if known).
+    /// Byte size of the primary allocated element / payload type `T` (if known); zero for a
+    /// zero-sized type.
     pub elem_size: Option<u64>,
-    /// True if the primary allocated type `T` is a zero-sized type (ZST).
-    pub is_elem_zst: Option<bool>,
     /// Known constant capacity / length argument (e.g. `128` in `Vec::with_capacity(128)`).
     pub const_capacity_arg: Option<u64>,
     /// Pretty element type name for symbolic size display (e.g. `Operand`).
@@ -509,7 +502,7 @@ impl ModelRegistry {
             def_path,
             norm,
             ctx,
-            zst: ctx.is_elem_zst.unwrap_or(ctx.elem_size == Some(0)),
+            zst: ctx.elem_size == Some(0),
             stdlib_version: &self.stdlib_version,
         };
         query
@@ -546,16 +539,19 @@ struct Query<'a> {
 }
 
 impl Query<'_> {
-    /// The size of one element: zero, its bytes, or `sizeof(T)` by name.
+    /// The size of one element type: zero, its bytes, or `sizeof(T)` by name.
     fn elem_size(&self) -> AbstractSize {
-        match (self.zst, self.ctx.elem_size) {
-            (true, _) => AbstractSize::Zero,
-            (false, Some(bytes)) => AbstractSize::from_bytes(bytes),
-            (false, None) => match &self.ctx.elem_type_name {
-                Some(ty) => AbstractSize::Symbolic(format!("sizeof({ty})")),
-                None => AbstractSize::Unknown,
-            },
+        match (self.ctx.elem_size, &self.ctx.elem_type_name) {
+            (Some(bytes), _) => AbstractSize::from_bytes(bytes),
+            (None, Some(ty)) => AbstractSize::Symbolic(format!("sizeof({ty})")),
+            (None, None) => AbstractSize::Unknown,
         }
+    }
+
+    /// The size of one element of the buffer of `op`: the one that `op` fixes
+    /// ([`CollectionOp::fixed_elem_size`]), else the one of the element type.
+    fn op_elem_size(&self, op: CollectionOp) -> AbstractSize {
+        op.fixed_elem_size().unwrap_or_else(|| self.elem_size())
     }
 
     /// A model that the standard library guarantees, with no internal witness frames.
@@ -641,42 +637,27 @@ impl Query<'_> {
         )
     }
 
-    /// Unified `with_capacity` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`.
-    fn with_capacity(
-        &self,
-        op: CollectionOp,
-        zst_free: bool,
-        fixed_elem_size: Option<AbstractSize>,
-        via: &[&str],
-    ) -> SemanticModelSummary {
-        if (zst_free && self.zst) || self.ctx.const_capacity_arg == Some(0) {
+    /// Unified `with_capacity` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`:
+    /// free for zero-sized elements.
+    fn with_capacity(&self, op: CollectionOp, via: &[&str]) -> SemanticModelSummary {
+        let elem_size = self.op_elem_size(op);
+        if elem_size == AbstractSize::Zero || self.ctx.const_capacity_arg == Some(0) {
             return self.free(op);
         }
-        let elem_size = fixed_elem_size.unwrap_or_else(|| self.elem_size());
         if let Some(cap) = self.ctx.const_capacity_arg {
-            let size = if op.is_hash_table() {
-                AbstractSize::Unknown
-            } else {
-                elem_size.mul_const(cap)
-            };
-            return self.definite_alloc(op, size).via(via);
+            return self.definite_alloc(op, elem_size.mul_const(cap)).via(via);
         }
         self.conditional_alloc(op, elem_size, AbstractPredicate::NonZeroCapacity)
             .via(via)
     }
 
-    /// Unified `reserve` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`.
-    fn reserve(
-        &self,
-        op: CollectionOp,
-        zst_free: bool,
-        fixed_elem_size: Option<AbstractSize>,
-        via: &[&str],
-    ) -> SemanticModelSummary {
-        if (zst_free && self.zst) || self.ctx.const_capacity_arg == Some(0) {
+    /// Unified `reserve` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`: free
+    /// for zero-sized elements.
+    fn reserve(&self, op: CollectionOp, via: &[&str]) -> SemanticModelSummary {
+        let elem_size = self.op_elem_size(op);
+        if elem_size == AbstractSize::Zero || self.ctx.const_capacity_arg == Some(0) {
             return self.free(op);
         }
-        let elem_size = fixed_elem_size.unwrap_or_else(|| self.elem_size());
         self.conditional_grow(op, elem_size, AbstractPredicate::CapacityExhausted)
             .via(via)
     }

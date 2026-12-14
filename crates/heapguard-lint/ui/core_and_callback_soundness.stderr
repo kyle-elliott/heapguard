@@ -248,6 +248,7 @@ LL |     let _ = write!(s, "{x}");
                                       └─ RawVec::grow_one()
                                            └─ allocator::allocate()
    = note: condition: capacity exhausted
+   = note: allocation size: 1 byte
 
 warning: Potential allocation · input-dependent
   --> $DIR/core_and_callback_soundness.rs:100:5

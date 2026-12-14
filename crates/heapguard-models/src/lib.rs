@@ -137,7 +137,6 @@ mod tests {
                 "alloc::boxed::Box::<u64>::new",
                 &CallTypeContext {
                     elem_size: Some(8),
-                    is_elem_zst: Some(false),
                     ..Default::default()
                 },
             )
@@ -151,7 +150,6 @@ mod tests {
                 "alloc::boxed::Box::<()>::new",
                 &CallTypeContext {
                     elem_size: Some(0),
-                    is_elem_zst: Some(true),
                     ..Default::default()
                 },
             )
@@ -173,7 +171,6 @@ mod tests {
                 "alloc::vec::Vec::<u64>::with_capacity",
                 &CallTypeContext {
                     elem_size: Some(8),
-                    is_elem_zst: Some(false),
                     const_capacity_arg: Some(128),
                     ..Default::default()
                 },

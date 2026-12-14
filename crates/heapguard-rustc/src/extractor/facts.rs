@@ -134,7 +134,6 @@ fn populate_elem_layout<'tcx>(
         && layout.is_sized()
     {
         ctx.elem_size = Some(layout.size.bytes());
-        ctx.is_elem_zst = Some(layout.is_zst());
     } else {
         // `elem_type_name` is only formatted for symbolic sizes when the byte size is unknown.
         ctx.elem_type_name = Some(names.ty(elem_ty));

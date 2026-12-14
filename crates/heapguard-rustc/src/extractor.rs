@@ -380,15 +380,11 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             }
             ModelLookup::Semantic(sem) => {
                 let op = sem.op;
-                let elem_size = if op.is_hash_table() {
-                    AbstractSize::Unknown
-                } else {
-                    match (type_ctx.is_elem_zst, type_ctx.elem_size) {
-                        (Some(true), _) => AbstractSize::Zero,
-                        (_, Some(b)) => AbstractSize::from_bytes(b),
-                        _ => sem.size.clone(),
-                    }
-                };
+                let elem_size = op.fixed_elem_size().unwrap_or_else(|| {
+                    type_ctx
+                        .elem_size
+                        .map_or_else(|| sem.size.clone(), AbstractSize::from_bytes)
+                });
                 node.local_effects = sem.effects;
                 if !sem.effects.is_allocation_free() {
                     node.local_fact = Some(LocalEffectFact {

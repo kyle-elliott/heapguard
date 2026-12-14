@@ -66,8 +66,6 @@ impl Query<'_> {
         ) {
             return Some(self.with_capacity(
                 CollectionOp::VecDequeWithCapacity,
-                true,
-                None,
                 &["RawVec::with_capacity_in", "allocator::allocate"],
             ));
         }
@@ -97,8 +95,6 @@ impl Query<'_> {
         ) {
             return Some(self.reserve(
                 CollectionOp::VecReserve,
-                true,
-                None,
                 &["VecDeque::grow", "allocator::allocate"],
             ));
         }
@@ -171,8 +167,6 @@ impl Query<'_> {
             return Some(
                 self.with_capacity(
                     CollectionOp::HashMapWithCapacity,
-                    false,
-                    Some(AbstractSize::Unknown),
                     &["hashbrown::RawTable::with_capacity", "allocator::allocate"],
                 )
                 .implementation_specific(),
@@ -187,8 +181,6 @@ impl Query<'_> {
             return Some(
                 self.reserve(
                     CollectionOp::HashMapReserve,
-                    false,
-                    Some(AbstractSize::Unknown),
                     &["hashbrown::RawTable::reserve_rehash", "allocator::allocate"],
                 )
                 .implementation_specific(),
@@ -203,7 +195,7 @@ impl Query<'_> {
             return Some(
                 self.conditional_grow(
                     CollectionOp::HashMapInsert,
-                    AbstractSize::Unknown,
+                    self.op_elem_size(CollectionOp::HashMapInsert),
                     AbstractPredicate::CapacityExhausted,
                 )
                 .implementation_specific()

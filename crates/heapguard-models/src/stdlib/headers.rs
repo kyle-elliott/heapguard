@@ -2,7 +2,6 @@
 //! summarize with the allocation of their non-zero capacity branch.
 
 use super::{CollectionOp, Query, SemanticModelSummary};
-use crate::types::AbstractSize;
 
 /// The crates of which some functions have a model: `hashbrown` (the table behind the `HashMap` of
 /// the standard library and behind `indexmap`: the probes and the rehash of its raw table), `http`
@@ -31,8 +30,6 @@ impl Query<'_> {
             return Some(
                 self.with_capacity(
                     CollectionOp::HashMapWithCapacity,
-                    false,
-                    Some(AbstractSize::Unknown),
                     &["http::HeaderMap::try_with_capacity", "allocator::allocate"],
                 )
                 .implementation_specific(),
