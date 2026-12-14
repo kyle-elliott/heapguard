@@ -11,40 +11,74 @@ use rustc_middle::ty::{
     self, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind, TypeSuperVisitable,
     TypeVisitable, TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
 };
-use rustc_span::sym;
+use rustc_span::{Symbol, sym};
 use std::fmt::Write;
 use std::hash::Hasher;
 
+/// A crate of the compiler's sysroot whose items the analysis knows by their own crate: the
+/// standard library (`core`, `alloc`, `std`) and `proc_macro`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SysrootCrate {
+    /// `core`.
+    Core,
+    /// `alloc`.
+    Alloc,
+    /// `std`.
+    Std,
+    /// `proc_macro`.
+    ProcMacro,
+}
+
+impl SysrootCrate {
+    /// Every sysroot crate.
+    const ALL: [Self; 4] = [Self::Core, Self::Alloc, Self::Std, Self::ProcMacro];
+
+    /// The sysroot crate that `krate` is, if any.
+    pub(crate) fn of(tcx: TyCtxt<'_>, krate: CrateNum) -> Option<Self> {
+        let name = tcx.crate_name(krate);
+        Self::ALL.into_iter().find(|sysroot| sysroot.name() == name)
+    }
+
+    /// The name of the crate.
+    pub(crate) fn name(self) -> Symbol {
+        match self {
+            Self::Core => sym::core,
+            Self::Alloc => sym::alloc,
+            Self::Std => sym::std,
+            Self::ProcMacro => sym::proc_macro,
+        }
+    }
+
+    /// Whether the crate belongs to the standard library: any but `proc_macro`.
+    pub(crate) fn is_stdlib(self) -> bool {
+        self != Self::ProcMacro
+    }
+}
+
 /// Returns true if `def_id` belongs to `core`, `alloc`, or `std`.
 pub(crate) fn is_stdlib_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    matches!(
-        tcx.crate_name(def_id.krate).as_str(),
-        "core" | "alloc" | "std"
-    )
+    SysrootCrate::of(tcx, def_id.krate).is_some_and(SysrootCrate::is_stdlib)
 }
 
-/// Returns true if `def_id` belongs to `proc_macro`.
-pub(crate) fn is_proc_macro_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    tcx.crate_name(def_id.krate).as_str() == "proc_macro"
-}
-
-/// Returns true if `krate` is one of the compiler sysroot crates (`core`, `alloc`, `std`, or
-/// `proc_macro`).
+/// Returns true if `krate` is one of the [`SysrootCrate`]s.
 pub(crate) fn is_sysroot_crate(tcx: TyCtxt<'_>, krate: CrateNum) -> bool {
-    matches!(
-        tcx.crate_name(krate).as_str(),
-        "core" | "alloc" | "std" | "proc_macro"
-    )
+    SysrootCrate::of(tcx, krate).is_some()
 }
 
 /// Returns true if `def_id` belongs to `core` or `std`.
 pub(crate) fn is_core_or_std_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    matches!(tcx.crate_name(def_id.krate).as_str(), "core" | "std")
+    matches!(
+        SysrootCrate::of(tcx, def_id.krate),
+        Some(SysrootCrate::Core | SysrootCrate::Std)
+    )
 }
 
 /// Returns true if `def_id` belongs to `alloc` or `std`.
 pub(crate) fn is_alloc_or_std_crate(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    matches!(tcx.crate_name(def_id.krate).as_str(), "alloc" | "std")
+    matches!(
+        SysrootCrate::of(tcx, def_id.krate),
+        Some(SysrootCrate::Alloc | SysrootCrate::Std)
+    )
 }
 
 /// Returns true if `def_id` cannot be named or written from outside its defining crate

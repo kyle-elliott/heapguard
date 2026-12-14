@@ -5,7 +5,7 @@
 //! module, so the compiler prints `block::alloc::vec::Vec::push`; [`Names`] prints
 //! `alloc::vec::Vec::push` (napbat/heapguard#6).
 
-use crate::rustc_util::append_unprinted_identity;
+use crate::rustc_util::{SysrootCrate, append_unprinted_identity};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
 use rustc_middle::ty::{GenericArgs, Instance, Ty, TyCtxt};
@@ -129,18 +129,16 @@ fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
 /// `def_path` of a standard library or `proc_macro` item by its own crate (`alloc::..`), not by
 /// a re-export.
 fn canonicalize_stdlib_reexport(tcx: TyCtxt<'_>, def_id: DefId, def_path: String) -> String {
-    let krate = tcx.crate_name(def_id.krate);
-    canonicalize_stdlib_reexport_path(krate.as_str(), def_path)
+    match SysrootCrate::of(tcx, def_id.krate) {
+        Some(krate) => canonicalize_stdlib_reexport_path(krate, def_path),
+        None => def_path,
+    }
 }
 
-fn canonicalize_stdlib_reexport_path(k: &str, def_path: String) -> String {
-    let needle = match k {
-        "core" => "::core::",
-        "alloc" => "::alloc::",
-        "std" => "::std::",
-        "proc_macro" => "::proc_macro::",
-        _ => return def_path,
-    };
+/// `def_path` of an item of `krate` rooted at `krate`.
+fn canonicalize_stdlib_reexport_path(krate: SysrootCrate, def_path: String) -> String {
+    let name = krate.name();
+    let k = name.as_str();
     let (prefix_angle, rest) = match def_path.strip_prefix('<') {
         Some(inner) => (true, inner),
         None => (false, def_path.as_str()),
@@ -159,9 +157,12 @@ fn canonicalize_stdlib_reexport_path(k: &str, def_path: String) -> String {
     }
     // Strip a re-export prefix only within the leading path head (before any `<`, `>`, or ` `),
     // so `::alloc::` inside generic arguments or `as ...` trait clauses is never truncated.
-    let head_end = rest.find(['<', '>', ' ']).unwrap_or(rest.len());
-    if let Some(pos) = rest[..head_end].find(needle) {
-        let stripped = &rest[pos + 2..];
+    let head = &rest[..rest.find(['<', '>', ' ']).unwrap_or(rest.len())];
+    if let Some((pos, _)) = head
+        .match_indices(k)
+        .find(|&(pos, _)| head[..pos].ends_with("::") && head[pos + k.len()..].starts_with("::"))
+    {
+        let stripped = &rest[pos..];
         return if prefix_angle {
             format!("<{stripped}")
         } else {
@@ -184,6 +185,7 @@ pub(super) fn strip_global_alloc_suffix(s: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::{canonicalize_stdlib_reexport_path, replace_path_prefix};
+    use crate::rustc_util::SysrootCrate;
 
     #[test]
     fn a_module_path_of_an_extern_crate_becomes_the_crate_name() {
@@ -214,46 +216,49 @@ mod tests {
         for (name, krate, input, expected) in [
             (
                 "already rooted qualified alloc::alloc::Global",
-                "alloc",
+                SysrootCrate::Alloc,
                 "<alloc::alloc::Global as core::alloc::Allocator>::allocate",
                 "<alloc::alloc::Global as core::alloc::Allocator>::allocate",
             ),
             (
                 "generic arg containing ::alloc::",
-                "alloc",
+                SysrootCrate::Alloc,
                 "<alloc::boxed::Box<T, alloc::alloc::Global> as core::clone::Clone>::clone",
                 "<alloc::boxed::Box<T, alloc::alloc::Global> as core::clone::Clone>::clone",
             ),
             (
                 "re-exported qualified Vec",
-                "alloc",
+                SysrootCrate::Alloc,
                 "<schemars::_private::alloc::vec::Vec<T>>::push",
                 "<alloc::vec::Vec<T>>::push",
             ),
             (
                 "anonymous re-export qualified Vec",
-                "alloc",
+                SysrootCrate::Alloc,
                 "<_::vec::Vec<T>>::push",
                 "<alloc::vec::Vec<T>>::push",
             ),
             (
                 "anonymous proc_macro re-export",
-                "proc_macro",
+                SysrootCrate::ProcMacro,
                 "_::TokenStream::new",
                 "proc_macro::TokenStream::new",
             ),
             (
                 "crate name sharing std prefix",
-                "std",
+                SysrootCrate::Std,
                 "std_foo::std::io::stdout",
                 "std::io::stdout",
             ),
         ] {
-            assert_eq!(
-                canonicalize_stdlib_reexport_path(krate, input.to_owned()),
-                expected,
-                "case `{name}`"
-            );
+            // The names of the sysroot crates are symbols of the compiler's interner.
+            rustc_span::create_default_session_globals_then(|| {
+                assert_eq!(
+                    canonicalize_stdlib_reexport_path(krate, input.to_owned()),
+                    expected,
+                    "case `{name}`"
+                );
+            });
         }
     }
 }

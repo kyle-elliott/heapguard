@@ -8,6 +8,7 @@
 //! `Poll::Ready(..)`: the error completion of a hand-written `Future::poll` or of an async body,
 //! whose return place the coroutine transform wraps in `Poll::Ready`.
 
+use crate::rustc_util::SysrootCrate;
 use heapguard_analysis::{CallGraph, NodeId};
 use rustc_attr_ir::LangItem;
 use rustc_hash::FxHashMap;
@@ -212,7 +213,7 @@ fn is_cold_path_hint<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, func: &Operand<
     let TyKind::FnDef(def_id, _) = func.ty(body, tcx).kind() else {
         return false;
     };
-    tcx.crate_name(def_id.krate).as_str() == "core"
+    SysrootCrate::of(tcx, def_id.krate) == Some(SysrootCrate::Core)
         && tcx
             .opt_item_name(*def_id)
             .is_some_and(|n| n.as_str() == "cold_path")

@@ -19,8 +19,8 @@ use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_
 use crate::cold::mark_cold_only_closures;
 use crate::indirect::{CrateIndirectIndex, ParamSpec, SpecContext, format_spec_suffix};
 use crate::rustc_util::{
-    apply_cached_summary, canonical_def_key, is_analyzable_body_owner, is_proc_macro_crate,
-    is_stdlib_crate, polymorphic_instance,
+    SysrootCrate, apply_cached_summary, canonical_def_key, is_analyzable_body_owner,
+    polymorphic_instance,
 };
 use crate::span::to_source_span;
 use facts::{build_call_type_context, has_alloc_free_marker, is_known_pure_stdlib};
@@ -454,8 +454,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let span = self.tcx.def_span(def_id);
         let is_foreign_ffi = self.tcx.is_foreign_item(def_id);
         let fn_attrs = self.tcx.codegen_fn_attrs(def_id);
-        let in_std = is_stdlib_crate(self.tcx, def_id);
-        let is_proc_macro = is_proc_macro_crate(self.tcx, def_id);
+        let sysroot = SysrootCrate::of(self.tcx, def_id.krate);
+        let in_std = sysroot.is_some_and(SysrootCrate::is_stdlib);
+        let is_proc_macro = sysroot == Some(SysrootCrate::ProcMacro);
         let is_generic =
             instance.args.types().next().is_some() || instance.args.consts().next().is_some();
 
@@ -469,8 +470,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             // Calls into a `#[cold]` function are cold. Not those of the standard library: its cold
             // functions are the amortized growth of collections (`finish_grow`), which a hot path
             // pays; its panics are cold anyway, as diverging calls.
-            node.is_cold =
-                !in_std && !is_proc_macro && fn_attrs.flags.contains(CodegenFnAttrFlags::COLD);
+            node.is_cold = sysroot.is_none() && fn_attrs.flags.contains(CodegenFnAttrFlags::COLD);
         }
 
         // 1. Check Layer 1 allocator terminals & Layer 2 stdlib semantic models

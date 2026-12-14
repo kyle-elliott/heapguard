@@ -4,7 +4,7 @@
 
 use super::names::Names;
 use crate::rustc_util::{
-    assoc_named, instantiated_fn_sig, is_alloc_or_std_crate, is_concrete_monomorphic,
+    SysrootCrate, assoc_named, instantiated_fn_sig, is_alloc_or_std_crate, is_concrete_monomorphic,
     is_core_or_std_crate, is_smart_ptr_adt, normalize_projection,
 };
 use heapguard_models::{
@@ -537,9 +537,8 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
     args: Option<GenericArgs<'tcx>>,
 ) -> bool {
     // Cold panic/abort helpers and OS synchronization wait/wake primitives do not heap-allocate.
-    let krate = tcx.crate_name(def_id.krate);
-    let k = krate.as_str();
-    if (matches!(k, "core" | "alloc" | "std") && is_stdlib_panic_path(def_path))
+    let krate = SysrootCrate::of(tcx, def_id.krate);
+    if (krate.is_some_and(SysrootCrate::is_stdlib) && is_stdlib_panic_path(def_path))
         || def_path.starts_with("std::sys::sync::")
         || def_path.starts_with("std::sys::pal::")
         || def_path.starts_with("std::sys::io::error::")
@@ -549,7 +548,7 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
 
     // `const`-initialized thread-local `EagerStorage<T>` never allocates or registers a
     // destructor when `!mem::needs_drop::<T>()` (guarded by `if const { mem::needs_drop::<T>() }`).
-    if krate.as_str() == "std"
+    if krate == Some(SysrootCrate::Std)
         && def_path.contains("::thread::local_impl::EagerStorage::")
         && let Some(generic_args) = args
         && let Some(first_ty) = generic_args.types().next()
@@ -560,7 +559,7 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
     }
 
     // Pure std::time::Instant / SystemTime / Path slice inspection / Condvar wake / stdio handles
-    if krate.as_str() == "std"
+    if krate == Some(SysrootCrate::Std)
         && (def_path.starts_with("std::time::Instant::")
             || def_path.starts_with("<std::time::Instant as ")
             || def_path.starts_with("std::time::SystemTime::")
@@ -638,7 +637,7 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
     // On Linux with glibc, `DirEntry::metadata` is an `fstatat` of the entry name in the open
     // directory and `file_type` the `d_type` of the entry or that metadata. Other targets build
     // the path of the entry.
-    if krate.as_str() == "std"
+    if krate == Some(SysrootCrate::Std)
         && matches!(
             def_path,
             "std::fs::DirEntry::metadata" | "std::fs::DirEntry::file_type"
@@ -649,7 +648,7 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
         return true;
     }
 
-    if krate.as_str() == "alloc"
+    if krate == Some(SysrootCrate::Alloc)
         && matches!(
             def_path,
             "alloc::ffi::c_str::CString::_from_vec_unchecked"
@@ -682,10 +681,10 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
         }
     }
 
-    if krate.as_str() == "std_detect" {
-        return true;
-    }
-    if krate.as_str() == "core" {
+    let Some(krate) = krate else {
+        return tcx.crate_name(def_id.krate).as_str() == "std_detect";
+    };
+    if krate == SysrootCrate::Core {
         if def_path.contains("::alloc::")
             || def_path.ends_with("::collect")
             || def_path.ends_with("::from_iter")
@@ -711,7 +710,7 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
         return args.is_none_or(|ga| ga.types().all(|t| is_pure_core_primitive_ty(tcx, t, 0)));
     }
 
-    if !matches!(krate.as_str(), "alloc" | "std") {
+    if !matches!(krate, SysrootCrate::Alloc | SysrootCrate::Std) {
         return false;
     }
     if is_known_pure_stdlib_trait_impl(def_path) {
@@ -918,7 +917,7 @@ fn is_pure_core_primitive_ty(tcx: TyCtxt<'_>, ty: Ty<'_>, depth: usize) -> bool 
             .iter()
             .all(|t| is_pure_core_primitive_ty(tcx, t, depth + 1)),
         TyKind::Adt(adt, args) => {
-            if tcx.crate_name(adt.did().krate).as_str() != "core" {
+            if SysrootCrate::of(tcx, adt.did().krate) != Some(SysrootCrate::Core) {
                 return false;
             }
             let path = tcx.def_path_str(adt.did());
