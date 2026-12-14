@@ -19,7 +19,7 @@ use crate::indirect::{
 };
 use crate::rustc_util::{
     apply_cached_summary, canonical_def_key, identity_instance_env, instantiate_ty,
-    is_concrete_monomorphic, operand_plain_local, resolve_env,
+    is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
 };
 use heapguard_analysis::{CallTarget, NodeId};
 use heapguard_models::{
@@ -55,7 +55,7 @@ pub(super) struct CallSite<'a, 'tcx> {
 /// How the companion calls of a modeled call join the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CompanionJoin {
-    /// All their effects, ahead of the call: the model is allocation-free, or the companion runs
+    /// All their effects, ahead of the call: the model does not allocate, or the companion runs
     /// where the model allocates (`Arc::make_mut`).
     Full,
     /// All their effects when abstract interpretation proves the call allocation-free
@@ -86,10 +86,10 @@ pub(super) struct Resolved<'tcx> {
 }
 
 impl Resolved<'_> {
-    /// A call without a known callee.
-    fn unresolved(reason: UnresolvedReason, display: String, extended: ExtendedEffects) -> Self {
+    /// A call of `target` without a modeled collection operation or companion calls.
+    fn new(target: CallTarget, display: String, extended: ExtendedEffects) -> Self {
         Self {
-            target: CallTarget::Unresolved(reason),
+            target,
             display,
             op: None,
             elem_size: AbstractSize::Unknown,
@@ -97,6 +97,11 @@ impl Resolved<'_> {
             companions: Vec::new(),
             companion_join: CompanionJoin::Full,
         }
+    }
+
+    /// A call without a known callee.
+    fn unresolved(reason: UnresolvedReason, display: String, extended: ExtendedEffects) -> Self {
+        Self::new(CallTarget::Unresolved(reason), display, extended)
     }
 
     /// A call that cannot allocate and that the graph leaves out.
@@ -111,15 +116,7 @@ impl Resolved<'_> {
             [one] => CallTarget::Direct(*one),
             _ => CallTarget::Indirect(targets),
         };
-        Some(Self {
-            target,
-            display: display.to_owned(),
-            op: None,
-            elem_size: AbstractSize::Unknown,
-            extended,
-            companions: Vec::new(),
-            companion_join: CompanionJoin::Full,
-        })
+        Some(Self::new(target, display.to_owned(), extended))
     }
 }
 
@@ -244,15 +241,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 );
                 // A table of more than one entry stays indirect even when they share a node.
                 if !targets.is_empty() {
-                    return Resolved {
-                        target: CallTarget::Indirect(targets),
-                        display: "fn_ptr_table".to_owned(),
-                        op: None,
-                        elem_size: AbstractSize::Unknown,
+                    return Resolved::new(
+                        CallTarget::Indirect(targets),
+                        "fn_ptr_table".to_owned(),
                         extended,
-                        companions: Vec::new(),
-                        companion_join: CompanionJoin::Full,
-                    };
+                    );
                 }
             }
             _ => {}
@@ -440,13 +433,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 None => (None, AbstractSize::Unknown),
             };
             return Resolved {
-                target: CallTarget::Direct(node_id),
-                display: def_path,
                 op,
                 elem_size,
-                extended: ext,
-                companions: Vec::new(),
-                companion_join: CompanionJoin::Full,
+                ..Resolved::new(CallTarget::Direct(node_id), def_path, ext)
             };
         }
 
@@ -601,10 +590,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         callee_inst: Instance<'tcx>,
         callee_env: TypingEnv<'tcx>,
     ) -> Resolved<'tcx> {
-        if matches!(
-            callee_inst.def,
-            InstanceKind::Intrinsic(_) | InstanceKind::LlvmIntrinsic(_)
-        ) {
+        if is_intrinsic(callee_inst) {
             let def_path = self.names.model_path(callee_inst.def_id());
             let ext = classify_extended_effects(
                 &def_path,
@@ -633,8 +619,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let mut target = CallTarget::Direct(callee_node);
         if is_model_derived {
             if companion != CompanionKind::None {
-                let model_free =
-                    local_effects.is_allocation_free() || !local_effects.may_allocate();
+                // Only a model that may allocate a block can stand for the allocations of its
+                // companions: one that at most reallocates or frees, or an unknown one, counts as
+                // free here, so its companions join in full.
+                let model_free = !local_effects.may_allocate();
                 companion_join = match companion.timing() {
                     CompanionTiming::IfProvenFree if !model_free => CompanionJoin::FullIfProvenFree,
                     CompanionTiming::IfModelFree if !model_free => CompanionJoin::UnknownsOnly,

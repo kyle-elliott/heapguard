@@ -19,7 +19,7 @@ use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_
 use crate::cold::mark_cold_only_closures;
 use crate::indirect::{CrateIndirectIndex, ParamSpec, SpecContext, format_spec_suffix};
 use crate::rustc_util::{
-    SysrootCrate, apply_cached_summary, canonical_def_key, is_analyzable_body_owner,
+    SysrootCrate, apply_cached_summary, canonical_def_key, is_analyzable_body_owner, is_intrinsic,
     polymorphic_instance,
 };
 use crate::span::to_source_span;
@@ -44,7 +44,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{CoroutineKind, CoroutineSource};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::ty::{Instance, InstanceKind, TyCtxt, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{Instance, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::Span;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -551,10 +551,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
 
         // 3. Check compiler intrinsics, tuple-struct/enum variant constructors, and known pure
         //    stdlib primitives
-        if matches!(
-            instance.def,
-            InstanceKind::Intrinsic(_) | InstanceKind::LlvmIntrinsic(_)
-        ) || matches!(self.tcx.def_kind(def_id), DefKind::Ctor(..))
+        if is_intrinsic(instance)
+            || matches!(self.tcx.def_kind(def_id), DefKind::Ctor(..))
             || is_known_pure_stdlib(self.tcx, def_id, &def_path, Some(instance.args))
             || (is_foreign_ffi
                 && is_pure_foreign_function(

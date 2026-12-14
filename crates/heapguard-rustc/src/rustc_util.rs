@@ -262,6 +262,15 @@ impl<'tcx> UnprintedIdentity<'tcx> {
     }
 }
 
+/// Whether `inst` is a compiler intrinsic (`Intrinsic` or `LlvmIntrinsic`): its call allocates
+/// nothing.
+pub(crate) fn is_intrinsic(inst: Instance<'_>) -> bool {
+    matches!(
+        inst.def,
+        ty::InstanceKind::Intrinsic(_) | ty::InstanceKind::LlvmIntrinsic(_)
+    )
+}
+
 /// Unwraps a closure-to-fn-ptr shim (`InstanceKind::Shim` with first type argument
 /// `TyKind::Closure(did, cargs)`) into its underlying closure `Instance`.
 pub(crate) fn unwrap_closure_shim(inst: Instance<'_>) -> Instance<'_> {
