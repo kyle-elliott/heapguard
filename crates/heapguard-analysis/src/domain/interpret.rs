@@ -418,7 +418,7 @@ fn handle_collection_call(
         }
         CollectionOp::VecPushWithinCapacity => {
             if let Some(vec_state) = env.vec_mut(receiver) {
-                vec_state.push_within_capacity();
+                vec_state.push_within_capacity(loop_trips.unwrap_or(Interval::exact(1)));
             }
             prove_free(refinements, edge_id, "push_within_capacity does not grow");
         }

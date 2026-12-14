@@ -259,9 +259,10 @@ impl AbstractVec {
         outcome
     }
 
-    /// `push_within_capacity`: increases length by at most 1 without ever growing the buffer.
-    pub(crate) fn push_within_capacity(&mut self) {
-        let max_len = self.len.add_const(1).min_bound(self.capacity);
+    /// `calls` calls of `push_within_capacity` (one, or the trips of a collapsed loop): each
+    /// increases the length by one while it is below the capacity, and never grows the buffer.
+    pub(crate) fn push_within_capacity(&mut self, calls: Interval) {
+        let max_len = self.len.add(calls).min_bound(self.capacity);
         self.len = self.len.join(max_len);
         self.spare = self.spare_after_push(true);
         self.refresh_relation();

@@ -249,6 +249,33 @@ LL |     START.call_once(|| std::mem::forget(Box::new(1u8)));
                             └─ allocator::allocate()
    = note: allocation size: 1 byte
 
+warning: Heap allocation · 2 bytes
+  --> $DIR/loops_cow_lazy_and_sealed.rs:196:17
+   |
+LL |     let mut v = Vec::with_capacity(2);
+   |                 ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           push_after_loop_within_capacity()
+             └─ std::vec::Vec::<u8>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 2 bytes
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/loops_cow_lazy_and_sealed.rs:200:5
+   |
+LL |     v.push(9);
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           push_after_loop_within_capacity()
+             └─ std::vec::Vec::<u8>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 1 byte
+
 warning: Unknown · unresolved function pointer
   --> $DIR/loops_cow_lazy_and_sealed.rs:123:34
    |
@@ -299,5 +326,5 @@ LL |     START.call_once(|| std::mem::forget(Box::new(1u8)));
                        └─ allocator::allocate()
    = note: allocation size: 1 byte
 
-warning: 22 warnings emitted
+warning: 24 warnings emitted
 

@@ -2,7 +2,7 @@
 //! bounded adapters), `Unknown` propagation through deallocating callees, `LazyLock`,
 //! `OnceLock` and `Once` initializers, `Cow` precision, and transitively sealed traits.
 #![crate_type = "lib"]
-#![feature(once_cell_try)]
+#![feature(once_cell_try, vec_push_within_capacity)]
 
 use std::borrow::Cow;
 use std::sync::{LazyLock, Once, OnceLock};
@@ -188,4 +188,15 @@ static START: Once = Once::new();
 /// `Once::call_once` runs its closure in the caller.
 pub fn once_leaks_box() {
     START.call_once(|| std::mem::forget(Box::new(1u8)));
+}
+
+/// `push_within_capacity` in a counted loop fills the buffer up to its capacity: the push after
+/// the loop grows it.
+pub fn push_after_loop_within_capacity() -> Vec<u8> {
+    let mut v = Vec::with_capacity(2);
+    for i in 0..2u8 {
+        let _ = v.push_within_capacity(i);
+    }
+    v.push(9);
+    v
 }
