@@ -6,7 +6,7 @@ use heapguard_report::CachedFunctionSummary;
 use rustc_hash::FxHasher;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId};
-use rustc_middle::mir::{self, Operand, Place};
+use rustc_middle::mir::{self, Body, Operand, Place};
 use rustc_middle::ty::{
     self, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind, TypeSuperVisitable,
     TypeVisitable, TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
@@ -385,6 +385,24 @@ pub(crate) fn call_fn_def_id(func: &Operand<'_>) -> Option<DefId> {
         return Some(*def_id);
     }
     None
+}
+
+/// The predecessors of each block of `body`, by block index, over its normal edges: those between
+/// blocks outside unwinding, so a cleanup block has no predecessor and is none.
+pub(crate) fn normal_predecessors(body: &Body<'_>) -> Vec<Vec<usize>> {
+    let blocks = &body.basic_blocks;
+    let mut preds = vec![Vec::new(); blocks.len()];
+    for (bb, data) in blocks.iter_enumerated() {
+        if data.is_cleanup {
+            continue;
+        }
+        for succ in data.terminator.successors() {
+            if !blocks[succ].is_cleanup {
+                preds[succ.as_usize()].push(bb.as_usize());
+            }
+        }
+    }
+    preds
 }
 
 /// Returns the plain `mir::Local` if `op` is a `Copy` or `Move` with no projections.

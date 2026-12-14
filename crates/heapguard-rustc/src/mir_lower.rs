@@ -9,7 +9,7 @@ use self::loops::{DetectedLoop, detect_counted_loops, detect_range_locals, loop_
 use self::symbolic::SymbolicCounts;
 use crate::rustc_util::{
     const_array_len, is_alloc_or_std_crate, is_concrete_monomorphic, is_plain_or_deref_place,
-    operand_plain_local,
+    normal_predecessors, operand_plain_local,
 };
 use heapguard_analysis::{
     BinArithOp, CowState, DenseCfg, EdgeId, LocalId, LocalOrConst, MiniBlock, MiniBlockId, MiniCfg,
@@ -53,23 +53,13 @@ pub fn compute_must_execute_blocks(body: &Body<'_>) -> FxHashSet<BasicBlock> {
     // Build reverse normal-path edges (excluding unwind cleanup blocks) to find every block
     // that can reach a `TerminatorKind::Return` block (so diverging panic/unreachable blocks
     // never poison normal-exit post-dominators).
-    let mut rev_edges = vec![Vec::new(); n];
+    let rev_edges = normal_predecessors(body);
     let mut can_reach_return = vec![false; n];
     let mut worklist = std::collections::VecDeque::new();
-
     for (bb, data) in body.basic_blocks.iter_enumerated() {
-        if data.is_cleanup {
-            continue;
-        }
-        let u = bb.as_usize();
-        if matches!(data.terminator.kind, TerminatorKind::Return) {
-            can_reach_return[u] = true;
-            worklist.push_back(u);
-        }
-        for succ in data.terminator.successors() {
-            if !body.basic_blocks[succ].is_cleanup {
-                rev_edges[succ.as_usize()].push(u);
-            }
+        if !data.is_cleanup && matches!(data.terminator.kind, TerminatorKind::Return) {
+            can_reach_return[bb.as_usize()] = true;
+            worklist.push_back(bb.as_usize());
         }
     }
 

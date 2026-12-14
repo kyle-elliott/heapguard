@@ -8,7 +8,7 @@
 //! `Poll::Ready(..)`: the error completion of a hand-written `Future::poll` or of an async body,
 //! whose return place the coroutine transform wraps in `Poll::Ready`.
 
-use crate::rustc_util::SysrootCrate;
+use crate::rustc_util::{SysrootCrate, normal_predecessors};
 use heapguard_analysis::{CallGraph, NodeId};
 use rustc_attr_ir::LangItem;
 use rustc_hash::FxHashMap;
@@ -175,18 +175,7 @@ fn forward_cold_blocks<'tcx>(
         return None;
     }
 
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
-    for (bb, data) in blocks.iter_enumerated() {
-        if data.is_cleanup {
-            continue;
-        }
-        let u = bb.as_usize();
-        for succ in data.terminator.successors() {
-            if !blocks[succ].is_cleanup {
-                preds[succ.as_usize()].push(u);
-            }
-        }
-    }
+    let preds = normal_predecessors(body);
 
     let mut in_cold = vec![true; blocks.len()];
     in_cold[mir::START_BLOCK.as_usize()] = false;
