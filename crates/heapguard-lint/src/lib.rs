@@ -62,7 +62,7 @@ dylint_linting::declare_lint! {
     /// Transitive heap allocation inherited across one or more callee edges.
     pub HEAP_TRANSITIVE_ALLOCATION,
     Warn,
-    "expression transitively performs a heap allocation through callees"
+    "expression transitively allocates heap memory through callees"
 }
 
 dylint_linting::declare_lint! {
@@ -104,15 +104,7 @@ dylint_linting::impl_lint_pass!(HeapGuardPass => [
 )]
 pub fn register_lints(sess: &Session, lint_store: &mut LintStore) {
     dylint_linting::init_config(sess);
-    lint_store.register_lints(&[
-        HEAP_ALLOCATION,
-        HEAP_REALLOCATION,
-        HEAP_DEALLOCATION,
-        HEAP_CONDITIONAL_ALLOCATION,
-        HEAP_TRANSITIVE_ALLOCATION,
-        HEAP_UNKNOWN_EFFECT,
-        HEAP_ALLOC_FREE_VIOLATION,
-    ]);
+    lint_store.register_lints(&HeapGuardPass::lint_vec());
     lint_store.register_late_lint_pass(Box::new(|_| Box::new(HeapGuardPass::new())));
 }
 

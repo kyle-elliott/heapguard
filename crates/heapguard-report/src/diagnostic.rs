@@ -94,7 +94,9 @@ impl LintCategory {
                 "Expression transitively allocates heap memory through callees."
             }
             Self::HeapUnknownEffect => {
-                "Expression calls an unresolved dynamic dispatch, function pointer, or opaque callee."
+                "Expression has an unknown heap allocation effect, such as a call through `dyn \
+                 Trait`, a function pointer or a type parameter, or a callee without a model or a \
+                 body."
             }
         }
     }
