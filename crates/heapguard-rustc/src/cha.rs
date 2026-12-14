@@ -27,8 +27,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum concrete impls for Layer 3A live-MIR CHA (keeps intra-crate graph bounded).
 pub const MAX_LOCAL_CHA_TARGETS: usize = 64;
-/// Maximum concrete impls for Layer 3B cached-summary workspace CHA.
-pub const MAX_WORKSPACE_CHA_TARGETS: usize = 256;
 
 /// Returns true if `trait_def_id` is a trait whose complete set of implementations is guaranteed
 /// by Rust's privacy/coherence rules to live inside its defining crate:

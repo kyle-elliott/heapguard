@@ -35,7 +35,7 @@ use heapguard_models::{
 };
 use heapguard_report::{
     CachedFunctionSummary, CrateSummaryCache, DEFAULT_MAX_FN_TARGETS, TraitImplSummary,
-    WorkspaceChaIndex,
+    UnresolvedTraitMethod, WorkspaceChaIndex,
 };
 use in_place::{InPlaceItems, is_vec_collect};
 use names::{Names, strip_global_alloc_suffix};
@@ -110,8 +110,9 @@ pub struct CrateAnalysis<'tcx> {
     pub alloc_free_owners: FxHashSet<LocalDefId>,
     /// Exported local trait-impl method summaries for `--closed-world` workspace CHA.
     pub local_trait_impls: BTreeMap<String, Vec<TraitImplSummary>>,
-    /// Canonical trait-method keys of unresolved `Virtual` (`dyn Trait`) calls in this crate.
-    pub unresolved_virtual_methods: Vec<String>,
+    /// The trait methods of the `dyn Trait` and type-parameter calls that this crate leaves
+    /// unresolved, sorted.
+    pub unresolved_virtual_methods: Vec<UnresolvedTraitMethod>,
     /// The analyzed instances of generic functions of other crates whose polymorphic body is
     /// incomplete only through its type parameters, as their summary caches record it: the
     /// report lists them, and `--assert-alloc-free` checks such a body through its instances.
@@ -143,8 +144,14 @@ impl<'tcx> CrateAnalysis<'tcx> {
             &result,
         );
         let polymorphic_body_instances = extractor.polymorphic_body_instances();
-        let mut unresolved_virtual_methods: Vec<String> =
-            extractor.unresolved_virtual_methods.into_iter().collect();
+        let mut unresolved_virtual_methods: Vec<UnresolvedTraitMethod> = extractor
+            .unresolved_virtual_methods
+            .iter()
+            .map(|&def_id| UnresolvedTraitMethod {
+                cache_key: canonical_def_key(tcx, def_id),
+                def_path: extractor.names.model_path(def_id),
+            })
+            .collect();
         unresolved_virtual_methods.sort();
 
         Self {
@@ -205,7 +212,8 @@ struct MirExtractor<'cfg, 'tcx> {
     local_nodes: FxHashMap<LocalDefId, NodeId>,
     async_bodies: FxHashMap<NodeId, NodeId>,
     inherited_default_nodes: Vec<(String, DefId, NodeId)>,
-    unresolved_virtual_methods: FxHashSet<String>,
+    /// The trait methods of the `dyn Trait` and type-parameter calls that stay unresolved.
+    unresolved_virtual_methods: FxHashSet<DefId>,
     derive_owners: FxHashSet<LocalDefId>,
     alloc_free_owners: FxHashSet<LocalDefId>,
     indirect_index: CrateIndirectIndex<'tcx>,

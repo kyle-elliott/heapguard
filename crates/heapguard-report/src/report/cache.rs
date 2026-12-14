@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// The most impls of one trait method over which [`WorkspaceChaIndex::closes`] closes a call:
+/// each impl joins the call graph of the crate under analysis as a target of every call of the
+/// method, so a trait with more impls stays open to keep the graph bounded.
+pub const MAX_WORKSPACE_CHA_TARGETS: usize = 256;
+
 /// Serializable cross-crate summary cache used by `--mode cached` and `--closed-world`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrateSummaryCache {
@@ -28,10 +33,21 @@ pub struct CrateSummaryCache {
     /// to concrete trait-impl method summaries defined in this crate.
     #[serde(default)]
     pub trait_impls: BTreeMap<String, Vec<TraitImplSummary>>,
-    /// Canonical trait-method keys of unresolved `Virtual` (`dyn Trait`) calls encountered
-    /// while analyzing this crate (used by `--closed-world` Pass 2 to skip unaffected crates).
+    /// The trait methods of the `dyn Trait` and type-parameter calls that this crate leaves
+    /// unresolved: `--closed-world` Pass 2 checks a crate again only when the workspace index
+    /// closes one of them ([`WorkspaceChaIndex::closes`]).
     #[serde(default)]
-    pub unresolved_virtual_methods: Vec<String>,
+    pub unresolved_virtual_methods: Vec<UnresolvedTraitMethod>,
+}
+
+/// A trait method of a call that a crate leaves unresolved, by both names that the patterns of
+/// `--open-trait` match ([`WorkspaceChaIndex::closes`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct UnresolvedTraitMethod {
+    /// The canonical cache key of the trait method (`<trait_crate>::...::Trait::method`).
+    pub cache_key: String,
+    /// The path of the trait method as the models name it, through its visible re-export.
+    pub def_path: String,
 }
 
 /// A single concrete (or blanket) implementation of a trait method exported for workspace CHA.
@@ -113,12 +129,14 @@ impl WorkspaceChaIndex {
         })
     }
 
-    /// Look up closed-world candidate impls for a canonical trait-method key.
-    /// Returns `None` if the user keeps the trait open, a crate outside the workspace defines it
-    /// (its impls in other crates are unknown), or it has no known impls or a non-delegating
-    /// blanket impl.
+    /// The impls over which `--closed-world` closes a call of the trait method with the cache key
+    /// `trait_method_cache_key` and the path `trait_def_path`, both for the extractor and for the
+    /// choice of the crates that Pass 2 checks again. `None` if an `--open-trait` pattern keeps the
+    /// trait open, a crate outside the workspace defines it (its impls in other crates are
+    /// unknown), or it has no known impl, a non-delegating blanket impl, or more than
+    /// [`MAX_WORKSPACE_CHA_TARGETS`] impls.
     #[must_use]
-    pub fn lookup(
+    pub fn closes(
         &self,
         trait_method_cache_key: &str,
         trait_def_path: &str,
@@ -128,6 +146,7 @@ impl WorkspaceChaIndex {
         }
         let entries = self.trait_impls.get(trait_method_cache_key)?;
         if entries.is_empty()
+            || entries.len() > MAX_WORKSPACE_CHA_TARGETS
             || entries.iter().any(|e| {
                 e.is_non_delegating_blanket || !self.workspace_crates.contains(&e.trait_crate)
             })

@@ -8,10 +8,7 @@ use super::facts::{
 };
 use super::names::strip_global_alloc_suffix;
 use crate::assume::CalleeNames;
-use crate::cha::{
-    MAX_WORKSPACE_CHA_TARGETS, VisibleChaTargets, resolve_local_cha_targets,
-    resolve_visible_cha_targets,
-};
+use crate::cha::{VisibleChaTargets, resolve_local_cha_targets, resolve_visible_cha_targets};
 use crate::indirect::{
     LocalIndirectFacts, MAX_SPEC_DEPTH, MAX_SPECS_PER_NODE, SpecCall, SpecContext,
     build_call_spec_context, extract_const_provenance_facts, filter_compatible_fn_targets,
@@ -347,8 +344,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             return resolved_cha;
         }
 
-        self.unresolved_virtual_methods
-            .insert(canonical_def_key(self.tcx, callee_def_id));
+        self.unresolved_virtual_methods.insert(callee_def_id);
         Resolved::unresolved(
             UnresolvedReason::DynamicDispatch,
             virt_path,
@@ -470,7 +466,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         {
             return resolved_cha;
         }
-        self.unresolved_virtual_methods.insert(cache_key);
+        self.unresolved_virtual_methods.insert(callee_def_id);
         let display = if is_dyn { def_path } else { display_with_args };
         Resolved::unresolved(reason, display, ext)
     }
@@ -519,9 +515,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
         let index = self.cha_index?;
         let trait_method_key = canonical_def_key(self.tcx, callee_def_id);
-        let cha_entries = index
-            .lookup(&trait_method_key, virt_path)
-            .filter(|entries| entries.len() <= MAX_WORKSPACE_CHA_TARGETS)?;
+        let cha_entries = index.closes(&trait_method_key, virt_path)?;
 
         let (live, visible_crates) = match resolve_visible_cha_targets(
             self.tcx,

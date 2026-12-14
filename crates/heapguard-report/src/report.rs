@@ -15,7 +15,10 @@ use std::path::Path;
 
 mod cache;
 
-pub use cache::{CachedFunctionSummary, CrateSummaryCache, TraitImplSummary, WorkspaceChaIndex};
+pub use cache::{
+    CachedFunctionSummary, CrateSummaryCache, MAX_WORKSPACE_CHA_TARGETS, TraitImplSummary,
+    UnresolvedTraitMethod, WorkspaceChaIndex,
+};
 
 /// Structured expression-level diagnostic entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

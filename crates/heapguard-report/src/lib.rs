@@ -26,8 +26,9 @@ pub use json::JsonFileError;
 #[doc(inline)]
 pub use report::{
     CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects,
-    FunctionMatch, FunctionReportEntry, ReportNodes, TraitImplSummary, UnknownWitness,
-    WorkspaceChaIndex, WorkspaceReport, holds_through_instances,
+    FunctionMatch, FunctionReportEntry, MAX_WORKSPACE_CHA_TARGETS, ReportNodes, TraitImplSummary,
+    UnknownWitness, UnresolvedTraitMethod, WorkspaceChaIndex, WorkspaceReport,
+    holds_through_instances,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
@@ -228,6 +229,15 @@ decode_instruction()
                 ..fast_codec.clone()
             }],
         );
+        c1.trait_impls.insert(
+            "core_lib::Wide::run".into(),
+            (0..=MAX_WORKSPACE_CHA_TARGETS)
+                .map(|i| TraitImplSummary {
+                    impl_cache_key: format!("plat_a::Wide{i}::run"),
+                    ..fast_codec.clone()
+                })
+                .collect(),
+        );
         c1.trait_impls
             .insert("core_lib::Codec::encode".into(), vec![fast_codec]);
         c1.trait_impls.insert(
@@ -255,25 +265,45 @@ decode_instruction()
 
         let idx = WorkspaceChaIndex::merge_from_caches(&[core_lib.clone(), c1.clone()], vec![]);
         assert_eq!(
-            idx.lookup("core_lib::Codec::encode", "core_lib::Codec::encode")
+            idx.closes("core_lib::Codec::encode", "core_lib::Codec::encode")
                 .map(<[TraitImplSummary]>::len),
             Some(1)
         );
         // Non-delegating blanket impl must conservatively decline lookup
         assert!(
-            idx.lookup("core_lib::BlanketTrait::run", "core_lib::BlanketTrait::run")
+            idx.closes("core_lib::BlanketTrait::run", "core_lib::BlanketTrait::run")
                 .is_none()
         );
         // A trait of a crate outside the workspace stays open: its impls elsewhere are unknown.
         assert!(
-            idx.lookup("ext_lib::Sink::put", "ext_lib::Sink::put")
+            idx.closes("ext_lib::Sink::put", "ext_lib::Sink::put")
+                .is_none()
+        );
+        // A trait method with more impls than the bound stays open.
+        assert!(
+            idx.closes("core_lib::Wide::run", "core_lib::Wide::run")
                 .is_none()
         );
         // Without the cache of its defining crate, a workspace trait counts as one of another crate.
         let idx_partial = WorkspaceChaIndex::merge_from_caches(&[c1.clone()], vec![]);
         assert!(
             idx_partial
-                .lookup("core_lib::Codec::encode", "core_lib::Codec::encode")
+                .closes("core_lib::Codec::encode", "core_lib::Codec::encode")
+                .is_none()
+        );
+
+        // A pattern of `--open-trait` that names the trait by its re-export matches its path, not
+        // its cache key.
+        let idx_open_path = WorkspaceChaIndex::merge_from_caches(
+            &[core_lib.clone(), c1.clone()],
+            vec!["prelude::Codec".into()],
+        );
+        assert!(
+            idx_open_path
+                .closes(
+                    "core_lib::Codec::encode",
+                    "core_lib::prelude::Codec::encode"
+                )
                 .is_none()
         );
 
@@ -282,7 +312,7 @@ decode_instruction()
             WorkspaceChaIndex::merge_from_caches(&[core_lib, c1], vec!["core_lib::Codec".into()]);
         assert!(
             idx_open
-                .lookup("core_lib::Codec::encode", "core_lib::Codec::encode")
+                .closes("core_lib::Codec::encode", "core_lib::Codec::encode")
                 .is_none()
         );
         assert!(!idx_open.is_trait_open(

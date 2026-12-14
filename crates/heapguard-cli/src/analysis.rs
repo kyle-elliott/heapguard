@@ -166,7 +166,7 @@ fn run_closed_world_rounds(
         .filter(|c| {
             c.unresolved_virtual_methods
                 .iter()
-                .any(|m| cha_index.lookup(m, m).is_some())
+                .any(|m| cha_index.closes(&m.cache_key, &m.def_path).is_some())
         })
         .map(|c| c.crate_name.as_str())
         .collect();
