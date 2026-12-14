@@ -165,10 +165,7 @@ impl Query<'_> {
 
         if matches!(
             self.norm,
-            "std::io::error::Error::new"
-                | "std::io::Error::new"
-                | "alloc::io::error::custom_owner_from_box"
-                | "std::io::error::custom_owner_from_box"
+            "alloc::io::error::custom_owner_from_box"
                 | "std::fs::read"
                 | "std::fs::read_to_string"
                 | "std::fs::read_dir"
@@ -245,8 +242,6 @@ impl Query<'_> {
                 | "std::ffi::OsStr::to_os_string"
                 | "std::io::_print"
                 | "std::io::_eprint"
-                | "std::io::stdio::_print"
-                | "std::io::stdio::_eprint"
                 | "alloc::ffi::c_str::CString::new"
         ) || (self.def_path.starts_with("<std::fs::ReadDir as ")
             && self.def_path.ends_with("::next"))
