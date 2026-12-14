@@ -10,6 +10,7 @@ use super::{
 use crate::rustc_util::{
     is_concrete_monomorphic, is_lazy_cell_adt, resolve_env, unwrap_closure_shim,
 };
+use rustc_hash::FxHashSet;
 use rustc_hir::Mutability;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -81,6 +82,7 @@ impl<'tcx> IndexBuilder<'tcx> {
         let Ok(alloc) = tcx.eval_static_initializer(def_id) else {
             return frozen;
         };
+        self.poison_pointed_statics(alloc);
 
         if frozen && self.adt_has_closed_fn_field(static_ty) {
             self.seed_adt_fields_from_alloc(static_ty, alloc);
@@ -120,6 +122,30 @@ impl<'tcx> IndexBuilder<'tcx> {
             None => {}
         }
         frozen
+    }
+
+    /// Poisons the writable closed statics that the memory of `alloc` points to, directly or
+    /// through the memory it points to: a write through such a pointer is not a use of the static
+    /// that the scan of a body sees. The memory of another static is that static's to check.
+    fn poison_pointed_statics(&mut self, alloc: ConstAllocation<'tcx>) {
+        let tcx = self.tcx;
+        let mut nested = Vec::new();
+        let mut visited = FxHashSet::default();
+        let mut memory = alloc;
+        loop {
+            for &(_, prov) in memory.inner().provenance().ptrs().iter() {
+                let alloc_id = prov.alloc_id();
+                match tcx.global_alloc(alloc_id) {
+                    GlobalAlloc::Static(static_did) => self.poison_writable_static(static_did),
+                    GlobalAlloc::Memory(inner) if visited.insert(alloc_id) => nested.push(inner),
+                    _ => {}
+                }
+            }
+            let Some(next) = nested.pop() else {
+                return;
+            };
+            memory = next;
+        }
     }
 
     /// Seeds closed struct fn-pointer fields from a non-generic evaluated `const` item whose type

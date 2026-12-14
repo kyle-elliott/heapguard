@@ -5,7 +5,9 @@
 //! The functions that a value may point to are the functions of the immutable memory that it
 //! reaches: a table in an immutable `static` or a `const` resolves to the functions of its
 //! initializer, and memory that a program can write (`static mut`, interior mutability) to
-//! none.
+//! none. The exception is a closed `static` cell (`AtomicPtr`, `OnceLock`, `LazyLock`) that the
+//! crate uses only through the operations of [`StaticCellOp`]: it holds the functions of its
+//! initializer and of the writes that the crate index records.
 
 mod index;
 mod local;
@@ -18,7 +20,7 @@ pub(crate) use spec::{SpecCall, build_call_spec_context, format_spec_suffix};
 
 use crate::rustc_util::{
     call_fn_def_id, instantiate_ty, is_concrete_monomorphic, is_lazy_cell_adt, is_smart_ptr_adt,
-    operand_plain_local, resolve_env, unwrap_closure_shim,
+    is_stdlib_crate, operand_plain_local, resolve_env, unwrap_closure_shim,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
@@ -552,17 +554,89 @@ pub(crate) fn lazy_static_init_fns<'tcx>(
         .map(<[_]>::to_vec)
 }
 
-/// Returns `(is_atomic_ptr, is_once_cell)` for a callee def-path.
-fn classify_static_cell_path(callee_path: &str) -> (bool, bool) {
-    let is_atomic_ptr = callee_path.contains("AtomicPtr") || callee_path.contains("atomic::Atomic");
-    let is_once_cell = callee_path.contains("OnceLock") || callee_path.contains("OnceCell");
-    (is_atomic_ptr, is_once_cell)
+/// An operation of a cell (`AtomicPtr`, `OnceLock`, `OnceCell`, `LazyLock`, `LazyCell`) on the
+/// cell that the first argument of the call points to. When the cell is a closed `static`, the
+/// crate index records the functions that the operation writes, and a read takes the functions of
+/// the index; any other use of a reference to such a `static` may write any function into it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticCellOp {
+    /// Reads the value: `AtomicPtr::load`, `OnceLock::get`, `LazyLock::force` and `deref`.
+    Load,
+    /// Writes the value of the argument `value_arg`: `AtomicPtr::store`, `swap` (which also
+    /// reads), `compare_exchange` and `compare_exchange_weak`, `OnceLock::set`.
+    Store {
+        /// The index of the argument that the operation writes.
+        value_arg: usize,
+        /// The operation returns the previous value.
+        reads: bool,
+    },
+    /// Writes the value that the function of argument 1 returns, then reads the value:
+    /// `OnceLock::get_or_init` and `get_or_try_init`.
+    Init,
+}
+
+impl StaticCellOp {
+    /// The cell operation that the call of `def_id` performs on its receiver of type
+    /// `receiver_ty`, if any. Dispatches on the item name first, so other calls never format a
+    /// path.
+    fn of<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        def_id: DefId,
+        receiver_ty: impl FnOnce() -> Ty<'tcx>,
+    ) -> Option<Self> {
+        let name = tcx.opt_item_name(def_id)?;
+        let path_has = |needles: [&str; 2]| {
+            let path = tcx.def_path_str(def_id);
+            needles.iter().any(|needle| path.contains(needle))
+        };
+        let atomic = || path_has(["AtomicPtr", "atomic::Atomic"]);
+        let once = || path_has(["OnceLock", "OnceCell"]);
+        let op = match name.as_str() {
+            "load" if atomic() => Self::Load,
+            "store" if atomic() => Self::Store {
+                value_arg: 1,
+                reads: false,
+            },
+            "swap" if atomic() => Self::Store {
+                value_arg: 1,
+                reads: true,
+            },
+            "compare_exchange" | "compare_exchange_weak" if atomic() => Self::Store {
+                value_arg: 2,
+                reads: false,
+            },
+            "get" if once() => Self::Load,
+            "set" if once() => Self::Store {
+                value_arg: 1,
+                reads: false,
+            },
+            "get_or_init" | "get_or_try_init" if once() => Self::Init,
+            "force" | "deref" => {
+                return matches!(
+                    receiver_ty().peel_refs().kind(),
+                    TyKind::Adt(adt, _) if is_lazy_cell_adt(tcx, adt.did())
+                )
+                .then_some(Self::Load);
+            }
+            _ => return None,
+        };
+        Some(op)
+    }
+
+    /// Whether the call returns the value of the cell.
+    fn reads(self) -> bool {
+        match self {
+            Self::Load | Self::Init => true,
+            Self::Store { reads, .. } => reads,
+        }
+    }
 }
 
 /// Flags describing which provenance-forwarding rules apply to a direct call.
 #[derive(Default, Clone, Copy)]
 struct ForwardingFlags {
-    /// Load from a closed `static AtomicPtr` / `OnceLock` / `OnceCell` / `LazyLock` / `LazyCell`.
+    /// A read of a cell (see [`StaticCellOp`]), which takes the functions of the closed `static`
+    /// that the receiver points to.
     static_cell_load: bool,
     /// Slice/array/Option accessor or `transmute` forwarding constant fn-pointer provenance.
     const_table_fn: bool,
@@ -570,9 +644,19 @@ struct ForwardingFlags {
     unsize_forward: bool,
 }
 
-/// Returns true if `name` is one of the slice/array/Option accessor methods that preserve
-/// constant-table function-pointer provenance without mutating element functions.
-pub(super) fn is_const_table_method_name(name: &str) -> bool {
+/// Whether `callee` is one of the slice, array, `Option` and iterator accessors of the standard
+/// library, which return a function of their receiver's table and write none. A function of
+/// another crate under one of these names may return any function.
+fn is_const_table_accessor(tcx: TyCtxt<'_>, callee: Instance<'_>) -> bool {
+    let def_id = callee.def_id();
+    is_stdlib_crate(tcx, def_id)
+        && tcx
+            .opt_item_name(def_id)
+            .is_some_and(|name| is_const_table_method_name(name.as_str()))
+}
+
+/// Whether `name` is the name of one of the accessors of [`is_const_table_accessor`].
+fn is_const_table_method_name(name: &str) -> bool {
     matches!(
         name,
         "into_iter"
@@ -589,13 +673,16 @@ pub(super) fn is_const_table_method_name(name: &str) -> bool {
     )
 }
 
-/// Single source of truth for indirect-call provenance forwarding.
+/// Single source of truth for indirect-call provenance forwarding: the call of `func` on a
+/// receiver of type `receiver_ty`, where `callee` resolves the instance that the call runs.
 ///
-/// Dispatches on the interned item name first so non-matching calls never format `def_path_str`.
+/// Dispatches on the interned item name first so non-matching calls never format `def_path_str`
+/// or resolve the callee.
 fn classify_forwarding_call<'tcx>(
     tcx: TyCtxt<'tcx>,
     func: &Operand<'tcx>,
-    receiver_ty: impl FnOnce() -> Ty<'tcx>,
+    receiver_ty: impl Fn() -> Ty<'tcx>,
+    callee: impl FnOnce() -> Option<Instance<'tcx>>,
 ) -> ForwardingFlags {
     let Some(def_id) = call_fn_def_id(func) else {
         return ForwardingFlags::default();
@@ -604,44 +691,26 @@ fn classify_forwarding_call<'tcx>(
         return ForwardingFlags::default();
     };
     let name = name_sym.as_str();
-    let mut flags = ForwardingFlags::default();
+    let mut flags = ForwardingFlags {
+        static_cell_load: StaticCellOp::of(tcx, def_id, &receiver_ty)
+            .is_some_and(StaticCellOp::reads),
+        ..ForwardingFlags::default()
+    };
 
-    if is_const_table_method_name(name) || name == "transmute" {
-        flags.const_table_fn = true;
+    if name == "transmute" {
+        flags.const_table_fn = is_stdlib_crate(tcx, def_id);
+    } else if is_const_table_method_name(name) {
+        flags.const_table_fn = callee().is_some_and(|callee| is_const_table_accessor(tcx, callee));
     }
 
     match name {
-        // Static-cell reads & lazy deref/force
-        "load" | "swap" => {
-            let path = tcx.def_path_str(def_id);
-            let (is_atomic, _) = classify_static_cell_path(&path);
-            flags.static_cell_load = is_atomic;
-        }
-        "get" | "get_or_init" | "get_or_try_init" => {
-            let path = tcx.def_path_str(def_id);
-            let (_, is_once) = classify_static_cell_path(&path);
-            flags.static_cell_load = is_once;
-        }
-        "force" => {
-            flags.static_cell_load = matches!(
-                receiver_ty().peel_refs().kind(),
-                TyKind::Adt(adt, _) if is_lazy_cell_adt(tcx, adt.did())
-            );
-        }
-        "deref" => {
-            flags.static_cell_load = matches!(
-                receiver_ty().peel_refs().kind(),
-                TyKind::Adt(adt, _) if is_lazy_cell_adt(tcx, adt.did())
-            );
-            flags.unsize_forward = true;
-        }
         "new" | "new_v1" => {
             let path = tcx.def_path_str(def_id);
             flags.unsize_forward = (path.ends_with("::Formatter::new")
                 || path.ends_with("::Formatter::new_v1"))
                 && crate::rustc_util::is_core_or_std_crate(tcx, def_id);
         }
-        "deref_mut" | "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "unwrap"
+        "deref" | "deref_mut" | "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "unwrap"
         | "unwrap_unchecked" | "expect" => {
             flags.unsize_forward = true;
         }
@@ -823,6 +892,31 @@ fn place_field_target<'tcx>(
     }
 }
 
+/// The static that the constant `c` points to (`&STATIC`, `&raw const STATIC`), without
+/// evaluating it.
+fn const_static_def_id(tcx: TyCtxt<'_>, c: mir::Const<'_>) -> Option<DefId> {
+    match c {
+        mir::Const::Val(val, _) => value_static_def_id(tcx, val),
+        mir::Const::Unevaluated(uv, _)
+            if matches!(tcx.def_kind(uv.def), DefKind::Static { .. }) =>
+        {
+            Some(uv.def)
+        }
+        _ => None,
+    }
+}
+
+/// The static that the constant value `val` points to.
+fn value_static_def_id(tcx: TyCtxt<'_>, val: ConstValue) -> Option<DefId> {
+    if let ConstValue::Scalar(Scalar::Ptr(ptr, _)) = val
+        && let Some(GlobalAlloc::Static(sdid)) = tcx.try_get_global_alloc(ptr.provenance.alloc_id())
+    {
+        return Some(sdid);
+    }
+    None
+}
+
+/// The static that the constant `raw_const` of `instance` points to, evaluating it when needed.
 fn extract_static_def_id<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: Instance<'tcx>,
@@ -830,19 +924,11 @@ fn extract_static_def_id<'tcx>(
     raw_const: mir::Const<'tcx>,
     span: Span,
 ) -> Option<DefId> {
-    if matches!(
-        raw_const,
-        mir::Const::Val(
-            ConstValue::Scalar(Scalar::Int(_)) | ConstValue::ZeroSized,
-            _
-        )
-    ) {
-        return None;
+    if let Some(sdid) = const_static_def_id(tcx, raw_const) {
+        return Some(sdid);
     }
-    if let mir::Const::Unevaluated(uv, _) = raw_const
-        && matches!(tcx.def_kind(uv.def), DefKind::Static { .. })
-    {
-        return Some(uv.def);
+    if matches!(raw_const, mir::Const::Val(..)) {
+        return None;
     }
     let instantiated = instance
         .try_instantiate_mir_and_normalize_erasing_regions(
@@ -864,12 +950,7 @@ fn extract_static_def_id<'tcx>(
         }
         mir::Const::Ty(_, _) => return None,
     };
-    if let ConstValue::Scalar(Scalar::Ptr(ptr, _)) = val
-        && let Some(GlobalAlloc::Static(sdid)) = tcx.try_get_global_alloc(ptr.provenance.alloc_id())
-    {
-        return Some(sdid);
-    }
-    None
+    value_static_def_id(tcx, val)
 }
 
 fn operand_static_def_id<'tcx>(

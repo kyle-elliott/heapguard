@@ -9,13 +9,13 @@
 use super::{
     CrateIndirectIndex, FnPtrLattice, ForwardingFlags, MAX_RETURN_DEPTH, MAX_UNSIZE_TARGETS,
     ParamSpec, SpecCall, UnsizeLattice, build_call_spec_context, classify_forwarding_call,
-    extract_const_provenance_facts, extract_static_def_id, is_const_table_method_name,
-    join_fn_known, join_fn_lattice, join_map_from_key, join_unsize_known, join_unsize_known_slice,
+    extract_const_provenance_facts, extract_static_def_id, is_const_table_accessor, join_fn_known,
+    join_fn_lattice, join_map_from_key, join_unsize_known, join_unsize_known_slice,
     operand_static_def_id, place_field_target, resolve_fn_def_instance,
 };
 use crate::rustc_util::{
-    instantiate_ty, is_formatter_adt, is_plain_or_deref_place, is_stdlib_crate,
-    operand_plain_local, resolve_env, unwrap_closure_shim,
+    instantiate_ty, is_formatter_adt, is_plain_or_deref_place, operand_plain_local, resolve_env,
+    unwrap_closure_shim,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
@@ -251,14 +251,8 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         let Some((def_id, fn_args)) = self.fn_def(func) else {
             return false;
         };
-        let Some(callee) = self.resolve(def_id, fn_args) else {
-            return false;
-        };
-        let callee_def = callee.def_id();
-        is_stdlib_crate(tcx, callee_def)
-            && tcx
-                .opt_item_name(callee_def)
-                .is_some_and(|n| is_const_table_method_name(n.as_str()))
+        self.resolve(def_id, fn_args)
+            .is_some_and(|callee| is_const_table_accessor(tcx, callee))
     }
 
     /// The function item that `func` names, instantiated for the caller.
@@ -794,7 +788,15 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             static_cell_load,
             const_table_fn,
             unsize_forward,
-        } = classify_forwarding_call(self.tcx, func, || self.operand_ty(receiver));
+        } = classify_forwarding_call(
+            self.tcx,
+            func,
+            || self.operand_ty(receiver),
+            || {
+                self.fn_def(func)
+                    .and_then(|(def_id, fn_args)| self.resolve(def_id, fn_args))
+            },
+        );
         if !(static_cell_load || const_table_fn || unsize_forward) {
             return (false, false);
         }
@@ -803,8 +805,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         let mut propagated_fn = false;
         let mut propagated_unsize = false;
 
-        // 1. `AtomicPtr::load/swap`, `OnceLock::get/get_or_init/get_or_try_init`, `OnceCell::get`,
-        //    `LazyLock::force/deref`, `LazyCell::force/deref`
+        // 1. The reads of a cell (`StaticCellOp`) that a closed `static` is.
         if static_cell_load
             && let Some(sdid) = operand_static_def_id(
                 self.tcx,

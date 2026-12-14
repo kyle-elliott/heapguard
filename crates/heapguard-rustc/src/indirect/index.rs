@@ -3,11 +3,10 @@
 //! types that may hold a function pointer.
 
 use super::{
-    FnPtrLattice, LocalIndirectFacts, ParamSpec, SpecContext, UnsizeLattice,
-    classify_static_cell_path, extract_const_provenance_facts, is_direct_fn_ptr_ty,
-    is_dyn_value_ty, is_null_or_none_constant, join_fn_known, join_unsize_known,
-    join_unsize_known_slice, operand_const_fns, operand_static_def_id, place_field_target,
-    resolve_fn_def_instance, spec,
+    FnPtrLattice, LocalIndirectFacts, ParamSpec, SpecContext, StaticCellOp, UnsizeLattice,
+    const_static_def_id, extract_const_provenance_facts, is_direct_fn_ptr_ty, is_dyn_value_ty,
+    is_null_or_none_constant, join_fn_known, join_unsize_known, join_unsize_known_slice,
+    operand_const_fns, operand_static_def_id, place_field_target, resolve_fn_def_instance, spec,
 };
 use crate::rustc_util::{
     call_fn_def_id, instantiate_ty, is_analyzable_body_kind, is_analyzable_body_owner,
@@ -16,9 +15,10 @@ use crate::rustc_util::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE};
+use rustc_middle::mir::visit::{MutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::{
-    self, AggregateKind, BasicBlockData, Body, Operand, Place, Rvalue, StatementKind,
-    TerminatorKind,
+    self, AggregateKind, BasicBlockData, Body, ConstOperand, InlineAsmOperand, Local, Location,
+    Operand, Place, Rvalue, StatementKind, Terminator, TerminatorKind,
 };
 use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::{Span, sym};
@@ -338,6 +338,27 @@ impl<'tcx> IndexBuilder<'tcx> {
         adt_did.krate == self.target_crate && is_closed_adt_field(self.tcx, adt_did, field_idx)
     }
 
+    /// Nothing is known of the functions of the closed static `def_id` when the program can write
+    /// it (`static mut`, thread-local, or interior mutability): for a use of it whose writes the
+    /// scan does not record.
+    pub(super) fn poison_writable_static(&mut self, def_id: DefId) {
+        let DefKind::Static {
+            mutability,
+            nested: false,
+            ..
+        } = self.tcx.def_kind(def_id)
+        else {
+            return;
+        };
+        if !self.is_closed_static(def_id) {
+            return;
+        }
+        let (static_ty, _) = self.static_type_and_env(def_id);
+        if !self.is_frozen_static(def_id, mutability, static_ty) {
+            self.tables.static_fns.insert(def_id, FnPtrLattice::Unknown);
+        }
+    }
+
     /// Normalizes fn instances stored in whole-crate tables so polymorphic non-closure items
     /// carry their own identity `GenericArgs` (pairing cleanly with
     /// `TypingEnv::non_body_analysis(tcx, def_id)`).
@@ -429,6 +450,19 @@ impl<'tcx> IndexBuilder<'tcx> {
             if !is_const_like {
                 self.scan_static_write(&scanned, bb_data);
             }
+        }
+
+        let mut escapes = StaticEscapes {
+            tcx,
+            body,
+            static_refs: &scanned.facts.static_refs,
+            escaped: Vec::new(),
+        };
+        for (bb, bb_data) in body.basic_blocks.iter_enumerated() {
+            escapes.visit_basic_block_data(bb, bb_data);
+        }
+        for static_did in escapes.escaped {
+            self.poison_writable_static(static_did);
         }
     }
 
@@ -592,7 +626,7 @@ impl<'tcx> IndexBuilder<'tcx> {
         }
     }
 
-    /// The writes of a call into a closed `static AtomicPtr` / `OnceLock` / `OnceCell`.
+    /// The writes of a call into a closed `static` cell (see [`StaticCellOp`]).
     fn scan_static_write(
         &mut self,
         scanned: &ScannedBody<'_, 'tcx>,
@@ -605,51 +639,28 @@ impl<'tcx> IndexBuilder<'tcx> {
         let Some(callee_did) = call_fn_def_id(func) else {
             return;
         };
-        let Some(method_name) = tcx.opt_item_name(callee_did) else {
+        let Some(target_arg) = args.first() else {
             return;
         };
-        let name = method_name.as_str();
-        // Fast path: check method name before formatting `def_path_str` on every call in the crate.
-        if !matches!(
-            name,
-            "store"
-                | "swap"
-                | "set"
-                | "compare_exchange"
-                | "compare_exchange_weak"
-                | "get_or_init"
-                | "get_or_try_init"
-        ) {
-            return;
-        }
-        let callee_path = tcx.def_path_str(callee_did);
         let span = bb_data.terminator.source_info.span;
-        let (is_atomic_ptr, is_once_cell) = classify_static_cell_path(&callee_path);
-        let store_arg_idx = if (is_atomic_ptr && matches!(name, "store" | "swap"))
-            || (is_once_cell && name == "set")
-        {
-            Some(1usize)
-        } else if is_atomic_ptr && matches!(name, "compare_exchange" | "compare_exchange_weak") {
-            Some(2usize)
-        } else {
-            None
+        let Some(static_did) = operand_static_def_id(
+            tcx,
+            scanned.instance,
+            scanned.typing_env,
+            &target_arg.node,
+            &scanned.facts.static_refs,
+            span,
+        )
+        .filter(|&static_did| self.is_closed_static(static_did)) else {
+            return;
         };
-        let closed_static = |builder: &Self, op: &Operand<'tcx>| {
-            operand_static_def_id(
-                tcx,
-                scanned.instance,
-                scanned.typing_env,
-                op,
-                &scanned.facts.static_refs,
-                span,
-            )
-            .filter(|&static_did| builder.is_closed_static(static_did))
+        let Some(op) = StaticCellOp::of(tcx, callee_did, || target_arg.node.ty(scanned.body, tcx))
+        else {
+            return;
         };
 
-        if let Some(val_idx) = store_arg_idx {
-            if let (Some(target_arg), Some(val_arg)) = (args.first(), args.get(val_idx))
-                && let Some(static_did) = closed_static(self, &target_arg.node)
-            {
+        if let StaticCellOp::Store { value_arg, .. } = op {
+            if let Some(val_arg) = args.get(value_arg) {
                 if let Some(fns) = operand_const_fns(
                     tcx,
                     scanned.instance,
@@ -671,10 +682,8 @@ impl<'tcx> IndexBuilder<'tcx> {
                         .insert(static_did, FnPtrLattice::Unknown);
                 }
             }
-        } else if is_once_cell
-            && matches!(name, "get_or_init" | "get_or_try_init")
-            && let (Some(target_arg), Some(init_arg)) = (args.first(), args.get(1))
-            && let Some(static_did) = closed_static(self, &target_arg.node)
+        } else if op == StaticCellOp::Init
+            && let Some(init_arg) = args.get(1)
         {
             let init_ty = init_arg.node.ty(scanned.body, tcx);
             let init_ty = instantiate_ty(tcx, scanned.instance, scanned.typing_env, init_ty)
@@ -694,6 +703,123 @@ impl<'tcx> IndexBuilder<'tcx> {
                     .static_fns
                     .insert(static_did, FnPtrLattice::Unknown);
             }
+        }
+    }
+}
+
+/// The statics whose references a body uses other than through the receiver of a
+/// [`StaticCellOp`], whose writes [`IndexBuilder::scan_static_write`] records, or by keeping them
+/// in a local that refers to the same static, whose uses this checks in turn. Any other use (a
+/// method of the cell that the scan does not know, a call that takes the reference, a write through
+/// a raw pointer, a return, a field of an aggregate) may write any function into the static.
+struct StaticEscapes<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    body: &'a Body<'tcx>,
+    /// The static that each local refers to.
+    static_refs: &'a FxHashMap<Local, DefId>,
+    /// The statics found.
+    escaped: Vec<DefId>,
+}
+
+impl<'tcx> StaticEscapes<'_, 'tcx> {
+    /// The static that the local or constant `op` refers to.
+    fn operand_static(&self, op: &Operand<'tcx>) -> Option<DefId> {
+        match op {
+            Operand::Copy(src) | Operand::Move(src) => self.static_refs.get(&src.local).copied(),
+            Operand::Constant(c) => const_static_def_id(self.tcx, c.const_),
+            Operand::RuntimeChecks(_) => None,
+        }
+    }
+
+    /// The static that the place or constant that `rvalue` copies, borrows or casts refers to,
+    /// when `rvalue` keeps its pointer.
+    fn copied_static(&self, rvalue: &Rvalue<'tcx>) -> Option<DefId> {
+        match rvalue {
+            Rvalue::Use(op, _)
+            | Rvalue::Cast(
+                mir::CastKind::PtrToPtr | mir::CastKind::FnPtrToPtr | mir::CastKind::Transmute,
+                op,
+                _,
+            ) => self.operand_static(op),
+            Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) | Rvalue::CopyForDeref(src) => {
+                self.static_refs.get(&src.local).copied()
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'tcx> Visitor<'tcx> for StaticEscapes<'_, 'tcx> {
+    fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
+        // The copy of a reference into a local that the facts of the body tie to the same static.
+        if place.projection.is_empty()
+            && place.local != mir::RETURN_PLACE
+            && let Some(static_did) = self.copied_static(rvalue)
+            && self.static_refs.get(&place.local) == Some(&static_did)
+        {
+            return;
+        }
+        self.super_assign(place, rvalue, location);
+    }
+
+    fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, location: Location) {
+        match &terminator.kind {
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } if let Some(callee_did) = call_fn_def_id(func)
+                && let Some(receiver) = args.first()
+                && self.operand_static(&receiver.node).is_some()
+                && StaticCellOp::of(self.tcx, callee_did, || {
+                    receiver.node.ty(self.body, self.tcx)
+                })
+                .is_some() =>
+            {
+                for arg in &args[1..] {
+                    self.visit_operand(&arg.node, location);
+                }
+                self.visit_place(
+                    destination,
+                    PlaceContext::MutatingUse(MutatingUseContext::Call),
+                    location,
+                );
+            }
+            TerminatorKind::InlineAsm { operands, .. } => {
+                for operand in operands {
+                    if let InlineAsmOperand::SymStatic { def_id } = operand {
+                        self.escaped.push(*def_id);
+                    }
+                }
+                self.super_terminator(terminator, location);
+            }
+            _ => self.super_terminator(terminator, location),
+        }
+    }
+
+    fn visit_local(&mut self, local: Local, context: PlaceContext, _location: Location) {
+        // Storage markers and a store into the local itself do not use the reference it holds.
+        let overwrites = matches!(
+            context,
+            PlaceContext::MutatingUse(
+                MutatingUseContext::Store
+                    | MutatingUseContext::Call
+                    | MutatingUseContext::AsmOutput
+                    | MutatingUseContext::Yield
+            )
+        );
+        if context.is_use()
+            && !overwrites
+            && let Some(&static_did) = self.static_refs.get(&local)
+        {
+            self.escaped.push(static_did);
+        }
+    }
+
+    fn visit_const_operand(&mut self, constant: &ConstOperand<'tcx>, _location: Location) {
+        if let Some(static_did) = const_static_def_id(self.tcx, constant.const_) {
+            self.escaped.push(static_did);
         }
     }
 }
