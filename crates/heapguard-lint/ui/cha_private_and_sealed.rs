@@ -117,6 +117,38 @@ fn call_unsized_default(u: &dyn UnsizedDefault) -> usize {
     u.tag()
 }
 
+// 6. A delegating impl forwards only the methods it overrides: the default method it inherits
+// runs the trait's default body with `Self = &T`, which allocates, so the `&dyn` call of that
+// method stays Unknown although the one concrete impl overrides it allocation-free.
+trait Delegated {
+    fn value(&self) -> u64;
+    fn provided(&self) -> u64 {
+        let b = Box::new(self.value());
+        *b
+    }
+}
+
+struct DelegatedImpl;
+
+impl Delegated for DelegatedImpl {
+    fn value(&self) -> u64 {
+        1
+    }
+    fn provided(&self) -> u64 {
+        2
+    }
+}
+
+impl<T: Delegated + ?Sized> Delegated for &T {
+    fn value(&self) -> u64 {
+        (**self).value()
+    }
+}
+
+fn call_delegated_default(d: &dyn Delegated) -> u64 {
+    d.provided()
+}
+
 fn main() {
     let a = EngineA;
     let b = EngineB;
@@ -134,4 +166,8 @@ fn main() {
     let _ = call_blanket(&42u64);
     let _ = call_unsized_default(&7u64);
     let _ = "hello".tag();
+
+    let di = DelegatedImpl;
+    let _ = call_delegated_default(&di);
+    let _ = call_delegated_default(&&di);
 }

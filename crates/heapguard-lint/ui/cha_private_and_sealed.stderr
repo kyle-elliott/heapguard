@@ -39,8 +39,32 @@ LL |     b.ping()
    = note: condition: unresolved dynamic dispatch
    = note: `#[warn(heap_unknown_effect)]` on by default
 
+warning: Heap allocation · 8 bytes
+  --> $DIR/cha_private_and_sealed.rs:126:17
+   |
+LL |         let b = Box::new(self.value());
+   |                 ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <Self as Delegated>::provided()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Unknown · unresolved dynamic dispatch
+  --> $DIR/cha_private_and_sealed.rs:149:5
+   |
+LL |     d.provided()
+   |     ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           call_delegated_default()
+             └─ Delegated::provided (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+
 warning: Transitive allocation · 2 call edges
-  --> $DIR/cha_private_and_sealed.rs:129:13
+  --> $DIR/cha_private_and_sealed.rs:161:13
    |
 LL |     let _ = call_mixed_engine(&al, 4);
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -54,5 +78,5 @@ LL |     let _ = call_mixed_engine(&al, 4);
                                  └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: 4 warnings emitted
+warning: 6 warnings emitted
 

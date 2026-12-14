@@ -86,25 +86,76 @@ fn has_param_trait_bound(
     })
 }
 
-/// Returns true if `self_ty` is a blanket-impl target (`T` or an associated-type projection).
-fn is_blanket_self_ty(self_ty: Ty<'_>) -> bool {
-    matches!(self_ty.kind(), TyKind::Param(_) | TyKind::Alias(..))
+/// How an impl of a trait takes part in class hierarchy analysis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImplClass {
+    /// An impl for a type parameter or an associated-type projection (`impl<T> Trait for T`): any
+    /// type may implement the trait through it, so it keeps the trait open.
+    OpenBlanket,
+    /// A delegating impl such as `impl<T: Trait + ?Sized> Trait for &T | &mut T | Box<T> |
+    /// Arc<T> | Rc<T>`. A method that it overrides forwards to the impl of `T`, so it adds no
+    /// implementation of that method; a default method that it inherits runs the trait's default
+    /// body with the wrapper as `Self`, an implementation like that of a generic impl, whose
+    /// parameter the call does not determine.
+    Delegating,
+    /// Any other impl.
+    Concrete,
 }
 
-/// Returns true if `impl_def_id` is a pure delegating blanket impl such as
-/// `impl<T: Trait + ?Sized> Trait for &T | &mut T | Box<T> | Arc<T> | Rc<T>`,
-/// which only forwards to another concrete `Trait` impl and adds no new receiver types.
-#[must_use]
-pub fn is_delegating_blanket_impl(
+impl ImplClass {
+    /// The class of the impl `impl_def_id` of the trait `trait_def_id`.
+    fn of(tcx: TyCtxt<'_>, trait_def_id: DefId, impl_def_id: DefId) -> Self {
+        let self_ty = tcx.impl_trait_ref(impl_def_id).skip_binder().self_ty();
+        if matches!(self_ty.kind(), TyKind::Param(_) | TyKind::Alias(..)) {
+            Self::OpenBlanket
+        } else if unwrap_delegating_wrapper_param(tcx, self_ty).is_some_and(|param_idx| {
+            has_param_trait_bound(tcx, impl_def_id, trait_def_id, param_idx)
+        }) {
+            Self::Delegating
+        } else {
+            Self::Concrete
+        }
+    }
+
+    /// Whether the impl `impl_def_id` of this class forwards the trait method `method` to another
+    /// impl: a delegating impl forwards the methods that it overrides.
+    fn forwards(self, tcx: TyCtxt<'_>, impl_def_id: DefId, method: DefId) -> bool {
+        self == Self::Delegating
+            && tcx
+                .impl_item_implementor_ids(impl_def_id)
+                .contains_key(&method)
+    }
+}
+
+/// The impls of the trait `trait_def_id` that the crate under analysis sees (its own and those of
+/// its dependencies), with their classes.
+fn visible_trait_impls(
     tcx: TyCtxt<'_>,
     trait_def_id: DefId,
-    impl_def_id: DefId,
-) -> bool {
-    let self_ty = tcx.impl_trait_ref(impl_def_id).skip_binder().self_ty();
-    let Some(param_idx) = unwrap_delegating_wrapper_param(tcx, self_ty) else {
-        return false;
-    };
-    has_param_trait_bound(tcx, impl_def_id, trait_def_id, param_idx)
+) -> impl Iterator<Item = (DefId, ImplClass)> {
+    let trait_impls = tcx.trait_impls_of(trait_def_id);
+    trait_impls
+        .blanket_impls()
+        .iter()
+        .chain(trait_impls.non_blanket_impls().values().flatten())
+        .map(move |&impl_def_id| (impl_def_id, ImplClass::of(tcx, trait_def_id, impl_def_id)))
+}
+
+/// The traits outside the sysroot that the local crate implements, each with its local impls and
+/// their classes: the impls that `CrateSummaryCache.trait_impls` exports for `--closed-world`.
+fn local_trait_impls(
+    tcx: TyCtxt<'_>,
+) -> impl Iterator<Item = (DefId, impl Iterator<Item = (DefId, ImplClass)>)> {
+    tcx.all_local_trait_impls(())
+        .iter()
+        .filter(move |(trait_def_id, _)| !is_sysroot_crate(tcx, trait_def_id.krate))
+        .map(move |(&trait_def_id, impl_ids)| {
+            let impls = impl_ids.iter().map(move |impl_id| {
+                let impl_def_id = impl_id.to_def_id();
+                (impl_def_id, ImplClass::of(tcx, trait_def_id, impl_def_id))
+            });
+            (trait_def_id, impls)
+        })
 }
 
 fn unwrap_delegating_wrapper_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<u32> {
@@ -131,8 +182,9 @@ fn unwrap_delegating_wrapper_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Opt
 ///
 /// Returns `Some(vec![(instance, typing_env, is_mono), ...])` ONLY when the complete
 /// closed set of concrete implementations can be soundly enumerated and resolved; returns
-/// `None` if the trait is open, has a non-delegating blanket impl, has an unconstrained
-/// generic impl, exceeds `MAX_LOCAL_CHA_TARGETS`, or any impl fails to resolve cleanly.
+/// `None` if the trait is open, has an open blanket impl, has a generic impl whose method the
+/// call does not determine (a delegating impl that inherits the method is one), exceeds
+/// `MAX_LOCAL_CHA_TARGETS`, or any impl fails to resolve cleanly.
 pub fn resolve_local_cha_targets<'tcx>(
     tcx: TyCtxt<'tcx>,
     callee_def_id: DefId,
@@ -144,28 +196,24 @@ pub fn resolve_local_cha_targets<'tcx>(
         return None;
     }
 
-    let trait_impls = tcx.trait_impls_of(trait_def_id);
+    let impl_count: usize = tcx
+        .trait_impls_of(trait_def_id)
+        .non_blanket_impls()
+        .values()
+        .map(Vec::len)
+        .sum();
 
-    // Soundness guard: bail out if any non-delegating blanket impl exists.
-    for &blanket_impl_id in trait_impls.blanket_impls() {
-        if !is_delegating_blanket_impl(tcx, trait_def_id, blanket_impl_id) {
-            return None;
-        }
-    }
-
-    let concrete_impl_count: usize = trait_impls.non_blanket_impls().values().map(Vec::len).sum();
-
-    if concrete_impl_count == 0 || concrete_impl_count > MAX_LOCAL_CHA_TARGETS {
+    if impl_count == 0 || impl_count > MAX_LOCAL_CHA_TARGETS {
         return None;
     }
 
-    let mut resolved_targets = Vec::with_capacity(concrete_impl_count);
+    let mut resolved_targets = Vec::with_capacity(impl_count);
 
-    for &impl_def_id in trait_impls.non_blanket_impls().values().flatten() {
-        // Also skip delegating impls that land in `non_blanket_impls` (e.g. `impl<T: Trait> Trait for &T`
-        // or `Box<T>` — rustc indexes `&T` and `Box<T>` under `SimplifiedType::Ref`/`Adt`!).
-        if is_delegating_blanket_impl(tcx, trait_def_id, impl_def_id) {
-            continue;
+    for (impl_def_id, class) in visible_trait_impls(tcx, trait_def_id) {
+        match class {
+            ImplClass::OpenBlanket => return None,
+            _ if class.forwards(tcx, impl_def_id, callee_def_id) => continue,
+            ImplClass::Delegating | ImplClass::Concrete => {}
         }
         match resolve_impl_method(
             tcx,
@@ -180,8 +228,8 @@ pub fn resolve_local_cha_targets<'tcx>(
                 }
             }
             ImplMethod::Incompatible => {}
-            // An unconstrained generic impl or one that does not resolve forces the conservative
-            // fallback.
+            // An unconstrained generic impl (a delegating impl that inherits the method) or one
+            // that does not resolve forces the conservative fallback.
             ImplMethod::Unconstrained | ImplMethod::Failed => return None,
         }
     }
@@ -310,8 +358,8 @@ pub enum VisibleChaTargets<'tcx> {
         /// The stable crate ids of the crates of the impls.
         crates: Vec<u64>,
     },
-    /// A visible impl is a non-delegating blanket impl or lies in a crate outside the workspace:
-    /// the trait is not closed.
+    /// A visible impl is an open blanket impl, or an impl whose method the call may run lies in a
+    /// crate outside the workspace: the trait is not closed.
     Open,
     /// A visible impl does not resolve.
     Unresolved,
@@ -322,8 +370,9 @@ pub enum VisibleChaTargets<'tcx> {
 /// workspace index closes. They join the call graph, so the solver closes a cycle through the
 /// trait (`Shared::len -> <dyn Src>::len -> Shared::len`) from below. An impl whose parameters the
 /// call determines gives the instance of the caller's arguments; another generic impl gives its
-/// polymorphic method (the trait's default method for an inherited one), whose calls through its
-/// own parameters the index closes in turn.
+/// polymorphic method (the trait's default method for an inherited one, also for a delegating
+/// impl), whose calls through its own parameters the index closes in turn. A delegating impl
+/// that overrides the method forwards it and gives none.
 #[must_use]
 pub fn resolve_visible_cha_targets<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -335,20 +384,15 @@ pub fn resolve_visible_cha_targets<'tcx>(
     let Some(trait_def_id) = tcx.trait_of_assoc(callee_def_id) else {
         return VisibleChaTargets::Unresolved;
     };
-    let trait_impls = tcx.trait_impls_of(trait_def_id);
     let mut targets = Vec::new();
     let mut crates = Vec::new();
-    for &impl_def_id in trait_impls
-        .blanket_impls()
-        .iter()
-        .chain(trait_impls.non_blanket_impls().values().flatten())
-    {
-        if is_delegating_blanket_impl(tcx, trait_def_id, impl_def_id) {
+    for (impl_def_id, class) in visible_trait_impls(tcx, trait_def_id) {
+        if class.forwards(tcx, impl_def_id, callee_def_id) {
             continue;
         }
         let impl_crate = tcx.stable_crate_id(impl_def_id.krate).as_u64();
-        if (!impl_def_id.is_local() && !workspace_crates.contains(&impl_crate))
-            || is_blanket_self_ty(tcx.impl_trait_ref(impl_def_id).skip_binder().self_ty())
+        if class == ImplClass::OpenBlanket
+            || (!impl_def_id.is_local() && !workspace_crates.contains(&impl_crate))
         {
             return VisibleChaTargets::Open;
         }
@@ -395,20 +439,19 @@ fn polymorphic_method(tcx: TyCtxt<'_>, method: DefId) -> (Instance<'_>, TypingEn
 /// `CrateSummaryCache.trait_impls` for `--closed-world`: the index must hold every implementation
 /// of a trait method that it closes.
 ///
-/// A concrete impl gets the instance of its inherited method. A generic impl, a method with type
-/// parameters of its own, an unsized `Self`, or an instance that does not resolve gets the
-/// polymorphic default method of the trait, whose calls through `Self` the index closes in turn
-/// and otherwise leave the entry unknown. A method that requires `Self: Sized` does not exist for
-/// an unsized concrete `Self`.
+/// A concrete impl gets the instance of its inherited method. A generic impl (a delegating one
+/// too: it forwards only the methods it overrides), a method with type parameters of its own, an
+/// unsized `Self`, or an instance that does not resolve gets the polymorphic default method of
+/// the trait, whose calls through `Self` the index closes in turn and otherwise leave the entry
+/// unknown. A method that requires `Self: Sized` does not exist for an unsized concrete `Self`.
+/// An open blanket impl keeps the trait open (see `collect_local_trait_impl_summaries`) and gets
+/// none.
 #[must_use]
 pub fn discover_inherited_default_methods(
     tcx: TyCtxt<'_>,
 ) -> Vec<(String, DefId, Instance<'_>, TypingEnv<'_>)> {
     let mut out = Vec::new();
-    for (&trait_def_id, impl_ids) in tcx.all_local_trait_impls(()) {
-        if is_sysroot_crate(tcx, trait_def_id.krate) {
-            continue;
-        }
+    for (trait_def_id, impls) in local_trait_impls(tcx) {
         let trait_methods: Vec<_> = tcx
             .associated_items(trait_def_id)
             .in_definition_order()
@@ -418,14 +461,11 @@ pub fn discover_inherited_default_methods(
             continue;
         }
 
-        for &impl_local_id in impl_ids {
-            let impl_def_id = impl_local_id.to_def_id();
-            let impl_trait_ref = tcx.impl_trait_ref(impl_def_id).skip_binder();
-            // A non-delegating blanket impl keeps the trait open (see
-            // `collect_local_trait_impl_summaries`).
-            if is_blanket_self_ty(impl_trait_ref.self_ty()) {
+        for (impl_def_id, class) in impls {
+            if class == ImplClass::OpenBlanket {
                 continue;
             }
+            let impl_trait_ref = tcx.impl_trait_ref(impl_def_id).skip_binder();
             let concrete_args = (!impl_trait_ref.has_non_region_param())
                 .then(|| tcx.erase_and_anonymize_regions(impl_trait_ref.args));
             let sized_self = concrete_args.is_some_and(|args| {
@@ -492,53 +532,49 @@ pub fn collect_local_trait_impl_summaries(
     let mut map: BTreeMap<String, Vec<TraitImplSummary>> = BTreeMap::new();
     let impl_crate = tcx.stable_crate_id(LOCAL_CRATE).as_u64();
 
-    for (&trait_def_id, impl_ids) in tcx.all_local_trait_impls(()) {
-        if is_sysroot_crate(tcx, trait_def_id.krate) {
-            continue;
-        }
+    for (trait_def_id, impls) in local_trait_impls(tcx) {
         let trait_crate = tcx.stable_crate_id(trait_def_id.krate).as_u64();
 
-        for &impl_local_id in impl_ids {
-            let impl_def_id = impl_local_id.to_def_id();
-            let impl_trait_ref = tcx.impl_trait_ref(impl_def_id).skip_binder();
-
-            if is_delegating_blanket_impl(tcx, trait_def_id, impl_def_id) {
-                continue;
-            }
-
-            // Record non-delegating blanket impls so `--closed-world` conservatively stays open.
-            if is_blanket_self_ty(impl_trait_ref.self_ty()) {
-                let impl_key = canonical_def_key(tcx, impl_def_id);
-                let impl_disp = tcx.def_path_str(impl_def_id);
-                for tm in tcx
-                    .associated_items(trait_def_id)
-                    .in_definition_order()
-                    .filter(|i| i.is_fn())
-                {
-                    let trait_method_key = canonical_def_key(tcx, tm.def_id);
-                    map.entry(trait_method_key)
-                        .or_default()
-                        .push(TraitImplSummary {
-                            impl_cache_key: impl_key.clone(),
-                            impl_display_name: impl_disp.clone(),
-                            trait_crate,
-                            impl_crate,
-                            is_non_delegating_blanket: true,
-                            summary: CachedFunctionSummary {
-                                display_name: impl_disp.clone(),
-                                def_path: impl_disp.clone(),
-                                effects: EffectSummary::unknown(),
-                                hot_effects: None,
-                                extended_effects: ExtendedEffects::empty(),
-                                witness_frames: Vec::new(),
-                                witness_locations: Vec::new(),
-                                call_edges: 0,
-                                predicate: AbstractPredicate::UnresolvedDynamicDispatch,
-                                incomplete_reason: Some(IncompleteReason::Unresolved),
-                            },
-                        });
+        for (impl_def_id, class) in impls {
+            match class {
+                // It forwards the methods it overrides; `inherited_default_nodes` holds those that
+                // it inherits.
+                ImplClass::Delegating => continue,
+                ImplClass::Concrete => {}
+                // Record open blanket impls so `--closed-world` conservatively stays open.
+                ImplClass::OpenBlanket => {
+                    let impl_key = canonical_def_key(tcx, impl_def_id);
+                    let impl_disp = tcx.def_path_str(impl_def_id);
+                    for tm in tcx
+                        .associated_items(trait_def_id)
+                        .in_definition_order()
+                        .filter(|i| i.is_fn())
+                    {
+                        let trait_method_key = canonical_def_key(tcx, tm.def_id);
+                        map.entry(trait_method_key)
+                            .or_default()
+                            .push(TraitImplSummary {
+                                impl_cache_key: impl_key.clone(),
+                                impl_display_name: impl_disp.clone(),
+                                trait_crate,
+                                impl_crate,
+                                is_non_delegating_blanket: true,
+                                summary: CachedFunctionSummary {
+                                    display_name: impl_disp.clone(),
+                                    def_path: impl_disp.clone(),
+                                    effects: EffectSummary::unknown(),
+                                    hot_effects: None,
+                                    extended_effects: ExtendedEffects::empty(),
+                                    witness_frames: Vec::new(),
+                                    witness_locations: Vec::new(),
+                                    call_edges: 0,
+                                    predicate: AbstractPredicate::UnresolvedDynamicDispatch,
+                                    incomplete_reason: Some(IncompleteReason::Unresolved),
+                                },
+                            });
+                    }
+                    continue;
                 }
-                continue;
             }
 
             // Export overridden methods from this concrete impl
