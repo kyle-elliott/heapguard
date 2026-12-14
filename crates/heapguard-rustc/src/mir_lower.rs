@@ -1,6 +1,7 @@
 //! The lowering of MIR bodies to the control-flow graphs of the abstract interpreter, and the
 //! blocks that run on every normal path.
 
+mod iter_count;
 mod loops;
 mod symbolic;
 

@@ -1,11 +1,12 @@
 //! Counted-loop detection and bounded iterator-adapter trip-count analysis for MIR lowering.
 
+use super::iter_count::{IterCount, is_iterator_next, iter_count};
 use super::{MirBlockCall, eval_const_u64, operand_const_u64, operand_local};
 use crate::rustc_util::{
-    call_fn_def_id, call_func_def_path, const_array_len, is_core_or_std_crate,
-    is_plain_or_deref_place, is_stdlib_crate,
+    call_fn_def_id, const_array_len, is_core_or_std_crate, is_plain_or_deref_place,
 };
 use heapguard_analysis::{Interval, LocalId};
+use rustc_attr_ir::LangItem;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_middle::mir::{
     self, AggregateKind, BasicBlock, Body, Operand, Rvalue, StatementKind, TerminatorKind,
@@ -81,9 +82,9 @@ fn join_const_slot<T: PartialEq + Copy>(
     }
 }
 
-/// Detect `Range { start, end }`, `RangeInclusive`, fixed-size array iterators, and bounded
-/// iterator adapters (`rev`, `enumerate`, `copied`, `cloned`, `filter`, `take`, `skip`, `map`)
-/// with sound single-value/poisoned lattice tracking across branches.
+/// Detect `Range { start, end }`, `RangeInclusive`, fixed-size array iterators, and the
+/// standard iterator adapters of [`iter_count`] with sound single-value/poisoned lattice
+/// tracking across branches.
 pub(super) fn detect_range_locals<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -227,69 +228,49 @@ fn eval_iter_call_range<'tcx>(
     ranges: &FxHashMap<LocalId, Option<Interval>>,
 ) -> Option<Interval> {
     let callee_did = call_fn_def_id(func)?;
-    if !is_stdlib_crate(tcx, callee_did) {
-        return None;
-    }
-    let fn_path = tcx.def_path_str(callee_did);
-    let first_range = args
-        .first()
-        .and_then(|a| operand_local(&a.node))
-        .and_then(|l| ranges.get(&l).copied().flatten());
-    if fn_path.ends_with("::into_iter") || fn_path.ends_with("::iter") {
-        return first_range.or_else(|| {
-            let first = args.first()?;
-            const_array_len(tcx, first.node.ty(body, tcx)).map(Interval::exact)
-        });
-    }
-    if fn_path.ends_with("::rev")
-        || fn_path.ends_with("::enumerate")
-        || fn_path.ends_with("::copied")
-        || fn_path.ends_with("::cloned")
-        || fn_path.ends_with("::fuse")
-        || fn_path.ends_with("::peekable")
-        || fn_path.ends_with("::map")
+    if tcx.is_lang_item(callee_did, LangItem::RangeInclusiveNew)
+        && let [start, end] = args
     {
-        return first_range;
-    }
-    if fn_path.ends_with("::filter") || fn_path.ends_with("::filter_map") {
-        return first_range.map(|iv| Interval {
-            min: 0,
-            max: iv.max,
-        });
-    }
-    if fn_path.ends_with("::take")
-        && let Some(k) = args
-            .get(1)
-            .and_then(|a| resolve_op_u64(tcx, typing_env, &a.node, const_ints))
-    {
-        return Some(match first_range {
-            Some(iv) => Interval {
-                min: iv.min.min(k),
-                max: Some(iv.max.map_or(k, |m| m.min(k))),
-            },
-            None => Interval {
-                min: 0,
-                max: Some(k),
-            },
-        });
-    }
-    if fn_path.ends_with("::skip")
-        && let Some(iv) = first_range
-        && let Some(k) = args
-            .get(1)
-            .and_then(|a| resolve_op_u64(tcx, typing_env, &a.node, const_ints))
-    {
-        return Some(Interval {
-            min: iv.min.saturating_sub(k),
-            max: iv.max.map(|m| m.saturating_sub(k)),
-        });
-    }
-    if fn_path.ends_with("::RangeInclusive::new") && args.len() == 2 {
-        let start = resolve_op_u64(tcx, typing_env, &args[0].node, const_ints)?;
-        let end = resolve_op_u64(tcx, typing_env, &args[1].node, const_ints)?;
+        let start = resolve_op_u64(tcx, typing_env, &start.node, const_ints)?;
+        let end = resolve_op_u64(tcx, typing_env, &end.node, const_ints)?;
         return inclusive_trip_count(start, end).map(Interval::exact);
     }
-    None
+    let count = iter_count(tcx, callee_did)?;
+    let first = args.first()?;
+    let first_range = operand_local(&first.node).and_then(|l| ranges.get(&l).copied().flatten());
+    let second = || {
+        args.get(1)
+            .and_then(|a| resolve_op_u64(tcx, typing_env, &a.node, const_ints))
+    };
+    match count {
+        IterCount::Same => first_range
+            .or_else(|| const_array_len(tcx, first.node.ty(body, tcx)).map(Interval::exact)),
+        IterCount::AtMost => first_range.map(|iv| Interval {
+            min: 0,
+            max: iv.max,
+        }),
+        IterCount::Take => {
+            let k = second()?;
+            Some(match first_range {
+                Some(iv) => Interval {
+                    min: iv.min.min(k),
+                    max: Some(iv.max.map_or(k, |m| m.min(k))),
+                },
+                None => Interval {
+                    min: 0,
+                    max: Some(k),
+                },
+            })
+        }
+        IterCount::Skip => {
+            let iv = first_range?;
+            let k = second()?;
+            Some(Interval {
+                min: iv.min.saturating_sub(k),
+                max: iv.max.map(|m| m.saturating_sub(k)),
+            })
+        }
+    }
 }
 
 fn inclusive_trip_count(start: u64, end: u64) -> Option<u64> {
@@ -312,7 +293,8 @@ fn resolve_op_u64<'tcx>(
     operand_local(op).and_then(|l| const_ints.get(&l).copied().flatten())
 }
 
-/// Detect natural loops driven by `Iterator::next(&mut range)` with a known trip count.
+/// Detect natural loops driven by the standard `Iterator::next(&mut range)` with a known trip
+/// count.
 pub(super) fn detect_counted_loops<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -341,10 +323,7 @@ pub(super) fn detect_counted_loops<'tcx>(
         let TerminatorKind::Call { func, args, .. } = &bb_data.terminator.kind else {
             continue;
         };
-        let Some(fn_path) = call_func_def_path(tcx, func) else {
-            continue;
-        };
-        if !fn_path.ends_with("::Iterator::next") && !fn_path.ends_with("::next") {
+        if !is_iterator_next(tcx, func) {
             continue;
         }
 

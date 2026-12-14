@@ -4,6 +4,7 @@
 //! them derives its count, and where a loop over such an iterator starts and yields.
 
 use super::MirBlockCall;
+use super::iter_count::{is_iterator_next, iter_count};
 use crate::rustc_util::{
     call_fn_def_id, is_core_or_std_crate, is_plain_or_deref_place, is_stdlib_crate,
     operand_plain_local,
@@ -22,36 +23,6 @@ use rustc_span::{Spanned, sym};
 /// Standard methods whose result has the count of their receiver: its length, or a view of
 /// all of it.
 const SAME_COUNT_METHODS: &[&str] = &["len", "deref", "as_slice", "as_str"];
-
-/// Standard methods whose result yields at most as many items as their receiver counts: the
-/// iterators of a collection and the adapters that never add an item.
-const AT_MOST_METHODS: &[&str] = &[
-    "into_iter",
-    "iter",
-    "iter_mut",
-    "keys",
-    "values",
-    "chars",
-    "bytes",
-    "char_indices",
-    "rev",
-    "enumerate",
-    "copied",
-    "cloned",
-    "fuse",
-    "peekable",
-    "map",
-    "filter",
-    "filter_map",
-    "take",
-    "skip",
-    "zip",
-    "step_by",
-    "inspect",
-    "take_while",
-    "skip_while",
-    "map_while",
-];
 
 /// The uses of a `&mut iter` temporary that only `Iterator::next` takes: its definition and the
 /// argument of the call.
@@ -450,19 +421,14 @@ fn call_derivation<'tcx>(
     let Some(receiver) = args.first().and_then(|a| operand_count_local(&a.node)) else {
         return Derivation::Root;
     };
-    let name = tcx.item_name(callee);
-    if SAME_COUNT_METHODS.contains(&name.as_str()) {
+    if SAME_COUNT_METHODS.contains(&tcx.item_name(callee).as_str()) {
         Derivation::From(receiver, SymKind::Same)
-    } else if AT_MOST_METHODS.contains(&name.as_str()) {
+    } else if iter_count(tcx, callee).is_some() {
+        // An iterator may be partly consumed: it yields at most the items of its receiver.
         Derivation::From(receiver, SymKind::AtMost)
     } else {
         Derivation::Root
     }
-}
-
-fn is_iterator_next<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> bool {
-    call_fn_def_id(func)
-        .is_some_and(|did| is_stdlib_crate(tcx, did) && tcx.item_name(did) == sym::next)
 }
 
 /// A definition of a local of this type that derives from no other count gives it a count of

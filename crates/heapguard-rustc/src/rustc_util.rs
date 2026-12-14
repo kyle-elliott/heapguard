@@ -316,11 +316,6 @@ pub(crate) fn call_fn_def_id(func: &Operand<'_>) -> Option<DefId> {
     None
 }
 
-/// Returns the `DefPath` string of a direct `FnDef` call operand.
-pub(crate) fn call_func_def_path<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> Option<String> {
-    call_fn_def_id(func).map(|did| tcx.def_path_str(did))
-}
-
 /// Returns the plain `mir::Local` if `op` is a `Copy` or `Move` with no projections.
 pub(crate) fn operand_plain_local(op: &Operand<'_>) -> Option<mir::Local> {
     match op {

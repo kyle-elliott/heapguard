@@ -52,6 +52,31 @@ pub fn bounded_loop_adapters_free(slice: &[u64]) -> Vec<u64> {
     v
 }
 
+/// A `next` of the user's trait, unlike `Iterator::next`, may yield past the end of the range:
+/// the loop has no trip count, and its pushes may exceed the capacity.
+pub trait Advance {
+    fn next(&mut self) -> Option<u64>;
+}
+
+impl Advance for std::ops::Range<u64> {
+    fn next(&mut self) -> Option<u64> {
+        if self.end >= 100 {
+            return None;
+        }
+        self.end += 1;
+        Some(self.end)
+    }
+}
+
+pub fn user_next_has_no_trip_count() -> Vec<u64> {
+    let mut v = Vec::with_capacity(8);
+    let mut r = 0..3u64;
+    while let Some(x) = Advance::next(&mut r) {
+        v.push(x);
+    }
+    v
+}
+
 pub trait OpenHook {
     fn run(&self);
 }
