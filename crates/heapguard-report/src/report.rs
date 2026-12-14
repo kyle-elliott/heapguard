@@ -1,7 +1,7 @@
 //! The JSON reports of a crate and a workspace, the summary caches of crates, and the workspace
 //! index of trait implementations.
 
-use crate::config::{DiagnosticFilter, SCHEMA_VERSION};
+use crate::config::SCHEMA_VERSION;
 use crate::diagnostic::{LintCategory, ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
@@ -561,18 +561,6 @@ impl WorkspaceReport {
         Self {
             schema_version: SCHEMA_VERSION,
             crates,
-        }
-    }
-
-    /// Removes diagnostics excluded by `filter` (`--ignore-cold` / `--no-unknown`).
-    pub fn apply_filter(&mut self, filter: DiagnosticFilter) {
-        if !filter.ignore_cold && !filter.no_unknown {
-            return;
-        }
-        for crate_rep in &mut self.crates {
-            crate_rep
-                .diagnostics
-                .retain(|d| filter.allows(d.category, d.cold));
         }
     }
 
