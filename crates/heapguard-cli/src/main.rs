@@ -13,8 +13,8 @@ use args::{CheckArgs, CommonArgs, DiffArgs, FilterArgs, HotspotsArgs, InspectArg
 use clap::{Parser, Subcommand, ValueEnum};
 use config::HeapGuardFileConfig;
 use heapguard_report::{
-    DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport, diff_reports,
-    holds_through_instances, render_diff, render_effect_card, render_hotspots,
+    CrateReport, DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport,
+    diff_reports, holds_through_instances, render_diff, render_effect_card, render_hotspots,
     render_workspace_summary, to_sarif,
 };
 use packages::{DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR};
@@ -183,7 +183,7 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
             if !holds_alloc_free(
                 &report,
                 "in-source alloc_free assertion",
-                &c.crate_name,
+                c,
                 func,
                 filter.ignore_cold,
                 &mut reported,
@@ -211,11 +211,11 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
             continue;
         }
         let mut reported = FxHashSet::default();
-        for (crate_name, func) in matches {
+        for (krate, func) in matches {
             if !holds_alloc_free(
                 &report,
                 "allocation-free assertion",
-                crate_name,
+                krate,
                 func,
                 filter.ignore_cold,
                 &mut reported,
@@ -248,18 +248,18 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     })
 }
 
-/// Checks one function that an allocation-free assertion (`--assert-alloc-free`, its prefix form
-/// or an in-source marker) names, and prints the effect card of each failure once (`reported`),
-/// after the name of the `assertion`; false if it may allocate or is unknown. A polymorphic body
-/// that is unknown only through its type parameters holds through the instances that the
-/// workspace analyzed ([`holds_through_instances`]).
+/// Checks one function of `krate` that an allocation-free assertion (`--assert-alloc-free`, its
+/// prefix form or an in-source marker) names, and prints the effect card of each failure once
+/// (`reported`, by crate and function key), after the name of the `assertion`; false if it may
+/// allocate or is unknown. A polymorphic body that is unknown only through its type parameters
+/// holds through the instances that the workspace analyzed ([`holds_through_instances`]).
 fn holds_alloc_free<'a>(
     report: &'a WorkspaceReport,
     assertion: &str,
-    crate_name: &'a str,
+    krate: &'a CrateReport,
     func: &'a FunctionReportEntry,
     ignore_cold: bool,
-    reported: &mut FxHashSet<(&'a str, &'a str)>,
+    reported: &mut FxHashSet<(&'a str, bool, &'a str)>,
 ) -> bool {
     if func.is_allocation_free(ignore_cold) {
         return true;
@@ -274,12 +274,13 @@ fn holds_alloc_free<'a>(
         return true;
     }
     if instances.is_empty() {
-        if reported.insert((crate_name, func.key.as_str())) {
+        if reported.insert((&krate.crate_name, krate.is_bin, &func.key)) {
+            let label = report.crate_label(krate);
             eprintln!(
-                "heapguard: FAILED {assertion} for `{crate_name}::{}`:",
+                "heapguard: FAILED {assertion} for `{label}::{}`:",
                 func.display_name
             );
-            eprintln!("{}", render_effect_card(crate_name, func));
+            eprintln!("{}", render_effect_card(&label, func));
         }
         return false;
     }
@@ -293,16 +294,24 @@ fn holds_alloc_free<'a>(
         .as_ref()
         .and_then(|unknown| unknown.frames.last())
         .map_or("", String::as_str);
+    let label = report.crate_label(krate);
     eprintln!(
-        "heapguard: FAILED {assertion} for `{crate_name}::{}`: its only unknowns are calls \
+        "heapguard: FAILED {assertion} for `{label}::{}`: its only unknowns are calls \
          through its type parameters (`{unknown_call}`), and {} of its {analyzed} analyzed \
          instances may allocate or are unknown:",
         func.display_name,
         failing.len()
     );
     for (instance_crate, instance) in failing {
-        if reported.insert((instance_crate, instance.key.as_str())) {
-            eprintln!("{}", render_effect_card(instance_crate, instance));
+        if reported.insert((
+            &instance_crate.crate_name,
+            instance_crate.is_bin,
+            &instance.key,
+        )) {
+            eprintln!(
+                "{}",
+                render_effect_card(&report.crate_label(instance_crate), instance)
+            );
         }
     }
     false
@@ -332,17 +341,23 @@ fn cmd_inspect(mut args: InspectArgs) -> Result<ExitCode> {
     if args.json {
         let entries: Vec<_> = matches
             .iter()
-            .map(|(krate, func)| serde_json::json!({ "crate": krate, "function": func }))
+            .map(|(krate, func)| {
+                serde_json::json!({
+                    "crate": krate.crate_name,
+                    "is_bin": krate.is_bin,
+                    "function": func,
+                })
+            })
             .collect();
         println!("{}", serde_json::to_string_pretty(&entries)?);
     } else {
-        for (idx, (crate_name, func)) in matches.iter().enumerate() {
+        for (idx, (krate, func)) in matches.iter().enumerate() {
             if idx > 0 {
                 println!(
                     "--------------------------------------------------------------------------"
                 );
             }
-            print!("{}", render_effect_card(crate_name, func));
+            print!("{}", render_effect_card(&report.crate_label(krate), func));
         }
     }
 

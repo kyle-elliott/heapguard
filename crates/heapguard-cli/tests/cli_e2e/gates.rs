@@ -599,6 +599,48 @@ pub fn entry(at: usize) -> usize { run(0u8, at, 3) }
     );
 }
 
+/// A failed assertion prints the effect card of each crate that holds the function once: the
+/// library and the binary of a package that share a module are two crates, the binary labeled
+/// `(bin)`.
+#[test]
+fn cli_failed_assertion_prints_the_card_of_the_library_and_of_the_binary() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"twin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/util.rs"),
+        "pub fn boxed(x: u64) -> Box<u64> { Box::new(x) }\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub mod util;\n").unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "mod util;\n\nfn main() { let _ = util::boxed(1); }\n",
+    )
+    .unwrap();
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "deep", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .args(["--format", "json", "--assert-alloc-free", "util::boxed"])
+        .output()
+        .expect("run cargo-heapguard check");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "`util::boxed` allocates:\n{stderr}");
+    for card in ["\ntwin::util::boxed\n", "\ntwin (bin)::util::boxed\n"] {
+        assert_eq!(
+            stderr.matches(card).count(),
+            1,
+            "the card of `{}` once:\n{stderr}",
+            card.trim()
+        );
+    }
+}
+
 /// napbat/heapguard#20: the SIMD kernels of `blake3`, foreign functions without a body, hash
 /// caller buffers: a caller passes `--assert-alloc-free` without an assumption.
 #[test]

@@ -4,6 +4,7 @@
 use crate::config::SCHEMA_VERSION;
 use crate::diagnostic::{ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
+use crate::summary::crate_label;
 use heapguard_analysis::{
     AllocationSite, AnalysisResult, CallEdge, CallGraph, FunctionNode, FunctionSummary,
     IncompleteReason, NodeId, SourceSpan, UnknownSite, Witness, site_priority,
@@ -507,23 +508,35 @@ impl WorkspaceReport {
         }
     }
 
-    /// The functions across the workspace that `query` names, as `mode` matches it.
+    /// The functions across the workspace that `query` names, as `mode` matches it, each with
+    /// its crate.
     #[must_use]
     pub fn find_functions(
         &self,
         query: &str,
         mode: FunctionMatch,
-    ) -> Vec<(&str, &FunctionReportEntry)> {
+    ) -> Vec<(&CrateReport, &FunctionReportEntry)> {
         let query_path = strip_generic_args(query);
         let mut out = Vec::new();
         for c in &self.crates {
             for f in &c.functions {
                 if mode.matches(&c.crate_name, f, query, &query_path) {
-                    out.push((c.crate_name.as_str(), f));
+                    out.push((c, f));
                 }
             }
         }
         out
+    }
+
+    /// The name of the crate `krate` in the tables and effect cards: `name (bin)` for a binary
+    /// crate when the report also holds a library crate of the same name, else `name`.
+    #[must_use]
+    pub fn crate_label(&self, krate: &CrateReport) -> String {
+        crate_label(&krate.crate_name, krate.is_bin, || {
+            self.crates
+                .iter()
+                .any(|c| c.crate_name == krate.crate_name && !c.is_bin)
+        })
     }
 
     /// The instances that the workspace analyzed of `body`, a polymorphic body that is incomplete
@@ -532,7 +545,10 @@ impl WorkspaceReport {
     /// polymorphic instance with the same status, such as the call of the body from another
     /// generic function, is left out: its own instances are listed.
     #[must_use]
-    pub fn instances_of(&self, body: &FunctionReportEntry) -> Vec<(&str, &FunctionReportEntry)> {
+    pub fn instances_of(
+        &self,
+        body: &FunctionReportEntry,
+    ) -> Vec<(&CrateReport, &FunctionReportEntry)> {
         let (Some(IncompleteReason::TypeParameter), Some(def)) =
             (body.incomplete_reason, body.generic_def.as_deref())
         else {
@@ -540,12 +556,7 @@ impl WorkspaceReport {
         };
         self.crates
             .iter()
-            .flat_map(|c| {
-                c.functions
-                    .iter()
-                    .chain(&c.instances)
-                    .map(move |f| (c.crate_name.as_str(), f))
-            })
+            .flat_map(|c| c.functions.iter().chain(&c.instances).map(move |f| (c, f)))
             .filter(|(_, f)| {
                 f.generic_def.as_deref() == Some(def)
                     && f.incomplete_reason != Some(IncompleteReason::TypeParameter)

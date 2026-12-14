@@ -92,16 +92,6 @@ impl AddAssign for CrateCounts {
     }
 }
 
-/// The label of the crate `name` of `report` ([`crate_label`]).
-fn workspace_crate_label(report: &WorkspaceReport, name: &str, is_bin: bool) -> String {
-    crate_label(name, is_bin, || {
-        report
-            .crates
-            .iter()
-            .any(|c| c.crate_name == name && !c.is_bin)
-    })
-}
-
 /// The name of a crate in the tables: `name (bin)` for a binary crate when `has_library` says
 /// that the report also holds a library crate of the same name, else `name`.
 pub(crate) fn crate_label(name: &str, is_bin: bool, has_library: impl FnOnce() -> bool) -> String {
@@ -112,10 +102,11 @@ pub(crate) fn crate_label(name: &str, is_bin: bool, has_library: impl FnOnce() -
     }
 }
 
-/// Render the full per-function effect summary card (Section 12):
+/// Render the full per-function effect summary card of `func`, a function of the crate that
+/// `crate_label` names ([`WorkspaceReport::crate_label`]):
 ///
 /// ```text
-/// decode_instruction
+/// decoder::decode_instruction
 ///
 /// Effects:
 ///     Heap allocation:   May
@@ -129,13 +120,13 @@ pub(crate) fn crate_label(name: &str, is_bin: bool, has_library: impl FnOnce() -
 ///     FFI:               None
 /// ```
 #[must_use]
-pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> String {
+pub fn render_effect_card(crate_label: &str, func: &FunctionReportEntry) -> String {
     let mut out = String::new();
     if func.is_local {
-        let _ = writeln!(out, "{}::{}", crate_name, func.display_name);
+        let _ = writeln!(out, "{crate_label}::{}", func.display_name);
     } else {
         // An instance that another crate analyzed: its name already holds its own crate.
-        let _ = writeln!(out, "{} (analyzed in {crate_name})", func.display_name);
+        let _ = writeln!(out, "{} (analyzed in {crate_label})", func.display_name);
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "Effects:");
@@ -277,7 +268,7 @@ pub fn render_workspace_summary(report: &WorkspaceReport, ignore_cold: bool) -> 
 
     let mut total = CrateCounts::default();
     for c in &report.crates {
-        let label = workspace_crate_label(report, &c.crate_name, c.is_bin);
+        let label = report.crate_label(c);
         let counts = CrateCounts::of(c, ignore_cold);
         total += counts;
         row(&mut out, &label, counts);
@@ -295,15 +286,15 @@ pub fn render_workspace_summary(report: &WorkspaceReport, ignore_cold: bool) -> 
 /// the `Direct`, `Cond` and `Trans` columns of [`render_workspace_summary`].
 #[must_use]
 pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
-    let mut by_function: FxHashMap<(&str, bool, &str), (DiagnosticCounts, usize)> =
+    let mut by_function: FxHashMap<(&str, bool, &str), (&CrateReport, DiagnosticCounts, usize)> =
         FxHashMap::default();
     for c in &report.crates {
         for d in &c.diagnostics {
             let diagnostic = &d.diagnostic;
             if diagnostic.category.is_allocation() {
-                let (counts, max_depth) = by_function
+                let (_, counts, max_depth) = by_function
                     .entry((c.crate_name.as_str(), c.is_bin, d.function.as_str()))
-                    .or_default();
+                    .or_insert((c, DiagnosticCounts::default(), 0));
                 counts.add(diagnostic.category);
                 *max_depth = (*max_depth).max(diagnostic.call_edges);
             }
@@ -311,7 +302,7 @@ pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
     }
 
     let mut ranked: Vec<_> = by_function.into_iter().collect();
-    ranked.sort_by(|(a_key, (a, _)), (b_key, (b, _))| {
+    ranked.sort_by(|(a_key, (_, a, _)), (b_key, (_, b, _))| {
         b.allocations()
             .cmp(&a.allocations())
             .then_with(|| b.direct_cond().cmp(&a.direct_cond()))
@@ -333,8 +324,8 @@ pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
         out,
         "--------------------------------------------------------------------------------"
     );
-    for ((krate, is_bin, func), (counts, max_depth)) in ranked.into_iter().take(top_n) {
-        let label = workspace_crate_label(report, krate, is_bin);
+    for ((_, _, func), (krate, counts, max_depth)) in ranked.into_iter().take(top_n) {
+        let label = report.crate_label(krate);
         let _ = writeln!(
             out,
             "{:>5}  {:>6}  {:>6}  {:>6}  {max_depth:>5}  {label}::{func}",
