@@ -127,7 +127,7 @@ pub(crate) struct CommonArgs {
 
 impl CommonArgs {
     pub(crate) fn resolved_mode(&self) -> AnalysisMode {
-        self.mode.unwrap_or(AnalysisMode::Cached)
+        self.mode.unwrap_or(AnalysisMode::DEFAULT)
     }
 
     pub(crate) fn resolved_max_depth(&self) -> usize {

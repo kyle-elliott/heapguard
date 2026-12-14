@@ -18,6 +18,7 @@ use heapguard_report::{
     DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport, diff_reports,
     render_diff, render_effect_card, render_hotspots, render_workspace_summary, to_sarif,
 };
+use packages::{DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR};
 use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use std::env;
@@ -57,6 +58,35 @@ pub(crate) enum AnalysisMode {
     Cached,
     /// Rebuild with `-Zalways-encode-mir` for deep interprocedural coverage across dependencies.
     Deep,
+}
+
+impl AnalysisMode {
+    /// The mode of a run without `--mode` and without `mode` in `heapguard.toml`.
+    pub(crate) const DEFAULT: Self = Self::Cached;
+
+    /// True if the `cargo check` runs read and write summary caches: `cached` and `deep` load the
+    /// summaries of the crates that they checked before, and `--closed-world` builds its index of
+    /// trait implementations from them.
+    pub(crate) const fn uses_summary_caches(self, closed_world: bool) -> bool {
+        closed_world || matches!(self, Self::Cached | Self::Deep)
+    }
+
+    /// True if the runs build with `-Zalways-encode-mir`, which encodes the MIR of every
+    /// dependency.
+    pub(crate) const fn encodes_all_mir(self) -> bool {
+        matches!(self, Self::Deep)
+    }
+
+    /// The subdirectory of HeapGuard's target directory that the runs build in:
+    /// `-Zalways-encode-mir` changes the fingerprint of every crate, and a directory shared with
+    /// the other modes would rebuild everything at each change of mode.
+    pub(crate) const fn target_subdir(self) -> &'static str {
+        if self.encodes_all_mir() {
+            DEEP_TARGET_SUBDIR
+        } else {
+            STD_TARGET_SUBDIR
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]

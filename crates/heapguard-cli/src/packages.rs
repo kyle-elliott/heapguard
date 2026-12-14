@@ -8,9 +8,13 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 
-/// Mode-isolated target subdirectories under `target/heapguard/`.
+/// The subdirectory of HeapGuard's target directory that `--mode fast` and `--mode cached` build
+/// in ([`AnalysisMode::target_subdir`](crate::AnalysisMode::target_subdir)).
 pub(crate) const STD_TARGET_SUBDIR: &str = "std";
+/// The subdirectory of HeapGuard's target directory that `--mode deep` builds in.
 pub(crate) const DEEP_TARGET_SUBDIR: &str = "deep";
+/// The subdirectory of each mode, all of which hold fingerprints of the workspace members.
+const TARGET_SUBDIRS: [&str; 2] = [STD_TARGET_SUBDIR, DEEP_TARGET_SUBDIR];
 
 #[derive(Debug, Clone)]
 /// One package of an analysis.
@@ -20,50 +24,55 @@ pub(crate) struct SelectedPkg {
     /// Unambiguous Cargo package spec `name@version` so self-referential dev-deps never collide.
     pub(crate) spec: String,
     /// The crate names of the library and binary targets of the package (`-` written as `_`):
-    /// the names of the reports that a check of the package writes.
+    /// the names of the reports and summary caches that a check of the package writes.
     pub(crate) crate_names: Vec<String>,
 }
 
-/// The crate names of the library and binary targets of `pkg`, as the compiler names them.
-fn target_crate_names(pkg: &cargo_metadata::Package) -> Vec<String> {
-    pkg.targets
-        .iter()
-        .filter(|t| !(t.is_example() || t.is_test() || t.is_bench() || t.is_custom_build()))
-        .map(|t| t.name.replace('-', "_"))
-        .collect()
-}
-
-/// Returns true if `crate_name` equals `pkg_name` after normalizing `-` in `pkg_name` to `_`.
-fn pkg_matches_crate_bytes(pkg_name: &str, crate_name: &str) -> bool {
-    pkg_name.len() == crate_name.len()
-        && pkg_name
-            .bytes()
-            .zip(crate_name.bytes())
-            .all(|(p, c)| p == c || (p == b'-' && c == b'_'))
+/// The name of the crate of a target or package name, as the compiler writes it: `-` as `_`.
+fn crate_name_of(name: &str) -> String {
+    name.replace('-', "_")
 }
 
 impl SelectedPkg {
-    /// Returns true if `crate_name` matches this package name (allowing `-` vs `_`).
-    pub(crate) fn matches_crate_name(&self, crate_name: &str) -> bool {
-        pkg_matches_crate_bytes(&self.name, crate_name)
+    /// A workspace member with the crates of its library and binary targets.
+    fn from_package(pkg: &cargo_metadata::Package) -> Self {
+        Self {
+            name: pkg.name.to_string(),
+            spec: pkg.id.repr.clone(),
+            crate_names: pkg
+                .targets
+                .iter()
+                .filter(|t| !(t.is_example() || t.is_test() || t.is_bench() || t.is_custom_build()))
+                .map(|t| crate_name_of(&t.name))
+                .collect(),
+        }
+    }
+
+    /// True if a check of the package compiles the crate `crate_name`, the crate of a report or
+    /// summary cache: a `[lib] name` or a binary of its own may differ from the package name.
+    pub(crate) fn produces_crate(&self, crate_name: &str) -> bool {
+        self.crate_names.iter().any(|c| c == crate_name)
     }
 }
 
-pub(crate) fn matches_pkg_fingerprint_prefix(entry_name: &str, pkg_name: &str) -> bool {
-    entry_name
-        .get(pkg_name.len()..)
-        .is_some_and(|rest| rest.starts_with('-'))
-        && entry_name
-            .get(..pkg_name.len())
-            .is_some_and(|prefix| pkg_matches_crate_bytes(pkg_name, prefix))
+/// True if `entry_name`, a directory of `.fingerprint`, belongs to the package `pkg_name`. Cargo
+/// names it `<package>-<hash>` after the package (with `-` or `_`), not after its crates.
+fn is_fingerprint_of(entry_name: &str, pkg_name: &str) -> bool {
+    entry_name.as_bytes().get(pkg_name.len()) == Some(&b'-')
+        && pkg_name
+            .bytes()
+            .zip(entry_name.bytes())
+            .all(|(p, e)| p == e || (p == b'-' && e == b'_'))
 }
 
+/// Removes the fingerprints of `packages` in the target subdirectory of every mode, so that the
+/// next `cargo check` runs the lint on them again.
 pub(crate) fn invalidate_package_fingerprints(
     target_dir: &Path,
     profile_dir: &str,
     packages: &[SelectedPkg],
 ) {
-    for sub in [STD_TARGET_SUBDIR, DEEP_TARGET_SUBDIR] {
+    for sub in TARGET_SUBDIRS {
         let profile_root = target_dir.join(sub).join(profile_dir);
         // Legacy Cargo layout: <profile>/.fingerprint/<pkg>-*
         let fp_dir = profile_root.join(".fingerprint");
@@ -73,7 +82,7 @@ pub(crate) fn invalidate_package_fingerprints(
                 let name_str = name.to_string_lossy();
                 if packages
                     .iter()
-                    .any(|p| matches_pkg_fingerprint_prefix(&name_str, &p.name))
+                    .any(|p| is_fingerprint_of(&name_str, &p.name))
                 {
                     let _ = fs::remove_dir_all(entry.path());
                 }
@@ -87,8 +96,7 @@ pub(crate) fn invalidate_package_fingerprints(
                 let _ = fs::remove_dir_all(&pkg_dir);
             }
             if pkg.name.contains('-') {
-                let underscored = pkg.name.replace('-', "_");
-                let u_dir = build_dir.join(&underscored);
+                let u_dir = build_dir.join(crate_name_of(&pkg.name));
                 if u_dir.exists() {
                     let _ = fs::remove_dir_all(&u_dir);
                 }
@@ -111,15 +119,11 @@ pub(crate) fn select_packages(
                 .iter()
                 .find(|p| member_ids.contains(&p.id) && p.name.as_str() == req.as_str())
             {
-                out.push(SelectedPkg {
-                    name: pkg.name.to_string(),
-                    spec: pkg.id.repr.clone(),
-                    crate_names: target_crate_names(pkg),
-                });
+                out.push(SelectedPkg::from_package(pkg));
             } else {
                 let name = req.split('@').next().unwrap_or(req).to_owned();
                 out.push(SelectedPkg {
-                    crate_names: vec![name.replace('-', "_")],
+                    crate_names: vec![crate_name_of(&name)],
                     name,
                     spec: req.clone(),
                 });
@@ -135,11 +139,7 @@ pub(crate) fn workspace_members(metadata: &cargo_metadata::Metadata) -> Vec<Sele
     let mut pkgs: Vec<SelectedPkg> = metadata
         .workspace_packages()
         .into_iter()
-        .map(|p| SelectedPkg {
-            name: p.name.to_string(),
-            spec: p.id.repr.clone(),
-            crate_names: target_crate_names(p),
-        })
+        .map(SelectedPkg::from_package)
         .collect();
     pkgs.sort_by(|a, b| a.name.cmp(&b.name));
     pkgs

@@ -4,8 +4,8 @@
 use crate::AnalysisMode;
 use crate::args::CommonArgs;
 use crate::packages::{
-    DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR, SelectedPkg, invalidate_package_fingerprints,
-    select_packages, topological_order, workspace_members,
+    SelectedPkg, invalidate_package_fingerprints, select_packages, topological_order,
+    workspace_members,
 };
 use crate::runtime::{RuntimeEnv, discover_runtime};
 use anyhow::{Context, Result, bail};
@@ -20,6 +20,14 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+/// The rounds of closed-world Pass 2 at most, each a `cargo check` of the affected packages with
+/// the index of trait implementations of the round before; the rounds stop early when the effects
+/// of the index stop changing. The first round resolves the `dyn` calls with the impl summaries of
+/// Pass 1, and the second carries the effects that the first resolved inside the impls themselves
+/// (an impl that calls through another workspace trait). A deeper chain keeps the effects of the
+/// second round: each further round costs another `cargo check`.
+const MAX_CHA_ROUNDS: usize = 2;
 
 pub(crate) fn execute_analysis(
     common: &CommonArgs,
@@ -56,15 +64,14 @@ pub(crate) fn execute_analysis(
     };
     let report_dir = target_dir.join("reports");
     let cache_dir = target_dir.join("cache");
+    let uses_caches = mode.uses_summary_caches(common.closed_world);
 
     // Clear stale reports from previous runs so the returned WorkspaceReport only includes this run
     if report_dir.exists() {
         let _ = fs::remove_dir_all(&report_dir);
     }
     fs::create_dir_all(&report_dir)?;
-    if (common.closed_world || matches!(mode, AnalysisMode::Cached | AnalysisMode::Deep))
-        && cache_dir.exists()
-    {
+    if uses_caches && cache_dir.exists() {
         let _ = fs::remove_dir_all(&cache_dir);
     }
     fs::create_dir_all(&cache_dir)?;
@@ -85,130 +92,123 @@ pub(crate) fn execute_analysis(
         rt: &rt,
         common,
         filter,
+        mode,
+        cache_dir: uses_caches.then_some(cache_dir.as_path()),
         target_dir,
         report_dir: &report_dir,
     };
+    // Every selected package in one `cargo check`, so that Cargo unifies the features of the
+    // workspace as a plain check of the selection does.
+    let selected_specs: Vec<&str> = selected.iter().map(|p| p.spec.as_str()).collect();
 
     let pass1_quiet = quiet_compiler || common.closed_world;
-    match mode {
-        AnalysisMode::Cached => {
-            let ordered = topological_order(&metadata, &selected);
-            for pkg in &ordered {
-                run_cargo_check(
-                    &session,
-                    &CheckPass {
-                        cache_dir: Some(&cache_dir),
-                        cha_index_path: None,
-                        packages: &[pkg.spec.as_str()],
-                        deep_mir: false,
-                        quiet_compiler: pass1_quiet,
-                    },
-                )?;
-            }
-        }
-        AnalysisMode::Fast => {
-            let pkg_refs: Vec<&str> = selected.iter().map(|p| p.spec.as_str()).collect();
-            let pass1_cache = if common.closed_world {
-                Some(cache_dir.as_path())
-            } else {
-                None
-            };
+    if mode == AnalysisMode::Cached {
+        // In dependency order: each package loads the summary caches of those it depends on.
+        for pkg in &topological_order(&metadata, &selected) {
             run_cargo_check(
                 &session,
                 &CheckPass {
-                    cache_dir: pass1_cache,
                     cha_index_path: None,
-                    packages: &pkg_refs,
-                    deep_mir: false,
+                    packages: &[pkg.spec.as_str()],
                     quiet_compiler: pass1_quiet,
                 },
             )?;
         }
-        AnalysisMode::Deep => {
-            let pkg_refs: Vec<&str> = selected.iter().map(|p| p.spec.as_str()).collect();
-            run_cargo_check(
-                &session,
-                &CheckPass {
-                    cache_dir: Some(&cache_dir),
-                    cha_index_path: None,
-                    packages: &pkg_refs,
-                    deep_mir: true,
-                    quiet_compiler: pass1_quiet,
-                },
-            )?;
-        }
+    } else {
+        run_cargo_check(
+            &session,
+            &CheckPass {
+                cha_index_path: None,
+                packages: &selected_specs,
+                quiet_compiler: pass1_quiet,
+            },
+        )?;
     }
 
-    // Layer 3B: Opt-in workspace closed-world CHA (Pass 2, up to 2 fixed-point rounds)
     if common.closed_world {
-        let mut caches = CrateSummaryCache::load_dir(&cache_dir);
-        let mut cha_index =
-            WorkspaceChaIndex::merge_from_caches(&caches, common.open_traits.clone());
-
-        if !cha_index.trait_impls.is_empty() {
-            // Identify all workspace packages whose Pass-1 unresolved `Virtual` calls match
-            // at least one closed trait in `cha_index`.
-            let affected_crates: FxHashSet<String> = caches
-                .iter()
-                .filter(|c| {
-                    c.unresolved_virtual_methods
-                        .iter()
-                        .any(|m| cha_index.lookup(m, m).is_some())
-                })
-                .map(|c| c.crate_name.clone())
-                .collect();
-
-            let affected_pkgs: Vec<SelectedPkg> = selected
-                .iter()
-                .filter(|p| affected_crates.iter().any(|c| p.matches_crate_name(c)))
-                .cloned()
-                .collect();
-
-            if !affected_pkgs.is_empty() {
-                let cha_path = target_dir.join("workspace_cha.json");
-                let deep_mir = matches!(mode, AnalysisMode::Deep);
-                // Pass all selected workspace packages so Cargo preserves identical workspace
-                // feature unification; only `affected_pkgs` have their fingerprints invalidated
-                // so unaffected crates remain cached!
-                let all_pkg_refs: Vec<&str> = selected.iter().map(|p| p.spec.as_str()).collect();
-
-                for _round in 0..2 {
-                    cha_index.save_json(&cha_path)?;
-                    let prev_fp = cha_index.effect_fingerprint();
-                    invalidate_package_fingerprints(
-                        target_dir,
-                        common.profile_dir(),
-                        &affected_pkgs,
-                    );
-                    run_cargo_check(
-                        &session,
-                        &CheckPass {
-                            cache_dir: Some(&cache_dir),
-                            cha_index_path: Some(&cha_path),
-                            packages: &all_pkg_refs,
-                            deep_mir,
-                            quiet_compiler,
-                        },
-                    )?;
-                    caches = CrateSummaryCache::load_dir(&cache_dir);
-                    cha_index =
-                        WorkspaceChaIndex::merge_from_caches(&caches, common.open_traits.clone());
-                    if cha_index.effect_fingerprint() == prev_fp {
-                        break;
-                    }
-                }
-            }
-        }
+        run_closed_world_rounds(
+            &session,
+            &cache_dir,
+            &selected,
+            &selected_specs,
+            quiet_compiler,
+        )?;
     }
 
-    // Collect all generated CrateReport JSONs from `report_dir`
+    // Collect all generated CrateReport JSONs from `report_dir`. The lint left out the diagnostics
+    // that `filter` excludes before it wrote them (`run_config.json`).
     let crates = CrateReport::load_dir(&report_dir)
         .with_context(|| format!("failed to load reports from `{}`", report_dir.display()))?;
     check_every_package_reported(common, &selected, &crates, target_dir)?;
+    Ok(WorkspaceReport::from_crates(crates))
+}
 
-    let mut report = WorkspaceReport::from_crates(crates);
-    report.apply_filter(filter);
-    Ok(report)
+/// Closed-world Pass 2: checks the packages again whose Pass-1 unresolved `dyn` calls the
+/// workspace index of trait implementations closes, with that index, for up to
+/// [`MAX_CHA_ROUNDS`] rounds. Every selected package takes part in each check, for the feature
+/// unification of Pass 1; only the affected ones lose their fingerprints, the others stay fresh.
+fn run_closed_world_rounds(
+    session: &CheckSession<'_>,
+    cache_dir: &Path,
+    selected: &[SelectedPkg],
+    selected_specs: &[&str],
+    quiet_compiler: bool,
+) -> Result<()> {
+    let CheckSession {
+        common, target_dir, ..
+    } = *session;
+    let (caches, mut cha_index) = load_cha_index(cache_dir, &common.open_traits);
+    if cha_index.trait_impls.is_empty() {
+        return Ok(());
+    }
+    let affected_crates: FxHashSet<&str> = caches
+        .iter()
+        .filter(|c| {
+            c.unresolved_virtual_methods
+                .iter()
+                .any(|m| cha_index.lookup(m, m).is_some())
+        })
+        .map(|c| c.crate_name.as_str())
+        .collect();
+    let affected_pkgs: Vec<SelectedPkg> = selected
+        .iter()
+        .filter(|p| affected_crates.iter().any(|c| p.produces_crate(c)))
+        .cloned()
+        .collect();
+    if affected_pkgs.is_empty() {
+        return Ok(());
+    }
+
+    let cha_path = target_dir.join("workspace_cha.json");
+    for _ in 0..MAX_CHA_ROUNDS {
+        cha_index.save_json(&cha_path)?;
+        let prev_fp = cha_index.effect_fingerprint();
+        invalidate_package_fingerprints(target_dir, common.profile_dir(), &affected_pkgs);
+        run_cargo_check(
+            session,
+            &CheckPass {
+                cha_index_path: Some(&cha_path),
+                packages: selected_specs,
+                quiet_compiler,
+            },
+        )?;
+        cha_index = load_cha_index(cache_dir, &common.open_traits).1;
+        if cha_index.effect_fingerprint() == prev_fp {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The summary caches of `cache_dir`, and the workspace index of trait implementations that they
+/// export, with the traits of `--open-trait` kept open.
+fn load_cha_index(
+    cache_dir: &Path,
+    open_traits: &[String],
+) -> (Vec<CrateSummaryCache>, WorkspaceChaIndex) {
+    let caches = CrateSummaryCache::load_dir(cache_dir);
+    let index = WorkspaceChaIndex::merge_from_caches(&caches, open_traits.to_vec());
+    (caches, index)
 }
 
 /// Fails when a selected package wrote no report: cargo did not run the lint on it (a fresh
@@ -228,10 +228,7 @@ fn check_every_package_reported(
     let missing: Vec<&str> = selected
         .iter()
         .filter(|pkg| {
-            !pkg.crate_names.is_empty()
-                && !crates
-                    .iter()
-                    .any(|c| pkg.crate_names.contains(&c.crate_name))
+            !pkg.crate_names.is_empty() && !crates.iter().any(|c| pkg.produces_crate(&c.crate_name))
         })
         .map(|pkg| pkg.name.as_str())
         .collect();
@@ -252,6 +249,10 @@ pub(crate) struct CheckSession<'a> {
     rt: &'a RuntimeEnv,
     common: &'a CommonArgs,
     filter: DiagnosticFilter,
+    /// The analysis mode, which sets the target subdirectory and `-Zalways-encode-mir`.
+    mode: AnalysisMode,
+    /// The directory of the summary caches that the runs read and write, when the mode uses them.
+    cache_dir: Option<&'a Path>,
     target_dir: &'a Path,
     report_dir: &'a Path,
 }
@@ -259,14 +260,10 @@ pub(crate) struct CheckSession<'a> {
 /// One `cargo check` run of the lint.
 #[derive(Clone, Copy)]
 pub(crate) struct CheckPass<'a> {
-    /// The directory of the summary caches that the run reads and writes.
-    cache_dir: Option<&'a Path>,
     /// The workspace index of trait implementations of `--closed-world`.
     cha_index_path: Option<&'a Path>,
     /// The packages to check; none for the selection of `common`.
     packages: &'a [&'a str],
-    /// Build with `-Zalways-encode-mir`.
-    deep_mir: bool,
     /// Keep the compiler's output to errors.
     quiet_compiler: bool,
 }
@@ -277,14 +274,14 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         rt,
         common,
         filter,
+        mode,
+        cache_dir,
         target_dir,
         report_dir,
     } = *session;
     let CheckPass {
-        cache_dir,
         cha_index_path,
         packages,
-        deep_mir,
         quiet_compiler,
     } = *pass;
     // The toolchain's own cargo and rustc: a version-manager shim (mise, proxies with a pinned
@@ -294,13 +291,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     if let Some(mp) = &common.manifest_path {
         cmd.arg("--manifest-path").arg(mp);
     }
-    // Mode-isolated target directory so `--mode deep` (`-Zalways-encode-mir`) doesn't thrash
-    // cached fingerprints from `--mode fast` or `--mode cached`.
-    let mode_target_dir = target_dir.join(if deep_mir {
-        DEEP_TARGET_SUBDIR
-    } else {
-        STD_TARGET_SUBDIR
-    });
+    let mode_target_dir = target_dir.join(mode.target_subdir());
     cmd.arg("--target-dir").arg(&mode_target_dir);
     // A configured `build.build-dir` (for example `{workspace-root}/target/build` in the user's
     // cargo configuration) would move the fingerprints out of the mode directory: the
@@ -350,7 +341,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     // explicitly via `--deny-alloc` and `--assert-alloc-free`.
     let mut rustflags = env::var("RUSTFLAGS").unwrap_or_default();
     rustflags.push_str(" --cap-lints=warn");
-    if deep_mir {
+    if mode.encodes_all_mir() {
         rustflags.push_str(" -Zalways-encode-mir");
     }
 

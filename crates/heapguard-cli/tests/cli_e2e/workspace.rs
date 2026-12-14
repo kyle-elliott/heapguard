@@ -135,6 +135,8 @@ fn cli_end_to_end_cached_must_may_sarif_assertions_and_custom_allocator() {
     assert!(hs_stdout.contains("HeapGuard Top Allocation Hotspots"));
 }
 
+/// The library of `trait_lib` is named `codec_traits`: its summary cache and report carry the
+/// crate name, which closed-world Pass 2 must map back to the package to check it again.
 #[test]
 fn cli_closed_world_cha_and_open_trait() {
     let ws = tempfile::tempdir().expect("tempdir");
@@ -156,6 +158,9 @@ resolver = "2"
 name = "trait_lib"
 version = "0.1.0"
 edition = "2021"
+
+[lib]
+name = "codec_traits"
 "#,
     )
     .unwrap();
@@ -195,7 +200,7 @@ trait_lib = { path = "../trait_lib" }
     .unwrap();
     fs::write(
         root.join("impl_bin/src/main.rs"),
-        r"use trait_lib::{AllocCodec, PureCodec};
+        r"use codec_traits::{AllocCodec, PureCodec};
 
 struct FastCodec;
 impl PureCodec for FastCodec {
@@ -214,8 +219,8 @@ impl AllocCodec for BoxCodec {
 fn main() {
     let f = FastCodec;
     let b = BoxCodec;
-    let _ = trait_lib::run_pure_codec(&f, 1);
-    let _ = trait_lib::run_alloc_codec(&b, 2);
+    let _ = codec_traits::run_pure_codec(&f, 1);
+    let _ = codec_traits::run_alloc_codec(&b, 2);
 }
 ",
     )
@@ -223,7 +228,7 @@ fn main() {
 
     let manifest = root.join("Cargo.toml");
 
-    // 1. Without `--closed-world`: `trait_lib::run_pure_codec` is open-world -> must FAIL --assert-alloc-free!
+    // 1. Without `--closed-world`: `codec_traits::run_pure_codec` is open-world -> must FAIL --assert-alloc-free!
     let open_out = Command::new(cli_bin())
         .args([
             "check",
@@ -244,8 +249,8 @@ fn main() {
     );
 
     // 2. With `--closed-world`:
-    //    - `trait_lib::run_pure_codec` resolves across crates to `impl_bin::FastCodec` -> proven allocation-free!
-    //    - `trait_lib::run_alloc_codec` resolves to `impl_bin::BoxCodec` -> catches transitive allocation!
+    //    - `codec_traits::run_pure_codec` resolves across crates to `impl_bin::FastCodec` -> proven allocation-free!
+    //    - `codec_traits::run_alloc_codec` resolves to `impl_bin::BoxCodec` -> catches transitive allocation!
     let cw_json_path = root.join("cw.json");
     let cw_out = Command::new(cli_bin())
         .args([
@@ -277,8 +282,8 @@ fn main() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["crate_name"] == "trait_lib")
-        .expect("trait_lib report");
+        .find(|c| c["crate_name"] == "codec_traits")
+        .expect("codec_traits report");
     let alloc_fn = trait_lib["functions"]
         .as_array()
         .unwrap()
@@ -297,7 +302,7 @@ fn main() {
         "run_alloc_codec should catch downstream Box::new allocation: {alloc_fn}"
     );
 
-    // 3. With `--closed-world --open-trait trait_lib::PureCodec`:
+    // 3. With `--closed-world --open-trait codec_traits::PureCodec`:
     //    `run_pure_codec` must stay open (fail --assert-alloc-free)!
     let open_trait_out = Command::new(cli_bin())
         .args([
@@ -306,7 +311,7 @@ fn main() {
             "cached",
             "--closed-world",
             "--open-trait",
-            "trait_lib::PureCodec",
+            "codec_traits::PureCodec",
             "--manifest-path",
             manifest.to_str().unwrap(),
             "--format",
@@ -318,7 +323,7 @@ fn main() {
         .expect("run --open-trait check");
     assert!(
         !open_trait_out.status.success(),
-        "--open-trait trait_lib::PureCodec must keep run_pure_codec unresolved"
+        "--open-trait codec_traits::PureCodec must keep run_pure_codec unresolved"
     );
 }
 
