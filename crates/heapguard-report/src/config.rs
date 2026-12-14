@@ -180,7 +180,7 @@ pub struct LintRunConfig {
     pub ignore_cold: bool,
     /// Suppress `heap_unknown_effect` diagnostics.
     pub no_unknown: bool,
-    /// Suppress rustc terminal diagnostics (used for `--format json|sarif` or Pass 1 of CHA).
+    /// Emit no rustc diagnostics (`--format json|sarif` and the commands that print none).
     pub quiet: bool,
     /// The user's allocator functions.
     pub custom_allocators: Vec<String>,

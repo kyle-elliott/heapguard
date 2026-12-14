@@ -101,16 +101,31 @@ pub(crate) fn execute_analysis(
     // workspace as a plain check of the selection does.
     let selected_specs: Vec<&str> = selected.iter().map(|p| p.spec.as_str()).collect();
 
-    let pass1_quiet = quiet_compiler || common.closed_world;
-    if mode == AnalysisMode::Cached {
-        // In dependency order: each package loads the summary caches of those it depends on.
-        for pkg in &topological_order(&metadata, &selected) {
+    // In `cached` mode, in dependency order: each package loads the summary caches of those it
+    // depends on.
+    let cached_order =
+        (mode == AnalysisMode::Cached).then(|| topological_order(&metadata, &selected));
+    // The terminal shows the diagnostics of the last check of each crate, once. A single
+    // `cargo check` prints them itself. Several checks (one per package in `cached` mode, each of
+    // which replays the diagnostics of the dependencies that it checks again; the rounds of
+    // `--closed-world`) keep theirs from the terminal, and one more check, which finds every
+    // crate fresh, has cargo replay the diagnostics of the last check of each.
+    let several_checks = common.closed_world || cached_order.as_ref().is_some_and(|o| o.len() > 1);
+    let output = if quiet_compiler {
+        CompilerOutput::Quiet
+    } else if several_checks {
+        CompilerOutput::Captured
+    } else {
+        CompilerOutput::Shown
+    };
+    if let Some(order) = &cached_order {
+        for pkg in order {
             run_cargo_check(
                 &session,
                 &CheckPass {
                     cha_index_path: None,
                     packages: &[pkg.spec.as_str()],
-                    quiet_compiler: pass1_quiet,
+                    output,
                 },
             )?;
         }
@@ -120,18 +135,26 @@ pub(crate) fn execute_analysis(
             &CheckPass {
                 cha_index_path: None,
                 packages: &selected_specs,
-                quiet_compiler: pass1_quiet,
+                output,
             },
         )?;
     }
 
-    if common.closed_world {
-        run_closed_world_rounds(
+    let cha_index_path = if common.closed_world {
+        run_closed_world_rounds(&session, &cache_dir, &selected, &selected_specs, output)?
+    } else {
+        None
+    };
+    if output == CompilerOutput::Captured {
+        // With the index of the rounds, so that a crate that cargo would check again is analyzed
+        // as the rounds left it.
+        run_cargo_check(
             &session,
-            &cache_dir,
-            &selected,
-            &selected_specs,
-            quiet_compiler,
+            &CheckPass {
+                cha_index_path: cha_index_path.as_deref(),
+                packages: &selected_specs,
+                output: CompilerOutput::Shown,
+            },
         )?;
     }
 
@@ -147,19 +170,20 @@ pub(crate) fn execute_analysis(
 /// workspace index of trait implementations closes, with that index, for up to
 /// [`MAX_CHA_ROUNDS`] rounds. Every selected package takes part in each check, for the feature
 /// unification of Pass 1; only the affected ones lose their fingerprints, the others stay fresh.
+/// Returns the file of the index that the last round read, when a round ran.
 fn run_closed_world_rounds(
     session: &CheckSession<'_>,
     cache_dir: &Path,
     selected: &[SelectedPkg],
     selected_specs: &[&str],
-    quiet_compiler: bool,
-) -> Result<()> {
+    output: CompilerOutput,
+) -> Result<Option<PathBuf>> {
     let CheckSession {
         common, target_dir, ..
     } = *session;
     let (caches, mut cha_index) = load_cha_index(cache_dir, &common.open_traits);
     if cha_index.trait_impls.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let affected_crates: FxHashSet<&str> = caches
         .iter()
@@ -176,7 +200,7 @@ fn run_closed_world_rounds(
         .cloned()
         .collect();
     if affected_pkgs.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let cha_path = target_dir.join("workspace_cha.json");
@@ -189,7 +213,7 @@ fn run_closed_world_rounds(
             &CheckPass {
                 cha_index_path: Some(&cha_path),
                 packages: selected_specs,
-                quiet_compiler,
+                output,
             },
         )?;
         cha_index = load_cha_index(cache_dir, &common.open_traits).1;
@@ -197,7 +221,7 @@ fn run_closed_world_rounds(
             break;
         }
     }
-    Ok(())
+    Ok(Some(cha_path))
 }
 
 /// The summary caches of `cache_dir`, and the workspace index of trait implementations that they
@@ -257,6 +281,19 @@ pub(crate) struct CheckSession<'a> {
     report_dir: &'a Path,
 }
 
+/// What a `cargo check` run of the lint prints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompilerOutput {
+    /// The errors of a failed build only; the lint emits no diagnostics.
+    Quiet,
+    /// Cargo's progress and the errors of a failed build. The lint emits its diagnostics, and
+    /// cargo replays them in a later run that finds the crate fresh.
+    Captured,
+    /// All of it: the diagnostics of the lint, those that cargo replays for fresh crates, and
+    /// cargo's progress.
+    Shown,
+}
+
 /// One `cargo check` run of the lint.
 #[derive(Clone, Copy)]
 pub(crate) struct CheckPass<'a> {
@@ -264,8 +301,8 @@ pub(crate) struct CheckPass<'a> {
     cha_index_path: Option<&'a Path>,
     /// The packages to check; none for the selection of `common`.
     packages: &'a [&'a str],
-    /// Keep the compiler's output to errors.
-    quiet_compiler: bool,
+    /// What the run prints.
+    output: CompilerOutput,
 }
 
 /// Runs `cargo check` with the lint for one pass.
@@ -282,7 +319,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     let CheckPass {
         cha_index_path,
         packages,
-        quiet_compiler,
+        output,
     } = *pass;
     // The toolchain's own cargo and rustc: a version-manager shim (mise, proxies with a pinned
     // `RUSTUP_TOOLCHAIN`) would otherwise compile with another toolchain the lint cannot load into.
@@ -372,7 +409,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         skip_derive_macros: !common.include_derives,
         ignore_cold: filter.ignore_cold,
         no_unknown: filter.no_unknown,
-        quiet: quiet_compiler,
+        quiet: output == CompilerOutput::Quiet,
         custom_allocators: common.custom_allocators.clone(),
         assume_alloc_free: common.assume_alloc_free.clone(),
         report_dir: Some(report_dir.to_path_buf()),
@@ -398,7 +435,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         cmd.env("RUSTFLAGS", rustflags.trim());
     }
 
-    if !quiet_compiler {
+    if output == CompilerOutput::Shown {
         let status = cmd.status().context("failed to execute `cargo check`")?;
         if !status.success() {
             bail!("`cargo check` failed with exit code {:?}", status.code());
@@ -408,13 +445,17 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
 
     // Cargo replays the cached diagnostics of every fresh crate (those of an earlier run that was
     // not quiet included), whatever `HEAPGUARD_QUIET` says. As JSON messages on stdout they never
-    // reach the terminal; only the errors of a failed build are printed.
-    cmd.args(["--quiet", "--message-format=json"])
+    // reach the terminal; only the errors of a failed build are printed, and cargo's progress
+    // unless the run is quiet.
+    if output == CompilerOutput::Quiet {
+        cmd.arg("--quiet");
+    }
+    cmd.arg("--message-format=json")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    let output = cmd.output().context("failed to execute `cargo check`")?;
-    if !output.status.success() {
-        for line in output.stdout.split(|&b| b == b'\n') {
+    let captured = cmd.output().context("failed to execute `cargo check`")?;
+    if !captured.status.success() {
+        for line in captured.stdout.split(|&b| b == b'\n') {
             let Ok(msg) = serde_json::from_slice::<serde_json::Value>(line) else {
                 continue;
             };
@@ -430,7 +471,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         }
         bail!(
             "`cargo check` failed with exit code {:?}",
-            output.status.code()
+            captured.status.code()
         );
     }
     Ok(())

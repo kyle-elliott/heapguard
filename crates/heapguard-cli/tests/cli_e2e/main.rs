@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::Once;
 
 mod gates;
+mod output;
 mod workspace;
 
 /// `cargo-heapguard` of this build. It runs the lint library and the Dylint driver beside it, which
