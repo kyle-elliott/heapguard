@@ -131,9 +131,10 @@ pub enum MiniOp {
         receiver: Option<LocalId>,
         /// The local that receives the result.
         dest: Option<LocalId>,
-        /// The local of the length or capacity argument.
+        /// The local of the count argument ([`CollectionOp::count_arg`]).
         arg_int: Option<LocalId>,
-        /// The constant length or capacity argument.
+        /// The constant of the count argument: the byte length of a string literal for a bulk
+        /// push.
         const_arg: Option<u64>,
         /// The size of one element: the one that the operation fixes
         /// ([`CollectionOp::fixed_elem_size`]), else the one of the element type.

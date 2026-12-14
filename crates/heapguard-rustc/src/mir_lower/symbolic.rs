@@ -10,7 +10,7 @@ use crate::rustc_util::{
     operand_plain_local,
 };
 use heapguard_analysis::{LocalId, MiniOp, SymKind};
-use heapguard_models::CollectionOp;
+use heapguard_models::{CollectionOp, CountArg, CountRole};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::{
@@ -73,7 +73,7 @@ impl SymbolicCounts {
             let MirBlockCall::Collection { op, .. } = call else {
                 continue;
             };
-            let Some((arg_idx, is_capacity)) = count_arg(*op) else {
+            let Some((arg_idx, is_capacity)) = symbolic_count_arg(*op) else {
                 continue;
             };
             if let TerminatorKind::Call { args, .. } = &body.basic_blocks[bb].terminator.kind
@@ -325,19 +325,18 @@ impl Visitor<'_> for UseCounts {
     }
 }
 
-/// The argument of a collection operation that carries its count, and whether the count is a
-/// capacity (`with_capacity`, `reserve`) rather than the length of a bulk push.
-const fn count_arg(op: CollectionOp) -> Option<(usize, bool)> {
-    match op {
-        CollectionOp::VecWithCapacity
-        | CollectionOp::StringWithCapacity
-        | CollectionOp::VecDequeWithCapacity
-        | CollectionOp::HashMapWithCapacity => Some((0, true)),
-        CollectionOp::VecReserve | CollectionOp::StringReserve | CollectionOp::HashMapReserve => {
-            Some((1, true))
-        }
-        CollectionOp::VecExtendFromSlice | CollectionOp::StringPushStr => Some((1, false)),
-        _ => None,
+/// The argument of a collection operation whose count the interpreter compares with symbolic
+/// counts, and whether the count is a capacity (`with_capacity`, `reserve`) rather than the
+/// length of a bulk push. The elements of `vec![elem; n]` and a new length never meet a symbolic
+/// count.
+const fn symbolic_count_arg(op: CollectionOp) -> Option<(usize, bool)> {
+    let Some(CountArg { index, role }) = op.count_arg() else {
+        return None;
+    };
+    match role {
+        CountRole::Capacity | CountRole::Additional => Some((index, true)),
+        CountRole::BulkLength => Some((index, false)),
+        CountRole::ElementCount | CountRole::NewLength => None,
     }
 }
 

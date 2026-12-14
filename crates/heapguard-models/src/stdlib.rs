@@ -210,17 +210,77 @@ impl CollectionOp {
         }
     }
 
-    /// Argument index carrying the initial capacity/length count for constructors that allocate
-    /// proportionally to a single integer argument (`with_capacity(n)` -> `0`, `from_elem(x, n)` -> `1`).
+    /// The integer argument of this operation that counts its elements, bytes or capacity, when
+    /// it takes one: the one table of the argument roles of the operations.
     #[must_use]
-    pub const fn capacity_arg_index(self) -> Option<usize> {
-        match self {
+    pub const fn count_arg(self) -> Option<CountArg> {
+        let (index, role) = match self {
             Self::VecWithCapacity
             | Self::StringWithCapacity
             | Self::VecDequeWithCapacity
-            | Self::HashMapWithCapacity => Some(0),
-            Self::VecFromElem => Some(1),
-            _ => None,
+            | Self::HashMapWithCapacity => (0, CountRole::Capacity),
+            Self::VecFromElem => (1, CountRole::ElementCount),
+            Self::VecReserve | Self::StringReserve | Self::HashMapReserve => {
+                (1, CountRole::Additional)
+            }
+            Self::VecExtendFromSlice | Self::StringPushStr => (1, CountRole::BulkLength),
+            Self::VecTruncate | Self::VecResize => (1, CountRole::NewLength),
+            // `shrink_to(min_capacity)` shares `VecShrink` with `shrink_to_fit`, which takes no
+            // count.
+            Self::VecNew
+            | Self::VecPush
+            | Self::VecPushWithinCapacity
+            | Self::VecExtend
+            | Self::VecClear
+            | Self::VecPop
+            | Self::VecClone
+            | Self::VecShrink
+            | Self::ZeroAllocMove
+            | Self::StringNew
+            | Self::StringPush
+            | Self::StringClone
+            | Self::StringRepeat
+            | Self::BoxNew
+            | Self::ArcNew
+            | Self::ArcClone
+            | Self::ArcMakeMut
+            | Self::RcNew
+            | Self::RcClone
+            | Self::CowToMut
+            | Self::CowIntoOwned
+            | Self::HashMapNew
+            | Self::HashMapInsert
+            | Self::HashTableProbe
+            | Self::HashTableRehash
+            | Self::VecDequeNew
+            | Self::VecDequePush
+            | Self::BTreeNew
+            | Self::BTreeInsert
+            | Self::IoAlloc
+            | Self::IterCollect
+            | Self::Format
+            | Self::ToString
+            | Self::SliceToVec
+            | Self::RawVecGrow
+            | Self::OnceInit => return None,
+        };
+        Some(CountArg { index, role })
+    }
+
+    /// The index of the argument that gives the elements of the buffer of a constructor, which
+    /// allocates in proportion to it (`with_capacity(n)` -> `0`, `from_elem(x, n)` -> `1`).
+    #[must_use]
+    pub const fn capacity_arg_index(self) -> Option<usize> {
+        match self.count_arg() {
+            Some(CountArg {
+                index,
+                role: CountRole::Capacity | CountRole::ElementCount,
+            }) => Some(index),
+            Some(CountArg {
+                role: CountRole::Additional | CountRole::BulkLength | CountRole::NewLength,
+                ..
+            })
+            | None => None,
         }
     }
 
@@ -240,9 +300,72 @@ impl CollectionOp {
             | Self::HashMapWithCapacity
             | Self::HashMapInsert
             | Self::HashMapReserve => Some(AbstractSize::Unknown),
-            _ => None,
+            Self::VecNew
+            | Self::VecWithCapacity
+            | Self::VecPush
+            | Self::VecPushWithinCapacity
+            | Self::VecExtendFromSlice
+            | Self::VecExtend
+            | Self::VecResize
+            | Self::VecReserve
+            | Self::VecClear
+            | Self::VecPop
+            | Self::VecTruncate
+            | Self::VecClone
+            | Self::VecShrink
+            | Self::VecFromElem
+            | Self::ZeroAllocMove
+            | Self::StringClone
+            | Self::StringRepeat
+            | Self::BoxNew
+            | Self::ArcNew
+            | Self::ArcClone
+            | Self::ArcMakeMut
+            | Self::RcNew
+            | Self::RcClone
+            | Self::CowToMut
+            | Self::CowIntoOwned
+            | Self::HashTableProbe
+            | Self::HashTableRehash
+            | Self::VecDequeNew
+            | Self::VecDequeWithCapacity
+            | Self::VecDequePush
+            | Self::BTreeNew
+            | Self::BTreeInsert
+            | Self::IoAlloc
+            | Self::IterCollect
+            | Self::Format
+            | Self::ToString
+            | Self::SliceToVec
+            | Self::RawVecGrow
+            | Self::OnceInit => None,
         }
     }
+}
+
+/// What the count argument of a collection operation counts ([`CollectionOp::count_arg`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CountRole {
+    /// The capacity of a new collection: `with_capacity(n)`, a constructor without a receiver.
+    Capacity,
+    /// The elements of a new vector: the `n` of `vec![elem; n]`.
+    ElementCount,
+    /// The spare capacity that `reserve(additional)` asks for.
+    Additional,
+    /// The length of what a bulk push appends: the slice of `extend_from_slice`, the string of
+    /// `push_str`, whose constant is a string literal.
+    BulkLength,
+    /// The length that `truncate(len)` and `resize(len, value)` leave.
+    NewLength,
+}
+
+/// The count argument of a collection operation ([`CollectionOp::count_arg`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CountArg {
+    /// Its index among the arguments of the call, where a method takes its receiver first.
+    pub index: usize,
+    /// What it counts.
+    pub role: CountRole,
 }
 
 /// Where to extract the cloned element type `T` for [`CompanionKind::ElemClone`].

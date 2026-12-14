@@ -12,9 +12,9 @@ pub use effects::{
 };
 #[doc(inline)]
 pub use stdlib::{
-    CallTypeContext, CollectTarget, CollectionOp, CompanionKind, CompanionTiming, ElemCloneSource,
-    ElementLayout, InPlaceCollect, ModelGuarantee, ModelLookup, ModelRegistry,
-    SemanticModelSummary, has_dependency_models,
+    CallTypeContext, CollectTarget, CollectionOp, CompanionKind, CompanionTiming, CountArg,
+    CountRole, ElemCloneSource, ElementLayout, InPlaceCollect, ModelGuarantee, ModelLookup,
+    ModelRegistry, SemanticModelSummary, has_dependency_models,
 };
 #[doc(inline)]
 pub use terminals::{

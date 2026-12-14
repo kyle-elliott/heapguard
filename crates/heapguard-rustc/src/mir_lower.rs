@@ -15,7 +15,7 @@ use heapguard_analysis::{
     BinArithOp, CowState, DenseCfg, EdgeId, LocalId, LocalOrConst, MiniBlock, MiniBlockId, MiniCfg,
     MiniOp,
 };
-use heapguard_models::{AbstractSize, CollectionOp};
+use heapguard_models::{AbstractSize, CollectionOp, CountArg, CountRole};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_middle::mir::{
     self, AggregateKind, BasicBlock, BinOp, Body, Operand, Rvalue, StatementKind, TerminatorKind,
@@ -488,61 +488,31 @@ fn operand_loc_or_const<'tcx>(
     operand_local(op).map(LocalOrConst::Local)
 }
 
+/// The receiver of a collection call, and the local and the constant of its count argument
+/// ([`CollectionOp::count_arg`]). A method takes its receiver first; a constructor whose count
+/// is argument 0 (`with_capacity(n)`) takes none.
 fn extract_collection_call_args<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     op: CollectionOp,
     args: &[Spanned<Operand<'tcx>>],
 ) -> (Option<LocalId>, Option<LocalId>, Option<u64>) {
-    match op {
-        CollectionOp::VecNew
-        | CollectionOp::StringNew
-        | CollectionOp::VecDequeNew
-        | CollectionOp::HashMapNew => (None, None, None),
-        CollectionOp::VecWithCapacity
-        | CollectionOp::StringWithCapacity
-        | CollectionOp::VecDequeWithCapacity
-        | CollectionOp::HashMapWithCapacity => {
-            let first = args.first().map(|a| &a.node);
-            let local = first.and_then(operand_local);
-            let const_val = first.and_then(|o| operand_const_u64(tcx, typing_env, o));
-            (None, local, const_val)
-        }
-        CollectionOp::VecPush
-        | CollectionOp::StringPush
-        | CollectionOp::VecDequePush
-        | CollectionOp::HashMapInsert
-        | CollectionOp::VecClear
-        | CollectionOp::VecPop
-        | CollectionOp::CowToMut
-        | CollectionOp::CowIntoOwned => {
-            let recv = args.first().and_then(|a| operand_local(&a.node));
-            (recv, None, None)
-        }
-        CollectionOp::StringPushStr | CollectionOp::VecExtendFromSlice => {
-            let recv = args.first().and_then(|a| operand_local(&a.node));
-            let second = args.get(1).map(|a| &a.node);
-            let local = second.and_then(operand_local);
-            let const_str_len = second.and_then(|o| operand_const_str_len(tcx, typing_env, o));
-            (recv, local, const_str_len)
-        }
-        CollectionOp::VecReserve
-        | CollectionOp::StringReserve
-        | CollectionOp::HashMapReserve
-        | CollectionOp::VecTruncate
-        | CollectionOp::VecResize => {
-            let recv = args.first().and_then(|a| operand_local(&a.node));
-            let second = args.get(1).map(|a| &a.node);
-            let local = second.and_then(operand_local);
-            let const_val = second.and_then(|o| operand_const_u64(tcx, typing_env, o));
-            (recv, local, const_val)
-        }
-        _ => (
-            args.first().and_then(|a| operand_local(&a.node)),
-            None,
-            None,
-        ),
-    }
+    let count = op.count_arg();
+    let receiver = match count {
+        Some(CountArg { index: 0, .. }) => None,
+        _ => args.first().and_then(|a| operand_local(&a.node)),
+    };
+    let Some((role, arg)) = count.and_then(|c| Some((c.role, &args.get(c.index)?.node))) else {
+        return (receiver, None, None);
+    };
+    let const_val = match role {
+        CountRole::BulkLength => operand_const_str_len(tcx, typing_env, arg),
+        CountRole::Capacity
+        | CountRole::ElementCount
+        | CountRole::Additional
+        | CountRole::NewLength => operand_const_u64(tcx, typing_env, arg),
+    };
+    (receiver, operand_local(arg), const_val)
 }
 
 pub(super) fn operand_local(op: &Operand<'_>) -> Option<LocalId> {
