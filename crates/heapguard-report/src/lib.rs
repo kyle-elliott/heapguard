@@ -274,7 +274,7 @@ decode_instruction()
             impl_display_name: "<FastCodec as Codec>::encode".into(),
             trait_crate: CORE_LIB,
             impl_crate: PLAT_A,
-            is_non_delegating_blanket: false,
+            is_open_blanket: false,
             summary: CachedFunctionSummary {
                 display_name: "<FastCodec as Codec>::encode".into(),
                 def_path: "plat_a::FastCodec::encode".into(),
@@ -313,7 +313,7 @@ decode_instruction()
                 impl_display_name: "impl<T> BlanketTrait for T".into(),
                 trait_crate: CORE_LIB,
                 impl_crate: PLAT_A,
-                is_non_delegating_blanket: true,
+                is_open_blanket: true,
                 summary: CachedFunctionSummary {
                     display_name: "blanket".into(),
                     def_path: "plat_a::blanket".into(),

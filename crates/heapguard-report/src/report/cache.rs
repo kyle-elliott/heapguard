@@ -63,10 +63,10 @@ pub struct TraitImplSummary {
     /// The stable crate id of the crate that defines the impl.
     #[serde(default)]
     pub impl_crate: u64,
-    /// True if this impl is a non-delegating blanket impl (`impl<T: ...> Trait for T`),
-    /// which prevents sound closed-world enumeration.
+    /// True if this impl is an open blanket impl (`impl<T: ...> Trait for T`): any type may
+    /// implement the trait through it, so the index cannot close the trait.
     #[serde(default)]
-    pub is_non_delegating_blanket: bool,
+    pub is_open_blanket: bool,
     /// The summary of the method.
     pub summary: CachedFunctionSummary,
 }
@@ -133,7 +133,7 @@ impl WorkspaceChaIndex {
     /// `trait_method_cache_key` and the path `trait_def_path`, both for the extractor and for the
     /// choice of the crates that Pass 2 checks again. `None` if an `--open-trait` pattern keeps the
     /// trait open, a crate outside the workspace defines it (its impls in other crates are
-    /// unknown), or it has no known impl, a non-delegating blanket impl, or more than
+    /// unknown), or it has no known impl, an open blanket impl, or more than
     /// [`MAX_WORKSPACE_CHA_TARGETS`] impls.
     #[must_use]
     pub fn closes(
@@ -147,9 +147,9 @@ impl WorkspaceChaIndex {
         let entries = self.trait_impls.get(trait_method_cache_key)?;
         if entries.is_empty()
             || entries.len() > MAX_WORKSPACE_CHA_TARGETS
-            || entries.iter().any(|e| {
-                e.is_non_delegating_blanket || !self.workspace_crates.contains(&e.trait_crate)
-            })
+            || entries
+                .iter()
+                .any(|e| e.is_open_blanket || !self.workspace_crates.contains(&e.trait_crate))
         {
             return None;
         }

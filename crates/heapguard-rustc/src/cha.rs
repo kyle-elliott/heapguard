@@ -486,7 +486,7 @@ pub fn collect_local_trait_impl_summaries(
                             impl_display_name: impl_disp.clone(),
                             trait_crate,
                             impl_crate,
-                            is_non_delegating_blanket: true,
+                            is_open_blanket: true,
                             summary: CachedFunctionSummary {
                                 display_name: impl_disp.clone(),
                                 def_path: impl_disp.clone(),
@@ -531,7 +531,7 @@ pub fn collect_local_trait_impl_summaries(
                         impl_display_name: cached.display_name.clone(),
                         trait_crate,
                         impl_crate,
-                        is_non_delegating_blanket: false,
+                        is_open_blanket: false,
                         summary: cached,
                     });
             }
@@ -554,7 +554,7 @@ pub fn collect_local_trait_impl_summaries(
                     impl_display_name: cached.display_name.clone(),
                     trait_crate: tcx.stable_crate_id(trait_def_id.krate).as_u64(),
                     impl_crate,
-                    is_non_delegating_blanket: false,
+                    is_open_blanket: false,
                     summary: cached,
                 });
         }

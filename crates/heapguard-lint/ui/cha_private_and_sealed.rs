@@ -73,7 +73,7 @@ pub fn call_sealed_default(s: &dyn SealedPure) -> u64 {
     s.derived()
 }
 
-// 4. Trait with a non-delegating blanket impl -> Layer 3A conservatively stays Unknown!
+// 4. Trait with an open blanket impl (`impl<T> Trait for T`) -> Layer 3A conservatively stays Unknown!
 trait OpenBlanket {
     fn ping(&self) -> u64;
 }
