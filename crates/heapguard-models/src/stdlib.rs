@@ -335,8 +335,6 @@ pub struct CallTypeContext {
     /// Byte size of the primary allocated element / payload type `T` (if known); zero for a
     /// zero-sized type.
     pub elem_size: Option<u64>,
-    /// Known constant capacity / length argument (e.g. `128` in `Vec::with_capacity(128)`).
-    pub const_capacity_arg: Option<u64>,
     /// Pretty element type name for symbolic size display (e.g. `Operand`).
     pub elem_type_name: Option<String>,
     /// A `collect` into a `Vec` from an iterator that the in-place iteration of the standard
@@ -638,14 +636,11 @@ impl Query<'_> {
     }
 
     /// Unified `with_capacity` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`:
-    /// free for zero-sized elements.
+    /// free for zero-sized elements. The walk refines a constant capacity at the call.
     fn with_capacity(&self, op: CollectionOp, via: &[&str]) -> SemanticModelSummary {
         let elem_size = self.op_elem_size(op);
-        if elem_size == AbstractSize::Zero || self.ctx.const_capacity_arg == Some(0) {
+        if elem_size == AbstractSize::Zero {
             return self.free(op);
-        }
-        if let Some(cap) = self.ctx.const_capacity_arg {
-            return self.definite_alloc(op, elem_size.mul_const(cap)).via(via);
         }
         self.conditional_alloc(op, elem_size, AbstractPredicate::NonZeroCapacity)
             .via(via)
@@ -655,7 +650,7 @@ impl Query<'_> {
     /// for zero-sized elements.
     fn reserve(&self, op: CollectionOp, via: &[&str]) -> SemanticModelSummary {
         let elem_size = self.op_elem_size(op);
-        if elem_size == AbstractSize::Zero || self.ctx.const_capacity_arg == Some(0) {
+        if elem_size == AbstractSize::Zero {
             return self.free(op);
         }
         self.conditional_grow(op, elem_size, AbstractPredicate::CapacityExhausted)

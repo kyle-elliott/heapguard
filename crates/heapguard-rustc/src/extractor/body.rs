@@ -16,7 +16,7 @@ use crate::rustc_util::{instantiate_ty, is_concrete_monomorphic, operand_plain_l
 use crate::span::{project_to_user_span, to_source_span};
 use heapguard_analysis::{
     CallTarget, EdgeId, LocalEffectFact, NodeId, RefinedCallEffect, SourceSpan, WitnessFrame,
-    interpret_cfg,
+    capacity_refinement, interpret_cfg,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CollectionOp, EffectSummary, ExtendedEffects,
@@ -538,17 +538,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
         let arg_idx = op.capacity_arg_index()?;
         let arg = &args.get(arg_idx)?.node;
-        if let Some(const_n) = operand_const_u64(self.tcx, walk.item.typing_env, arg) {
-            return Some(if const_n == 0 || *elem_size == AbstractSize::Zero {
-                RefinedCallEffect::ProvenAllocationFree {
-                    reason: "zero capacity or ZST".into(),
-                }
-            } else {
-                RefinedCallEffect::DefiniteAllocation {
-                    size: elem_size.mul_const(const_n),
-                    predicate: AbstractPredicate::Always,
-                }
-            });
+        let capacity = operand_const_u64(self.tcx, walk.item.typing_env, arg);
+        if let Some(refined) = capacity_refinement(elem_size, capacity) {
+            return Some(refined);
         }
         // A symbolic size when the capacity comes from a named parameter.
         let param_local = operand_plain_local(arg)?;

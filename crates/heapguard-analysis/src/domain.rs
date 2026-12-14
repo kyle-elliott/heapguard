@@ -8,7 +8,7 @@ mod ir;
 mod symbolic;
 
 pub use collection::{AbstractValue, AbstractVec, CollectionEffectOutcome, CowState};
-pub use interpret::interpret_cfg;
+pub use interpret::{capacity_refinement, interpret_cfg};
 pub use interval::{Interval, LenCapRelation};
 pub use ir::{
     AbstractEnv, BinArithOp, CfgInterpretOutput, LocalId, LocalOrConst, MiniBlock, MiniBlockId,

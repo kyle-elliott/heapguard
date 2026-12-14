@@ -173,36 +173,20 @@ impl Query<'_> {
                 source: ElemCloneSource::InputParam(0),
                 timing: CompanionTiming::IfModelFree,
             };
-            if self.zst || self.ctx.const_capacity_arg == Some(0) {
+            if self.zst {
                 return Some(
                     self.free(CollectionOp::VecFromElem)
                         .with_companion(companion),
                 );
             }
-            let size = self
-                .ctx
-                .const_capacity_arg
-                .map_or_else(|| self.elem_size(), |n| self.elem_size().mul_const(n));
-            let (effects, kind, predicate) = if self.ctx.const_capacity_arg.is_some() {
-                (
-                    EffectSummary::definite(HeapEffects::ALLOCATE),
-                    AllocationKind::Direct,
-                    AbstractPredicate::Always,
-                )
-            } else {
-                (
-                    EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
-                    AbstractPredicate::InputDependent,
-                )
-            };
+            // The walk refines a constant count at the call.
             return Some(
                 self.model(
                     CollectionOp::VecFromElem,
-                    effects,
-                    kind,
-                    size,
-                    predicate,
+                    EffectSummary::conditional(HeapEffects::ALLOCATE),
+                    AllocationKind::Conditional,
+                    self.elem_size(),
+                    AbstractPredicate::InputDependent,
                     AbstractCount::One,
                 )
                 .via(&["allocator::allocate"])

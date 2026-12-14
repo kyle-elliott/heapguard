@@ -165,20 +165,6 @@ mod tests {
             .unwrap();
         assert!(arc_clone.effects.is_allocation_free());
 
-        // Vec::with_capacity(128) of u64 => 1024 bytes definite
-        let vec_cap = reg
-            .match_stdlib_model(
-                "alloc::vec::Vec::<u64>::with_capacity",
-                &CallTypeContext {
-                    elem_size: Some(8),
-                    const_capacity_arg: Some(128),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert!(vec_cap.effects.must_allocate());
-        assert_eq!(vec_cap.size, AbstractSize::Exact(1024));
-
         // Box<dyn Error> / Box<Path> / Box<str> / Vec / OsString / proc_macro models.
         for path in [
             "std::boxed::convert::<impl std::convert::From<&str> for std::boxed::Box<(dyn std::error::Error + 'static)>>::from",

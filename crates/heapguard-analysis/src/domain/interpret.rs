@@ -681,17 +681,30 @@ fn handle_with_capacity(
         av.spare = counted_by.map(SpareCapacity::AtLeast);
         env.values.insert(d, AbstractValue::Vec(av));
     }
-    if cap_iv.definitely_zero() || *es == AbstractSize::Zero {
-        prove_free(refinements, call.edge_id, "zero capacity or ZST");
-    } else if let Some(exact) = cap_iv.as_exact()
-        && let Some(map) = refinements
+    if let Some(map) = refinements
+        && let Some(effect) = capacity_refinement(es, cap_iv.as_exact())
     {
-        map.insert(
-            call.edge_id,
-            RefinedCallEffect::DefiniteAllocation {
-                size: es.mul_const(exact),
-                predicate: AbstractPredicate::Always,
-            },
-        );
+        map.insert(call.edge_id, effect);
     }
+}
+
+/// The refinement of a constructor with a capacity (`with_capacity(n)`, `vec![x; n]`) whose
+/// elements take `elem_size` (the element size of the call: unknown for a hash table, which a
+/// zero-sized key never makes free) and whose capacity is `capacity` when it is a constant:
+/// free for no capacity or zero-sized elements, else an allocation of `capacity` elements.
+/// `None` when the capacity is unknown and the elements take bytes.
+#[must_use]
+pub fn capacity_refinement(
+    elem_size: &AbstractSize,
+    capacity: Option<u64>,
+) -> Option<RefinedCallEffect> {
+    if capacity == Some(0) || *elem_size == AbstractSize::Zero {
+        return Some(RefinedCallEffect::ProvenAllocationFree {
+            reason: "zero capacity or ZST".to_owned(),
+        });
+    }
+    capacity.map(|capacity| RefinedCallEffect::DefiniteAllocation {
+        size: elem_size.mul_const(capacity),
+        predicate: AbstractPredicate::Always,
+    })
 }
