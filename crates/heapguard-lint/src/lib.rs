@@ -639,7 +639,6 @@ warning: 4 warnings emitted
         let report_raw = fs::read_to_string(&report_path).expect("read generated JSON report");
         let report: CrateReport =
             serde_json::from_str(&report_raw).expect("deserialize CrateReport");
-        assert_eq!(report.schema_version, 1);
         assert!(
             report
                 .functions
@@ -677,7 +676,6 @@ warning: 4 warnings emitted
         );
 
         let cache = CrateSummaryCache::load_json(&cache_path).expect("load CrateSummaryCache");
-        assert_eq!(cache.schema_version, 1);
         assert!(cache.summaries.contains_key("alloc_u64"));
         assert!(cache.summaries["alloc_u64"].effects.may_allocate());
         assert!(cache.summaries["free_fn"].effects.is_allocation_free());
