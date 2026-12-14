@@ -18,7 +18,7 @@ use crate::indirect::{
     format_spec_suffix, lazy_static_init_fns,
 };
 use crate::rustc_util::{
-    apply_cached_summary, canonical_def_key, identity_instance_env, instantiate_ty,
+    SysrootCrate, apply_cached_summary, canonical_def_key, identity_instance_env, instantiate_ty,
     is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
 };
 use heapguard_analysis::{CallTarget, NodeId};
@@ -405,7 +405,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         callee_args: GenericArgs<'tcx>,
     ) -> Resolved<'tcx> {
         let def_path = self.names.model_path(callee_def_id);
-        let ext = classify_extended_effects(&def_path, self.tcx.is_foreign_item(callee_def_id));
+        let is_foreign = self.tcx.is_foreign_item(callee_def_id);
+        let ext = classify_extended_effects(&def_path, is_foreign);
         let cache_key = canonical_def_key(self.tcx, callee_def_id);
         let display_with_args =
             strip_global_alloc_suffix(self.names.with_args(callee_def_id, callee_args));
@@ -418,7 +419,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             return Resolved::omitted(ext);
         }
         let default_ctx = CallTypeContext::default();
-        if let Some(lookup) = self.models.lookup(&def_path, None, &default_ctx) {
+        if self.may_have_model(
+            callee_def_id,
+            SysrootCrate::of(self.tcx, callee_def_id.krate),
+            is_foreign,
+            false,
+        ) && let Some(lookup) = self.models.lookup(&def_path, None, &default_ctx)
+        {
             let node_id = self.graph.get_or_insert_node(
                 display_with_args,
                 def_path.clone(),

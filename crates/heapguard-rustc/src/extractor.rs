@@ -410,6 +410,26 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
     }
 
+    /// Whether a model or an allocator terminal of [`ModelRegistry::lookup`] may describe the
+    /// function `def_id` of the sysroot crate `sysroot`: a function of a sysroot crate, a foreign
+    /// function, one with a link symbol, one of a dependency crate with models, or any function
+    /// when the user names allocators. Elsewhere a path that happens to match a model is the
+    /// user's own function, whose body the walk analyzes.
+    fn may_have_model(
+        &self,
+        def_id: DefId,
+        sysroot: Option<SysrootCrate>,
+        is_foreign: bool,
+        has_link_symbol: bool,
+    ) -> bool {
+        sysroot.is_some()
+            || is_foreign
+            || has_link_symbol
+            || !self.models.custom_allocators.is_empty()
+            || (!def_id.is_local()
+                && has_dependency_models(self.tcx.crate_name(def_id.krate).as_str()))
+    }
+
     fn register_instance(
         &mut self,
         instance: Instance<'tcx>,
@@ -456,7 +476,6 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let fn_attrs = self.tcx.codegen_fn_attrs(def_id);
         let sysroot = SysrootCrate::of(self.tcx, def_id.krate);
         let in_std = sysroot.is_some_and(SysrootCrate::is_stdlib);
-        let is_proc_macro = sysroot == Some(SysrootCrate::ProcMacro);
         let is_generic =
             instance.args.types().next().is_some() || instance.args.consts().next().is_some();
 
@@ -493,13 +512,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             return node_id;
         }
 
-        if in_std
-            || is_proc_macro
-            || is_foreign_ffi
-            || link_sym.is_some()
-            || !self.models.custom_allocators.is_empty()
-            || (!is_local && has_dependency_models(self.tcx.crate_name(def_id.krate).as_str()))
-        {
+        if self.may_have_model(def_id, sysroot, is_foreign_ffi, link_sym.is_some()) {
             let mut type_ctx = if in_std {
                 build_call_type_context(self.tcx, &self.names, typing_env, instance, &def_path)
             } else {
