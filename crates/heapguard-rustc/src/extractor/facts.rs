@@ -550,8 +550,10 @@ pub(super) fn is_known_pure_stdlib<'tcx>(
     let Some(krate) = SysrootCrate::of(tcx, def_id.krate) else {
         return tcx.crate_name(def_id.krate).as_str() == "std_detect";
     };
-    // Cold panic and abort helpers.
-    if krate.is_stdlib() && is_stdlib_panic_path(def_path) {
+    // Cold panic and abort helpers, and the abort messages on their way.
+    if krate.is_stdlib()
+        && (is_stdlib_panic_path(def_path) || is_panic_output_write(tcx, def_path, args))
+    {
         return true;
     }
     match krate {
@@ -600,6 +602,24 @@ fn is_pure_eager_storage<'tcx>(
             .and_then(|generic_args| generic_args.types().next())
             .is_some_and(|ty| {
                 is_concrete_ty(ty) && !ty.needs_drop(tcx, TypingEnv::fully_monomorphized())
+            })
+}
+
+/// `io::Write::write_fmt` into the panic output of `std` on unix (`sys::stdio::panic_output`, the
+/// private `std::sys::stdio::unix::Stderr`, whose `write` is a `write(2)`): `rtabort!` and
+/// `rtprintpanic!` format a runtime message there on the way to an abort, which the walk treats
+/// like the panic entry points, although `fmt::write` stays unknown for any other writer.
+fn is_panic_output_write<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_path: &str,
+    args: Option<GenericArgs<'tcx>>,
+) -> bool {
+    def_path == "std::io::Write::write_fmt"
+        && args
+            .and_then(|generic_args| generic_args.types().next())
+            .is_some_and(|writer| {
+                matches!(writer.kind(), TyKind::Adt(adt, _)
+                    if tcx.def_path_str(adt.did()) == "std::sys::stdio::unix::Stderr")
             })
 }
 
