@@ -383,7 +383,8 @@ fn match_allocator_terminal_normalized(norm: &str) -> Option<AllocatorTerminal> 
             "alloc::alloc::dealloc",
             HeapEffects::DEALLOCATE,
         )),
-        // Allocator / GlobalAlloc trait & Global impl methods (core, alloc, std, and allocator_api2)
+        // Allocator / GlobalAlloc trait & Global impl methods (core, alloc, std, and allocator_api2).
+        // A crate outside the sysroot needs its entry in `MODELED_DEPENDENCIES`.
         "core::alloc::Allocator::allocate"
         | "core::alloc::Allocator::allocate_zeroed"
         | "alloc::alloc::Global::allocate"

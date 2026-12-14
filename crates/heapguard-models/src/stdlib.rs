@@ -15,8 +15,22 @@ use crate::terminals::{
     AllocatorTerminal, match_terminal_or_normalize, normalize_def_path, normalize_def_path_cow,
 };
 use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
-pub use headers::has_dependency_models;
 use serde::{Deserialize, Serialize};
+
+/// The crates outside the sysroot (`core`, `alloc`, `std`, `proc_macro`) whose functions a model
+/// or an allocator terminal names: `hashbrown`, the table behind the `HashMap` of the standard
+/// library and behind `indexmap` (the probes and the rehash of its raw table, `hash_maps`), `http`
+/// and `tonic` (their header maps, `header_maps`), `allocator_api2` (its `Allocator` trait and
+/// `Global`, in the terminals) and `libc` (the C allocator, in the terminals). A model or a
+/// terminal of another crate needs its crate here, or the walk never looks it up.
+const MODELED_DEPENDENCIES: [&str; 5] = ["hashbrown", "http", "tonic", "allocator_api2", "libc"];
+
+/// Whether functions of the crate `krate`, other than the sysroot crates, may have a model or an
+/// allocator terminal of [`ModelRegistry::lookup`].
+#[must_use]
+pub fn has_dependency_models(krate: &str) -> bool {
+    MODELED_DEPENDENCIES.contains(&krate)
+}
 
 /// Distinguishes genuine Rust standard-library semantic guarantees from
 /// implementation-specific behavior (Section 6).
