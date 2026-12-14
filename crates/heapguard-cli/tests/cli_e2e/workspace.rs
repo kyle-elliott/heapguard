@@ -751,7 +751,8 @@ pub fn call_ffi(x: u64) -> u64 {
 /// napbat/heapguard#21: a witness that enters another workspace crate through its summary names
 /// the callee once, at the call that it makes, and keeps the locations of the frames below it.
 /// napbat/heapguard#22: a polymorphic body whose only unknowns are its type parameters has its
-/// own status, and `--assert-alloc-free` checks it through the instances of other crates.
+/// own status, and `--assert-alloc-free` and its in-source marker check it through the instances
+/// of other crates.
 #[test]
 fn cli_cross_crate_witness_locations_and_generic_instances() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -779,6 +780,7 @@ impl Store for Mem { fn put(&self, v: u64) -> u64 { v + 1 } }
 pub struct Heap;
 impl Store for Heap { fn put(&self, v: u64) -> u64 { *Box::new(v) } }
 
+/// @heapguard:alloc_free
 pub fn total<S: Store>(s: &S) -> u64 { s.put(2) }
 ",
         ),
@@ -884,6 +886,7 @@ pub fn dynamic(s: &dyn a::Store) -> u64 { s.put(1) }
     assert!(!ok, "`total::<Heap>` allocates:\n{stderr}");
     assert!(
         stderr.contains("FAILED allocation-free assertion for `a::total::<S>`")
+            && stderr.contains("FAILED in-source alloc_free assertion for `a::total::<S>`")
             && stderr.contains("trait method of a type parameter")
             && stderr.contains("a::total::<a::Heap> (analyzed in b)"),
         "expected the allocating instance in the failure, got:\n{stderr}"

@@ -93,6 +93,8 @@ cargo-heapguard check --ignore-cold --assert-alloc-free parser::parse_frame -p m
 cargo-heapguard check --deny-alloc -p my_no_alloc_crate
 ```
 
+A function marked in source with `/// @heapguard:alloc_free` (or `#[doc(alias = "heapguard::alloc_free")]`) is asserted allocation-free on every `check`, with the rules of `--assert-alloc-free`.
+
 An allocation-free function neither allocates nor reallocates, and has no unknown effect. A deallocation (the drop of an owned heap value) does not count: it fails neither `--assert-alloc-free` nor `--deny-alloc`. The `heap_deallocation` lint (`allow` by default) reports it, and the JSON report keeps it in the `effects` of the function.
 
 `--assert-alloc-free` names one function by its whole path as the report shows it (`parser::Frame::decode`, `<Heap as Source>::size`), optionally after its crate name (`my_crate::parser::Frame::decode`), with or without generic arguments (`Disassembler::decode_at` names `Disassembler::<A, D>::decode_at::<S>`); `Instruction::operand` does not name `Instruction::operands_at_length`, and a path that names no function fails the check. `--assert-alloc-free-prefix` names the functions at and below a path (whole segments). `inspect` keeps matching substrings. The entry of an `async fn` (or `gen fn`) holds the effects of its body too: the item only builds the future, and the body (`name::{closure#0}`, which keeps an entry of its own) runs when the future is polled. So `--assert-alloc-free name` checks the body.

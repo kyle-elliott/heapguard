@@ -191,15 +191,19 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
 
     let mut failed = false;
 
-    // Enforce in-source `#[doc(alias = "heapguard::alloc_free")]` / `/// @heapguard:alloc_free` markers
+    // Enforce in-source `#[doc(alias = "heapguard::alloc_free")]` / `/// @heapguard:alloc_free`
+    // markers, with the rules of `--assert-alloc-free`.
+    let mut reported = FxHashSet::default();
     for c in &report.crates {
-        for func in &c.functions {
-            if func.asserted_alloc_free && !func.is_allocation_free(filter.ignore_cold) {
-                eprintln!(
-                    "heapguard: FAILED in-source alloc_free assertion for `{}::{}`:",
-                    c.crate_name, func.display_name
-                );
-                eprintln!("{}", render_effect_card(&c.crate_name, func));
+        for func in c.functions.iter().filter(|f| f.asserted_alloc_free) {
+            if !holds_alloc_free(
+                &report,
+                "in-source alloc_free assertion",
+                &c.crate_name,
+                func,
+                filter.ignore_cold,
+                &mut reported,
+            ) {
                 failed = true;
             }
         }
@@ -224,7 +228,14 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
         }
         let mut reported = FxHashSet::default();
         for (crate_name, func) in matches {
-            if !holds_alloc_free(&report, crate_name, func, filter.ignore_cold, &mut reported) {
+            if !holds_alloc_free(
+                &report,
+                "allocation-free assertion",
+                crate_name,
+                func,
+                filter.ignore_cold,
+                &mut reported,
+            ) {
                 failed = true;
             }
         }
@@ -253,12 +264,14 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     })
 }
 
-/// Checks one function that an allocation-free assertion names, and prints the effect card of
-/// each failure once (`reported`); false if it may allocate or is unknown. A polymorphic body
+/// Checks one function that an allocation-free assertion (`--assert-alloc-free`, its prefix form
+/// or an in-source marker) names, and prints the effect card of each failure once (`reported`),
+/// after the name of the `assertion`; false if it may allocate or is unknown. A polymorphic body
 /// that is unknown only through its type parameters holds when each of its instances that the
 /// workspace analyzed holds.
 fn holds_alloc_free<'a>(
     report: &'a WorkspaceReport,
+    assertion: &str,
     crate_name: &'a str,
     func: &'a FunctionReportEntry,
     ignore_cold: bool,
@@ -271,7 +284,7 @@ fn holds_alloc_free<'a>(
     if instances.is_empty() {
         if reported.insert((crate_name, func.key.as_str())) {
             eprintln!(
-                "heapguard: FAILED allocation-free assertion for `{crate_name}::{}`:",
+                "heapguard: FAILED {assertion} for `{crate_name}::{}`:",
                 func.display_name
             );
             eprintln!("{}", render_effect_card(crate_name, func));
@@ -292,8 +305,8 @@ fn holds_alloc_free<'a>(
         .and_then(|unknown| unknown.frames.last())
         .map_or("", String::as_str);
     eprintln!(
-        "heapguard: FAILED allocation-free assertion for `{crate_name}::{}`: its only unknowns are \
-         calls through its type parameters (`{unknown_call}`), and {} of its {analyzed} analyzed \
+        "heapguard: FAILED {assertion} for `{crate_name}::{}`: its only unknowns are calls \
+         through its type parameters (`{unknown_call}`), and {} of its {analyzed} analyzed \
          instances may allocate or are unknown:",
         func.display_name,
         failing.len()
