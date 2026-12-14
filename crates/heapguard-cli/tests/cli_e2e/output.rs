@@ -3,6 +3,7 @@
 
 use super::cli_bin;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 /// The rustc warnings of a terminal run, sorted: the headline and the `file:line:col` of each.
@@ -48,15 +49,10 @@ fn shown_report_diagnostics(report: &serde_json::Value) -> Vec<(String, String)>
     diagnostics
 }
 
-/// `--mode cached` checks each package on its own, which checks its dependencies again (`traits`
-/// with `impls` and `user`). `--closed-world` checks the workspace and then, for two rounds here,
-/// only the crates whose `dyn` calls the index of trait implementations closes (`traits`, `impls`,
-/// and `user` after its dependency `traits`). Either way the terminal shows the diagnostics of
-/// every crate once, those of its last check: of `plain` too, which only the first pass checked.
-#[test]
-fn cli_several_checks_print_each_crate_once() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path();
+/// Writes a workspace of four members into `root`: `traits` with its workspace traits and a `dyn`
+/// call, `impls` with their impls (one of which makes a `dyn` call itself), `user` that calls
+/// `traits` without a `dyn` call of its own, and the independent `plain`.
+fn write_workspace(root: &Path) {
     fs::write(
         root.join("Cargo.toml"),
         "[workspace]\nmembers = [\"traits\", \"impls\", \"user\", \"plain\"]\nresolver = \"2\"\n",
@@ -134,8 +130,21 @@ impl traits::Codec for Chain<'_> {
         .unwrap();
         fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
     }
-    let report_path = root.join("report.json");
+}
+
+/// `--mode cached` checks each package on its own, which checks its dependencies again (`traits`
+/// with `impls` and `user`). `--closed-world` checks the workspace and then, for two rounds here,
+/// only the crates whose `dyn` calls the index of trait implementations closes (`traits`, `impls`,
+/// and `user` after its dependency `traits`). Either way the terminal shows the diagnostics of
+/// every crate once, those of its last check: of `plain` too, which only the first pass checked.
+/// Each run starts from a fresh workspace, with nothing for cargo to replay.
+#[test]
+fn cli_several_checks_print_each_crate_once() {
     for closed_world in [&[][..], &["--closed-world"]] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        write_workspace(root);
+        let report_path = root.join("report.json");
         let out = Command::new(cli_bin())
             .args(["check", "--mode", "cached"])
             .args(closed_world)
