@@ -8,7 +8,8 @@ mod symbolic;
 use self::loops::{DetectedLoop, detect_counted_loops, detect_range_locals, loop_safe_to_collapse};
 use self::symbolic::SymbolicCounts;
 use crate::rustc_util::{
-    const_array_len, is_alloc_or_std_crate, is_plain_or_deref_place, operand_plain_local,
+    const_array_len, is_alloc_or_std_crate, is_concrete_monomorphic, is_plain_or_deref_place,
+    operand_plain_local,
 };
 use heapguard_analysis::{
     BinArithOp, CowState, EdgeId, LocalId, LocalOrConst, MiniBlock, MiniBlockId, MiniCfg, MiniOp,
@@ -676,10 +677,7 @@ pub fn local_const_str_len<'tcx>(
                 }
                 cur = src.local;
             }
-            Rvalue::Ref(_, _, src)
-                if src.projection.is_empty()
-                    || matches!(src.projection.as_slice(), [mir::ProjectionElem::Deref]) =>
-            {
+            Rvalue::Ref(_, _, src) if is_plain_or_deref_place(src) => {
                 if src.local == cur {
                     return None;
                 }
@@ -696,7 +694,7 @@ fn eval_const_str_len<'tcx>(
     typing_env: TypingEnv<'tcx>,
     c: mir::Const<'tcx>,
 ) -> Option<u64> {
-    if ty::TypeVisitableExt::has_param(&c) || ty::TypeVisitableExt::has_escaping_bound_vars(&c) {
+    if !is_concrete_monomorphic(c) {
         return None;
     }
     let ty = c.ty();
@@ -716,7 +714,7 @@ pub(super) fn eval_const_u64<'tcx>(
     typing_env: TypingEnv<'tcx>,
     c: mir::Const<'tcx>,
 ) -> Option<u64> {
-    if ty::TypeVisitableExt::has_param(&c) || ty::TypeVisitableExt::has_escaping_bound_vars(&c) {
+    if !is_concrete_monomorphic(c) {
         return None;
     }
     match c.ty().kind() {
