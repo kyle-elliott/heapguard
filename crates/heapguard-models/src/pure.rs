@@ -259,8 +259,8 @@ const CORE_LEAF_MODULES: [&str; 8] = [
 
 /// What the path of the function `def_path` of `core` says about its heap use. A `std` crate prints
 /// a `core` item through the `std` facade (`std::fmt::write`) and the methods of the impl blocks
-/// of `core` under `core`; a `no_std` crate prints every item under `core`. The leaf modules
-/// hold under `core` only: through the facade, the type arguments decide.
+/// of `core` under `core`; a `no_std` crate prints every item under `core`. `std` re-exports each
+/// leaf module whole, so a leaf module holds under either spelling.
 #[must_use]
 pub fn core_purity(def_path: &str) -> CorePurity {
     let module_path = def_path
@@ -276,7 +276,7 @@ pub fn core_purity(def_path: &str) -> CorePurity {
     {
         return CorePurity::BodyDecides;
     }
-    let is_leaf = def_path.strip_prefix("core::").is_some_and(|path| {
+    let is_leaf = module_path.is_some_and(|path| {
         CORE_LEAF_MODULES
             .iter()
             .any(|module| path.starts_with(module))
@@ -354,20 +354,30 @@ mod tests {
     use super::{CorePurity, PURE_FUNCTIONS, core_purity, is_pure_stdlib_path};
     use crate::{CallTypeContext, ModelLookup, ModelRegistry};
 
-    /// A function of a leaf module of `core` that drops, defaults or hashes a value of its type
-    /// argument, or derefs it, is not pure by its path, whatever generic arguments it prints.
+    /// A function of a leaf module of `core` is pure by its path, under `core` or through the
+    /// `std` facade, unless it drops, defaults or hashes a value of its type argument, or derefs
+    /// it, whatever generic arguments it prints.
     #[test]
-    fn core_leaf_functions_that_run_type_argument_code_are_not_pure() {
-        assert_eq!(core_purity("core::mem::replace"), CorePurity::Pure);
-        for path in [
-            "core::mem::take",
-            "core::mem::ManuallyDrop::<T>::drop",
-            "core::mem::MaybeUninit::<T>::assume_init_drop",
-            "core::ptr::drop_glue",
-            "core::ptr::hash",
-            "core::pin::Pin::<Ptr>::set",
+    fn core_leaf_functions_are_pure_unless_they_run_type_argument_code() {
+        for (path, pure) in [
+            ("core::mem::replace", true),
+            ("std::mem::replace", true),
+            ("std::sync::atomic::fence", true),
+            ("core::mem::take", false),
+            ("std::mem::take", false),
+            ("core::mem::ManuallyDrop::<T>::drop", false),
+            ("core::mem::MaybeUninit::<T>::assume_init_drop", false),
+            ("core::ptr::drop_glue", false),
+            ("core::ptr::hash", false),
+            ("std::ptr::drop_in_place", false),
+            ("core::pin::Pin::<Ptr>::set", false),
         ] {
-            assert_ne!(core_purity(path), CorePurity::Pure, "`{path}`");
+            assert_eq!(
+                core_purity(path) == CorePurity::Pure,
+                pure,
+                "`{path}`: {:?}",
+                core_purity(path)
+            );
         }
     }
 
