@@ -57,10 +57,25 @@ fn main() {
     let _ = fndef_combinator_free(Some(&[1, 2]));
     let _ = fndef_combinator_allocates(Some(1));
     let _fut = async_alloc();
+    let _ = marked_generic_free_instance(&1u64);
+    let _ = marked_generic_allocating_instance(&String::new());
 }
 
 /// @heapguard:alloc_free
 /// napbat/heapguard#17: the marker of an `async fn` checks its body.
 async fn marked_async_alloc(n: usize) -> usize {
     vec![0u8; n].len()
+}
+
+/// @heapguard:alloc_free
+/// A generic body whose only unknown is a call through its type parameter holds through its
+/// instances in the crate, as `--assert-alloc-free` checks it: `u64` clones without allocating.
+fn marked_generic_free_instance<T: Clone>(x: &T) -> T {
+    x.clone()
+}
+
+/// @heapguard:alloc_free
+/// Its `String` instance allocates, so the marker fails.
+fn marked_generic_allocating_instance<T: Clone>(x: &T) -> T {
+    x.clone()
 }

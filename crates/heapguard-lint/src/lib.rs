@@ -16,11 +16,11 @@ extern crate rustc_lint;
 extern crate rustc_session;
 extern crate rustc_span;
 
-use heapguard_analysis::NodeId;
+use heapguard_analysis::{IncompleteReason, NodeId};
 use heapguard_report::{
     COLD_PATH_NOTE, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
-    ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, cache_file_name, project_site,
-    report_file_name, select_diagnostic_sites,
+    ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, cache_file_name, holds_through_instances,
+    project_site, report_file_name, select_diagnostic_sites,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, project_to_user_span};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
@@ -74,7 +74,9 @@ dylint_linting::declare_lint! {
 
 dylint_linting::declare_lint! {
     /// Function marked allocation-free (`#[doc(alias = "heapguard::alloc_free")]` or `/// @heapguard:alloc_free`)
-    /// may allocate or has unresolved heap effects.
+    /// may allocate or has unresolved heap effects. A generic function whose only unknowns are
+    /// calls through its type parameters holds through its instances in the crate, as
+    /// `--assert-alloc-free` checks it through those of the workspace.
     pub HEAP_ALLOC_FREE_VIOLATION,
     Deny,
     "function marked allocation-free may allocate or has unknown heap effects"
@@ -269,7 +271,13 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 else {
                     continue;
                 };
-                if !function.is_allocation_free(filter.ignore_cold) {
+                if !function.is_allocation_free(filter.ignore_cold)
+                    && !holds_through_instances(
+                        function.incomplete_reason,
+                        crate_instances(&analysis, node_id)
+                            .map(|instance| instance.is_allocation_free(filter.ignore_cold)),
+                    )
+                {
                     let span = tcx.def_span(owner.to_def_id());
                     let projected = if let Some(site) = function.primary_site {
                         let mut p = project_site(site, &analysis.result.witnesses);
@@ -472,6 +480,23 @@ fn error_chain(err: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     out
+}
+
+/// The analyzed instances in this crate of the generic local function of `body`: the local
+/// nodes of its definition that are not themselves unknown only through type parameters, as
+/// `WorkspaceReport::instances_of` lists them across the workspace.
+fn crate_instances<'a>(
+    analysis: &'a CrateAnalysis<'_>,
+    body: NodeId,
+) -> impl Iterator<Item = FunctionEffects<'a>> {
+    let definition = analysis.graph.node(body).cache_key.as_str();
+    analysis
+        .graph
+        .nodes()
+        .iter()
+        .filter(move |node| node.is_local && node.is_generic && node.cache_key == definition)
+        .filter_map(|node| FunctionEffects::of(&analysis.result, node.id, &analysis.async_bodies))
+        .filter(|instance| instance.incomplete_reason != Some(IncompleteReason::TypeParameter))
 }
 
 #[cfg(test)]

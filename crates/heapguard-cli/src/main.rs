@@ -14,7 +14,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use config::HeapGuardFileConfig;
 use heapguard_report::{
     DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport, diff_reports,
-    render_diff, render_effect_card, render_hotspots, render_workspace_summary, to_sarif,
+    holds_through_instances, render_diff, render_effect_card, render_hotspots,
+    render_workspace_summary, to_sarif,
 };
 use packages::{DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR};
 use rustc_hash::FxHashSet;
@@ -250,8 +251,8 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
 /// Checks one function that an allocation-free assertion (`--assert-alloc-free`, its prefix form
 /// or an in-source marker) names, and prints the effect card of each failure once (`reported`),
 /// after the name of the `assertion`; false if it may allocate or is unknown. A polymorphic body
-/// that is unknown only through its type parameters holds when each of its instances that the
-/// workspace analyzed holds.
+/// that is unknown only through its type parameters holds through the instances that the
+/// workspace analyzed ([`holds_through_instances`]).
 fn holds_alloc_free<'a>(
     report: &'a WorkspaceReport,
     assertion: &str,
@@ -264,6 +265,14 @@ fn holds_alloc_free<'a>(
         return true;
     }
     let instances = report.instances_of(func);
+    if holds_through_instances(
+        func.incomplete_reason,
+        instances
+            .iter()
+            .map(|(_, instance)| instance.is_allocation_free(ignore_cold)),
+    ) {
+        return true;
+    }
     if instances.is_empty() {
         if reported.insert((crate_name, func.key.as_str())) {
             eprintln!(
@@ -279,9 +288,6 @@ fn holds_alloc_free<'a>(
         .into_iter()
         .filter(|(_, instance)| !instance.is_allocation_free(ignore_cold))
         .collect();
-    if failing.is_empty() {
-        return true;
-    }
     let unknown_call = func
         .unknown_witness
         .as_ref()

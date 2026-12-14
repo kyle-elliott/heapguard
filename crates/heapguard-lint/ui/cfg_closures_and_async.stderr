@@ -172,6 +172,43 @@ LL |     let _ = fndef_combinator_allocates(Some(1));
                                  └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cfg_closures_and_async.rs:61:13
+   |
+LL |     let _ = marked_generic_allocating_instance(&String::new());
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ marked_generic_allocating_instance::<std::string::String>()
+                  └─ <std::string::String as std::clone::Clone>::clone()
+                       └─ Vec::clone()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Unknown · trait method of a type parameter
+  --> $DIR/cfg_closures_and_async.rs:74:5
+   |
+LL |     x.clone()
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           marked_generic_free_instance::<T>()
+             └─ <T as std::clone::Clone>::clone (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Unknown · trait method of a type parameter
+  --> $DIR/cfg_closures_and_async.rs:80:5
+   |
+LL |     x.clone()
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           marked_generic_allocating_instance::<T>()
+             └─ <T as std::clone::Clone>::clone (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+
 warning: Heap allocation · 8 bytes
   --> $DIR/cfg_closures_and_async.rs:36:15
    |
@@ -199,7 +236,7 @@ LL |     Box::new(42u64)
    = note: allocation size: 8 bytes
 
 warning: Transitive allocation · 2 call edges
-  --> $DIR/cfg_closures_and_async.rs:65:5
+  --> $DIR/cfg_closures_and_async.rs:67:5
    |
 LL |     vec![0u8; n].len()
    |     ^^^^^^^^^^^^
@@ -212,8 +249,20 @@ LL |     vec![0u8; n].len()
                             └─ allocator::allocate()
    = note: condition: capacity exhausted
 
+error: Allocation-free violation in `marked_generic_allocating_instance::<T>` · Unknown · trait method of a type parameter
+  --> $DIR/cfg_closures_and_async.rs:79:1
+   |
+LL | fn marked_generic_allocating_instance<T: Clone>(x: &T) -> T {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           marked_generic_allocating_instance::<T>()
+             └─ <T as std::clone::Clone>::clone (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+   = note: `#[deny(heap_alloc_free_violation)]` on by default
+
 error: Allocation-free violation in `marked_async_alloc` · Transitive allocation · 2 call edges
-  --> $DIR/cfg_closures_and_async.rs:64:1
+  --> $DIR/cfg_closures_and_async.rs:66:1
    |
 LL | async fn marked_async_alloc(n: usize) -> usize {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -225,7 +274,6 @@ LL | async fn marked_async_alloc(n: usize) -> usize {
                        └─ alloc::raw_vec::RawVecInner::with_capacity_in()
                             └─ allocator::allocate()
    = note: condition: capacity exhausted
-   = note: `#[deny(heap_alloc_free_violation)]` on by default
 
-error: aborting due to 1 previous error; 15 warnings emitted
+error: aborting due to 2 previous errors; 18 warnings emitted
 

@@ -116,6 +116,26 @@ impl FunctionReportEntry {
     }
 }
 
+/// Whether an allocation-free assertion holds for a function that is not allocation-free itself:
+/// a polymorphic body whose only unknowns are calls through its type parameters
+/// (`incomplete_reason`) holds when at least one of its instances was analyzed and each holds
+/// (`instances_hold`). `cargo heapguard` passes the instances of the workspace
+/// ([`WorkspaceReport::instances_of`]); the lint passes those of the crate.
+#[must_use]
+pub fn holds_through_instances(
+    incomplete_reason: Option<IncompleteReason>,
+    instances_hold: impl IntoIterator<Item = bool>,
+) -> bool {
+    if incomplete_reason != Some(IncompleteReason::TypeParameter) {
+        return false;
+    }
+    let mut analyzed = false;
+    instances_hold.into_iter().all(|holds| {
+        analyzed = true;
+        holds
+    }) && analyzed
+}
+
 /// The nodes of a crate analysis that shape its report ([`CrateReport::build`]).
 #[derive(Debug, Clone, Copy)]
 pub struct ReportNodes<'a> {
