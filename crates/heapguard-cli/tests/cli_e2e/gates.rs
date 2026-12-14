@@ -555,6 +555,50 @@ pub fn checked(input: &[u8]) -> Result<u8, Vec<u8>> {
     );
 }
 
+/// A call of several functions past `--max-depth` is unknown: the instance `run::<u8>` lies at
+/// depth 1, where the trusted `free_len` needs no walk but `alloc_len` is not entered, and the
+/// call must not keep only `free_len`.
+#[test]
+fn cli_depth_limit_leaves_a_call_of_several_functions_unknown() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"depth_repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r"fn alloc_len(n: usize) -> usize { vec![0u8; n].len() }
+fn free_len(n: usize) -> usize { n }
+static OPS: [fn(usize) -> usize; 2] = [alloc_len, free_len];
+
+fn run<T>(_tag: T, at: usize, n: usize) -> usize { (OPS[at])(n) }
+
+pub fn entry(at: usize) -> usize { run(0u8, at, 3) }
+",
+    )
+    .unwrap();
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "deep", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .args(["--format", "json", "--max-depth", "1"])
+        .args([
+            "--assume-alloc-free",
+            "free_len",
+            "--assert-alloc-free",
+            "entry",
+        ])
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        !out.status.success(),
+        "`alloc_len` lies past the depth limit, so `entry` is not allocation-free:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// napbat/heapguard#20: the SIMD kernels of `blake3`, foreign functions without a body, hash
 /// caller buffers: a caller passes `--assert-alloc-free` without an assumption.
 #[test]

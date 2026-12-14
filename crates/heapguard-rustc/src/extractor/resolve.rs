@@ -230,17 +230,22 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             }
             Some(matched @ [_, _, ..]) => {
                 let tcx = self.tcx;
-                let (targets, extended) = self.resolve_each(
+                let display = "fn_ptr_table";
+                let (targets, extended) = match self.resolve_each(
                     site,
                     matched
                         .iter()
                         .map(|&inst| (inst, instance_env(tcx, inst, site.typing_env))),
-                );
+                    display,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(unknown) => return unknown,
+                };
                 // A table of more than one entry stays indirect even when they share a node.
                 if !targets.is_empty() {
                     return Resolved::new(
                         CallTarget::Indirect(targets),
-                        "fn_ptr_table".to_owned(),
+                        display.to_owned(),
                         extended,
                     );
                 }
@@ -387,8 +392,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         {
             return Some(self.finalize_resolved_instance(site, *devirt_inst, *devirt_env));
         }
-        let (targets, extended) = self.resolve_each(site, resolved_insts);
-        Resolved::of_targets(targets, virt_path, extended)
+        match self.resolve_each(site, resolved_insts, virt_path) {
+            Ok((targets, extended)) => Resolved::of_targets(targets, virt_path, extended),
+            Err(unknown) => Some(unknown),
+        }
     }
 
     /// A call of a function item without an instance: a model of the standard library, an
@@ -471,25 +478,32 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         Resolved::unresolved(reason, display, ext)
     }
 
-    /// Resolves each instance at `site`: the distinct direct targets and the joined auxiliary
-    /// effects.
+    /// Resolves each instance at `site`: the distinct nodes and the joined auxiliary effects. An
+    /// instance that stays unresolved (one past the call depth limit, which the walk does not
+    /// enter) leaves the whole call, named `display`, unknown: `Err` holds that call. An instance
+    /// that the graph leaves out cannot allocate and gives no node.
     fn resolve_each(
         &mut self,
         site: &CallSite<'_, 'tcx>,
         instances: impl IntoIterator<Item = (Instance<'tcx>, TypingEnv<'tcx>)>,
-    ) -> (Vec<NodeId>, ExtendedEffects) {
+        display: &str,
+    ) -> Result<(Vec<NodeId>, ExtendedEffects), Resolved<'tcx>> {
         let mut targets = Vec::new();
         let mut extended = ExtendedEffects::empty();
         for (inst, env) in instances {
             let resolved = self.finalize_resolved_instance(site, inst, env);
             extended |= resolved.extended;
-            if let CallTarget::Direct(node) = resolved.target
-                && !targets.contains(&node)
-            {
-                targets.push(node);
+            let nodes = resolved.target.targets();
+            if nodes.is_empty() && !resolved.display.is_empty() {
+                return Err(Resolved::new(resolved.target, display.to_owned(), extended));
+            }
+            for node in nodes {
+                if !targets.contains(node) {
+                    targets.push(*node);
+                }
             }
         }
-        (targets, extended)
+        Ok((targets, extended))
     }
 
     /// A `dyn Trait` or type-parameter call that class hierarchy analysis closes: automatically
@@ -507,9 +521,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if let Some(cha_targets) =
             resolve_local_cha_targets(self.tcx, callee_def_id, callee_args, site.typing_env)
         {
-            let (targets, extended) = self.resolve_each(site, cha_targets);
-            if let Some(resolved) = Resolved::of_targets(targets, virt_path, extended) {
-                return Some(resolved);
+            match self.resolve_each(site, cha_targets, virt_path) {
+                Ok((targets, extended)) => {
+                    if let Some(resolved) = Resolved::of_targets(targets, virt_path, extended) {
+                        return Some(resolved);
+                    }
+                }
+                Err(unknown) => return Some(unknown),
             }
         }
 
@@ -529,28 +547,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             // The cached summaries of all impls.
             VisibleChaTargets::Unresolved => (Vec::new(), Vec::new()),
         };
-        let mut targets = Vec::with_capacity(cha_entries.len());
-        let mut extended = ExtendedEffects::empty();
-        for (inst, env) in live {
-            let resolved = self.finalize_resolved_instance(site, inst, env);
-            extended |= resolved.extended;
-            // `finalize_resolved_instance` gives one node, or none past the call depth limit,
-            // which leaves the call unknown.
-            match resolved.target.targets() {
-                [node] => {
-                    if !targets.contains(node) {
-                        targets.push(*node);
-                    }
-                }
-                _ => {
-                    return Some(Resolved::unresolved(
-                        UnresolvedReason::RecursionDepthLimit,
-                        virt_path.to_owned(),
-                        extended,
-                    ));
-                }
-            }
-        }
+        let (mut targets, mut extended) = match self.resolve_each(site, live, virt_path) {
+            Ok(resolved) => resolved,
+            Err(unknown) => return Some(unknown),
+        };
         let mut cha_key = String::new();
         for entry in cha_entries
             .iter()
