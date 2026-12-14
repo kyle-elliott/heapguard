@@ -19,8 +19,8 @@ extern crate rustc_span;
 use heapguard_analysis::{IncompleteReason, NodeId};
 use heapguard_report::{
     CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
-    ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, cache_file_name, holds_through_instances,
-    project_site, report_file_name, select_diagnostic_sites,
+    ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, holds_through_instances, project_site,
+    select_diagnostic_sites,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, project_to_user_span};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
@@ -29,6 +29,7 @@ use rustc_hir::{Expr, HirId, def_id::LocalDefId};
 use rustc_lint::{LateContext, LateLintPass, Lint, LintStore};
 use rustc_session::Session;
 use rustc_span::{BytePos, Span};
+use std::path::PathBuf;
 
 dylint_linting::declare_lint! {
     /// Direct heap allocation (e.g. `Box::new`, `Vec::with_capacity(N)`, `alloc::alloc::alloc`).
@@ -146,10 +147,12 @@ struct HeapGuardPass {
     pending_at: FxHashMap<AnchorKey, usize>,
     /// Violations of in-source `alloc_free` markers to emit in `check_crate_post`.
     alloc_free_violations: Vec<(LocalDefId, Span, ProjectedDiagnostic)>,
-    /// Structured JSON report prepared in `check_crate` and written in `check_crate_post`.
-    report: Option<CrateReport>,
-    /// Cross-crate summary cache prepared in `check_crate` and written in `check_crate_post`.
-    summary_cache: Option<CrateSummaryCache>,
+    /// Structured JSON report prepared in `check_crate` and written to its file in
+    /// `check_crate_post`.
+    report: Option<(PathBuf, CrateReport)>,
+    /// Cross-crate summary cache prepared in `check_crate` and written to its file in
+    /// `check_crate_post`.
+    summary_cache: Option<(PathBuf, CrateSummaryCache)>,
 }
 
 impl HeapGuardPass {
@@ -214,7 +217,10 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         let analysis = CrateAnalysis::analyze_crate(tcx, &extractor_cfg);
 
         let filter = self.config.filter();
-        let report_wanted = self.config.report_path.is_some() || self.config.report_dir.is_some();
+        let is_bin = tcx.entry_fn(()).is_some();
+        let report_path = self.config.report_destination(crate_name, is_bin);
+        let cache_path = self.config.cache_destination(crate_name, is_bin);
+        let report_wanted = report_path.is_some();
 
         let skip_nodes: FxHashSet<NodeId> = if self.config.skip_derive_macros {
             analysis
@@ -305,10 +311,10 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
             }
         }
 
-        if report_wanted {
-            self.report = Some(CrateReport::build(
+        if let Some(path) = report_path {
+            let report = CrateReport::build(
                 crate_name,
-                tcx.entry_fn(()).is_some(),
+                is_bin,
                 &analysis.graph,
                 &analysis.result,
                 ReportNodes {
@@ -318,9 +324,10 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     polymorphic_body_instances: &analysis.polymorphic_body_instances,
                 },
                 &diagnostic_sites,
-            ));
+            );
+            self.report = Some((path, report));
         }
-        if self.config.cache_out_path.is_some() || self.config.cache_dir.is_some() {
+        if let Some(path) = cache_path {
             let mut cache = CrateSummaryCache::from_analysis(
                 crate_name,
                 tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64(),
@@ -329,7 +336,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
             );
             cache.trait_impls = analysis.local_trait_impls;
             cache.unresolved_virtual_methods = analysis.unresolved_virtual_methods;
-            self.summary_cache = Some(cache);
+            self.summary_cache = Some((path, cache));
         }
     }
 
@@ -376,52 +383,23 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
             }
         }
 
-        if self.report.is_none() && self.summary_cache.is_none() {
-            return;
+        if let Some((path, report)) = &self.report
+            && let Err(err) = report.save_json(path)
+        {
+            cx.tcx.dcx().warn(format!(
+                "heapguard: failed to write the JSON report: {}",
+                error_chain(&err)
+            ));
         }
-
-        let crate_sym = cx.tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
-        let crate_name = crate_sym.as_str();
-        let is_bin = self
-            .report
-            .as_ref()
-            .map_or_else(|| cx.tcx.entry_fn(()).is_some(), |r| r.is_bin);
-
-        if let Some(report) = &self.report {
-            let report_path = self.config.report_path.clone().or_else(|| {
-                self.config
-                    .report_dir
-                    .as_ref()
-                    .map(|dir| dir.join(report_file_name(crate_name, is_bin)))
-            });
-            if let Some(path) = report_path
-                && let Err(err) = report.save_json(&path)
-            {
-                cx.tcx.dcx().warn(format!(
-                    "heapguard: failed to write the JSON report: {}",
-                    error_chain(&err)
-                ));
-            }
-        }
-
-        // Write optional cross-crate summary cache (use `.bin.cache.json` for binaries so
-        // binary crates export their trait impls for `--closed-world` without clobbering a
-        // library crate of the same name).
-        if let Some(cache) = &self.summary_cache {
-            let cache_path = self.config.cache_out_path.clone().or_else(|| {
-                self.config
-                    .cache_dir
-                    .as_ref()
-                    .map(|dir| dir.join(cache_file_name(crate_name, is_bin)))
-            });
-            if let Some(path) = cache_path
-                && let Err(err) = cache.save_json(&path)
-            {
-                cx.tcx.dcx().warn(format!(
-                    "heapguard: failed to write the summary cache: {}",
-                    error_chain(&err)
-                ));
-            }
+        // A binary crate writes its own cache file, so it exports its trait impls for
+        // `--closed-world` without overwriting the cache of a library of the same name.
+        if let Some((path, cache)) = &self.summary_cache
+            && let Err(err) = cache.save_json(path)
+        {
+            cx.tcx.dcx().warn(format!(
+                "heapguard: failed to write the summary cache: {}",
+                error_chain(&err)
+            ));
         }
     }
 }

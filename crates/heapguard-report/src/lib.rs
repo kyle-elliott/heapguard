@@ -12,7 +12,7 @@ mod summary;
 #[doc(inline)]
 pub use config::{
     CONFIG_PATH_ENV, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_FN_TARGETS, DiagnosticFilter,
-    LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION, cache_file_name, report_file_name,
+    LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION,
 };
 #[doc(inline)]
 pub use diagnostic::{

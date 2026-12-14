@@ -224,6 +224,28 @@ impl Default for LintRunConfig {
 }
 
 impl LintRunConfig {
+    /// The file of the JSON report of the crate `crate_name` (its binary target when `is_bin`):
+    /// `report_path`, else its file in `report_dir`; none when the run writes no report.
+    #[must_use]
+    pub fn report_destination(&self, crate_name: &str, is_bin: bool) -> Option<PathBuf> {
+        destination(
+            self.report_path.as_deref(),
+            self.report_dir.as_deref(),
+            || crate_file_name(crate_name, is_bin, "report"),
+        )
+    }
+
+    /// The file of the summary cache of the crate `crate_name` (its binary target when
+    /// `is_bin`): `cache_out_path`, else its file in `cache_dir`; none when the run writes none.
+    #[must_use]
+    pub fn cache_destination(&self, crate_name: &str, is_bin: bool) -> Option<PathBuf> {
+        destination(
+            self.cache_out_path.as_deref(),
+            self.cache_dir.as_deref(),
+            || crate_file_name(crate_name, is_bin, "cache"),
+        )
+    }
+
     /// The diagnostic filter corresponding to `ignore_cold` and `no_unknown`.
     #[must_use]
     pub const fn filter(&self) -> DiagnosticFilter {
@@ -250,16 +272,15 @@ impl LintRunConfig {
 
 json::json_file_methods!(LintRunConfig);
 
-/// Canonical filename for a per-crate JSON report inside a report directory.
-#[must_use]
-pub fn report_file_name(crate_name: &str, is_bin: bool) -> String {
-    crate_file_name(crate_name, is_bin, "report")
-}
-
-/// Canonical filename for a per-crate JSON summary cache inside a cache directory.
-#[must_use]
-pub fn cache_file_name(crate_name: &str, is_bin: bool) -> String {
-    crate_file_name(crate_name, is_bin, "cache")
+/// The `explicit` file, else the file `file_name` in `dir`.
+fn destination(
+    explicit: Option<&Path>,
+    dir: Option<&Path>,
+    file_name: impl FnOnce() -> String,
+) -> Option<PathBuf> {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(|| dir.map(|dir| dir.join(file_name())))
 }
 
 /// The name of the `kind` JSON file of a crate (`report`, `cache`): the binary target of a
