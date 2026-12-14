@@ -38,8 +38,6 @@ pub struct AllocatorTerminal {
     pub canonical_name: String,
     /// The heap effects of the call.
     pub effects: EffectSummary,
-    /// How the call allocates.
-    pub allocation_kind: AllocationKind,
     /// When the call allocates.
     pub predicate: AbstractPredicate,
     /// The bytes that one allocation takes.
@@ -54,15 +52,19 @@ impl AllocatorTerminal {
         canonical_name: impl Into<String>,
         effect: HeapEffects,
     ) -> Self {
-        let effects = EffectSummary::definite(effect);
         Self {
             kind,
             canonical_name: canonical_name.into(),
-            effects,
-            allocation_kind: effects.classify(false),
+            effects: EffectSummary::definite(effect),
             predicate: AbstractPredicate::Always,
             size: AbstractSize::Unknown,
         }
+    }
+
+    /// How the call allocates: the classification of its effects.
+    #[must_use]
+    pub const fn allocation_kind(&self) -> AllocationKind {
+        self.effects.classify(false)
     }
 }
 

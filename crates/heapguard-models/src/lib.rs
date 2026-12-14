@@ -191,7 +191,7 @@ mod tests {
                 &CallTypeContext::default()
             )
             .expect("proc_macro TokenStream::drop modeled")
-            .kind,
+            .allocation_kind(),
             AllocationKind::Deallocation
         );
     }

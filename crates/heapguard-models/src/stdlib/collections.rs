@@ -5,7 +5,7 @@ use super::{
     SemanticModelSummary,
 };
 use crate::effects::{EffectSummary, HeapEffects};
-use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
+use crate::types::{AbstractCount, AbstractPredicate, AbstractSize};
 
 /// What a `collect` in place does with the buffer of its source.
 enum BufferReuse {
@@ -312,7 +312,6 @@ impl Query<'_> {
                             self.model(
                                 CollectionOp::IterCollect,
                                 EffectSummary::conditional(shrink),
-                                AllocationKind::Reallocation,
                                 AbstractSize::Unknown,
                                 AbstractPredicate::Custom("capacity shrink".to_owned()),
                                 AbstractCount::Bounded { min: 0, max: 1 },
@@ -333,7 +332,6 @@ impl Query<'_> {
                 self.model(
                     CollectionOp::IterCollect,
                     EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AllocationKind::Conditional,
                     AbstractSize::Unknown,
                     AbstractPredicate::IteratorDependent,
                     AbstractCount::Unbounded,

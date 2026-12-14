@@ -368,7 +368,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             ModelLookup::Terminal(term) => {
                 node.local_effects = term.effects;
                 node.local_fact = Some(LocalEffectFact {
-                    kind: term.allocation_kind,
+                    kind: term.allocation_kind(),
                     size: term.size,
                     predicate: term.predicate,
                     head_span: None,
@@ -386,7 +386,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 node.local_effects = sem.effects;
                 if !sem.effects.is_allocation_free() {
                     node.local_fact = Some(LocalEffectFact {
-                        kind: sem.kind,
+                        kind: sem.allocation_kind(),
                         size: sem.size,
                         predicate: sem.predicate,
                         head_span: None,

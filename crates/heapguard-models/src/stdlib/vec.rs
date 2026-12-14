@@ -4,7 +4,7 @@ use super::{
     CollectionOp, CompanionKind, CompanionTiming, ElemCloneSource, Query, SemanticModelSummary,
 };
 use crate::effects::{EffectSummary, HeapEffects};
-use crate::types::{AbstractCount, AbstractPredicate, AllocationKind};
+use crate::types::{AbstractCount, AbstractPredicate};
 
 impl Query<'_> {
     /// `Vec<T>` constructors, `push`, `reserve` and the operations that keep the buffer.
@@ -184,7 +184,6 @@ impl Query<'_> {
                 self.model(
                     CollectionOp::VecFromElem,
                     EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    AllocationKind::Conditional,
                     self.elem_size(),
                     AbstractPredicate::InputDependent,
                     AbstractCount::One,

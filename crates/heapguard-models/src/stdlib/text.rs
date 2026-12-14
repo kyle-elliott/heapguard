@@ -2,7 +2,7 @@
 
 use super::{CollectionOp, Query, SemanticModelSummary};
 use crate::effects::{EffectSummary, HeapEffects};
-use crate::types::{AbstractCount, AbstractPredicate, AbstractSize, AllocationKind};
+use crate::types::{AbstractCount, AbstractPredicate, AbstractSize};
 
 impl Query<'_> {
     /// `String` constructors, growth and conversions.
@@ -349,7 +349,6 @@ impl Query<'_> {
                 self.model(
                     CollectionOp::IoAlloc,
                     EffectSummary::definite(HeapEffects::DEALLOCATE),
-                    AllocationKind::Deallocation,
                     AbstractSize::Unknown,
                     AbstractPredicate::Always,
                     AbstractCount::One,

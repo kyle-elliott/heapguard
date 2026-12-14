@@ -415,8 +415,6 @@ pub struct SemanticModelSummary {
     pub op: CollectionOp,
     /// The heap effects of the call.
     pub effects: EffectSummary,
-    /// How the call allocates.
-    pub kind: AllocationKind,
     /// The bytes that one allocation takes.
     pub size: AbstractSize,
     /// When the call allocates.
@@ -571,7 +569,6 @@ impl Query<'_> {
         &self,
         op: CollectionOp,
         effects: EffectSummary,
-        kind: AllocationKind,
         size: AbstractSize,
         predicate: AbstractPredicate,
         count: AbstractCount,
@@ -580,7 +577,6 @@ impl Query<'_> {
             canonical_path: self.norm.to_owned(),
             op,
             effects,
-            kind,
             size,
             predicate,
             count,
@@ -596,7 +592,6 @@ impl Query<'_> {
         self.model(
             op,
             EffectSummary::bottom(),
-            AllocationKind::Direct,
             AbstractSize::Zero,
             AbstractPredicate::Never,
             AbstractCount::Zero,
@@ -608,7 +603,6 @@ impl Query<'_> {
         self.model(
             op,
             EffectSummary::definite(HeapEffects::ALLOCATE),
-            AllocationKind::Direct,
             size,
             AbstractPredicate::Always,
             AbstractCount::One,
@@ -625,7 +619,6 @@ impl Query<'_> {
         self.model(
             op,
             EffectSummary::conditional(HeapEffects::ALLOCATE),
-            AllocationKind::Conditional,
             size,
             predicate,
             AbstractCount::Bounded { min: 0, max: 1 },
@@ -642,7 +635,6 @@ impl Query<'_> {
         self.model(
             op,
             EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-            AllocationKind::Conditional,
             size,
             predicate,
             AbstractCount::Bounded { min: 0, max: 1 },
@@ -690,7 +682,6 @@ impl Query<'_> {
         self.model(
             op,
             EffectSummary::conditional(HeapEffects::REALLOCATE | HeapEffects::DEALLOCATE),
-            AllocationKind::Reallocation,
             AbstractSize::Unknown,
             AbstractPredicate::CapacityExhausted,
             AbstractCount::Bounded { min: 0, max: 1 },
@@ -701,6 +692,12 @@ impl Query<'_> {
 }
 
 impl SemanticModelSummary {
+    /// How the call allocates: the classification of its effects.
+    #[must_use]
+    pub const fn allocation_kind(&self) -> AllocationKind {
+        self.effects.classify(false)
+    }
+
     /// The model holds for the current implementation only.
     fn implementation_specific(mut self) -> Self {
         self.guarantee = ModelGuarantee::ImplementationSpecific;
