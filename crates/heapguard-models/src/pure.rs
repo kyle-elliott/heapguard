@@ -244,14 +244,14 @@ const CORE_BODY_DECIDES_SUFFIXES: [&str; 6] = [
 ];
 
 /// The leaf modules of `core`, by path below `core`, whose functions call no trait method of a
-/// generic type, except those of [`calls_default_or_drop`].
-const CORE_LEAF_MODULES: [&str; 9] = [
+/// generic type, except those of [`runs_type_argument_code`]. Not `pin`: the methods of `Pin`
+/// deref the pointer of their type argument.
+const CORE_LEAF_MODULES: [&str; 8] = [
     "any::",
     "arch::",
     "hint::",
     "marker::",
     "mem::",
-    "pin::",
     "ptr::",
     "simd::",
     "sync::atomic::",
@@ -280,7 +280,7 @@ pub fn core_purity(def_path: &str) -> CorePurity {
         CORE_LEAF_MODULES
             .iter()
             .any(|module| path.starts_with(module))
-            && !calls_default_or_drop(path)
+            && !runs_type_argument_code(path)
     });
     if is_leaf {
         CorePurity::Pure
@@ -289,10 +289,40 @@ pub fn core_purity(def_path: &str) -> CorePurity {
     }
 }
 
-/// Whether the function `path` below `core` of a leaf module calls `Default::default` or drops
-/// its type argument.
-fn calls_default_or_drop(path: &str) -> bool {
-    matches!(path, "mem::take" | "mem::drop" | "mem::ManuallyDrop::drop")
+/// Whether the function `path` below `core` of a leaf module defaults, drops or hashes a value of
+/// its type argument, whatever generic arguments the path prints (`mem::ManuallyDrop::<T>::drop`).
+fn runs_type_argument_code(path: &str) -> bool {
+    let (item, method) = split_generic_args(path);
+    matches!(
+        (item, method),
+        (
+            "mem::take" | "mem::drop" | "ptr::drop_glue" | "ptr::hash",
+            ""
+        ) | ("mem::ManuallyDrop", "::drop")
+            | ("mem::MaybeUninit", "::assume_init_drop")
+    )
+}
+
+/// `path` around its generic arguments: `("mem::ManuallyDrop", "::drop")` for
+/// `mem::ManuallyDrop::<T>::drop`, `(path, "")` for a path without them.
+fn split_generic_args(path: &str) -> (&str, &str) {
+    let Some(start) = path.find("::<") else {
+        return (path, "");
+    };
+    let mut depth = 0usize;
+    for (offset, byte) in path.bytes().enumerate().skip(start + 2) {
+        match byte {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (&path[..start], &path[offset + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    (path, "")
 }
 
 /// Whether `items` ascend strictly by bytes.
@@ -321,8 +351,25 @@ const fn precedes(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PURE_FUNCTIONS, is_pure_stdlib_path};
+    use super::{CorePurity, PURE_FUNCTIONS, core_purity, is_pure_stdlib_path};
     use crate::{CallTypeContext, ModelLookup, ModelRegistry};
+
+    /// A function of a leaf module of `core` that drops, defaults or hashes a value of its type
+    /// argument, or derefs it, is not pure by its path, whatever generic arguments it prints.
+    #[test]
+    fn core_leaf_functions_that_run_type_argument_code_are_not_pure() {
+        assert_eq!(core_purity("core::mem::replace"), CorePurity::Pure);
+        for path in [
+            "core::mem::take",
+            "core::mem::ManuallyDrop::<T>::drop",
+            "core::mem::MaybeUninit::<T>::assume_init_drop",
+            "core::ptr::drop_glue",
+            "core::ptr::hash",
+            "core::pin::Pin::<Ptr>::set",
+        ] {
+            assert_ne!(core_purity(path), CorePurity::Pure, "`{path}`");
+        }
+    }
 
     /// Each pure path is in the normalized form that a lookup compares, and no model allocates
     /// for it, under its path or as the trait method of its self type.
