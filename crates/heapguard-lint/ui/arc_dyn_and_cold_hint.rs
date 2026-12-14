@@ -24,6 +24,13 @@ impl Worker for AllocWorker {
     }
 }
 
+/// A forwarding impl whose override allocates before it forwards.
+impl<T: Worker + ?Sized> Worker for &T {
+    fn run(&self) -> u64 {
+        *Box::new(2u64) + (**self).run()
+    }
+}
+
 /// Local `Arc<dyn Worker>` + `Arc::clone` devirtualizes to `PureWorker::run` (no `Unknown`).
 pub fn local_arc_dyn_pure() -> u64 {
     let w: Arc<dyn Worker> = Arc::new(PureWorker);
@@ -35,6 +42,15 @@ pub fn local_arc_dyn_pure() -> u64 {
 pub fn local_rc_dyn_alloc() -> u64 {
     let w: Rc<dyn Worker> = Rc::new(AllocWorker);
     w.run()
+}
+
+/// A `&dyn Worker` made of a `&PureWorker` runs the impl of the reference, `<&PureWorker as
+/// Worker>::run`, which allocates: devirtualization must not peel the reference off `Self`.
+pub fn local_ref_of_ref_dyn() -> u64 {
+    let p = PureWorker;
+    let w = &p;
+    let d: &dyn Worker = &w;
+    d.run()
 }
 
 fn run_arc_worker(w: &Arc<dyn Worker>) -> u64 {

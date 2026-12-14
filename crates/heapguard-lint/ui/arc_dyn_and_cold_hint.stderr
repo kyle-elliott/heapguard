@@ -12,8 +12,33 @@ LL |         *Box::new(1u64)
    = note: allocation size: 8 bytes
    = note: `#[warn(heap_allocation)]` on by default
 
+warning: Heap allocation · 8 bytes
+  --> $DIR/arc_dyn_and_cold_hint.rs:30:10
+   |
+LL |         *Box::new(2u64) + (**self).run()
+   |          ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <&T as Worker>::run()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Unknown · trait method of a type parameter
+  --> $DIR/arc_dyn_and_cold_hint.rs:30:27
+   |
+LL |         *Box::new(2u64) + (**self).run()
+   |                           ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <&T as Worker>::run()
+             └─ <T as Worker>::run (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
 warning: Heap allocation · 16 bytes
-  --> $DIR/arc_dyn_and_cold_hint.rs:29:30
+  --> $DIR/arc_dyn_and_cold_hint.rs:36:30
    |
 LL |     let w: Arc<dyn Worker> = Arc::new(PureWorker);
    |                              ^^^^^^^^^^^^^^^^^^^^
@@ -26,7 +51,7 @@ LL |     let w: Arc<dyn Worker> = Arc::new(PureWorker);
    = note: allocation size: 16 bytes
 
 warning: Heap allocation · 16 bytes
-  --> $DIR/arc_dyn_and_cold_hint.rs:36:29
+  --> $DIR/arc_dyn_and_cold_hint.rs:43:29
    |
 LL |     let w: Rc<dyn Worker> = Rc::new(AllocWorker);
    |                             ^^^^^^^^^^^^^^^^^^^^
@@ -39,7 +64,7 @@ LL |     let w: Rc<dyn Worker> = Rc::new(AllocWorker);
    = note: allocation size: 16 bytes
 
 warning: Transitive allocation · 1 call edge
-  --> $DIR/arc_dyn_and_cold_hint.rs:37:5
+  --> $DIR/arc_dyn_and_cold_hint.rs:44:5
    |
 LL |     w.run()
    |     ^^^^^^^
@@ -53,8 +78,22 @@ LL |     w.run()
    = note: allocation size: 8 bytes
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
+warning: Transitive allocation · 1 call edge
+  --> $DIR/arc_dyn_and_cold_hint.rs:53:5
+   |
+LL |     d.run()
+   |     ^^^^^^^
+   |
+   = note: allocation witness:
+           local_ref_of_ref_dyn()
+             └─ <&PureWorker as Worker>::run()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
 warning: Unknown · unresolved dynamic dispatch
-  --> $DIR/arc_dyn_and_cold_hint.rs:41:5
+  --> $DIR/arc_dyn_and_cold_hint.rs:57:5
    |
 LL |     w.run()
    |     ^^^^^^^
@@ -63,10 +102,9 @@ LL |     w.run()
            run_arc_worker()
              └─ Worker::run (unresolved dynamic dispatch)
    = note: condition: unresolved dynamic dispatch
-   = note: `#[warn(heap_unknown_effect)]` on by default
 
 warning: Heap allocation · 16 bytes
-  --> $DIR/arc_dyn_and_cold_hint.rs:46:30
+  --> $DIR/arc_dyn_and_cold_hint.rs:62:30
    |
 LL |     let w: Arc<dyn Worker> = Arc::new(PureWorker);
    |                              ^^^^^^^^^^^^^^^^^^^^
@@ -79,7 +117,7 @@ LL |     let w: Arc<dyn Worker> = Arc::new(PureWorker);
    = note: allocation size: 16 bytes
 
 warning: Heap allocation · 16 bytes
-  --> $DIR/arc_dyn_and_cold_hint.rs:52:30
+  --> $DIR/arc_dyn_and_cold_hint.rs:68:30
    |
 LL |     let w: Arc<dyn Worker> = Arc::new(AllocWorker);
    |                              ^^^^^^^^^^^^^^^^^^^^^
@@ -92,7 +130,7 @@ LL |     let w: Arc<dyn Worker> = Arc::new(AllocWorker);
    = note: allocation size: 16 bytes
 
 warning: Transitive allocation · 2 call edges
-  --> $DIR/arc_dyn_and_cold_hint.rs:53:5
+  --> $DIR/arc_dyn_and_cold_hint.rs:69:5
    |
 LL |     run_arc_worker(&w)
    |     ^^^^^^^^^^^^^^^^^^
@@ -107,7 +145,7 @@ LL |     run_arc_worker(&w)
    = note: allocation size: 8 bytes
 
 warning: Heap allocation · 16 bytes
-  --> $DIR/arc_dyn_and_cold_hint.rs:63:21
+  --> $DIR/arc_dyn_and_cold_hint.rs:79:21
    |
 LL |             worker: Arc::new(PureWorker),
    |                     ^^^^^^^^^^^^^^^^^^^^
@@ -120,7 +158,7 @@ LL |             worker: Arc::new(PureWorker),
    = note: allocation size: 16 bytes
 
 warning: Transitive allocation · 1 call edge
-  --> $DIR/arc_dyn_and_cold_hint.rs:74:13
+  --> $DIR/arc_dyn_and_cold_hint.rs:90:13
    |
 LL |     let h = PureHolder::new();
    |             ^^^^^^^^^^^^^^^^^
@@ -134,7 +172,7 @@ LL |     let h = PureHolder::new();
    = note: allocation size: 16 bytes
 
 warning: Heap allocation · 8 bytes
-  --> $DIR/arc_dyn_and_cold_hint.rs:82:10
+  --> $DIR/arc_dyn_and_cold_hint.rs:98:10
    |
 LL |         *Box::new(99u64)
    |          ^^^^^^^^^^^^^^^
@@ -148,7 +186,7 @@ LL |         *Box::new(99u64)
    = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
 
 warning: Heap allocation · 8 bytes
-  --> $DIR/arc_dyn_and_cold_hint.rs:93:5
+  --> $DIR/arc_dyn_and_cold_hint.rs:109:5
    |
 LL |     Box::new(7u64)
    |     ^^^^^^^^^^^^^^
@@ -160,5 +198,5 @@ LL |     Box::new(7u64)
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: 12 warnings emitted
+warning: 15 warnings emitted
 

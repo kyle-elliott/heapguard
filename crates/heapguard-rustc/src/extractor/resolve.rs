@@ -3,9 +3,7 @@
 //! closes, and the calls that stay unresolved.
 
 use super::MirExtractor;
-use super::facts::{
-    CompanionCall, is_known_pure_stdlib, modeled_companion_callees, peel_refs_and_box,
-};
+use super::facts::{CompanionCall, is_known_pure_stdlib, modeled_companion_callees};
 use super::names::strip_global_alloc_suffix;
 use crate::assume::CalleeNames;
 use crate::cha::{VisibleChaTargets, resolve_local_cha_targets, resolve_visible_cha_targets};
@@ -368,14 +366,12 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         virt_path: &str,
     ) -> Option<Resolved<'tcx>> {
         let mut resolved_insts = Vec::with_capacity(concrete_tys.len());
-        for &cty in concrete_tys {
-            let concrete_inner = peel_refs_and_box(self.tcx, cty);
-            if !is_concrete_monomorphic(concrete_inner) {
+        for &self_ty in concrete_tys {
+            if !is_concrete_monomorphic(self_ty) {
                 return None;
             }
             let new_args = self.tcx.mk_args_from_iter(
-                std::iter::once(ty::GenericArg::from(concrete_inner))
-                    .chain(callee_args.iter().skip(1)),
+                std::iter::once(ty::GenericArg::from(self_ty)).chain(callee_args.iter().skip(1)),
             );
             let (devirt_env, _) = resolve_env(new_args, site.typing_env);
             match Instance::try_resolve(self.tcx, devirt_env, callee_def_id, new_args) {

@@ -10,8 +10,8 @@ use super::{
     CrateIndirectIndex, FnPtrLattice, ForwardingFlags, MAX_RETURN_DEPTH, MAX_UNSIZE_TARGETS,
     ParamSpec, SpecCall, UnsizeLattice, build_call_spec_context, classify_forwarding_call,
     extract_const_provenance_facts, extract_static_def_id, is_const_table_accessor, join_fn_known,
-    join_fn_lattice, join_map_from_key, join_unsize_known, join_unsize_known_slice,
-    operand_static_def_id, place_field_target, resolve_fn_def_instance,
+    join_fn_lattice, join_map_from_key, join_unsize_coercion, join_unsize_known,
+    join_unsize_known_slice, operand_static_def_id, place_field_target, resolve_fn_def_instance,
 };
 use crate::rustc_util::{
     instantiate_ty, is_formatter_adt, is_plain_or_deref_place, operand_plain_local, resolve_env,
@@ -439,8 +439,8 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             Rvalue::Cast(
                 mir::CastKind::PointerCoercion(ty::adjustment::PointerCoercion::Unsize, _),
                 op,
-                _,
-            ) => self.unsize_cast(local, op, span),
+                target_ty,
+            ) => self.unsize_cast(local, op, *target_ty, span),
             Rvalue::Use(Operand::Constant(c), _) => {
                 if let Some(sdid) = extract_static_def_id(
                     self.tcx,
@@ -573,16 +573,17 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         }
     }
 
-    /// `local = op as &dyn Trait` and the other unsizing coercions.
-    fn unsize_cast(&mut self, local: mir::Local, op: &Operand<'tcx>, span: Span) {
+    /// `local = op as &dyn Trait` and the other unsizing coercions to `target_ty`.
+    fn unsize_cast(
+        &mut self,
+        local: mir::Local,
+        op: &Operand<'tcx>,
+        target_ty: Ty<'tcx>,
+        span: Span,
+    ) {
         let src_ty = self.operand_ty(op);
-        if matches!(src_ty.peel_refs().kind(), TyKind::Dynamic(..)) {
-            self.facts
-                .unsize_types
-                .insert(local, UnsizeLattice::Unknown);
-        } else {
-            join_unsize_known(&mut self.facts.unsize_types, local, src_ty);
-        }
+        let target_ty = self.instantiate(target_ty);
+        join_unsize_coercion(&mut self.facts.unsize_types, local, src_ty, target_ty);
 
         // Also preserve `const` fn-table provenance across `&[T; N]` -> `&[T]` unsizing!
         match op {

@@ -5,7 +5,7 @@
 use super::{
     FnPtrLattice, LocalIndirectFacts, ParamSpec, SpecContext, StaticCellOp, UnsizeLattice,
     const_static_def_id, extract_const_provenance_facts, is_direct_fn_ptr_ty, is_dyn_value_ty,
-    is_null_or_none_constant, join_fn_known, join_unsize_known, join_unsize_known_slice,
+    is_null_or_none_constant, join_fn_known, join_unsize_coercion, join_unsize_known_slice,
     operand_const_fns, operand_static_def_id, place_field_target, resolve_fn_def_instance, spec,
 };
 use crate::rustc_util::{
@@ -20,7 +20,7 @@ use rustc_middle::mir::{
     self, AggregateKind, BasicBlockData, Body, ConstOperand, InlineAsmOperand, Local, Location,
     Operand, Place, Rvalue, StatementKind, Terminator, TerminatorKind,
 };
-use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_span::{Span, sym};
 use std::cell::RefCell;
 
@@ -532,15 +532,9 @@ impl<'tcx> IndexBuilder<'tcx> {
                 op,
                 _,
             ) => {
+                // The coercion makes the value of the field: its type is the target.
                 if is_dyn_value_ty(tcx, fty) {
-                    let src_ty = source_ty(op);
-                    if matches!(src_ty.peel_refs().kind(), TyKind::Dynamic(..)) {
-                        self.tables
-                            .field_unsize
-                            .insert(field, UnsizeLattice::Unknown);
-                    } else {
-                        join_unsize_known(&mut self.tables.field_unsize, field, src_ty);
-                    }
+                    join_unsize_coercion(&mut self.tables.field_unsize, field, source_ty(op), fty);
                 }
             }
             _ => {

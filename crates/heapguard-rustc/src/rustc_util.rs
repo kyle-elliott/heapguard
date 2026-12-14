@@ -300,6 +300,32 @@ pub(crate) fn instantiate_ty<'tcx>(
         .ok()
 }
 
+/// The `Self` type of the trait object that the unsizing coercion of `source` to `target` makes:
+/// the type that becomes `dyn Trait`, found by walking both pointer types in step down to the
+/// `dyn` (`&F` for `&&F` to `&dyn Trait`, `F` for `Pin<Box<F>>` to `Pin<Box<dyn Trait>>`). `None`
+/// when the coercion makes no trait object of a concrete type: an unsizing to a slice or `str`, or
+/// of a trait object to another.
+pub(crate) fn unsized_self_ty<'tcx>(source: Ty<'tcx>, target: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    match (source.kind(), target.kind()) {
+        (TyKind::Dynamic(..), _) => None,
+        (_, TyKind::Dynamic(..)) => Some(source),
+        (
+            TyKind::Ref(_, source, _) | TyKind::RawPtr(source, _),
+            TyKind::Ref(_, target, _) | TyKind::RawPtr(target, _),
+        ) => unsized_self_ty(*source, *target),
+        (TyKind::Adt(source_adt, source_args), TyKind::Adt(target_adt, target_args))
+            if source_adt == target_adt =>
+        {
+            let (source, target) = source_args
+                .types()
+                .zip(target_args.types())
+                .find(|(source, target)| source != target)?;
+            unsized_self_ty(source, target)
+        }
+        _ => None,
+    }
+}
+
 /// The polymorphic instance of `def_id`, whose arguments are its own parameters
 /// (`GenericArgs::identity_for_item`), and the typing environment of its declaration, where those
 /// parameters are in scope: the instance that stands for every instance of a generic function, a

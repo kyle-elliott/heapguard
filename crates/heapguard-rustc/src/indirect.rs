@@ -20,7 +20,7 @@ pub(crate) use spec::{SpecCall, build_call_spec_context, format_spec_suffix};
 
 use crate::rustc_util::{
     call_fn_def_id, instantiate_ty, is_concrete_monomorphic, is_lazy_cell_adt, is_smart_ptr_adt,
-    is_stdlib_crate, operand_plain_local, resolve_env, unwrap_closure_shim,
+    is_stdlib_crate, operand_plain_local, resolve_env, unsized_self_ty, unwrap_closure_shim,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
@@ -43,7 +43,7 @@ const MAX_RETURN_DEPTH: usize = 8;
 /// Parameter specialization passed from a callsite into a callee (1-CFA).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ParamSpec<'tcx> {
-    /// Parameter carries a known concrete type unsized to a `dyn Trait` reference/pointer/Box.
+    /// Parameter carries a `dyn Trait` reference/pointer/Box of a known concrete `Self` type.
     UnsizeConcrete(Ty<'tcx>),
     /// Parameter carries a closed set of concrete callable instances (e.g., `ReifyFnPointer`
     /// argument or `&'static LocalKey<T>` / `&'static ConstTable` constant provenance).
@@ -104,7 +104,8 @@ impl<T: PartialEq + Copy> BoundedSetLattice<T> {
 
 /// Lattice value for known concrete function targets stored in a MIR local.
 pub type FnPtrLattice<'tcx> = BoundedSetLattice<Instance<'tcx>>;
-/// Lattice value for known concrete unsized receiver/argument types stored in a MIR local.
+/// Lattice value for the concrete `Self` types of the trait objects that a MIR local or a closed
+/// field may hold (`F` for a `&dyn Trait` made of a `&F`, `&F` for one made of a `&&F`).
 pub type UnsizeLattice<'tcx> = BoundedSetLattice<Ty<'tcx>>;
 
 /// Constant provenance facts extracted from evaluating a `mir::Const`.
@@ -802,6 +803,22 @@ fn join_unsize_known<'tcx, K: Eq + std::hash::Hash>(
     ty: Ty<'tcx>,
 ) {
     join_map_slice(map, key, std::slice::from_ref(&ty), MAX_UNSIZE_TARGETS);
+}
+
+/// Joins into `map[key]` the `Self` type of the trait object that the unsizing coercion of
+/// `source` to `target` makes ([`unsized_self_ty`]); the entry becomes unknown when it makes none.
+fn join_unsize_coercion<'tcx, K: Eq + std::hash::Hash>(
+    map: &mut FxHashMap<K, UnsizeLattice<'tcx>>,
+    key: K,
+    source: Ty<'tcx>,
+    target: Ty<'tcx>,
+) {
+    match unsized_self_ty(source, target) {
+        Some(self_ty) => join_unsize_known(map, key, self_ty),
+        None => {
+            map.insert(key, UnsizeLattice::Unknown);
+        }
+    }
 }
 
 fn join_unsize_known_slice<'tcx, K: Eq + std::hash::Hash>(

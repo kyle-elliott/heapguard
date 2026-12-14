@@ -5,7 +5,7 @@
 use super::names::Names;
 use crate::rustc_util::{
     SysrootCrate, assoc_named, instantiated_fn_sig, is_alloc_or_std_crate, is_concrete_monomorphic,
-    is_core_or_std_crate, is_smart_ptr_adt, normalize_projection,
+    is_core_or_std_crate, normalize_projection,
 };
 use heapguard_models::{
     CallTypeContext, CollectTarget, CompanionKind, CorePurity, ElemCloneSource, core_purity,
@@ -15,20 +15,6 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::sym;
 use rustc_target::spec::{Env, Os};
-
-pub(super) fn peel_refs_and_box<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
-    let mut cur = ty.peel_refs();
-    while let TyKind::Adt(adt, args) = cur.kind() {
-        if is_smart_ptr_adt(tcx, *adt)
-            && let Some(inner) = args.types().next()
-        {
-            cur = inner.peel_refs();
-            continue;
-        }
-        break;
-    }
-    cur
-}
 
 /// Returns true when `ty` is concrete enough for `layout_of` and `needs_drop` queries without
 /// risking a delayed ICE on un-revealed async/RPIT opaque types or aliases.

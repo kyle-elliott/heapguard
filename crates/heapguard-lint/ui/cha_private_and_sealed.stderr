@@ -121,5 +121,35 @@ LL |     let _ = call_mixed_engine(&al, 4);
                                  └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: 9 warnings emitted
+warning: Transitive allocation · 2 call edges
+  --> $DIR/cha_private_and_sealed.rs:197:13
+   |
+LL |     let _ = call_delegated_default(&&di);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ call_delegated_default()
+                  └─ <&DelegatedImpl as Delegated>::provided()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/cha_private_and_sealed.rs:201:13
+   |
+LL |     let _ = call_forwarded(&&fi);
+   |             ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ call_forwarded()
+                  └─ <&ForwardedImpl as Forwarded>::get()
+                       └─ std::boxed::Box::<u64>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: 11 warnings emitted
 
