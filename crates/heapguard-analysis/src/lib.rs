@@ -14,8 +14,9 @@ mod witness;
 #[doc(inline)]
 pub use domain::{
     AbstractEnv, AbstractValue, AbstractVec, BinArithOp, CfgInterpretOutput,
-    CollectionEffectOutcome, CowState, Interval, LenCapRelation, LocalId, LocalOrConst, MiniBlock,
-    MiniBlockId, MiniCfg, MiniOp, SpareCapacity, SymKind, capacity_refinement, interpret_cfg,
+    CollectionEffectOutcome, CowState, DenseCfg, Interval, LenCapRelation, LocalId, LocalOrConst,
+    MiniBlock, MiniBlockId, MiniCfg, MiniOp, SpareCapacity, SymKind, capacity_refinement,
+    interpret_cfg,
 };
 #[doc(inline)]
 pub use graph::{

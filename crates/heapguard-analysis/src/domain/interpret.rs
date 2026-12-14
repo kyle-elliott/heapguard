@@ -3,77 +3,37 @@
 
 use super::{
     AbstractEnv, AbstractValue, AbstractVec, BinArithOp, CfgInterpretOutput,
-    CollectionEffectOutcome, CowState, Interval, LocalId, MiniBlockId, MiniCfg, MiniOp,
+    CollectionEffectOutcome, CowState, DenseCfg, Interval, LocalId, MiniBlockId, MiniCfg, MiniOp,
     SpareCapacity, SymFact,
 };
 use crate::graph::{EdgeId, RefinedCallEffect};
 use heapguard_models::{AbstractPredicate, AbstractSize, CollectionOp};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-struct MiniCfgView<'a> {
-    cfg: &'a MiniCfg,
-    entry_idx: usize,
-    succs: Vec<Vec<usize>>,
-    preds: Vec<Vec<usize>>,
-}
-
-impl<'a> MiniCfgView<'a> {
-    fn new(cfg: &'a MiniCfg) -> Option<Self> {
-        let mut block_index: FxHashMap<MiniBlockId, usize> =
-            FxHashMap::with_capacity_and_hasher(cfg.blocks.len(), FxBuildHasher);
-        for (idx, b) in cfg.blocks.iter().enumerate() {
-            block_index.insert(b.id, idx);
-        }
-        let entry_idx = *block_index.get(&cfg.entry)?;
-        let n = cfg.blocks.len();
-        let mut succs = vec![Vec::new(); n];
-        let mut preds = vec![Vec::new(); n];
-        for (idx, b) in cfg.blocks.iter().enumerate() {
-            for &succ_id in &b.successors {
-                if let Some(&succ_idx) = block_index.get(&succ_id) {
-                    succs[idx].push(succ_idx);
-                    preds[succ_idx].push(idx);
-                }
+/// The graph of the blocks of `cfg` by their index, or `None` when its entry is no block.
+fn block_graph(cfg: &MiniCfg) -> Option<DenseCfg> {
+    let mut block_index: FxHashMap<MiniBlockId, usize> =
+        FxHashMap::with_capacity_and_hasher(cfg.blocks.len(), FxBuildHasher);
+    for (idx, b) in cfg.blocks.iter().enumerate() {
+        block_index.insert(b.id, idx);
+    }
+    let mut graph = DenseCfg::new(cfg.blocks.len(), *block_index.get(&cfg.entry)?);
+    for (idx, b) in cfg.blocks.iter().enumerate() {
+        for succ_id in &b.successors {
+            if let Some(&succ_idx) = block_index.get(succ_id) {
+                graph.add_edge(idx, succ_idx);
             }
         }
-        Some(Self {
-            cfg,
-            entry_idx,
-            succs,
-            preds,
-        })
     }
+    Some(graph)
 }
 
-impl cfglib::GraphView for MiniCfgView<'_> {
-    type NodeId = usize;
-
-    fn node_bound(&self) -> usize {
-        self.cfg.blocks.len()
-    }
-
-    fn node_ids(&self) -> impl Iterator<Item = usize> + '_ {
-        0..self.cfg.blocks.len()
-    }
-
-    fn successors(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
-        self.succs[node].iter().copied()
-    }
-
-    fn predecessors(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
-        self.preds[node].iter().copied()
-    }
+/// The forward abstract interpretation of the blocks of a lowered body.
+struct VecAbstractProblem<'a> {
+    cfg: &'a MiniCfg,
 }
 
-impl cfglib::RootedView for MiniCfgView<'_> {
-    fn root(&self) -> usize {
-        self.entry_idx
-    }
-}
-
-struct VecAbstractProblem;
-
-impl cfglib::NodeProblem<MiniCfgView<'_>> for VecAbstractProblem {
+impl cfglib::NodeProblem<DenseCfg> for VecAbstractProblem<'_> {
     /// `None` = unreachable (`Bottom`), `Some(env)` = reachable abstract environment.
     type Fact = Option<AbstractEnv>;
 
@@ -81,11 +41,11 @@ impl cfglib::NodeProblem<MiniCfgView<'_>> for VecAbstractProblem {
         cfglib::Direction::Forward
     }
 
-    fn bottom(&self, _graph: &MiniCfgView<'_>) -> Self::Fact {
+    fn bottom(&self, _graph: &DenseCfg) -> Self::Fact {
         None
     }
 
-    fn boundary(&self, _graph: &MiniCfgView<'_>) -> Self::Fact {
+    fn boundary(&self, _graph: &DenseCfg) -> Self::Fact {
         Some(AbstractEnv::default())
     }
 
@@ -96,8 +56,8 @@ impl cfglib::NodeProblem<MiniCfgView<'_>> for VecAbstractProblem {
         }
     }
 
-    fn transfer(&self, graph: &MiniCfgView<'_>, node: usize, input: &Self::Fact) -> Self::Fact {
-        let block = &graph.cfg.blocks[node];
+    fn transfer(&self, _graph: &DenseCfg, node: usize, input: &Self::Fact) -> Self::Fact {
+        let block = &self.cfg.blocks[node];
         if block.ops.is_empty() {
             return input.clone();
         }
@@ -119,12 +79,12 @@ impl cfglib::NodeProblem<MiniCfgView<'_>> for VecAbstractProblem {
 /// true loop heads so nested branch diamonds stay exact.
 #[must_use]
 pub fn interpret_cfg(cfg: &MiniCfg) -> CfgInterpretOutput {
-    let Some(view) = MiniCfgView::new(cfg) else {
+    let Some(graph) = block_graph(cfg) else {
         return CfgInterpretOutput::default();
     };
 
     let solve = cfglib::Solve {
-        seeds: cfglib::Seeds::Reachable(view.entry_idx),
+        seeds: cfglib::Seeds::Reachable(cfglib::RootedView::root(&graph)),
         config: cfglib::SolveConfig {
             max_steps: Some(4096),
             order: cfglib::IterationOrder::WeakTopological,
@@ -132,7 +92,7 @@ pub fn interpret_cfg(cfg: &MiniCfg) -> CfgInterpretOutput {
         },
     };
 
-    let Ok(facts) = cfglib::solve_node_problem(&view, &VecAbstractProblem, solve) else {
+    let Ok(facts) = cfglib::solve_node_problem(&graph, &VecAbstractProblem { cfg }, solve) else {
         return CfgInterpretOutput::default();
     };
 

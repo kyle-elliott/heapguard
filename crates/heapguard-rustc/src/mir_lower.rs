@@ -12,7 +12,8 @@ use crate::rustc_util::{
     operand_plain_local,
 };
 use heapguard_analysis::{
-    BinArithOp, CowState, EdgeId, LocalId, LocalOrConst, MiniBlock, MiniBlockId, MiniCfg, MiniOp,
+    BinArithOp, CowState, DenseCfg, EdgeId, LocalId, LocalOrConst, MiniBlock, MiniBlockId, MiniCfg,
+    MiniOp,
 };
 use heapguard_models::{AbstractSize, CollectionOp};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -35,41 +36,6 @@ pub enum MirBlockCall {
     UnknownMutator,
     /// The drop of a heap-owning value, free when the interpreter proves it holds no buffer.
     Drop { edge_id: EdgeId },
-}
-
-/// Dense `cfglib::RootedView` over MIR basic blocks that can reach a normal `Return` terminator.
-struct MirNormalReturnCfg {
-    bound: usize,
-    live: Vec<usize>,
-    succs: Vec<Vec<usize>>,
-    preds: Vec<Vec<usize>>,
-    root: usize,
-}
-
-impl cfglib::GraphView for MirNormalReturnCfg {
-    type NodeId = usize;
-
-    fn node_bound(&self) -> usize {
-        self.bound
-    }
-
-    fn node_ids(&self) -> impl Iterator<Item = usize> + '_ {
-        self.live.iter().copied()
-    }
-
-    fn successors(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
-        self.succs[node].iter().copied()
-    }
-
-    fn predecessors(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
-        self.preds[node].iter().copied()
-    }
-}
-
-impl cfglib::RootedView for MirNormalReturnCfg {
-    fn root(&self) -> usize {
-        self.root
-    }
 }
 
 /// Compute the set of basic blocks that MUST execute on every normal return path
@@ -122,31 +88,21 @@ pub fn compute_must_execute_blocks(body: &Body<'_>) -> FxHashSet<BasicBlock> {
         return FxHashSet::default();
     }
 
-    let mut live = Vec::new();
-    let mut succs = vec![Vec::new(); n];
-    let mut preds = vec![Vec::new(); n];
+    // The blocks that can reach a normal `Return`, and their edges.
+    let live = (0..n).filter(|&u| can_reach_return[u]).collect();
+    let mut cfg = DenseCfg::with_live(n, live, start);
     for (bb, data) in body.basic_blocks.iter_enumerated() {
         let u = bb.as_usize();
         if !can_reach_return[u] {
             continue;
         }
-        live.push(u);
         for succ in data.terminator.successors() {
             let v = succ.as_usize();
             if can_reach_return[v] {
-                succs[u].push(v);
-                preds[v].push(u);
+                cfg.add_edge(u, v);
             }
         }
     }
-
-    let cfg = MirNormalReturnCfg {
-        bound: n,
-        live,
-        succs,
-        preds,
-        root: start,
-    };
     let pdom = cfglib::PostDominatorTree::compute(&cfg);
 
     // Walk immediate post-dominators from `START_BLOCK` up to `PostNode::Exit` in O(depth).

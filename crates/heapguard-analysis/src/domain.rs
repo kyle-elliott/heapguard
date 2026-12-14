@@ -2,12 +2,14 @@
 //! interpreter that refines the allocation of each call.
 
 mod collection;
+mod dense_cfg;
 mod interpret;
 mod interval;
 mod ir;
 mod symbolic;
 
 pub use collection::{AbstractValue, AbstractVec, CollectionEffectOutcome, CowState};
+pub use dense_cfg::DenseCfg;
 pub use interpret::{capacity_refinement, interpret_cfg};
 pub use interval::{Interval, LenCapRelation};
 pub use ir::{
