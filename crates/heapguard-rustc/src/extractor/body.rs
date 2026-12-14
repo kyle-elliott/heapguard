@@ -2,8 +2,8 @@
 //! collection calls, and the call sites that `--assume-alloc-free` trusts.
 
 use super::drops::collect_custom_destructors;
-use super::facts::{CompanionCall, is_heap_owning_drop_ty};
-use super::resolve::{CallSite, Resolved};
+use super::facts::{CompanionCall, CompanionCallee, is_heap_owning_drop_ty};
+use super::resolve::{CallSite, CompanionJoin, Resolved};
 use super::{MirExtractor, WorkItem};
 use crate::assume::{CalleeNames, Site};
 use crate::cold::cold_call_blocks;
@@ -28,8 +28,8 @@ use rustc_middle::mir::{self, BasicBlock, Body, Operand, TerminatorKind};
 use rustc_middle::ty::{InstanceKind, Ty, TyKind};
 use rustc_span::{Span, Spanned};
 
-/// Companion callbacks deferred until abstract interpretation proves a modeled call's own
-/// buffer operation allocation-free.
+/// The companion calls of a modeled call that join in full when abstract interpretation proves
+/// the buffer operation of the call allocation-free, and otherwise with their unknowns only.
 struct DeferredCompanion<'a, 'tcx> {
     edge_id: EdgeId,
     companions: Vec<CompanionCall<'tcx>>,
@@ -43,7 +43,7 @@ struct DeferredCompanion<'a, 'tcx> {
 /// Per-edge metadata shared by `walk_call`, `emit_companions`, `walk_custom_drop`, and `walk_drop`.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "mirrors the four independent boolean flags stored on `CallEdge`"
+    reason = "mirrors the independent boolean flags stored on `CallEdge`"
 )]
 #[derive(Clone, Copy)]
 struct EdgeFlags {
@@ -51,7 +51,23 @@ struct EdgeFlags {
     is_unwind: bool,
     always_executed: bool,
     is_cold: bool,
+    unknowns_only: bool,
     extended: ExtendedEffects,
+}
+
+impl EdgeFlags {
+    /// The flags of a call that is no drop, joins in full, and has no auxiliary effects of its
+    /// own.
+    const fn call(is_unwind: bool, always_executed: bool, is_cold: bool) -> Self {
+        Self {
+            is_drop: false,
+            is_unwind,
+            always_executed,
+            is_cold,
+            unknowns_only: false,
+            extended: ExtendedEffects::empty(),
+        }
+    }
 }
 
 /// The facts of the body under walk that each terminator reads.
@@ -69,7 +85,7 @@ struct BodyWalk<'a, 'tcx> {
     block_calls: FxHashMap<BasicBlock, MirBlockCall>,
     /// The edges of the calls that a site rule trusts, with the rule.
     assumed: Vec<(EdgeId, String)>,
-    /// Callbacks/clones to attach if abstract interpretation proves the buffer call free.
+    /// The companions that join in full if abstract interpretation proves the buffer call free.
     deferred_companions: Vec<DeferredCompanion<'a, 'tcx>>,
 }
 
@@ -148,24 +164,26 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 self.graph.edge_mut(edge_id).refined_effect = Some(refined);
             }
         }
-        // When abstract interpretation proved a buffer operation (`Vec::resize`, `resize_with`,
-        // `extend_from_slice`) allocation-free, still check its closure / element `Clone` calls.
+        // The closure / element `Clone` calls of a buffer operation (`Vec::resize`, `resize_with`,
+        // `extend_from_slice`) join in full when abstract interpretation proved the operation
+        // allocation-free; otherwise its allocation stands for theirs, and their unknowns join.
         let deferred = std::mem::take(&mut walk.deferred_companions);
         for entry in deferred {
-            if matches!(
+            let proven_free = matches!(
                 self.graph.edge(entry.edge_id).refined_effect,
                 Some(RefinedCallEffect::ProvenAllocationFree { .. })
-            ) {
-                self.emit_companions(
-                    &walk,
-                    &entry.companions,
-                    entry.args,
-                    entry.raw_span,
-                    &entry.source_span,
-                    entry.is_cold,
-                    entry.is_unwind,
-                );
-            }
+            );
+            self.emit_companions(
+                &walk,
+                &entry.companions,
+                entry.args,
+                entry.raw_span,
+                &entry.source_span,
+                EdgeFlags {
+                    unknowns_only: !proven_free,
+                    ..EdgeFlags::call(entry.is_unwind, false, entry.is_cold)
+                },
+            );
         }
         // The user's trust overrides the interpreter.
         for (edge_id, rule) in walk.assumed {
@@ -236,6 +254,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         edge.always_executed = flags.always_executed;
         edge.extended_effects |= flags.extended;
         edge.is_cold = flags.is_cold;
+        edge.unknowns_only = flags.unknowns_only;
         if let Some(owner) = walk.local_owner {
             self.edge_spans
                 .insert(edge_id, project_to_user_span(raw_span));
@@ -286,26 +305,25 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             op,
             elem_size,
             extended,
-            immediate_companions,
-            deferred_companions,
+            companions,
+            companion_join,
         } = resolved;
-        let has_companions = assumed_by.is_none()
-            && (!immediate_companions.is_empty() || !deferred_companions.is_empty());
-        let companion_span = has_companions.then(|| source_span.clone());
-        // The companions go first: of two sites of one span with the same priority, the first
-        // is reported, and the companion shows the work that the allocation of the model stands
-        // for (the clone of the payload of `Arc::make_mut`).
+        let companion_span =
+            (assumed_by.is_none() && !companions.is_empty()).then(|| source_span.clone());
+        let companion_flags = EdgeFlags::call(is_unwind, false, is_cold);
+        // Companions that join in full go first: of two sites of one span with the same priority,
+        // the first is reported, and the companion shows the work that the allocation of the
+        // model stands for (the clone of the payload of `Arc::make_mut`).
         if let Some(comp_span) = &companion_span
-            && !immediate_companions.is_empty()
+            && companion_join == CompanionJoin::Full
         {
             self.emit_companions(
                 walk,
-                &immediate_companions,
+                &companions,
                 args,
                 raw_span,
                 comp_span,
-                is_cold,
-                is_unwind,
+                companion_flags,
             );
         }
         let edge_id = self.record_edge(
@@ -315,28 +333,43 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             raw_span,
             display,
             EdgeFlags {
-                is_drop: false,
-                is_unwind,
-                always_executed: !is_unwind && walk.must_exec_blocks.contains(&bb),
-                is_cold,
                 extended,
+                ..EdgeFlags::call(
+                    is_unwind,
+                    !is_unwind && walk.must_exec_blocks.contains(&bb),
+                    is_cold,
+                )
             },
         );
         if let Some(rule) = assumed_by {
             walk.assumed.push((edge_id, rule));
         }
-        if let Some(comp_span) = companion_span
-            && !deferred_companions.is_empty()
-        {
-            walk.deferred_companions.push(DeferredCompanion {
-                edge_id,
-                companions: deferred_companions,
-                args,
-                raw_span,
-                source_span: comp_span,
-                is_cold,
-                is_unwind,
-            });
+        if let Some(comp_span) = companion_span {
+            match companion_join {
+                CompanionJoin::Full => {}
+                CompanionJoin::UnknownsOnly => self.emit_companions(
+                    walk,
+                    &companions,
+                    args,
+                    raw_span,
+                    &comp_span,
+                    EdgeFlags {
+                        unknowns_only: true,
+                        ..companion_flags
+                    },
+                ),
+                CompanionJoin::FullIfProvenFree => {
+                    walk.deferred_companions.push(DeferredCompanion {
+                        edge_id,
+                        companions,
+                        args,
+                        raw_span,
+                        source_span: comp_span,
+                        is_cold,
+                        is_unwind,
+                    });
+                }
+            }
         }
 
         if let Some(op) = op {
@@ -364,11 +397,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
     }
 
-    /// Resolves and attaches companion callback/iterator/clone edges for a modeled call.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the caller already holds the resolved span and cold/unwind flags of the outer call"
-    )]
+    /// Resolves and attaches companion callback/iterator/clone edges for a modeled call, with
+    /// the cold/unwind flags of the outer call and how they join it (`flags`).
     fn emit_companions(
         &mut self,
         walk: &BodyWalk<'_, 'tcx>,
@@ -376,8 +406,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         outer_args: &[Spanned<Operand<'tcx>>],
         raw_span: Span,
         source_span: &SourceSpan,
-        is_cold: bool,
-        is_unwind: bool,
+        flags: EdgeFlags,
     ) {
         let item = walk.item;
         for comp in companions {
@@ -394,16 +423,29 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 depth: item.depth + 1,
                 spec_depth: item.spec_depth,
             };
-            let resolved = if comp.lazy_static_init {
-                self.resolve_lazy_static_init(&comp_site, comp.args.type_at(0))
-            } else {
-                self.resolve_fn_def(&comp_site, comp.def_id, comp.args)
+            let resolved = match comp.callee {
+                CompanionCallee::Item(def_id, args) => {
+                    self.resolve_fn_def(&comp_site, def_id, args)
+                }
+                CompanionCallee::LazyStaticInit(init_ty) => {
+                    self.resolve_lazy_static_init(&comp_site, init_ty)
+                }
+                CompanionCallee::FnPointer(fn_ty) => {
+                    let [fn_ptr] = comp_args else {
+                        continue;
+                    };
+                    let ptr_site = CallSite {
+                        args: &[],
+                        ..comp_site
+                    };
+                    self.resolve_fn_pointer(&ptr_site, &fn_ptr.node, fn_ty)
+                }
             };
             if resolved.display.is_empty() {
                 self.merge_omitted_extended(item.node_id, resolved.extended);
                 continue;
             }
-            let comp_cold = is_cold || self.target_is_cold(&resolved.target);
+            let is_cold = flags.is_cold || self.target_is_cold(&resolved.target);
             self.record_edge(
                 walk,
                 resolved.target,
@@ -411,11 +453,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 raw_span,
                 resolved.display,
                 EdgeFlags {
-                    is_drop: false,
-                    is_unwind,
-                    always_executed: false,
-                    is_cold: comp_cold,
+                    is_unwind: flags.is_unwind || comp.unwind_only,
+                    is_cold,
                     extended: resolved.extended,
+                    ..flags
                 },
             );
         }
@@ -576,11 +617,12 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 raw_span,
                 resolved.display,
                 EdgeFlags {
-                    is_drop: false,
-                    is_unwind: false,
-                    always_executed: definite && walk.must_exec_blocks.contains(&bb),
-                    is_cold,
                     extended: resolved.extended,
+                    ..EdgeFlags::call(
+                        false,
+                        definite && walk.must_exec_blocks.contains(&bb),
+                        is_cold,
+                    )
                 },
             );
             if let Some(rule) = assumed_by {
@@ -629,10 +671,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             format!("drop({type_name})"),
             EdgeFlags {
                 is_drop: true,
-                is_unwind: false,
-                always_executed: walk.must_exec_blocks.contains(&bb),
-                is_cold: walk.cold_calls[bb.as_usize()],
-                extended: ExtendedEffects::empty(),
+                ..EdgeFlags::call(
+                    false,
+                    walk.must_exec_blocks.contains(&bb),
+                    walk.cold_calls[bb.as_usize()],
+                )
             },
         ))
     }

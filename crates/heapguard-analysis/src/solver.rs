@@ -217,6 +217,42 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     );
 
                     if let Some(site) = edge_eval {
+                        // The unknown through the call, when it comes before the best one: any
+                        // unknown for a call that joins only its unknowns, whose site leads to it.
+                        let unknown = if site.effects.incomplete {
+                            unresolved = unresolved
+                                || edge_unknowns_unresolved(edge, node.is_polymorphic, &summaries);
+                            unknown_through_edge(
+                                edge,
+                                &site,
+                                node.display_name.as_str(),
+                                &summaries,
+                                &mut witnesses,
+                                config,
+                                if edge.unknowns_only {
+                                    None
+                                } else {
+                                    best_unknown.as_ref()
+                                },
+                            )
+                        } else {
+                            None
+                        };
+                        let site = if edge.unknowns_only {
+                            let Some(site) = unknowns_of(site, unknown.as_ref()) else {
+                                continue;
+                            };
+                            site
+                        } else {
+                            site
+                        };
+                        if let Some(unknown) = unknown
+                            && best_unknown
+                                .as_ref()
+                                .is_none_or(|best| unknown.priority() < best.priority())
+                        {
+                            best_unknown = Some(unknown);
+                        }
                         if edge.always_executed {
                             // Sequential accumulation on guaranteed-executed normal-path edges
                             new_effects = new_effects.seq(site.effects);
@@ -231,21 +267,6 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                             }
                         }
                         new_extended |= ExtendedEffects::from(site.effects.may);
-                        if site.effects.incomplete {
-                            unresolved = unresolved
-                                || edge_unknowns_unresolved(edge, node.is_polymorphic, &summaries);
-                            if let Some(unknown) = unknown_through_edge(
-                                edge,
-                                &site,
-                                node.display_name.as_str(),
-                                &summaries,
-                                &mut witnesses,
-                                config,
-                                best_unknown.as_ref(),
-                            ) {
-                                best_unknown = Some(unknown);
-                            }
-                        }
                         edge_sites.insert(edge_id, site.clone());
                         best_site = Some(pick_better_site(best_site, site));
                     }
@@ -511,6 +532,34 @@ fn unknown_through_edge(
         condition: unknown.condition.clone(),
         call_edges,
         cold,
+    })
+}
+
+/// The site of the unknowns of `site`, the site of a call that joins only its unknowns, whose
+/// shortest path to an unknown is `unknown`: none when the call is complete. Its kind ranks
+/// below every allocation, so the allocation of the modeled call at the same site stays the
+/// witness.
+fn unknowns_of(site: AllocationSite, unknown: Option<&UnknownSite>) -> Option<AllocationSite> {
+    if !site.effects.incomplete {
+        return None;
+    }
+    let hot_effects = if site.hot_effects.incomplete {
+        EffectSummary::unknown()
+    } else {
+        EffectSummary::bottom()
+    };
+    Some(AllocationSite {
+        kind: AllocationKind::Unknown,
+        effects: EffectSummary::unknown(),
+        size: AbstractSize::Unknown,
+        condition: unknown.map_or(AbstractPredicate::Unknown, |u| u.condition.clone()),
+        multiplicity: AbstractCount::One,
+        witness: unknown.map_or(site.witness, |u| u.witness),
+        call_edges: unknown.map_or(site.call_edges, |u| u.call_edges),
+        detail: None,
+        hot_effects,
+        cold: hot_effects.is_allocation_free(),
+        ..site
     })
 }
 

@@ -212,14 +212,39 @@ fn is_zero_alloc_string_from<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) 
 /// A callback, iterator step, or element clone invoked by a modeled standard-library call.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CompanionCall<'tcx> {
-    pub(super) def_id: DefId,
-    pub(super) args: GenericArgs<'tcx>,
-    /// Index in the outer call's arguments holding the `fn(..)` receiver, when the companion
-    /// calls a closure/fn parameter directly (`Vec::resize_with`).
+    /// The function that the companion calls.
+    pub(super) callee: CompanionCallee<'tcx>,
+    /// Index in the outer call's arguments of the receiver, when the companion calls a closure
+    /// or function parameter (`Vec::resize_with`) or reads the `LazyLock` that it points to.
     pub(super) receiver_arg: Option<usize>,
-    /// The companion calls the `fn() -> T` initializer of the `LazyLock` that argument
-    /// `receiver_arg` points to: the initializer of that `static`.
-    pub(super) lazy_static_init: bool,
+    /// The companion runs only while unwinding (the drop of the elements that hashbrown's rehash
+    /// leaves when the hasher panics).
+    pub(super) unwind_only: bool,
+}
+
+impl<'tcx> CompanionCall<'tcx> {
+    /// The call of the function item `def_id` with `args`, on the receiver argument
+    /// `receiver_arg`.
+    fn item(def_id: DefId, args: GenericArgs<'tcx>, receiver_arg: Option<usize>) -> Self {
+        Self {
+            callee: CompanionCallee::Item(def_id, args),
+            receiver_arg,
+            unwind_only: false,
+        }
+    }
+}
+
+/// The function that a companion call reaches.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CompanionCallee<'tcx> {
+    /// A function item with its arguments.
+    Item(DefId, GenericArgs<'tcx>),
+    /// The `fn() -> T` initializer (of this type) of the `LazyLock` that argument `receiver_arg`
+    /// points to: the initializer of that `static`.
+    LazyStaticInit(Ty<'tcx>),
+    /// A function pointer of this type that argument `receiver_arg` holds, alone or in an
+    /// `Option`.
+    FnPointer(Ty<'tcx>),
 }
 
 /// `<F as FnOnce<A>>::call_once` of the callable `f_ty` that `instance` takes, with the argument
@@ -268,12 +293,11 @@ pub(super) fn modeled_companion_callees<'tcx>(
                 && let Some(iter_trait) = tcx.get_diagnostic_item(sym::Iterator)
                 && let Some(next_fn) = assoc_named(tcx, iter_trait, "next")
             {
-                out.push(CompanionCall {
-                    def_id: next_fn,
-                    args: tcx.mk_args(&[iter_ty.into()]),
-                    receiver_arg: None,
-                    lazy_static_init: false,
-                });
+                out.push(CompanionCall::item(
+                    next_fn,
+                    tcx.mk_args(&[iter_ty.into()]),
+                    None,
+                ));
             }
         }
         CompanionKind::IntoIterNext { arg_idx } => {
@@ -283,12 +307,11 @@ pub(super) fn modeled_companion_callees<'tcx>(
                 && let Some(into_iter_trait) = tcx.get_diagnostic_item(sym::IntoIterator)
             {
                 if let Some(into_iter_fn) = assoc_named(tcx, into_iter_trait, "into_iter") {
-                    out.push(CompanionCall {
-                        def_id: into_iter_fn,
-                        args: tcx.mk_args(&[into_iter_ty.into()]),
-                        receiver_arg: None,
-                        lazy_static_init: false,
-                    });
+                    out.push(CompanionCall::item(
+                        into_iter_fn,
+                        tcx.mk_args(&[into_iter_ty.into()]),
+                        None,
+                    ));
                 }
                 if let Some(into_iter_assoc) = assoc_named(tcx, into_iter_trait, "IntoIter")
                     && let Some(iter_trait) = tcx.get_diagnostic_item(sym::Iterator)
@@ -297,29 +320,29 @@ pub(super) fn modeled_companion_callees<'tcx>(
                         normalize_projection(tcx, typing_env, into_iter_assoc, into_iter_ty)
                     && !is_pure_core_primitive_ty(tcx, iter_ty, 0)
                 {
-                    out.push(CompanionCall {
-                        def_id: next_fn,
-                        args: tcx.mk_args(&[iter_ty.into()]),
-                        receiver_arg: None,
-                        lazy_static_init: false,
-                    });
+                    out.push(CompanionCall::item(
+                        next_fn,
+                        tcx.mk_args(&[iter_ty.into()]),
+                        None,
+                    ));
                 }
             }
         }
         CompanionKind::FnMutArg { arg_idx, .. } => {
             let sig = instantiated_fn_sig(tcx, instance);
             if let Some(&f_ty) = sig.inputs().get(arg_idx)
-                && let Some(fn_mut_trait) = tcx.lang_items().fn_mut_trait()
-                && let Some(call_mut_fn) = assoc_named(tcx, fn_mut_trait, "call_mut")
+                && let Some((def_id, self_ty, args_ty)) =
+                    dyn_closure_call(tcx, f_ty).or_else(|| {
+                        let fn_mut_trait = tcx.lang_items().fn_mut_trait()?;
+                        let call_mut_fn = assoc_named(tcx, fn_mut_trait, "call_mut")?;
+                        Some((call_mut_fn, f_ty, tcx.types.unit))
+                    })
             {
-                let (self_ty, args_ty) =
-                    dyn_fn_mut_call(tcx, fn_mut_trait, f_ty).unwrap_or((f_ty, tcx.types.unit));
-                out.push(CompanionCall {
-                    def_id: call_mut_fn,
-                    args: tcx.mk_args(&[self_ty.into(), args_ty.into()]),
-                    receiver_arg: Some(arg_idx),
-                    lazy_static_init: false,
-                });
+                out.push(CompanionCall::item(
+                    def_id,
+                    tcx.mk_args(&[self_ty.into(), args_ty.into()]),
+                    Some(arg_idx),
+                ));
             }
         }
         CompanionKind::FnOnceArg { arg_idx } => {
@@ -327,12 +350,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
             if let Some(&f_ty) = sig.inputs().get(arg_idx)
                 && let Some((def_id, args)) = fn_once_call(tcx, instance, f_ty)
             {
-                out.push(CompanionCall {
-                    def_id,
-                    args,
-                    receiver_arg: Some(arg_idx),
-                    lazy_static_init: false,
-                });
+                out.push(CompanionCall::item(def_id, args, Some(arg_idx)));
             }
         }
         CompanionKind::LazyInit => {
@@ -341,12 +359,42 @@ pub(super) fn modeled_companion_callees<'tcx>(
             if let Some(f_ty) = instance.args.types().nth(1)
                 && let Some((def_id, args)) = fn_once_call(tcx, instance, f_ty)
             {
-                let lazy_static_init = f_ty.is_fn_ptr();
-                out.push(CompanionCall {
+                out.push(if f_ty.is_fn_ptr() {
+                    CompanionCall {
+                        callee: CompanionCallee::LazyStaticInit(f_ty),
+                        receiver_arg: Some(0),
+                        unwind_only: false,
+                    }
+                } else {
+                    CompanionCall::item(def_id, args, None)
+                });
+            }
+        }
+        CompanionKind::HashTableRehash {
+            hasher_arg,
+            drop_arg,
+        } => {
+            let sig = instantiated_fn_sig(tcx, instance);
+            if let Some(&hasher_ty) = sig.inputs().get(hasher_arg)
+                && let Some((def_id, self_ty, args_ty)) = dyn_closure_call(tcx, hasher_ty)
+            {
+                out.push(CompanionCall::item(
                     def_id,
-                    args,
-                    receiver_arg: lazy_static_init.then_some(0),
-                    lazy_static_init,
+                    tcx.mk_args(&[self_ty.into(), args_ty.into()]),
+                    Some(hasher_arg),
+                ));
+            }
+            if let Some(drop_arg) = drop_arg
+                && let Some(&drop_ty) = sig.inputs().get(drop_arg)
+                && let TyKind::Adt(option, option_args) = drop_ty.kind()
+                && tcx.is_diagnostic_item(sym::Option, option.did())
+                && let Some(fn_ty) = option_args.types().next()
+                && fn_ty.is_fn_ptr()
+            {
+                out.push(CompanionCall {
+                    callee: CompanionCallee::FnPointer(fn_ty),
+                    receiver_arg: Some(drop_arg),
+                    unwind_only: true,
                 });
             }
         }
@@ -370,26 +418,25 @@ pub(super) fn modeled_companion_callees<'tcx>(
                 && let Some(clone_trait) = tcx.get_diagnostic_item(sym::Clone)
                 && let Some(clone_fn) = assoc_named(tcx, clone_trait, "clone")
             {
-                out.push(CompanionCall {
-                    def_id: clone_fn,
-                    args: tcx.mk_args(&[elem_ty.into()]),
-                    receiver_arg: None,
-                    lazy_static_init: false,
-                });
+                out.push(CompanionCall::item(
+                    clone_fn,
+                    tcx.mk_args(&[elem_ty.into()]),
+                    None,
+                ));
             }
         }
     }
     out
 }
 
-/// The trait object and the argument tuple of the `FnMut::call_mut` of a `&mut dyn FnMut(A..)`
-/// parameter `f_ty`. The call is virtual: its resolution devirtualizes it to the type that the
-/// call site unsized to the trait object.
-fn dyn_fn_mut_call<'tcx>(
+/// The call method of the trait object of a `&dyn Fn(A..)` or `&mut dyn FnMut(A..)` parameter
+/// `f_ty` (`Fn::call` or `FnMut::call_mut`), the trait object, and the argument tuple. The call
+/// is virtual: its resolution devirtualizes it to the type that the call site unsized to the
+/// trait object.
+fn dyn_closure_call<'tcx>(
     tcx: TyCtxt<'tcx>,
-    fn_mut_trait: DefId,
     f_ty: Ty<'tcx>,
-) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
+) -> Option<(DefId, Ty<'tcx>, Ty<'tcx>)> {
     let TyKind::Ref(_, object_ty, _) = *f_ty.kind() else {
         return None;
     };
@@ -397,7 +444,19 @@ fn dyn_fn_mut_call<'tcx>(
         return None;
     };
     let principal = tcx.instantiate_bound_regions_with_erased(predicates.principal()?);
-    (principal.def_id == fn_mut_trait).then(|| (object_ty, principal.args.type_at(0)))
+    let lang = tcx.lang_items();
+    let method = if lang.fn_trait() == Some(principal.def_id) {
+        "call"
+    } else if lang.fn_mut_trait() == Some(principal.def_id) {
+        "call_mut"
+    } else {
+        return None;
+    };
+    Some((
+        assoc_named(tcx, principal.def_id, method)?,
+        object_ty,
+        principal.args.type_at(0),
+    ))
 }
 
 pub(super) fn has_alloc_free_marker(tcx: TyCtxt<'_>, def_id: DefId) -> bool {

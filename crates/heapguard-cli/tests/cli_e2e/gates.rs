@@ -131,6 +131,113 @@ pub fn calls_boxed_dyn_size(source: &dyn Source) -> usize {
     );
 }
 
+/// The hash map key types of `cli_companions_of_allocating_models`: more hasher closures than one
+/// callee has 1-CFA specializations (`MAX_SPECS_PER_NODE` of `heapguard-rustc`, 32).
+const HASHER_CLOSURES: usize = 40;
+
+/// napbat/heapguard#29: the element clones of `Vec::clone` and the steps of the iterator of
+/// `collect` join their caller with their unknowns, while the allocation of the model stays the
+/// primary witness. napbat/heapguard#30: the rehash of a hash map calls its hasher at the call
+/// site, so the growth of `HashMap::entry` stays complete for any number of hashers.
+#[test]
+fn cli_companions_of_allocating_models() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"companions\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let keys: Vec<String> = (0..HASHER_CLOSURES)
+        .map(|i| format!("K{i} count{i}"))
+        .collect();
+    fs::write(
+        root.join("src/lib.rs"),
+        format!(
+            r"use std::collections::HashMap;
+
+pub struct E(pub Box<dyn Fn() -> u8>);
+impl Clone for E {{
+    fn clone(&self) -> Self {{
+        let tag = (self.0)();
+        E(Box::new(move || tag))
+    }}
+}}
+
+pub fn dup(v: &Vec<E>) -> Vec<E> {{
+    v.clone()
+}}
+
+pub fn tags(v: &[E]) -> Vec<u8> {{
+    v.iter().map(|e| (e.0)()).collect()
+}}
+
+macro_rules! counts {{
+    ($($key:ident $count:ident),*) => {{$(
+        #[derive(PartialEq, Eq, Hash)]
+        pub struct $key(pub u64);
+        pub fn $count(m: &mut HashMap<$key, u64>, k: u64) {{
+            *m.entry($key(k)).or_insert(0) += 1;
+        }}
+    )*}};
+}}
+counts!({});
+",
+            keys.join(", ")
+        ),
+    )
+    .unwrap();
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "deep", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .args(["--format", "json"])
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "check failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let functions = report["crates"][0]["functions"].as_array().unwrap();
+    let function = |name: &str| {
+        functions
+            .iter()
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {report}"))
+    };
+
+    for (name, model_frame) in [
+        ("dup", "RawVec::with_capacity_in"),
+        ("tags", "FromIterator::from_iter"),
+    ] {
+        let entry = function(name);
+        assert_eq!(
+            entry["effects"]["incomplete"], true,
+            "`{name}` calls through `dyn Fn` in a companion of its model: {entry}"
+        );
+        assert!(
+            entry["primary_witness"]
+                .as_array()
+                .is_some_and(|frames| frames.iter().any(|frame| frame == model_frame)),
+            "the allocation of the model of `{name}` stays the primary witness: {entry}"
+        );
+        assert_eq!(
+            entry["unknown_witness"]["condition"], "unresolved dynamic dispatch",
+            "the unknown witness of `{name}` ends at the `dyn Fn` call: {entry}"
+        );
+    }
+
+    for i in 0..HASHER_CLOSURES {
+        let entry = function(&format!("count{i}"));
+        assert_eq!(
+            entry["effects"]["incomplete"], false,
+            "the rehash of `HashMap<K{i}, u64>` resolves its hasher: {entry}"
+        );
+    }
+}
+
 /// napbat/heapguard#4: a workspace member analyzed only as a dependency stays in the report of
 /// every run, and a quiet (`--format json`) run prints no warnings that cargo replays from an
 /// earlier run (here those of `ext`, a path dependency outside the workspace, which stays fresh).

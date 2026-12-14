@@ -136,6 +136,11 @@ pub struct CallEdge {
     /// (`hot_effects` leaves them out).
     #[serde(default)]
     pub is_cold: bool,
+    /// True if only the unknowns of the call join its caller: it is a companion call (an element
+    /// clone, a step of an iterator) of a modeled call at the same site whose allocation stands
+    /// for the allocations of the companion, so the witness of the site stays the model's.
+    #[serde(default)]
+    pub unknowns_only: bool,
 }
 
 /// Why the effects of a function are incomplete.
@@ -380,6 +385,7 @@ impl CallGraph {
             extended_effects: ExtendedEffects::empty(),
             refined_effect: None,
             is_cold: false,
+            unknowns_only: false,
         });
         self.outgoing[from.0 as usize].push(id);
         id

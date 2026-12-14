@@ -244,7 +244,38 @@ impl Query<'_> {
             );
         }
 
-        None
+        // The rehash: `reserve_rehash_inner(&mut self, alloc, additional, hasher, fallibility,
+        // layout, drop)` and `resize_inner(&mut self, alloc, capacity, hasher, fallibility,
+        // layout)` move the elements into a new table (larger, or smaller from `shrink_to`) and
+        // free the old one, `rehash_in_place(&mut self, hasher, size_of, drop)` within the table.
+        // Like the probes, a model calls the hasher at the call site, where its closure is known.
+        let rehash = |hasher_arg, drop_arg| CompanionKind::HashTableRehash {
+            hasher_arg,
+            drop_arg,
+        };
+        let grow = |companion| {
+            self.conditional_grow(
+                CollectionOp::HashTableRehash,
+                AbstractSize::Unknown,
+                AbstractPredicate::CapacityExhausted,
+            )
+            .implementation_specific()
+            .via(&[
+                "hashbrown::raw::RawTableInner::prepare_resize",
+                "allocator::allocate",
+            ])
+            .with_companion(companion)
+        };
+        match self.norm {
+            "hashbrown::raw::RawTableInner::reserve_rehash_inner" => Some(grow(rehash(3, Some(6)))),
+            "hashbrown::raw::RawTableInner::resize_inner" => Some(grow(rehash(3, None))),
+            "hashbrown::raw::RawTableInner::rehash_in_place" => Some(
+                self.free(CollectionOp::HashTableRehash)
+                    .implementation_specific()
+                    .with_companion(rehash(1, Some(3))),
+            ),
+            _ => None,
+        }
     }
 
     /// `Iterator::collect` and `FromIterator`.

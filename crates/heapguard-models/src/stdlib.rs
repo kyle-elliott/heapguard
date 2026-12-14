@@ -108,6 +108,10 @@ pub enum CollectionOp {
     /// A probe of a hash table for a key (hashbrown's `RawTableInner::find_inner`): never
     /// allocates and keeps the table.
     HashTableProbe,
+    /// The rehash of a hash table (hashbrown's `RawTableInner::reserve_rehash_inner`,
+    /// `resize_inner` and `rehash_in_place`): moves the elements into a new table or within the
+    /// table.
+    HashTableRehash,
     /// `VecDeque::new`: never allocates.
     VecDequeNew,
     /// `VecDeque::with_capacity`: allocates unless the capacity is zero.
@@ -177,6 +181,7 @@ impl CollectionOp {
             | Self::HashMapWithCapacity
             | Self::HashMapInsert
             | Self::HashTableProbe
+            | Self::HashTableRehash
             | Self::VecDequeNew
             | Self::VecDequeWithCapacity
             | Self::VecDequePush
@@ -245,13 +250,16 @@ pub enum ElemCloneSource {
     InputSliceElem(usize),
 }
 
-/// When the walk adds the companion call of a modeled call.
+/// How the effects of the companion call of a modeled call join the call. The walk always adds
+/// the companion: its unknowns (a `dyn` call, FFI) join in every case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompanionTiming {
-    /// When the model is allocation-free; otherwise the allocation of the model stands for the
-    /// call.
+    /// All its effects when the model is allocation-free; otherwise the allocation of the model
+    /// stands for its allocations (the element clones of `Vec::clone`), and only its unknowns
+    /// join.
     IfModelFree,
-    /// Also when abstract interpretation proves the outer call allocation-free (`Vec::resize`).
+    /// Also all its effects when abstract interpretation proves the outer call allocation-free
+    /// (`Vec::resize`).
     IfProvenFree,
     /// Always: the companion runs on the path where the model allocates (`Arc::make_mut` clones
     /// the shared payload into the block that it allocates).
@@ -291,6 +299,17 @@ pub enum CompanionKind {
     /// `LazyLock<T, F>` of parameter 0. A `fn() -> T` initializer is the one of the `static` that
     /// the argument points to.
     LazyInit,
+    /// hashbrown's rehash (`RawTableInner::reserve_rehash_inner`, `resize_inner`,
+    /// `rehash_in_place`): calls the hasher of each element, a `&dyn Fn(&mut RawTableInner, usize)
+    /// -> u64` parameter, through the trait object, which resolves to the closure that the call
+    /// site passes; while unwinding from a panic of the hasher, `rehash_in_place` calls the drop
+    /// function of the elements, an `Option<unsafe fn(*mut u8)>` parameter.
+    HashTableRehash {
+        /// Signature parameter index of the hasher.
+        hasher_arg: usize,
+        /// Signature parameter index of the drop function, when the call takes one.
+        drop_arg: Option<usize>,
+    },
     /// Invokes `<T as Clone>::clone` on the element type.
     ElemClone {
         /// Where to extract `T` from the call instance / signature.
@@ -306,6 +325,8 @@ impl CompanionKind {
     pub const fn timing(self) -> CompanionTiming {
         match self {
             Self::FnMutArg { timing, .. } | Self::ElemClone { timing, .. } => timing,
+            // The hasher runs where the rehash allocates the new table.
+            Self::HashTableRehash { .. } => CompanionTiming::Always,
             Self::None
             | Self::IteratorNext
             | Self::IntoIterNext { .. }

@@ -52,6 +52,21 @@ pub(super) struct CallSite<'a, 'tcx> {
     pub(super) spec_depth: usize,
 }
 
+/// How the companion calls of a modeled call join the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompanionJoin {
+    /// All their effects, ahead of the call: the model is allocation-free, or the companion runs
+    /// where the model allocates (`Arc::make_mut`).
+    Full,
+    /// All their effects when abstract interpretation proves the call allocation-free
+    /// (`Vec::resize`, `Vec::resize_with`, `Vec::extend_from_slice`), otherwise only their
+    /// unknowns.
+    FullIfProvenFree,
+    /// Only their unknowns, after the call: the allocation of the model stands for their
+    /// allocations (the element clones of `Vec::clone`, the steps of the iterator of `collect`).
+    UnknownsOnly,
+}
+
 /// The callee of a call.
 pub(super) struct Resolved<'tcx> {
     /// The function or functions that the call reaches.
@@ -64,12 +79,10 @@ pub(super) struct Resolved<'tcx> {
     pub(super) elem_size: AbstractSize,
     /// The auxiliary effects of the call itself.
     pub(super) extended: ExtendedEffects,
-    /// Callbacks, iterator steps, or element clones invoked by a modeled call whose own summary
-    /// is allocation-free or shrink-only.
-    pub(super) immediate_companions: Vec<CompanionCall<'tcx>>,
-    /// Callbacks or element clones to check if abstract interpretation proves the outer call
-    /// allocation-free (`Vec::resize`, `Vec::resize_with`, `Vec::extend_from_slice`).
-    pub(super) deferred_companions: Vec<CompanionCall<'tcx>>,
+    /// The callbacks, iterator steps, or element clones that a modeled call invokes.
+    pub(super) companions: Vec<CompanionCall<'tcx>>,
+    /// How `companions` join the call.
+    pub(super) companion_join: CompanionJoin,
 }
 
 impl Resolved<'_> {
@@ -81,8 +94,8 @@ impl Resolved<'_> {
             op: None,
             elem_size: AbstractSize::Unknown,
             extended,
-            immediate_companions: Vec::new(),
-            deferred_companions: Vec::new(),
+            companions: Vec::new(),
+            companion_join: CompanionJoin::Full,
         }
     }
 
@@ -104,8 +117,8 @@ impl Resolved<'_> {
             op: None,
             elem_size: AbstractSize::Unknown,
             extended,
-            immediate_companions: Vec::new(),
-            deferred_companions: Vec::new(),
+            companions: Vec::new(),
+            companion_join: CompanionJoin::Full,
         })
     }
 }
@@ -154,7 +167,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
     /// A call through a function pointer: its targets from `ReifyFnPointer`, `const` or
     /// `static` provenance (`LocalKey`, dispatch tables), or a 1-CFA parameter specialization.
-    fn resolve_fn_pointer(
+    pub(super) fn resolve_fn_pointer(
         &mut self,
         site: &CallSite<'_, 'tcx>,
         func: &Operand<'tcx>,
@@ -240,8 +253,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                         op: None,
                         elem_size: AbstractSize::Unknown,
                         extended,
-                        immediate_companions: Vec::new(),
-                        deferred_companions: Vec::new(),
+                        companions: Vec::new(),
+                        companion_join: CompanionJoin::Full,
                     };
                 }
             }
@@ -435,8 +448,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 op,
                 elem_size,
                 extended: ext,
-                immediate_companions: Vec::new(),
-                deferred_companions: Vec::new(),
+                companions: Vec::new(),
+                companion_join: CompanionJoin::Full,
             };
         }
 
@@ -618,21 +631,22 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 (Some(meta.op), meta.elem_size.clone(), meta.companion)
             });
 
-        let mut immediate_companions = Vec::new();
-        let mut deferred_companions = Vec::new();
+        let mut companions = Vec::new();
+        let mut companion_join = CompanionJoin::Full;
         let mut target = CallTarget::Direct(callee_node);
         if is_model_derived {
             if companion != CompanionKind::None {
                 let model_free =
                     local_effects.is_allocation_free() || !local_effects.may_allocate();
-                let timing = companion.timing();
-                if model_free || timing == CompanionTiming::Always {
-                    immediate_companions =
-                        modeled_companion_callees(self.tcx, callee_env, callee_inst, companion);
-                } else if timing == CompanionTiming::IfProvenFree {
-                    deferred_companions =
-                        modeled_companion_callees(self.tcx, callee_env, callee_inst, companion);
-                }
+                companion_join = match companion.timing() {
+                    CompanionTiming::IfProvenFree if !model_free => CompanionJoin::FullIfProvenFree,
+                    CompanionTiming::IfModelFree if !model_free => CompanionJoin::UnknownsOnly,
+                    CompanionTiming::IfModelFree
+                    | CompanionTiming::IfProvenFree
+                    | CompanionTiming::Always => CompanionJoin::Full,
+                };
+                companions =
+                    modeled_companion_callees(self.tcx, callee_env, callee_inst, companion);
             }
         } else if site.depth < self.max_call_depth {
             self.enqueue(
@@ -653,8 +667,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             op,
             elem_size,
             extended: ext,
-            immediate_companions,
-            deferred_companions,
+            companions,
+            companion_join,
         }
     }
 

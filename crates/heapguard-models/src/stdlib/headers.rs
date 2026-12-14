@@ -5,7 +5,8 @@ use super::{CollectionOp, Query, SemanticModelSummary};
 use crate::types::AbstractSize;
 
 /// The crates of which some functions have a model: `hashbrown` (the table behind the `HashMap` of
-/// the standard library and behind `indexmap`: the probes of its raw table), `http` and `tonic`.
+/// the standard library and behind `indexmap`: the probes and the rehash of its raw table), `http`
+/// and `tonic`.
 const MODELED_DEPENDENCIES: [&str; 3] = ["hashbrown", "http", "tonic"];
 
 /// Whether functions of the crate `krate` (other than the standard library) have models.
