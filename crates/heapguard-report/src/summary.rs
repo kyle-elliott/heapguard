@@ -94,7 +94,7 @@ pub fn render_effect_card(crate_name: &str, func: &FunctionReportEntry) -> Strin
         "    FFI:               {}",
         flag_label(ExtendedEffects::FFI)
     );
-    if !func.allocation_free && func.hot_allocation_free {
+    if !func.is_allocation_free(false) && func.is_allocation_free(true) {
         let _ = writeln!(out, "    Cold paths only:   {COLD_PATH_NOTE}");
     }
 

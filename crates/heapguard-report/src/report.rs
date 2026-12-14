@@ -66,9 +66,9 @@ pub struct FunctionReportEntry {
     #[serde(default)]
     /// The auxiliary effects of the function.
     pub extended_effects: ExtendedEffects,
-    /// The function provably neither allocates nor reallocates, and has no unknown effect. A
-    /// deallocation (the drop of an owned heap value) does not count, as for `--deny-alloc`;
-    /// `effects` shows it.
+    /// The function provably neither allocates nor reallocates, and has no unknown effect
+    /// ([`FunctionEffects::is_allocation_free`]). A deallocation (the drop of an owned heap value)
+    /// does not count, as for `--deny-alloc`; `effects` shows it.
     pub allocation_free: bool,
     /// True if the function allocates nothing outside cold paths (`--ignore-cold` gates on it).
     #[serde(default)]
@@ -108,7 +108,8 @@ pub struct UnknownWitness {
 }
 
 impl FunctionReportEntry {
-    /// Returns true if the function satisfies an allocation-free check under `ignore_cold`.
+    /// Returns true if the function satisfies an allocation-free check under `ignore_cold`, as
+    /// [`FunctionEffects::is_allocation_free`] decided it.
     #[must_use]
     pub const fn is_allocation_free(&self, ignore_cold: bool) -> bool {
         self.allocation_free || (ignore_cold && self.hot_allocation_free)
@@ -424,8 +425,8 @@ fn function_entry(
         is_local: node.is_local,
         effects: function.effects,
         extended_effects: function.extended_effects,
-        allocation_free: function.effects.is_alloc_and_realloc_free(),
-        hot_allocation_free: function.hot_effects.is_alloc_and_realloc_free(),
+        allocation_free: function.is_allocation_free(false),
+        hot_allocation_free: function.is_allocation_free(true),
         asserted_alloc_free,
         primary_witness,
         primary_witness_locations,

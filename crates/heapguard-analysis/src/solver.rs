@@ -101,16 +101,6 @@ pub struct FunctionSummary {
     pub is_cached_summary: bool,
 }
 
-impl FunctionSummary {
-    /// Returns true when the function neither allocates nor reallocates and has no unknown
-    /// effect (considering only hot paths if `ignore_cold` is set); deallocation does not count.
-    #[must_use]
-    pub fn is_allocation_free(&self, ignore_cold: bool) -> bool {
-        self.effects.is_alloc_and_realloc_free()
-            || (ignore_cold && self.hot_effects.is_alloc_and_realloc_free())
-    }
-}
-
 /// Configuration for the interprocedural fixed-point solver.
 #[derive(Debug, Clone)]
 pub struct SolverConfig {

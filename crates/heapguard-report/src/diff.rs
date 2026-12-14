@@ -216,7 +216,9 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
                 let sb = b_sites.get(fn_name).copied().unwrap_or(0);
                 let sa = a_sites.get(fn_name).copied().unwrap_or(0);
 
-                if bf.allocation_free && !af.allocation_free {
+                let (was_free, is_free) =
+                    (bf.is_allocation_free(false), af.is_allocation_free(false));
+                if was_free && !is_free {
                     let kind = if af.effects.may.allocates_or_reallocates() {
                         Some(FunctionDiffKind::BecameAllocating)
                     } else if af.effects.incomplete {
@@ -234,7 +236,7 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
                             primary_witness: af.primary_witness.clone(),
                         });
                     }
-                } else if !bf.allocation_free && af.allocation_free {
+                } else if !was_free && is_free {
                     improvements.push(FunctionDiff {
                         crate_name: label.clone(),
                         function: af.display_name.clone(),
