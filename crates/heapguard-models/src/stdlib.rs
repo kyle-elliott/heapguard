@@ -49,11 +49,13 @@ pub enum CollectionOp {
     VecResize,
     /// `Vec::reserve`: grows when the spare capacity is short.
     VecReserve,
-    /// `Vec::clear`: keeps the buffer.
+    /// The `clear` of a `Vec`, `String`, `VecDeque` or hash table: empties the buffer and keeps
+    /// it.
     VecClear,
     /// `Vec::pop`: never allocates.
     VecPop,
-    /// `Vec::truncate`: keeps the buffer.
+    /// The `truncate(len)` of a `Vec`, `String` or `VecDeque`: shortens the buffer to `len` items
+    /// (bytes of a `String`) and keeps it.
     VecTruncate,
     /// `Vec::clone`: allocates a buffer of the same length.
     VecClone,
@@ -76,8 +78,6 @@ pub enum CollectionOp {
     StringReserve,
     /// `String::clone`: allocates a buffer of the same length.
     StringClone,
-    /// `String::clear`: keeps the buffer.
-    StringClear,
     /// `str::repeat`: allocates the repeated string.
     StringRepeat,
     /// `Box::new`: allocates unless the payload is zero-sized.
@@ -146,7 +146,6 @@ impl CollectionOp {
     pub const fn prevents_branching_loop_collapse(self) -> bool {
         match self {
             Self::VecClear
-            | Self::StringClear
             | Self::VecPop
             | Self::VecTruncate
             | Self::VecResize
@@ -221,7 +220,6 @@ impl CollectionOp {
                 | Self::StringPush
                 | Self::StringPushStr
                 | Self::StringReserve
-                | Self::StringClear
         )
     }
 
@@ -681,6 +679,17 @@ impl Query<'_> {
         let elem_size = fixed_elem_size.unwrap_or_else(|| self.elem_size());
         self.conditional_grow(op, elem_size, AbstractPredicate::CapacityExhausted)
             .via(via)
+    }
+
+    /// `clear` and `truncate` of a buffer (`Vec`, `String`, `VecDeque`, a hash table), which
+    /// shorten it and keep it: the one selection of their operations.
+    fn shorten(&self) -> SemanticModelSummary {
+        let op = if self.norm.ends_with("::truncate") {
+            CollectionOp::VecTruncate
+        } else {
+            CollectionOp::VecClear
+        };
+        self.free(op)
     }
 
     /// Unified `shrink_to_fit` / `shrink_to` model for `Vec` and `VecDeque`.

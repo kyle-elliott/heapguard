@@ -565,7 +565,7 @@ fn handle_collection_call(
         CollectionOp::VecReserve | CollectionOp::StringReserve | CollectionOp::HashMapReserve => {
             handle_reserve(call, env, refinements);
         }
-        CollectionOp::VecClear | CollectionOp::StringClear => {
+        CollectionOp::VecClear => {
             if let Some(vec_state) = env.vec_mut(receiver) {
                 vec_state.clear();
             }

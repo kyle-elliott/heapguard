@@ -108,12 +108,7 @@ impl Query<'_> {
             "alloc::collections::vec_deque::VecDeque::clear"
                 | "alloc::collections::vec_deque::VecDeque::truncate"
         ) {
-            let op = if self.norm.ends_with("truncate") {
-                CollectionOp::VecTruncate
-            } else {
-                CollectionOp::VecClear
-            };
-            return Some(self.free(op));
+            return Some(self.shorten());
         }
 
         if matches!(
@@ -221,7 +216,7 @@ impl Query<'_> {
             "std::collections::hash::map::HashMap::clear"
                 | "std::collections::hash::set::HashSet::clear"
         ) {
-            return Some(self.free(CollectionOp::VecClear));
+            return Some(self.shorten());
         }
 
         // The probe loops of every lookup and insertion: `(&self, hash, eq: &mut dyn FnMut(usize)

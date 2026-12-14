@@ -60,7 +60,7 @@ impl Query<'_> {
         if self.norm == "alloc::string::String::clear"
             || self.norm == "alloc::string::String::truncate"
         {
-            return Some(self.free(CollectionOp::StringClear));
+            return Some(self.shorten());
         }
 
         if matches!(

@@ -31,6 +31,15 @@ fn iterator_collect_dependent(slice: &[u64]) -> Vec<u64> {
     slice.iter().copied().collect()
 }
 
+/// `truncate(2)` keeps two bytes: the three of the second `push_str` exceed the capacity.
+fn push_str_after_string_truncate() -> String {
+    let mut s = String::with_capacity(4);
+    s.push_str("abcd");
+    s.truncate(2);
+    s.push_str("xyz");
+    s
+}
+
 fn main() {
     let _ = bounded_vec_loop_then_overflow();
     let s = String::new();
@@ -38,4 +47,5 @@ fn main() {
     cow_owned_is_free();
     cow_borrowed_allocates();
     let _ = iterator_collect_dependent(&[1, 2, 3]);
+    let _ = push_str_after_string_truncate();
 }

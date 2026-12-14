@@ -566,7 +566,6 @@ fn extract_collection_call_args<'tcx>(
         | CollectionOp::HashMapInsert
         | CollectionOp::VecClear
         | CollectionOp::VecPop
-        | CollectionOp::StringClear
         | CollectionOp::CowToMut
         | CollectionOp::CowIntoOwned => {
             let recv = args.first().and_then(|a| operand_local(&a.node));

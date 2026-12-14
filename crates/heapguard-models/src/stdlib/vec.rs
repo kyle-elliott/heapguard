@@ -62,12 +62,7 @@ impl Query<'_> {
         }
 
         if self.norm == "alloc::vec::Vec::clear" || self.norm == "alloc::vec::Vec::truncate" {
-            let op = if self.norm.ends_with("truncate") {
-                CollectionOp::VecTruncate
-            } else {
-                CollectionOp::VecClear
-            };
-            return Some(self.free(op));
+            return Some(self.shorten());
         }
 
         if matches!(
