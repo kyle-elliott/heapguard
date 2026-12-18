@@ -21,7 +21,7 @@ jobs:
     env:
       MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Without arguments, rustup installs the toolchain and components of rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -29,8 +29,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-binstall
-      - run: cargo binstall --no-confirm --locked dylint-link@6.4.0
-      - uses: jdx/mise-action@v2
+      - run: cargo binstall --no-confirm --locked dylint-link@6.7.0
+      - uses: jdx/mise-action@v5
       - run: mise run ci
 
   install:
@@ -41,7 +41,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - if: runner.os != 'Windows'
         run: sh ./install.sh

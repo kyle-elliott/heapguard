@@ -16,7 +16,7 @@ export RUSTUP_TOOLCHAIN
 toolchain=$(basename "$(dirname "$(dirname "$(rustup which rustc --toolchain "$channel")")")")
 
 if ! command -v dylint-link >/dev/null 2>&1; then
-    cargo install dylint-link --version 6.4.0 --locked
+    cargo install dylint-link --version 6.7.0 --locked
 fi
 
 # In the workspace, so its `.cargo/config.toml` (the `dylint-link` linker) applies.

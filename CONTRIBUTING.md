@@ -14,7 +14,7 @@ The workspace builds with the nightly of [`rust-toolchain.toml`](rust-toolchain.
 linker of `.cargo/config.toml`) links the lint library.
 
 ```bash
-cargo install dylint-link --version 6.4.0 --locked
+cargo install dylint-link --version 6.7.0 --locked
 cargo build --workspace
 cargo nextest run --workspace
 mise run lint   # formatting and Clippy, as the pre-push hooks of prek.toml
@@ -66,9 +66,10 @@ independent of the compiler's private API:
 Only the three compiler crates declare `#![feature(rustc_private)]` and an `extern crate` for each
 compiler crate they use.
 
-The driver is built from this workspace, not by Dylint's driver builder: that one builds
-`dylint_driver` 6.4.0 from crates.io, which does not compile on the pinned nightly (it names the
-private `rustc_session::config::ErrorOutputType`).
+The driver is built from this workspace (`heapguard-driver`) with the Dylint revision of
+`Cargo.toml`, not by Dylint's driver builder, which builds the crates.io release of
+`dylint_driver`: the driver and the lint library come from one Dylint version and one toolchain,
+and an install needs no `cargo-dylint`.
 
 [docs/reference.md](docs/reference.md) describes what the analysis resolves and how
 `cargo heapguard` runs the compiler.

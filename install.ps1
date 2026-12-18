@@ -15,7 +15,7 @@ $env:RUSTUP_TOOLCHAIN = $channel
 $toolchain = Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent (rustup which rustc --toolchain $channel)))
 
 if (-not (Get-Command dylint-link -ErrorAction SilentlyContinue)) {
-    cargo install dylint-link --version 6.4.0 --locked
+    cargo install dylint-link --version 6.7.0 --locked
 }
 
 # In the workspace, so its `.cargo/config.toml` (the `dylint-link` linker) applies.

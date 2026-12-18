@@ -475,10 +475,11 @@ mod tests {
     use std::process::Command;
     use std::sync::Once;
 
-    /// Points Dylint at the workspace's `heapguard-driver`. Dylint's driver builder would build
-    /// `dylint_driver` from crates.io, which does not compile on the pinned nightly; it takes a
-    /// driver that is already in `$DYLINT_HOME/drivers/<toolchain>/` instead. That directory is
-    /// under the target directory, so the tests leave `~/.dylint_drivers` alone.
+    /// Points Dylint at the workspace's `heapguard-driver`, the driver that `cargo-heapguard`
+    /// runs, instead of one that Dylint's driver builder would build from the crates.io release
+    /// of `dylint_driver`: Dylint takes a driver that is already in
+    /// `$DYLINT_HOME/drivers/<toolchain>/`. That directory is under the target directory, so the
+    /// tests leave `~/.dylint_drivers` alone.
     fn use_workspace_driver() {
         static DRIVER: Once = Once::new();
         DRIVER.call_once(|| {
