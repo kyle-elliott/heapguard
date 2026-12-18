@@ -10,6 +10,22 @@
   calls keep the `FFI` extended effect. A `libc` function that may allocate (`sysconf`, `dlsym`,
   `localtime_r`, `getaddrinfo`, `strdup`, `opendir`) stays unknown, and so does every `libc`
   function on other targets (#56).
+- More functions of the standard library that ship without MIR have reviewed effects instead of
+  being opaque unknowns. Allocation-free: cloning a descriptor (`BorrowedFd::try_clone_to_owned`,
+  `OwnedFd::try_clone`), `as_fd`, the reads and writes of `UnixStream`, `TcpStream`, `UdpSocket`,
+  `UnixDatagram` and `Stdin` (`read_buf`, `read_vectored`, `write_vectored`, ...), socket options
+  and addresses, `UnixStream::shutdown`, `File::stream_position`, `Metadata::accessed` and
+  `created`, the getters of `Command` (`get_program`, `get_args`, ...), the capacity overflow
+  error of the hash tables (`hashbrown`'s `Fallibility::capacity_overflow`), and the `Display`
+  and `Debug` of `std` types that only write to the formatter (the standard streams, sockets,
+  `Child`, `CString`, `StripPrefixError`, `VarError`, ...). Allocating: `SplitPaths::next`,
+  `set_var` and `remove_var` (`setenv`/`unsetenv`), `env::vars`, `thread::spawn` (`Thread::new`,
+  the native thread, the spawn hooks), `Stdin::read_line` and `read_to_end`,
+  `os::unix::fs::symlink`, `CommandExt::pre_exec`, `CString::from(&CStr)` and the `Debug` of a
+  `File`, which reads the path of its descriptor. The model of `thread::spawn` does not see what
+  the hooks of the unstable `thread::add_spawn_hook` run (libtest registers one). A `no_std`
+  crate whose dependency prints with `eprintln!` no longer has an opaque `std::io::stdio::_eprint`:
+  the models also apply to the items of `std::io` printed by their defining module (#58).
 
 ## 0.1.1 (2026-12-18)
 

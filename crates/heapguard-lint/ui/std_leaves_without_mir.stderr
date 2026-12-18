@@ -1,0 +1,58 @@
+warning: Transitive allocation · 2 call edges
+  --> $DIR/std_leaves_without_mir.rs:41:5
+   |
+LL |     std::env::split_paths(value).count()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           count_paths()
+             └─ <std::env::SplitPaths<'_> as std::iter::Iterator>::count()
+                  └─ <std::env::SplitPaths<'_> as std::iter::Iterator>::fold::<usize, {closure@<std::env::SplitPaths<'_> as std::iter::Iterator>::count::{closure#0}}>()
+                       └─ <std::env::SplitPaths<'_> as std::iter::Iterator>::next()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/std_leaves_without_mir.rs:46:14
+   |
+LL |     unsafe { std::env::set_var(key, value) }
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           set()
+             └─ std::env::set_var::<&str, &str>()
+                  └─ std::sys::env::unix::setenv()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/std_leaves_without_mir.rs:51:13
+   |
+LL |     let _ = std::thread::spawn(|| ()).join();
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           spawn_and_join()
+             └─ std::thread::spawn::<{closure@$DIR/std_leaves_without_mir.rs:51:32: 51:34}, ()>()
+                  └─ std::thread::B$DIRlder::spawn_unchecked::<{closure@$DIR/std_leaves_without_mir.rs:51:32: 51:34}, ()>()
+                       └─ std::thread::lifecycle::spawn_unchecked::<'_, {closure@$DIR/std_leaves_without_mir.rs:51:32: 51:34}, ()>()
+                            └─ std::thread::Thread::new()
+                                 └─ alloc::sync::Arc::new()
+                                      └─ allocator::allocate()
+
+warning: Potential allocation · input-dependent
+  --> $DIR/std_leaves_without_mir.rs:56:5
+   |
+LL |     fmt::Debug::fmt(file, f)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           debug_file()
+             └─ <std::fs::File as std::fmt::Debug>::fmt()
+                  └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: 4 warnings emitted
+

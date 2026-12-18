@@ -141,8 +141,8 @@ impl Query<'_> {
         None
     }
 
-    /// `HashMap<K, V>` and `HashSet<T>` construction and growth, and the probes of hashbrown's
-    /// table for a key.
+    /// `HashMap<K, V>` and `HashSet<T>` construction and growth, the probes of hashbrown's table
+    /// for a key, and the errors of its growth.
     pub(super) fn hash_maps(&self) -> Option<SemanticModelSummary> {
         if matches!(
             self.norm,
@@ -219,6 +219,18 @@ impl Query<'_> {
                     timing: CompanionTiming::IfModelFree,
                 },
             ));
+        }
+
+        // The errors of a failed growth: `Fallibility::capacity_overflow` returns
+        // `TryReserveError::CapacityOverflow` or panics with a fixed message, `alloc_err` returns
+        // `TryReserveError::AllocError` or calls `handle_alloc_error`. The copy of the standard
+        // library ships without their MIR.
+        if matches!(
+            self.norm,
+            "hashbrown::raw::Fallibility::capacity_overflow"
+                | "hashbrown::raw::Fallibility::alloc_err"
+        ) {
+            return Some(Self::free(CollectionOp::ZeroAllocMove));
         }
 
         // The rehash: `reserve_rehash_inner(&mut self, alloc, additional, hasher, fallibility,
