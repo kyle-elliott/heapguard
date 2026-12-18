@@ -1,0 +1,330 @@
+# HeapGuard reference
+
+The precise meaning of HeapGuard's results, the rules of its gates and assumptions, its outputs,
+what the analysis resolves, and how `cargo heapguard` runs the compiler. The
+[README](../README.md) shows how to use it.
+
+## What a result means
+
+### Allocation-free
+
+An allocation-free function neither allocates nor reallocates on any path, and has no unknown
+effect. A deallocation (the drop of an owned heap value) does not count: it fails neither
+`--assert-alloc-free` nor `--deny-alloc`. The `heap_deallocation` lint (`allow` by default) reports
+it, and the JSON report keeps it in the `effects` of the function.
+
+The entry of an `async fn` (or `gen fn`) holds the effects of its body too: the item only builds
+the future, and the body (`name::{closure#0}`, which keeps an entry of its own) runs when the
+future is polled. So `--assert-alloc-free name` checks the body.
+
+### Cold effects
+
+A **cold** effect runs only on the way to a panic or an `Err` return: `return Err(format!(..))`
+(in an `async fn` too), the error a `?` returns, `Poll::Ready(Err(..))` of a `Future::poll`, the
+closures of `ok_or_else`/`map_err` (a local closure that only cold calls reach is cold as a whole,
+its own diagnostics included), the message of a `panic!`. A call that only a
+`core::hint::cold_path()` reaches is cold, and so is a call of a `#[cold]` function, in crates
+outside the standard library. The standard library's `#[cold]` functions and hints are not: they
+mark the amortized growth of collections and the large-input branch of the sort, which a hot path
+pays.
+
+Cold diagnostics carry the note `cold path`, the JSON report marks them `"cold": true` and gives
+each function `hot_allocation_free`. `--ignore-cold` (`ignore_cold = true` in `heapguard.toml`)
+drops them from the report and from `--deny-alloc`, and the allocation-free assertions check
+`hot_allocation_free`.
+
+### Unknown effects
+
+A call whose effects HeapGuard cannot resolve is a `heap_unknown_effect`, and the function that
+makes it has `effects.incomplete`: a `dyn` call that neither the local code, the privacy of the
+trait nor `--closed-world` resolves, a trait method of a type parameter in a generic body, a
+function pointer that no immutable static table holds, foreign code, a dependency without MIR
+(`--mode fast` or `cached`), or a call past `--max-depth`. An incomplete function also carries
+`unknown_witness` in the JSON report: the frames and locations of the shortest path to a call whose
+effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`). Its primary
+witness shows a known allocation first, so the effect card of a failed assertion prints both. When
+the unknown lies in another crate below a known allocation of its summary, the path ends at that
+crate's function, whose own entry names the call.
+
+`--no-unknown` leaves `heap_unknown_effect` diagnostics out of the report and `--deny-alloc`; it
+makes no function allocation-free.
+
+### Polymorphic bodies
+
+A polymorphic body whose only unknowns are calls through its type parameters (`s.put(2)` in
+`fn total<S: Store>(s: &S)`) has `"incomplete_reason": "type_parameter"` in the JSON report; other
+incomplete functions have `"unresolved"`. The assertions check such a body through its monomorphic
+instances that the run analyzed, in its own crate and in the crates that call it (the report of a
+crate lists its instances of other crates' bodies under `instances`; that takes the summary caches
+of `--mode cached` or `--mode deep`): `--assert-alloc-free total` passes when each instance passes,
+such as `total::<Mem>`, and fails when one may allocate or when there is none. This trusts the
+closed world of the workspace: a crate outside it may instantiate the body with another type.
+
+### Witnesses
+
+Witnesses in the JSON report (`witness_locations`, `primary_witness_locations`) and in the effect
+cards of failed assertions give the source location (`file:line:col`) of each frame: where it calls
+the next one, also in the frames of another workspace crate that a summary cache brings in.
+
+## Gates
+
+| Form | Checks |
+| --- | --- |
+| `--assert-alloc-free <path>`, `assert_alloc_free` | One function |
+| `--assert-alloc-free-prefix <path>`, `assert_alloc_free_prefix` | The functions at and below a path (whole `::` segments): a module or a type |
+| `/// @heapguard:alloc_free` or `#[doc(alias = "heapguard::alloc_free")]` on a function | That function, on every `check` |
+| `--deny-alloc`, `deny_alloc` | Every allocation and unknown diagnostic of the analyzed crates |
+
+`--assert-alloc-free` names one function by its whole path as the report shows it
+(`parser::Frame::decode`, `<Heap as Source>::size`), optionally after its crate name
+(`my_crate::parser::Frame::decode`), with or without generic arguments (`Disassembler::decode_at`
+names `Disassembler::<A, D>::decode_at::<S>`). `Instruction::operand` does not name
+`Instruction::operands_at_length`, and a path that names no function fails the check. `inspect`
+matches substrings.
+
+`check` evaluates every gate, prints the effect card and the witness of each failure, and exits
+with 1 when one fails.
+
+## Assumptions
+
+### Trusted callees
+
+`--assume-alloc-free` (`assume_alloc_free` in `heapguard.toml`) treats callees as allocation-free
+without checking them; it overrides the models of the standard library:
+
+```bash
+# Every call of a function (a path, or the end of one after `::`), such as an FFI function
+cargo heapguard check --assume-alloc-free fast_c_hash --assert-alloc-free call_ffi
+# One generic instance, as witnesses name it
+cargo heapguard check --assume-alloc-free "<std::str::Chars<'_> as std::iter::Iterator>::collect::<std::string::String>"
+# The calls that one function makes itself
+cargo heapguard check --assume-alloc-free 'Iterator::collect@decode::processor_dependent'
+# The calls whose expression spans a line of a file (the end of its path)
+cargo heapguard check --assume-alloc-free 'collect@src/decode.rs:212'
+```
+
+A rule after `@` trusts only those calls of the callee: the callee keeps its effects everywhere
+else. A rule without `@` also replaces the effects of the function itself, so `inspect` of a
+trusted function shows none; analyze with a configuration without the rule to see them.
+
+### Closed world
+
+`--closed-world` (`closed_world = true`) resolves a `dyn` call of a trait that a workspace member
+defines through the implementations of that trait in the workspace; the traits of dependencies stay
+open, as crates outside the workspace may implement them. `--open-trait` (`open_traits`) keeps
+traits open: its path matches whole `::` segments anywhere in the path of a trait method, so
+`Codec` keeps every method of `codec::Codec` and of `plugin::Codec` open but none of `Codecs`, and
+`Codec::encode` keeps only that method open.
+
+```bash
+cargo heapguard check --closed-world --workspace
+cargo heapguard check --closed-world --open-trait Plugin --workspace
+```
+
+## Outputs
+
+### Effect card (`inspect`, failed assertions)
+
+```text
+heapguard_analysis::solver::solve
+
+Effects:
+    Heap allocation:   May
+    Heap reallocation: May
+    Heap deallocation: May
+    Atomics:           None
+    Locks:             None
+    Blocking:          None
+    Panic:             May
+    I/O:               None
+    FFI:               None
+
+Primary allocation witness:
+    solver::solve()
+      └─ std::boxed::Box::<[witness::WitnessFrame; 1]>::new_uninit()
+           └─ alloc::alloc::exchange_malloc()
+                └─ allocator::allocate()
+```
+
+`inspect --json` prints the report entries of the matching functions.
+
+### JSON report
+
+`check --format json -o <file>` writes `{"schema_version", "crates": [...]}`, one report per crate
+with its `functions`, its `instances` of other crates' generic functions, and its `diagnostics`.
+The fields, with jq recipes, are listed in
+[`skills/heapguard/references/report-json.md`](../skills/heapguard/references/report-json.md).
+
+### Hotspots
+
+`hotspots` ranks the functions by their allocation diagnostics, with the `Direct`, `Cond` and
+`Trans` columns of the summary and the most call edges to an allocation (`Depth`). A function with
+more diagnostics ranks first; a tie goes to the one with more allocations in itself
+(`direct + cond`), then by crate and function name. `--format json` writes the rows as an array of
+`{crate_name, is_bin, function, sites, direct, cond, trans, max_call_edges}`, where `sites` is
+`direct + cond + trans`.
+
+### Diff
+
+`diff before.json after.json` compares two reports per crate and lists the functions that became
+allocating or unknown or gained allocation sites (`regressions`), and those that became
+allocation-free or lost sites (`improvements`). `--format json` writes them;
+`--fail-on-regression` exits with 1 when there is a regression. Produce both reports with one
+version of HeapGuard, or the diff mixes changes of the analysis into changes of the code.
+
+### SARIF
+
+`check --format sarif -o <file>` writes SARIF 2.1.0 for code-scanning tools.
+
+### Doctor
+
+`doctor` resolves the toolchain, the lint library and the Dylint driver as an analysis does,
+reports each part, a failed one with its error, and exits with 1 when one does not resolve. In the
+JSON report, `toolchain.source` tells where the toolchain comes from: `env` (`HEAPGUARD_TOOLCHAIN`),
+`lint_library` (the lint library installed beside `cargo-heapguard`) or `default` (`nightly`);
+`toolchain.name` is the full name when `rustup` resolves it, else the requested one. A part that
+does not resolve has a null `path` (`rustc` for the toolchain) and its `error`:
+
+```json
+{
+  "ok": true,
+  "version": "0.1.0 (15b2c85282c3 2026-12-14)",
+  "toolchain": {
+    "name": "nightly-2026-12-07-x86_64-unknown-linux-gnu",
+    "source": "lint_library",
+    "rustc": "/home/me/.rustup/toolchains/nightly-2026-12-07-x86_64-unknown-linux-gnu/bin/rustc",
+    "error": null
+  },
+  "lint_library": {
+    "path": "/home/me/.cargo/bin/libheapguard_lint@nightly-2026-12-07-x86_64-unknown-linux-gnu.so",
+    "error": null
+  },
+  "driver": {
+    "path": "/home/me/.dylint_drivers/nightly-2026-12-07-x86_64-unknown-linux-gnu/dylint-driver",
+    "error": null
+  }
+}
+```
+
+## The analysis
+
+HeapGuard analyzes `rustc` MIR over the call graph of concrete monomorphized instances, and
+summarizes each function bottom-up over the strongly connected components of that graph.
+
+- **Monomorphization-aware interprocedural analysis**: `fn duplicate<T: Clone>(x: &T) -> T` is
+  proven allocation-free for `duplicate::<u64>` and `duplicate::<Arc<u64>>`, while
+  `duplicate::<String>` and `duplicate::<Box<u64>>` are flagged with full monomorphized witnesses.
+  The generic body itself (`duplicate::<T>`) is not allocation-free: its `<T as Clone>::clone` may
+  run any implementation, so it is `heap_unknown_effect` unless the privacy of the trait or
+  `--closed-world` resolves it.
+- **Zero-sized types and empty collections**: `Box::new(())`, `Vec::new()`,
+  `Vec::with_capacity(0)`, `HashMap::default()` and `Arc::clone(&a)` are proven allocation-free,
+  and so is the drop of a buffer that never allocated (a `Vec::new()` without a push).
+- **Abstract interpretation of conditional allocations**:
+  - Tracks constant integers, `Vec` / `String` / `VecDeque` length and capacity intervals,
+    relational `len < capacity` invariants, counted `for _ in start..end` / `start..=end` loops,
+    string-literal byte lengths in `String::push_str`, and `Cow::Borrowed`/`Owned` discriminants.
+  - Proves `let mut v = Vec::with_capacity(128); for i in 0..128 { v.push(i); }` allocation-free
+    while flagging a subsequent `v.push(128)` as `Conditional allocation · capacity exhausted
+    (128/128)`.
+  - Tracks capacities that come from runtime values: after `Vec::with_capacity(n)` (or
+    `reserve(n)`, `reserve_exact(n)`, also on a `&mut Vec`), at most one push for each item of a
+    loop over `0..n` is proven allocation-free; so is a loop over `xs` (also through `iter`,
+    `enumerate`, `filter`, `map`, `take`, ...) after `with_capacity(xs.len())` or
+    `reserve(xs.len())`, and `extend_from_slice(xs)` after `reserve(xs.len())`. A second push for
+    an item, a push after the loop, or a loop over `0..n + 1` stays `capacity exhausted`.
+  - Proves `let mut s = String::with_capacity(16); s.push_str("hello"); s.push_str(" world");`
+    allocation-free while flagging `s.push_str("overflow!")` as `Conditional allocation · capacity
+    exhausted (20 > 16)`.
+- **Local devirtualization and constant function pointers**: resolves `let f: fn() = helper; f();`
+  and local `&Concrete as &dyn Trait` coercions before falling back to `heap_unknown_effect`.
+- **Function-pointer tables in immutable statics**: a call through a function pointer read from a
+  `static` or `const` table (arrays, slices, structs, `Option<fn>`, also of another crate and
+  through the references, structs and closures that carry the table into other functions) resolves
+  to the functions of its evaluated initializer. A `static mut`, a `static` with interior
+  mutability, or a local table that a mutable borrow may rewrite stays `heap_unknown_effect`, and
+  so does a table of more than `--max-fn-targets` functions (64 by default; `max_fn_targets` in
+  `heapguard.toml`).
+- **Cross-crate summary caching**: per-crate summaries, keyed by the compiler-canonical `DefPath`
+  (the same across `pub use` re-exports), let `--mode cached` resolve calls into other workspace
+  crates without `-Zalways-encode-mir`.
+- **Diagnostics at the source**: macro calls like `format!()` and `vec![]` give one diagnostic at
+  the macro invocation, and `#[derive(...)]` implementations are left out unless
+  `--include-derives` asks for them. Panic and unwind cleanup paths are left out unless
+  `--include-unwind` asks for them.
+
+### Limitations
+
+HeapGuard reports allocation effects of the source and MIR, not the allocator calls of the
+optimized machine code. LLVM may remove a heap allocation, and foreign code or a dependency whose
+MIR is not available can have effects that MIR does not show; HeapGuard marks those conservatively
+as `heap_unknown_effect`.
+
+## How `cargo heapguard` runs
+
+### Modes
+
+| Mode | Sees |
+| --- | --- |
+| `fast` | The MIR of each crate, the MIR that its dependencies happen to export, and the models of the standard library, in one pass |
+| `cached` (default) | The workspace crates in dependency order, each with the summaries of the workspace crates it calls |
+| `deep` | As `cached`, after a rebuild with `-Zalways-encode-mir`, so the MIR of every dependency |
+
+### Files
+
+`cargo heapguard` builds in `<cargo target dir>/heapguard` (`--target-dir` moves it):
+
+| Path | Content |
+| --- | --- |
+| `reports/<crate>.report.json` | The report of each crate of the last run; each run deletes the directory first |
+| `cache/` | The summary caches of the crates |
+| `run_config.json` | The options of the last run, which the lint reads |
+| `workspace_cha.json` | The index of trait implementations of `--closed-world` |
+| `std/`, `deep/` | The build directories of the modes |
+
+Two runs in one target directory at a time overwrite each other's reports. A run fails when a
+selected package wrote no report, so a gate never passes without data.
+
+### Toolchain, lint library and driver
+
+The lint links to the `rustc_driver` of the nightly pinned in
+[`rust-toolchain.toml`](../rust-toolchain.toml) and loads into no other. `cargo heapguard` runs the
+toolchain of the lint library installed beside it (`heapguard_lint@<toolchain>`; override with
+`HEAPGUARD_TOOLCHAIN`) with that toolchain's own `cargo` and `rustc`, whatever a version manager
+such as mise sets in `RUSTUP_TOOLCHAIN`, and without a configured `rustc-wrapper` (sccache would
+replay cached outputs instead of running the lint).
+
+It takes the lint library from `HEAPGUARD_LINT_LIB`, else from beside the executable or the
+`release` and `debug` directories next to it; the driver from beside the executable or those
+directories, else from `$DYLINT_HOME/drivers/<toolchain>/`, else from
+`~/.dylint_drivers/<toolchain>/`. `--lint-lib` and `--driver` name them explicitly.
+
+The install scripts install the pinned nightly with `rustc-dev` and `llvm-tools-preview`, install
+`dylint-link` when it is missing, and install `cargo-heapguard` and the lint library into
+`~/.cargo/bin` and the driver into `~/.dylint_drivers/<toolchain>/dylint-driver`, where
+`<toolchain>` is the full name, such as `nightly-2026-12-07-x86_64-pc-windows-msvc`.
+
+### Configuration
+
+`heapguard.toml` (beside `--manifest-path`, else in the current directory, or `--config <file>`)
+sets the options of every command; unknown keys are errors. Its keys: `mode`, `closed_world`,
+`open_traits`, `profile`, `features`, `all_features`, `no_default_features`, `include_derives`,
+`include_unwind`, `max_depth`, `max_fn_targets`, `custom_allocators`, `assume_alloc_free`,
+`assert_alloc_free`, `assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`, `ignore_cold`.
+Command-line options add to its lists.
+
+When the lint runs through `cargo dylint` rather than `cargo heapguard`, it reads `[heapguard_lint]`
+of `dylint.toml`:
+
+```toml
+[heapguard_lint]
+max_call_depth = 32
+max_fn_targets = 64
+include_unwind_paths = false
+include_drops = true
+skip_derive_macros = true
+custom_allocators = ["my_arena::alloc"]
+report_path = "target/heapguard-report.json"
+cache_out_path = "target/heapguard-cache.json"
+summary_cache_paths = []
+```
