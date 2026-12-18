@@ -112,7 +112,7 @@ LL |         f.write_str(if *Box::new(1u8) == 1 { "1" } else { "0" })
                        └─ allocator::allocate()
    = note: allocation size: 1 byte
 
-warning: Unknown · opaque external call
+warning: Transitive allocation · 2 call edges
   --> $DIR/stdlib_and_cold_precision.rs:132:5
    |
 LL |     write!(counter, "{}", BoxedDisplay)
@@ -120,11 +120,12 @@ LL |     write!(counter, "{}", BoxedDisplay)
    |
    = note: allocation witness:
            format_into_counter()
-             └─ <ByteCounter as std::fmt::Write>::write_fmt()
-                  └─ <&mut ByteCounter as std::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt()
-                       └─ std::fmt::write()
-   = note: condition: opaque external call
-   = note: `#[warn(heap_unknown_effect)]` on by default
+             └─ core::fmt::rt::Argument::<'_>::new_display::<BoxedDisplay>()
+                  └─ <BoxedDisplay as std::fmt::Display>::fmt()
+                       └─ std::boxed::Box::<u8>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 1 byte
 
 warning: Heap allocation · 8 bytes
   --> $DIR/stdlib_and_cold_precision.rs:19:21

@@ -3,6 +3,7 @@
 
 use super::drops::collect_custom_destructors;
 use super::facts::{CompanionCall, CompanionCallee, is_heap_owning_drop_ty};
+use super::formatting::deferred_formatting_calls;
 use super::resolve::{CallSite, CompanionJoin, Resolved};
 use super::{MirExtractor, WorkItem};
 use crate::assume::{CalleeNames, Site};
@@ -24,7 +25,7 @@ use heapguard_models::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::LocalDefId;
-use rustc_middle::mir::{self, BasicBlock, Body, Operand, TerminatorKind};
+use rustc_middle::mir::{self, BasicBlock, Body, Operand, Rvalue, StatementKind, TerminatorKind};
 use rustc_middle::ty::{InstanceKind, Ty, TyKind};
 use rustc_span::{Span, Spanned};
 
@@ -128,6 +129,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         };
 
         for (bb, bb_data) in body.basic_blocks.iter_enumerated() {
+            if !bb_data.is_cleanup {
+                for stmt in &bb_data.statements {
+                    if let StatementKind::Assign(assign) = &stmt.kind {
+                        self.walk_formatting(&walk, bb, &assign.1, stmt.source_info.span);
+                    }
+                }
+            }
             let term = &bb_data.terminator;
             match &term.kind {
                 TerminatorKind::Call { func, args, .. }
@@ -395,6 +403,35 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             // An unknown call that takes `&mut`: the interpreter forgets what it changes.
             walk.block_calls.insert(bb, MirBlockCall::UnknownMutator);
         }
+    }
+
+    /// The edges of the calls that `rvalue` in block `bb` sets up for the formatting machinery of
+    /// `core::fmt` ([`deferred_formatting_calls`]): they may run wherever the value goes.
+    fn walk_formatting(
+        &mut self,
+        walk: &BodyWalk<'_, 'tcx>,
+        bb: BasicBlock,
+        rvalue: &Rvalue<'tcx>,
+        raw_span: Span,
+    ) {
+        let item = walk.item;
+        let Some((calls, receiver)) =
+            deferred_formatting_calls(self.tcx, item.instance, item.typing_env, walk.body, rvalue)
+        else {
+            return;
+        };
+        let receiver = receiver.map(|operand| Spanned {
+            node: operand.clone(),
+            span: raw_span,
+        });
+        self.emit_companions(
+            walk,
+            &calls,
+            receiver.as_slice(),
+            raw_span,
+            &to_source_span(self.tcx, raw_span),
+            EdgeFlags::call(false, false, walk.cold_calls[bb.as_usize()]),
+        );
     }
 
     /// Resolves and attaches companion callback/iterator/clone edges for a modeled call, with

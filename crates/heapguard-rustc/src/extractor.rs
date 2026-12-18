@@ -11,6 +11,7 @@ mod body;
 mod callee;
 mod drops;
 mod facts;
+mod formatting;
 mod in_place;
 mod names;
 mod resolve;
