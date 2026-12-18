@@ -476,6 +476,114 @@ decode_instruction()
     }
 
     #[test]
+    fn diff_reports_classifies_changes_of_completeness() {
+        type K = FunctionDiffKind;
+        let free = EffectSummary::bottom();
+        let alloc = EffectSummary::definite(HeapEffects::ALLOCATE);
+        // Allocates and calls something unresolved, such as a `dyn` method.
+        let alloc_unknown = alloc.join(EffectSummary::unknown());
+        // One crate with the function `f`: its effects and its allocation sites.
+        let report = |(effects, sites): (EffectSummary, usize)| {
+            let diag = ExprReportEntry {
+                function: "f".into(),
+                span: SourceSpan::default(),
+                diagnostic: ProjectedDiagnostic {
+                    category: LintCategory::HeapAllocation,
+                    headline: "Heap allocation".into(),
+                    witness_tree: String::new(),
+                    condition: None,
+                    size: None,
+                    call_edges: 0,
+                    cold: false,
+                },
+                witness: vec!["f".into(), "Box::new".into()],
+                witness_locations: Vec::new(),
+            };
+            WorkspaceReport::from_crates(vec![CrateReport {
+                schema_version: SCHEMA_VERSION,
+                crate_name: "demo".into(),
+                is_bin: false,
+                functions: vec![FunctionReportEntry {
+                    key: "f".into(),
+                    display_name: "f".into(),
+                    is_local: true,
+                    effects,
+                    hot_effects: None,
+                    extended_effects: ExtendedEffects::empty(),
+                    allocation_free: effects.is_alloc_and_realloc_free(),
+                    hot_allocation_free: effects.is_alloc_and_realloc_free(),
+                    asserted_alloc_free: false,
+                    primary_witness: None,
+                    primary_witness_locations: None,
+                    unknown_witness: None,
+                    incomplete_reason: None,
+                    generic_def: None,
+                }],
+                instances: Vec::new(),
+                diagnostics: vec![diag; sites],
+            }])
+        };
+        let kinds = |entries: &[FunctionDiff]| entries.iter().map(|e| e.kind).collect::<Vec<_>>();
+        // (name, before, after, regressions, improvements)
+        let rows: [(&str, _, _, &[K], &[K]); 7] = [
+            (
+                "allocating turns complete",
+                (alloc_unknown, 1),
+                (alloc, 1),
+                &[],
+                &[K::BecameComplete],
+            ),
+            (
+                "allocating turns incomplete",
+                (alloc, 1),
+                (alloc_unknown, 1),
+                &[K::BecameUnknown],
+                &[],
+            ),
+            (
+                "allocating stays incomplete",
+                (alloc_unknown, 1),
+                (alloc_unknown, 1),
+                &[],
+                &[],
+            ),
+            (
+                "allocation-free turns allocating and incomplete",
+                (free, 0),
+                (alloc_unknown, 1),
+                &[K::BecameAllocating],
+                &[],
+            ),
+            (
+                "turns incomplete with fewer sites",
+                (alloc, 2),
+                (alloc_unknown, 1),
+                &[K::BecameUnknown],
+                &[],
+            ),
+            (
+                "turns complete with more sites",
+                (EffectSummary::unknown(), 0),
+                (alloc, 1),
+                &[K::MoreAllocationSites],
+                &[],
+            ),
+            (
+                "allocating and incomplete turns allocation-free",
+                (alloc_unknown, 1),
+                (free, 0),
+                &[],
+                &[K::BecameAllocationFree],
+            ),
+        ];
+        for (name, before, after, regressions, improvements) in rows {
+            let d = diff_reports(&report(before), &report(after));
+            assert_eq!(kinds(&d.regressions), regressions, "{name}: regressions");
+            assert_eq!(kinds(&d.improvements), improvements, "{name}: improvements");
+        }
+    }
+
+    #[test]
     fn function_queries_match_whole_paths() {
         let mk_fn = |name: &str| FunctionReportEntry {
             key: name.into(),
