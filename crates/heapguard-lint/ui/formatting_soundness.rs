@@ -1,6 +1,6 @@
-//! Soundness of formatting: `to_string` of a `Display` type grows the `String` that its formatter
-//! writes into, a `format_args!` argument runs the formatting trait implementation of its type,
-//! and an implementation that only writes to its `Formatter` stays allocation-free.
+//! Soundness of formatting: `to_string` of a `Display` type and `fmt::write` have the effects of
+//! the writer of their formatter, a `format_args!` argument runs the formatting trait
+//! implementation of its type, and one that only writes to its `Formatter` stays allocation-free.
 #![crate_type = "lib"]
 #![feature(formatting_options)]
 
@@ -107,4 +107,54 @@ impl fmt::Debug for SetFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SetFile").field("path", &self.path).finish()
     }
+}
+
+/// Counts the bytes written to it: no heap.
+pub struct Counter(pub usize);
+
+impl fmt::Write for Counter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 += s.len();
+        Ok(())
+    }
+}
+
+/// `write!` calls `fmt::write`, which writes into the writer: counting the bytes of a padded
+/// number uses no heap.
+pub fn count_into_counter(x: u32) -> usize {
+    use fmt::Write as _;
+    let mut counter = Counter(0);
+    let _ = write!(counter, "x = {x:>8}");
+    counter.0
+}
+
+/// Collects the bytes written to it into a `Vec`.
+pub struct Collect(pub Vec<u8>);
+
+impl fmt::Write for Collect {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// `fmt::write` grows the `Vec` of the writer.
+pub fn format_into_collect(out: &mut Collect, x: u32) -> fmt::Result {
+    fmt::write(out, format_args!("x = {x}"))
+}
+
+/// `fmt::write` into a trait object may run any writer.
+pub fn format_into_dyn(out: &mut dyn fmt::Write, x: u32) -> fmt::Result {
+    fmt::write(out, format_args!("x = {x}"))
+}
+
+/// `fmt::write` into a writer of a type parameter runs the writer of each instance.
+pub fn format_into_param<W: fmt::Write>(out: &mut W, x: u32) -> fmt::Result {
+    fmt::write(out, format_args!("x = {x}"))
+}
+
+/// `write!` into a `File` writes through its `io::Write::write_all`, a system call.
+pub fn print_to_file(file: &mut std::fs::File, x: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    write!(file, "x = {x}")
 }

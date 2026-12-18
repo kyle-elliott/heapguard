@@ -3,7 +3,9 @@
 
 use super::drops::{DropDestructors, collect_custom_destructors};
 use super::facts::{CompanionCall, CompanionCallee, is_heap_owning_drop_ty};
-use super::formatting::{deferred_formatting_calls, writes_formatter_writer};
+use super::formatting::{
+    deferred_formatting_calls, fmt_write_writer_calls, writes_formatter_writer,
+};
 use super::resolve::{CallSite, CompanionJoin, Resolved};
 use super::{MirExtractor, WorkItem};
 use crate::assume::{CalleeNames, Site};
@@ -290,6 +292,22 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if writes_formatter_writer(self.tcx, walk.body, func, args) {
             return;
         }
+        if let Some(writes) = fmt_write_writer_calls(self.tcx, walk.body, &walk.facts, func, args) {
+            self.emit_companions(
+                walk,
+                &writes,
+                args,
+                raw_span,
+                &to_source_span(self.tcx, raw_span),
+                EdgeFlags::call(
+                    walk.body.basic_blocks[bb].is_cleanup,
+                    false,
+                    walk.cold_calls[bb.as_usize()],
+                ),
+            );
+            self.note_unknown_mutator(walk, bb, args);
+            return;
+        }
         let item = walk.item;
         let site = CallSite {
             caller: item.instance,
@@ -395,7 +413,20 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             if let Some(refined) = self.refine_capacity_call(walk, op, &elem_size, args) {
                 self.graph.edge_mut(edge_id).refined_effect = Some(refined);
             }
-        } else if walk.local_owner.is_some()
+        } else {
+            self.note_unknown_mutator(walk, bb, args);
+        }
+    }
+
+    /// Marks the call with `args` in block `bb` of a local body, which the interpreter does not
+    /// model, as a mutator of what it takes by `&mut`: the interpreter forgets what it changes.
+    fn note_unknown_mutator(
+        &self,
+        walk: &mut BodyWalk<'_, 'tcx>,
+        bb: BasicBlock,
+        args: &[Spanned<Operand<'tcx>>],
+    ) {
+        if walk.local_owner.is_some()
             && args.iter().any(|a| {
                 matches!(
                     a.node.ty(walk.body, self.tcx).kind(),
@@ -403,7 +434,6 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 )
             })
         {
-            // An unknown call that takes `&mut`: the interpreter forgets what it changes.
             walk.block_calls.insert(bb, MirBlockCall::UnknownMutator);
         }
     }
