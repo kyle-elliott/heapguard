@@ -198,5 +198,21 @@ LL |     Box::new(7u64)
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: 15 warnings emitted
+warning: Transitive allocation · 4 call edges
+  --> $DIR/arc_dyn_and_cold_hint.rs:116:5
+   |
+LL |     v.sort();
+   |     ^^^^^^^^
+   |
+   = note: allocation witness:
+           sort_large()
+             └─ std::slice::<impl [u64]>::sort()
+                  └─ std::slice::stable_sort::<u64, for<'a, 'b> fn(&'a u64, &'b u64) -> bool {<u64 as std::cmp::PartialOrd>::lt}>()
+                       └─ core::slice::sort::stable::driftsort_main::<u64, for<'a, 'b> fn(&'a u64, &'b u64) -> bool {<u64 as std::cmp::PartialOrd>::lt}, std::vec::Vec<u64>>()
+                            └─ std::slice::<impl core::slice::sort::stable::BufGuard<u64> for std::vec::Vec<u64>>::with_capacity()
+                                 └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                      └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: 16 warnings emitted
 

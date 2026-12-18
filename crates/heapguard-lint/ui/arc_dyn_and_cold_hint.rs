@@ -108,3 +108,10 @@ pub fn hot_after_cold_hint_merge(rare: bool) -> Box<u64> {
     }
     Box::new(7u64)
 }
+
+/// The hints of the standard library weigh branches and mark no failure: the stable sort
+/// allocates its buffer behind `likely(len <= 20)`, for every slice longer than 20 elements, so
+/// the allocation stays hot (napbat/heapguard#31).
+pub fn sort_large(v: &mut [u64]) {
+    v.sort();
+}

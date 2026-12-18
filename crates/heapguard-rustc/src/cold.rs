@@ -7,6 +7,12 @@
 //! `Result::Err` (`return Err(..)`, the `?` operator's `FromResidual::from_residual`), also inside
 //! `Poll::Ready(..)`: the error completion of a hand-written `Future::poll` or of an async body,
 //! whose return place the coroutine transform wraps in `Poll::Ready`.
+//!
+//! A call that only a `core::hint::cold_path()` reaches is cold too, in the bodies of the crates
+//! outside the standard library: a crate that marks a branch so says it is rare. The standard
+//! library's own hints only weigh branches, as its `#[cold]` functions do: `likely(len <= 20)`
+//! in the stable sort sends every slice longer than 20 elements to the branch that allocates the
+//! sort's buffer, on the path that succeeds.
 
 use crate::rustc_util::{SysrootCrate, normal_predecessors};
 use heapguard_analysis::{CallGraph, NodeId};
@@ -149,24 +155,27 @@ pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<bool>
         .collect()
 }
 
-/// Forward must-analysis for blocks reached exclusively through `core::hint::cold_path()` or
-/// through a block whose entry is already `Exit::Cold` (e.g., drop chains after `_0 = Err(..)`).
+/// Forward must-analysis for blocks reached exclusively through `core::hint::cold_path()` (in a
+/// body outside the standard library) or through a block whose entry is already `Exit::Cold`
+/// (e.g., drop chains after `_0 = Err(..)`).
 fn forward_cold_blocks<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     entry: &[Exit],
 ) -> Option<Vec<bool>> {
     let blocks = &body.basic_blocks;
+    let hints_are_cold = SysrootCrate::of(tcx, body.source.def_id().krate).is_none();
     let mut has_seed = false;
     let seeds_cold: Vec<bool> = blocks
         .iter_enumerated()
         .map(|(bb, data)| {
             let seed = !data.is_cleanup
                 && (entry[bb.as_usize()] == Exit::Cold
-                    || matches!(
-                        &data.terminator.kind,
-                        TerminatorKind::Call { func, .. } if is_cold_path_hint(tcx, body, func)
-                    ));
+                    || (hints_are_cold
+                        && matches!(
+                            &data.terminator.kind,
+                            TerminatorKind::Call { func, .. } if is_cold_path_hint(tcx, body, func)
+                        )));
             has_seed |= seed;
             seed
         })
