@@ -598,7 +598,7 @@ fn is_pure_eager_storage<'tcx>(
 /// `io::Write::write_fmt` into the panic output of `std` on unix (`sys::stdio::panic_output`, the
 /// private `std::sys::stdio::unix::Stderr`, whose `write` is a `write(2)`): `rtabort!` and
 /// `rtprintpanic!` format a runtime message there on the way to an abort, which the walk treats
-/// like the panic entry points, although `fmt::write` stays unknown for any other writer.
+/// like the panic entry points.
 fn is_panic_output_write<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_path: &str,

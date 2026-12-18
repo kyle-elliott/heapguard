@@ -14,9 +14,17 @@
 //!   the formatter and of every implementation that formats into it, which therefore stays
 //!   allocation-free as long as it only writes to the formatter, also where an optimized body
 //!   inlines the methods of the formatter and writes to its writer itself.
+//! - `fmt::write`, which `fmt::Write::write_fmt` and `io::Write::write_fmt` call, builds that
+//!   formatter over its writer, a `&mut dyn fmt::Write` that the caller coerces from its writer
+//!   (the adapter of `io::Write::write_fmt` over the `io::Write`). The call of `fmt::write`
+//!   stands for the writes into the type that the caller coerced, and the formatting of its
+//!   arguments counts where `format_args!` captures them.
 
 use super::facts::CompanionCall;
-use crate::rustc_util::{assoc_named, instantiate_ty, is_formatter_adt, unsized_pointees};
+use crate::indirect::LocalIndirectFacts;
+use crate::rustc_util::{
+    assoc_named, instantiate_ty, is_formatter_adt, operand_plain_local, unsized_pointees,
+};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
@@ -52,7 +60,7 @@ pub(super) fn writes_formatter_writer<'tcx>(
         return false;
     };
     let writes = match tcx.opt_item_name(def_id).as_ref().map(Symbol::as_str) {
-        Some("write") => matches!(tcx.def_kind(def_id), DefKind::Fn) && is_in_core_fmt(tcx, def_id),
+        Some("write") => is_fmt_write(tcx, def_id),
         Some("write_str" | "write_char" | "write_fmt") => tcx
             .trait_of_assoc(def_id)
             .is_some_and(|trait_id| is_core_fmt_item(tcx, trait_id, "Write")),
@@ -65,6 +73,59 @@ pub(super) fn writes_formatter_writer<'tcx>(
             }
             _ => false,
         })
+}
+
+/// The calls of the writer that the call of `func` with `args` in `body` makes when `func` is
+/// `fmt::write`: `write_str` and `write_char` ([`FORMATTER_WRITER_METHODS`]) of each type that
+/// `facts` know the writer, a `&mut dyn fmt::Write`, was coerced from, or of the trait object on
+/// the writer when they do not. A type parameter stays a trait method of a type parameter, and a
+/// trait object a dynamic dispatch, as their calls would be.
+pub(super) fn fmt_write_writer_calls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    facts: &LocalIndirectFacts<'tcx>,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+) -> Option<Vec<CompanionCall<'tcx>>> {
+    let &TyKind::FnDef(def_id, _) = func.constant()?.const_.ty().kind() else {
+        return None;
+    };
+    let calls_fmt_write = tcx
+        .opt_item_name(def_id)
+        .is_some_and(|name| name.as_str() == "write")
+        && is_fmt_write(tcx, def_id);
+    if !calls_fmt_write {
+        return None;
+    }
+    let writer = &args.first()?.node;
+    let TyKind::Ref(_, object_ty, _) = *writer.ty(body, tcx).kind() else {
+        return None;
+    };
+    let TyKind::Dynamic(predicates, ..) = object_ty.kind() else {
+        return None;
+    };
+    let write_trait = predicates.principal_def_id()?;
+    let methods = FORMATTER_WRITER_METHODS
+        .iter()
+        .filter_map(|name| assoc_named(tcx, write_trait, name));
+    let writer_tys = operand_plain_local(writer).and_then(|local| facts.get_unsize_set(local));
+    let calls = if let Some(writer_tys) = writer_tys {
+        writer_tys
+            .iter()
+            .flat_map(|&writer_ty| {
+                let args = tcx.mk_args(&[writer_ty.into()]);
+                methods
+                    .clone()
+                    .map(move |method| CompanionCall::item(method, args, None))
+            })
+            .collect()
+    } else {
+        let args = tcx.mk_args(&[object_ty.into()]);
+        methods
+            .map(|method| CompanionCall::item(method, args, Some(0)))
+            .collect()
+    };
+    Some(calls)
 }
 
 /// Whether `place` holds the writer of a `Formatter`: its field, or a local that every
@@ -207,6 +268,11 @@ pub(super) fn deferred_formatting_calls<'a, 'tcx>(
 /// a trait of that module with a `fmt` method, which `fmt::Write` lacks.
 fn is_formatting_trait(tcx: TyCtxt<'_>, trait_id: DefId) -> bool {
     is_in_core_fmt(tcx, trait_id) && assoc_named(tcx, trait_id, sym::fmt.as_str()).is_some()
+}
+
+/// Whether `def_id`, an item named `write`, is the function `core::fmt::write`.
+fn is_fmt_write(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    matches!(tcx.def_kind(def_id), DefKind::Fn) && is_in_core_fmt(tcx, def_id)
 }
 
 /// Whether `def_id` is the item `name` of `core::fmt`.

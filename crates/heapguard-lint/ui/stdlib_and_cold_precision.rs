@@ -125,8 +125,8 @@ impl std::fmt::Display for BoxedDisplay {
     }
 }
 
-/// `write!` runs the allocating `Display` of its argument. `fmt::write` calls it through the
-/// function pointers of `fmt::Arguments`, which stay unknown, although the writer never allocates.
+/// `write!` runs the allocating `Display` of its argument, which `fmt::write` calls through the
+/// function pointer that `format_args!` stores; the writer never allocates.
 pub fn format_into_counter(counter: &mut ByteCounter) -> std::fmt::Result {
     use std::fmt::Write;
     write!(counter, "{}", BoxedDisplay)

@@ -1,7 +1,8 @@
-//! The gates of functions that format: `to_string` of a `Display` type and the arguments of
-//! `write!`.
+//! The gates of functions that format: `to_string` of a `Display` type, the arguments of
+//! `write!` and the writers that it writes into.
 
 use super::cli_bin;
+use super::output::{check_package, functions};
 use std::fs;
 use std::process::Command;
 
@@ -139,4 +140,72 @@ pub fn show(id: &idlib::Plain) -> String { id.to_string() }
         "`show` grows the `String` of `to_string`:\n{}",
         String::from_utf8_lossy(&show.stderr)
     );
+}
+
+/// kyle-elliott/heapguard#57: `write!` into a writer other than a `String` calls `fmt::write`,
+/// which has the effects of the writes into that writer, also into the adapter that
+/// `io::Write::write_fmt` builds over a `Vec<u8>`, and of the formatting of its arguments. Each
+/// of these functions allocates, and the report knows every call that it makes.
+#[test]
+fn cli_write_into_a_writer_is_complete() {
+    let source = r#"use std::fmt::Write as _;
+
+pub struct Counter(pub usize);
+impl std::fmt::Write for Counter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result { self.0 += s.len(); Ok(()) }
+}
+
+pub struct Collect(pub Vec<u8>);
+impl std::fmt::Write for Collect {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+pub struct Boxed;
+impl std::fmt::Display for Boxed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&Box::new("b")) }
+}
+
+pub fn collect(x: u32) -> usize {
+    let mut out = Collect(Vec::new());
+    let _ = write!(out, "x = {x}");
+    out.0.len()
+}
+
+pub fn to_vec(v: &mut Vec<u8>, x: u32) {
+    use std::io::Write as _;
+    let _ = write!(v, "x = {x}");
+}
+
+pub fn count_boxed() -> usize {
+    let mut counter = Counter(0);
+    let _ = write!(counter, "{}", Boxed);
+    counter.0
+}
+"#;
+    let (report, stderr) = check_package("sinks", source, &[]);
+    let rows = [
+        ("collect", "a `fmt::Write` that grows a `Vec`"),
+        ("to_vec", "an `io::Write` into a `Vec<u8>`"),
+        (
+            "count_boxed",
+            "a counting writer with an allocating argument",
+        ),
+    ];
+    for (name, writer) in rows {
+        let entry = functions(&report)
+            .iter()
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {report}\n{stderr}"));
+        assert_eq!(
+            entry["allocation_free"], false,
+            "`{name}` writes into {writer}, which allocates: {entry}"
+        );
+        assert_eq!(
+            entry["effects"]["incomplete"], false,
+            "`{name}` writes into {writer}, which is complete: {entry}"
+        );
+    }
 }

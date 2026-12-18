@@ -313,7 +313,11 @@ fn cli_report_names_std_items_by_their_crate() {
 
 /// Runs `check --mode deep --format json` with `args` on a package `name` whose `src/lib.rs` is
 /// `source`: the JSON report on stdout, and the terminal output.
-fn check_package(name: &str, source: &str, args: &[&str]) -> (serde_json::Value, String) {
+pub(super) fn check_package(
+    name: &str,
+    source: &str,
+    args: &[&str],
+) -> (serde_json::Value, String) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
     fs::create_dir_all(root.join("src")).unwrap();
@@ -343,7 +347,7 @@ fn check_package(name: &str, source: &str, args: &[&str]) -> (serde_json::Value,
 }
 
 /// The `functions` of the only crate of `report`.
-fn functions(report: &serde_json::Value) -> &[serde_json::Value] {
+pub(super) fn functions(report: &serde_json::Value) -> &[serde_json::Value] {
     report["crates"][0]["functions"]
         .as_array()
         .unwrap_or_else(|| panic!("no functions in {report}"))

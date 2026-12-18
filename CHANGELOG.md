@@ -32,6 +32,14 @@
   first call builds the buffer of the stream. They now allocate conditionally, so a function that
   only locks, flushes or reads the standard output or input shows that first-call allocation
   (#58).
+- `write!` into a writer (`fmt::write`, which `fmt::Write::write_fmt` and `io::Write::write_fmt`
+  call) has the effects of the `write_str` and `write_char` of the writer instead of an opaque
+  external call: a writer that counts bytes or writes to a `File` or a socket is allocation-free
+  and complete, a `String` or a writer that grows a `Vec` (also an `io::Write` into a `Vec<u8>`)
+  allocates and is complete. A `&mut dyn fmt::Write` is an unresolved dynamic dispatch and a
+  writer of a type parameter a trait method of a type parameter. An `--assume-alloc-free
+  std::fmt::write` rule no longer matches anything: the effects of the writer replace that
+  call (#57).
 
 ## 0.1.1 (2026-12-18)
 
