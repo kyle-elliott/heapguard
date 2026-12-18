@@ -13,7 +13,7 @@ LL |     s.into()
    = note: condition: input-dependent
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
-warning: Transitive allocation · 4 call edges
+warning: Transitive allocation · 3 call edges
   --> $DIR/core_and_callback_soundness.rs:15:5
    |
 LL |     x.unwrap_or_default()
@@ -25,10 +25,9 @@ LL |     x.unwrap_or_default()
                   └─ <std::boxed::Box<u64> as std::default::Default>::default()
                        └─ std::boxed::box_new_uninit()
                             └─ std::alloc::Global::alloc_impl_runtime()
-                                 └─ alloc::alloc::__rust_alloc_zeroed()
-                                      └─ __rust_alloc_zeroed()
+                                 └─ allocator::allocate()
 
-warning: Transitive allocation · 4 call edges
+warning: Transitive allocation · 3 call edges
   --> $DIR/core_and_callback_soundness.rs:25:5
    |
 LL |     core::mem::take(x)
@@ -40,8 +39,7 @@ LL |     core::mem::take(x)
                   └─ <std::boxed::Box<u64> as std::default::Default>::default()
                        └─ std::boxed::box_new_uninit()
                             └─ std::alloc::Global::alloc_impl_runtime()
-                                 └─ alloc::alloc::__rust_alloc_zeroed()
-                                      └─ __rust_alloc_zeroed()
+                                 └─ allocator::allocate()
 
 warning: Transitive allocation · 5 call edges
   --> $DIR/core_and_callback_soundness.rs:30:5

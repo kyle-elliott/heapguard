@@ -184,7 +184,7 @@ const STD_REEXPORTS: [(&str, &str); 21] = [
     ("std::vec::", "alloc::vec::"),
     ("std::string::", "alloc::string::"),
     ("std::sync::Arc::", "alloc::sync::Arc::"),
-    ("std::rc::Rc::", "alloc::rc::Rc::"),
+    ("std::rc::", "alloc::rc::"),
     ("std::borrow::Cow::", "alloc::borrow::Cow::"),
     (
         "std::collections::VecDeque::",
@@ -455,12 +455,14 @@ fn match_allocator_terminal_normalized(norm: &str) -> Option<AllocatorTerminal> 
             HeapEffects::DEALLOCATE,
         )),
         // Allocator / GlobalAlloc trait & Global impl methods (core, alloc, std, and allocator_api2).
-        // A crate outside the sysroot needs its entry in `MODELED_DEPENDENCIES`.
+        // A crate outside the sysroot needs its entry in `MODELED_DEPENDENCIES`. The `_impl`
+        // helpers of `Global` run their `_runtime` variant through `const_eval_select`.
         "core::alloc::Allocator::allocate"
         | "core::alloc::Allocator::allocate_zeroed"
         | "alloc::alloc::Global::allocate"
         | "alloc::alloc::Global::allocate_zeroed"
         | "alloc::alloc::Global::alloc_impl"
+        | "alloc::alloc::Global::alloc_impl_runtime"
         | "allocator_api2::alloc::Allocator::allocate"
         | "allocator_api2::alloc::Allocator::allocate_zeroed"
         | "allocator_api2::alloc::Global::allocate"
@@ -479,7 +481,10 @@ fn match_allocator_terminal_normalized(norm: &str) -> Option<AllocatorTerminal> 
         | "alloc::alloc::Global::grow"
         | "alloc::alloc::Global::grow_zeroed"
         | "alloc::alloc::Global::grow_impl"
+        | "alloc::alloc::Global::grow_impl_runtime"
         | "alloc::alloc::Global::shrink"
+        | "alloc::alloc::Global::shrink_impl"
+        | "alloc::alloc::Global::shrink_impl_runtime"
         | "allocator_api2::alloc::Allocator::grow"
         | "allocator_api2::alloc::Allocator::grow_zeroed"
         | "allocator_api2::alloc::Allocator::shrink"
@@ -494,6 +499,8 @@ fn match_allocator_terminal_normalized(norm: &str) -> Option<AllocatorTerminal> 
         )),
         "core::alloc::Allocator::deallocate"
         | "alloc::alloc::Global::deallocate"
+        | "alloc::alloc::Global::deallocate_impl"
+        | "alloc::alloc::Global::deallocate_impl_runtime"
         | "allocator_api2::alloc::Allocator::deallocate"
         | "allocator_api2::alloc::Global::deallocate"
         | "core::alloc::GlobalAlloc::dealloc"
@@ -531,11 +538,13 @@ fn match_allocator_terminal_normalized(norm: &str) -> Option<AllocatorTerminal> 
 }
 
 /// Whether the foreign function `item` of `krate` computes on its arguments without the heap:
+/// the marker that `alloc` calls before each allocation to keep the allocator shim required, and
 /// the SIMD kernels of `blake3`, which hash caller buffers.
 #[must_use]
 pub fn is_pure_foreign_function(krate: &str, item: &str) -> bool {
-    krate == "blake3"
-        && matches!(
+    match krate {
+        "alloc" => item == "__rust_no_alloc_shim_is_unstable_v2",
+        "blake3" => matches!(
             item,
             "blake3_compress_in_place_avx512"
                 | "blake3_compress_in_place_sse41"
@@ -549,7 +558,9 @@ pub fn is_pure_foreign_function(krate: &str, item: &str) -> bool {
                 | "blake3_hash_many_sse2"
                 | "blake3_hash_many_neon"
                 | "blake3_xof_many_avx512"
-        )
+        ),
+        _ => false,
+    }
 }
 
 pub(crate) fn match_link_symbol(sym: &str) -> Option<AllocatorTerminal> {

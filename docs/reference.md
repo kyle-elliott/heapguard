@@ -67,7 +67,10 @@ closed world of the workspace: a crate outside it may instantiate the body with 
 
 Witnesses in the JSON report (`witness_locations`, `primary_witness_locations`) and in the effect
 cards of failed assertions give the source location (`file:line:col`) of each frame: where it calls
-the next one, also in the frames of another workspace crate that a summary cache brings in.
+the next one, also in the frames of another workspace crate that a summary cache brings in. Frames
+name the items of the standard library that `std` does not re-export by their crate
+(`alloc::collections::btree::node::NodeRef::new_leaf`), also when a module of the crate declares
+`extern crate alloc;` or a dependency re-exports the crate (`pub extern crate alloc;`).
 
 ## Gates
 
