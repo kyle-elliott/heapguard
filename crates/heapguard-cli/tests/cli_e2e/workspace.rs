@@ -523,3 +523,71 @@ pub fn dynamic(s: &dyn a::Store) -> u64 { s.put(1) }
         "the instance that allocates nothing passes:\n{stderr}"
     );
 }
+
+/// kyle-elliott/heapguard#37: `--mode cached` builds with the features that `cargo check` unifies
+/// across the workspace: `a` compiles only with the feature `x` of `fdep` that `b` enables, and
+/// resolves its call into `fdep` through the summary of that build.
+#[test]
+fn cli_cached_mode_unifies_the_features_of_the_workspace() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let workspace = "[workspace]\nmembers = [\"fdep\", \"a\", \"b\"]\nresolver = \"3\"\n";
+    fs::write(root.join("Cargo.toml"), workspace).unwrap();
+    for (name, tail, body) in [
+        (
+            "fdep",
+            "[features]\nx = []",
+            "#[cfg(feature = \"x\")]\npub fn only_x() -> Box<u32> { Box::new(1) }",
+        ),
+        (
+            "a",
+            "[dependencies]\nfdep = { path = \"../fdep\" }",
+            "pub fn uses_x() -> Box<u32> { fdep::only_x() }",
+        ),
+        (
+            "b",
+            "[dependencies]\nfdep = { path = \"../fdep\", features = [\"x\"] }",
+            "pub fn b() -> Box<u32> { fdep::only_x() }",
+        ),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        let package = format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{tail}\n"
+        );
+        fs::write(root.join(name).join("Cargo.toml"), package).unwrap();
+        fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
+    }
+    let report_path = root.join("report.json");
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "cached", "--workspace", "--format"])
+        .args(["json", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .arg("-o")
+        .arg(&report_path)
+        .output()
+        .expect("run cargo-heapguard check");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "`a` builds with the feature that `b` enables:\n{stderr}"
+    );
+
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let crates = report["crates"].as_array().unwrap();
+    let names: Vec<&str> = crates
+        .iter()
+        .map(|c| c["crate_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a", "b", "fdep"]);
+    let uses_x = crates[0]["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["display_name"] == "uses_x")
+        .unwrap_or_else(|| panic!("no `uses_x` in the report of `a`: {report}"));
+    assert!(
+        uses_x["effects"]["incomplete"] == false && uses_x["primary_witness"][1] == "fdep::only_x",
+        "`uses_x` allocates through the summary of `fdep` with `x`: {uses_x}"
+    );
+}

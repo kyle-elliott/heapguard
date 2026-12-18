@@ -1,10 +1,9 @@
-//! The packages of an analysis: the selection, their order, and the fingerprints that force
-//! cargo to check them again.
+//! The packages of an analysis: the selection and the fingerprints that force cargo to check
+//! them again.
 
 use crate::args::CommonArgs;
 use cargo_metadata::PackageId;
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::VecDeque;
+use rustc_hash::FxHashSet;
 use std::fs;
 use std::path::Path;
 
@@ -143,73 +142,4 @@ pub(crate) fn workspace_members(metadata: &cargo_metadata::Metadata) -> Vec<Sele
         .collect();
     pkgs.sort_by(|a, b| a.name.cmp(&b.name));
     pkgs
-}
-
-/// Topologically sort selected workspace packages (dependencies before dependents) so `--mode cached`
-/// populates upstream summary caches before analyzing downstream crates!
-pub(crate) fn topological_order(
-    metadata: &cargo_metadata::Metadata,
-    selected: &[SelectedPkg],
-) -> Vec<SelectedPkg> {
-    let selected_map: FxHashMap<&str, &SelectedPkg> =
-        selected.iter().map(|p| (p.name.as_str(), p)).collect();
-    let member_ids: FxHashSet<&PackageId> = metadata.workspace_members.iter().collect();
-    let mut id_to_pkg: FxHashMap<&PackageId, &SelectedPkg> = FxHashMap::default();
-
-    for pkg in &metadata.packages {
-        if member_ids.contains(&pkg.id)
-            && let Some(&sel) = selected_map.get(pkg.name.as_str())
-        {
-            id_to_pkg.insert(&pkg.id, sel);
-        }
-    }
-
-    let mut in_degree: FxHashMap<&PackageId, usize> = FxHashMap::default();
-    let mut dependents: FxHashMap<&PackageId, Vec<&PackageId>> = FxHashMap::default();
-    for id in id_to_pkg.keys() {
-        in_degree.insert(*id, 0);
-        dependents.insert(*id, Vec::new());
-    }
-
-    if let Some(resolve) = &metadata.resolve {
-        for node in &resolve.nodes {
-            if !id_to_pkg.contains_key(&node.id) {
-                continue;
-            }
-            for dep in &node.dependencies {
-                if id_to_pkg.contains_key(dep) && dep != &node.id {
-                    dependents.entry(dep).or_default().push(&node.id);
-                    *in_degree.entry(&node.id).or_insert(0) += 1;
-                }
-            }
-        }
-    }
-
-    let mut ready: Vec<&PackageId> = in_degree
-        .iter()
-        .filter(|&(_, &deg)| deg == 0)
-        .map(|(&id, _)| id)
-        .collect();
-    ready.sort_by(|a, b| id_to_pkg[a].name.cmp(&id_to_pkg[b].name));
-    let mut queue: VecDeque<&PackageId> = ready.into();
-    let mut result = Vec::new();
-    while let Some(id) = queue.pop_front() {
-        result.push(id_to_pkg[id].clone());
-        if let Some(deps) = dependents.get(id) {
-            for &next in deps {
-                let d = in_degree.get_mut(next).unwrap();
-                *d = d.saturating_sub(1);
-                if *d == 0 {
-                    queue.push_back(next);
-                }
-            }
-        }
-    }
-
-    for sel in selected {
-        if !result.iter().any(|p| p.name == sel.name) {
-            result.push(sel.clone());
-        }
-    }
-    result
 }

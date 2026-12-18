@@ -193,12 +193,11 @@ impl traits::Codec for Chain<'_> {
     }
 }
 
-/// `--mode cached` checks each package on its own, which checks its dependencies again (`traits`
-/// with `impls` and `user`). `--closed-world` checks the workspace and then, for two rounds here,
-/// only the crates whose `dyn` calls the index of trait implementations closes (`traits`, `impls`,
-/// and `user` after its dependency `traits`). Either way the terminal shows the diagnostics of
-/// every crate once, those of its last check: of `plain` too, which only the first pass checked.
-/// Each run starts from a fresh workspace, with nothing for cargo to replay.
+/// `--mode cached` checks the workspace once. `--closed-world` checks it and then, for two rounds
+/// here, only the crates whose `dyn` calls the index of trait implementations closes (`traits`,
+/// `impls`, and `user` after its dependency `traits`). Either way the terminal shows the
+/// diagnostics of every crate once, those of its last check: of `plain` too, which only the first
+/// pass checked. Each run starts from a fresh workspace, with nothing for cargo to replay.
 #[test]
 fn cli_several_checks_print_each_crate_once() {
     for closed_world in [&[][..], &["--closed-world"]] {

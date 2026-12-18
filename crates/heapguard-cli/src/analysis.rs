@@ -4,8 +4,7 @@
 use crate::AnalysisMode;
 use crate::args::CommonArgs;
 use crate::packages::{
-    SelectedPkg, invalidate_package_fingerprints, select_packages, topological_order,
-    workspace_members,
+    SelectedPkg, invalidate_package_fingerprints, select_packages, workspace_members,
 };
 use crate::runtime::{RuntimeEnv, discover_runtime};
 use anyhow::{Context, Result, bail};
@@ -98,47 +97,31 @@ pub(crate) fn execute_analysis(
         report_dir: &report_dir,
     };
     // Every selected package in one `cargo check`, so that Cargo unifies the features of the
-    // workspace as a plain check of the selection does.
+    // workspace as a plain check of the selection does. The summary caches of `cached` and `deep`
+    // need no order of their own: cargo starts a crate only once the metadata of the workspace
+    // crates that it depends on exists, and rustc writes that metadata after the analysis, in
+    // which the lint wrote their summary caches.
     let selected_specs: Vec<&str> = selected.iter().map(|p| p.spec.as_str()).collect();
 
-    // In `cached` mode, in dependency order: each package loads the summary caches of those it
-    // depends on.
-    let cached_order =
-        (mode == AnalysisMode::Cached).then(|| topological_order(&metadata, &selected));
     // The terminal shows the diagnostics of the last check of each crate, once. A single
-    // `cargo check` prints them itself. Several checks (one per package in `cached` mode, each of
-    // which replays the diagnostics of the dependencies that it checks again; the rounds of
-    // `--closed-world`) keep theirs from the terminal, and one more check, which finds every
-    // crate fresh, has cargo replay the diagnostics of the last check of each.
-    let several_checks = common.closed_world || cached_order.as_ref().is_some_and(|o| o.len() > 1);
+    // `cargo check` prints them itself. The checks of `--closed-world` keep theirs from the
+    // terminal, and one more check, which finds every crate fresh, has cargo replay the
+    // diagnostics of the last check of each.
     let output = if quiet_compiler {
         CompilerOutput::Quiet
-    } else if several_checks {
+    } else if common.closed_world {
         CompilerOutput::Captured
     } else {
         CompilerOutput::Shown
     };
-    if let Some(order) = &cached_order {
-        for pkg in order {
-            run_cargo_check(
-                &session,
-                &CheckPass {
-                    cha_index_path: None,
-                    packages: &[pkg.spec.as_str()],
-                    output,
-                },
-            )?;
-        }
-    } else {
-        run_cargo_check(
-            &session,
-            &CheckPass {
-                cha_index_path: None,
-                packages: &selected_specs,
-                output,
-            },
-        )?;
-    }
+    run_cargo_check(
+        &session,
+        &CheckPass {
+            cha_index_path: None,
+            packages: &selected_specs,
+            output,
+        },
+    )?;
 
     let cha_index_path = if common.closed_world {
         run_closed_world_rounds(&session, &cache_dir, &selected, &selected_specs, output)?

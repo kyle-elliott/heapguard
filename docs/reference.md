@@ -273,6 +273,11 @@ as `heap_unknown_effect`.
 | `cached` (default) | The workspace crates in dependency order, each with the summaries of the workspace crates it calls |
 | `deep` | As `cached`, after a rebuild with `-Zalways-encode-mir`, so the MIR of every dependency |
 
+Each mode checks the selected packages in one `cargo check`, with the features that Cargo unifies
+across them, so the analysis sees the code that `cargo check` of those packages builds. Cargo
+checks a crate after the workspace crates that it depends on, so `cached` and `deep` find their
+summaries; `--closed-world` checks the affected packages again in its rounds.
+
 ### Files
 
 `cargo heapguard` builds in `<cargo target dir>/heapguard` (`--target-dir` moves it):
