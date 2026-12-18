@@ -52,6 +52,12 @@ If `doctor` fails, install from a clone of kyle-elliott/heapguard with `sh insta
 runs the toolchain of its lint library whatever `RUSTUP_TOOLCHAIN` says; `HEAPGUARD_TOOLCHAIN`
 overrides it.
 
+A crate that builds with stable Rust can fail to build with that pinned nightly. The error then
+names the cause after cargo's errors: a dependency that enables an unstable feature the nightly does
+not have (with the `cargo update -p <crate>@<version>` that fixes it), or a `rust-version` newer
+than the nightly. Report it; run the `cargo update` only with the user's consent or in a copy of the
+repository, since it changes `Cargo.lock`.
+
 ## Pick the command
 
 | Question | Command |

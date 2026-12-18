@@ -3,6 +3,7 @@
 
 mod analysis;
 mod args;
+mod cargo_output;
 mod config;
 mod doctor;
 mod packages;
