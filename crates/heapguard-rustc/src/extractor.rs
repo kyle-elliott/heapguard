@@ -40,7 +40,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{CoroutineKind, CoroutineSource};
-use rustc_middle::ty::{Instance, TyCtxt, TypingEnv};
+use rustc_middle::ty::{Instance, List, Ty, TyCtxt, TypingEnv};
 use rustc_span::Span;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -197,8 +197,10 @@ struct MirExtractor<'cfg, 'tcx> {
     max_call_depth: usize,
     include_drops: bool,
     graph: CallGraph,
-    /// Fast lookup from unspecialized `Instance` to `NodeId` (avoids formatting keys on repeated calls).
-    instance_nodes: FxHashMap<Instance<'tcx>, NodeId>,
+    /// Fast lookup from an unspecialized `Instance` and the type parameters that its caller knows
+    /// to need no drop ([`drops::caller_drop_free_params`]) to its `NodeId` (avoids formatting
+    /// keys on repeated calls).
+    instance_nodes: FxHashMap<(Instance<'tcx>, &'tcx List<Ty<'tcx>>), NodeId>,
     modeled_meta: FxHashMap<NodeId, ModeledCallMeta>,
     visited: FxHashSet<NodeId>,
     worklist: VecDeque<WorkItem<'tcx>>,
@@ -413,9 +415,11 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     }
 
     /// The node of `instance` under `typing_env`, a local root when `is_local`, or of its 1-CFA
-    /// specialization whose key is `spec_key`. A new node gets the effects of the rule that
-    /// describes the instance without its body ([`MirExtractor::bodyless`]), else of a foreign
-    /// function, else none yet: the walk enters its body.
+    /// specialization whose key is `spec_key`. A polymorphic instance whose caller knows more of
+    /// its type parameters to need no drop than its declaration gets a node for those facts, which
+    /// is no local root either. A new node gets the effects of the rule that describes the
+    /// instance without its body ([`MirExtractor::bodyless`]), else of a foreign function, else
+    /// none yet: the walk enters its body.
     fn register_instance(
         &mut self,
         instance: Instance<'tcx>,
@@ -424,16 +428,23 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         spec_key: Option<InstanceKey>,
     ) -> NodeId {
         let specialized = spec_key.is_some();
+        let drop_free = if specialized {
+            List::empty()
+        } else {
+            drops::caller_drop_free_params(self.tcx, instance, typing_env)
+        };
         let key = if let Some(key) = spec_key {
             key
-        } else if let Some(&existing) = self.instance_nodes.get(&instance) {
+        } else if let Some(&existing) = self.instance_nodes.get(&(instance, drop_free)) {
             return existing;
         } else {
-            self.names.instance_key(instance)
+            let mut key = self.names.instance_key(instance);
+            key.push_drop_free(drop_free);
+            key
         };
         if let Some(existing) = self.graph.get_node_by_key(&key.key) {
             if !specialized {
-                self.instance_nodes.insert(instance, existing);
+                self.instance_nodes.insert((instance, drop_free), existing);
             }
             return existing;
         }
@@ -446,11 +457,12 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         };
         let rule = self.bodyless(&callee, summaries);
         let is_foreign = callee.is_foreign;
-        // Never mark 1-CFA specialized clones as local roots so `CrateReport.functions`
-        // counts each local function exactly once.
-        let node_id = self.insert_callee_node(callee, is_local && !specialized);
+        // Never mark 1-CFA specialized clones or the nodes of a caller's facts as local roots so
+        // `CrateReport.functions` counts each local function exactly once.
+        let node_id =
+            self.insert_callee_node(callee, is_local && !specialized && drop_free.is_empty());
         if !specialized {
-            self.instance_nodes.insert(instance, node_id);
+            self.instance_nodes.insert((instance, drop_free), node_id);
         }
         match rule {
             Some(rule) => self.apply_bodyless(node_id, rule),

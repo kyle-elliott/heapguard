@@ -4,8 +4,9 @@
 
 use super::MirExtractor;
 use super::callee::{Bodyless, Callee, Summaries};
+use super::drops::caller_drop_free_params;
 use super::facts::{CompanionCall, modeled_companion_callees};
-use super::names::InstanceKey;
+use super::names::{InstanceKey, strip_global_alloc_suffix};
 use crate::cha::{VisibleChaTargets, resolve_local_cha_targets, resolve_visible_cha_targets};
 use crate::indirect::{
     LocalIndirectFacts, MAX_SPEC_DEPTH, MAX_SPECS_PER_NODE, SpecCall, SpecContext,
@@ -21,6 +22,7 @@ use heapguard_models::{
     AbstractSize, CollectionOp, CompanionKind, CompanionTiming, ExtendedEffects, UnresolvedReason,
     classify_extended_effects,
 };
+use rustc_attr_ir::LangItem;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Body, Operand};
 use rustc_middle::ty::{
@@ -269,6 +271,32 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         match Instance::try_resolve(self.tcx, callee_env, callee_def_id, callee_args) {
             Ok(Some(callee_inst)) if matches!(callee_inst.def, InstanceKind::Virtual(..)) => {
                 self.resolve_virtual(site, callee_def_id, callee_args)
+            }
+            // The drop glue of a type that needs no drop under the typing environment of the
+            // caller (`u8`, or `[T]` with `T: Copy`): the drop does nothing.
+            Ok(Some(Instance {
+                def: InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)),
+                ..
+            })) => Resolved::omitted(ExtendedEffects::empty()),
+            // The drop glue of a type of the type parameters that may need a drop (`T`, `[T]`,
+            // `[T; N]`, `Vec<T>`): the compiler builds it only for an instance, which drops its
+            // own type, so it is a call through the type parameters.
+            Ok(resolved)
+                if callee_args.has_param()
+                    && matches!(
+                        resolved,
+                        None | Some(Instance {
+                            def: InstanceKind::Shim(ty::ShimKind::DropGlue(..)),
+                            ..
+                        })
+                    )
+                    && self.tcx.is_lang_item(callee_def_id, LangItem::DropGlue) =>
+            {
+                Resolved::unresolved(
+                    UnresolvedReason::TypeParameter,
+                    strip_global_alloc_suffix(self.names.with_args(callee_def_id, callee_args)),
+                    ExtendedEffects::empty(),
+                )
             }
             // `<fn(..) as FnOnce>::call_once(f, args)`: a call through the pointer `f`.
             // Clear `args` and `op` because `site.args` holds `[f, args_tuple]`, not the
@@ -682,6 +710,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             return none;
         }
         let mut key = self.names.instance_key(callee_inst);
+        key.push_drop_free(caller_drop_free_params(self.tcx, callee_inst, callee_env));
         let base_len = key.key.len();
         key.key
             .push_str(&format_spec_suffix(self.tcx, &candidate_spec));

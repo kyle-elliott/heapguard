@@ -11,15 +11,16 @@
 use crate::rustc_util::{SysrootCrate, append_unprinted_identity};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
-use rustc_middle::ty::{GenericArgs, Instance, Ty, TyCtxt};
+use rustc_middle::ty::{GenericArgs, Instance, List, Ty, TyCtxt};
 
 /// The key of an instance in the call graph and its name.
 #[derive(Debug)]
 pub(crate) struct InstanceKey {
     /// The path of the instance with its generic arguments, then `#` and a hash of the
     /// arguments whose identity the path leaves out, when it leaves out any: each instance has a
-    /// key of its own. The key of a 1-CFA specialization of the instance goes on with the suffix
-    /// of the specialization.
+    /// key of its own. The key of a polymorphic instance that a caller walks knowing more of its
+    /// type parameters to need no drop goes on with those ([`InstanceKey::push_drop_free`]), and
+    /// that of a 1-CFA specialization with the suffix of the specialization.
     pub(crate) key: String,
     /// The length of the path at the start of `key`.
     name_len: usize,
@@ -29,6 +30,23 @@ impl InstanceKey {
     /// The path of the instance with its generic arguments: its name in witnesses.
     pub(crate) fn name(&self) -> &str {
         &self.key[..self.name_len]
+    }
+
+    /// Appends the type parameters `drop_free` that the caller knows to need no drop
+    /// ([`caller_drop_free_params`]), when there are any: the walk of the body under those facts
+    /// gets a node of its own.
+    ///
+    /// [`caller_drop_free_params`]: super::drops::caller_drop_free_params
+    pub(crate) fn push_drop_free(&mut self, drop_free: &List<Ty<'_>>) {
+        use std::fmt::Write;
+        let Some((first, rest)) = drop_free.split_first() else {
+            return;
+        };
+        let _ = write!(self.key, " [drop_free:{first}");
+        for ty in rest {
+            let _ = write!(self.key, ";{ty}");
+        }
+        self.key.push(']');
     }
 }
 

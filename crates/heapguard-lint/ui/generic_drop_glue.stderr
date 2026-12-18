@@ -1,0 +1,46 @@
+warning: Unknown · trait method of a type parameter
+  --> $DIR/generic_drop_glue.rs:23:18
+   |
+LL |         unsafe { ptr::drop_in_place(slice) }
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <InlineBuf<T, N> as std::ops::Drop>::drop()
+             └─ std::ptr::drop_in_place::<[T]>()
+                  └─ std::ptr::drop_glue::<[T]> (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Unknown · trait method of a type parameter
+  --> $DIR/generic_drop_glue.rs:40:14
+   |
+LL |     unsafe { ptr::drop_in_place(s as *mut [T]) }
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           drop_slice::<T>()
+             └─ std::ptr::drop_in_place::<[T]>()
+                  └─ std::ptr::drop_glue::<[T]> (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+
+warning: Heap deallocation · drop_slice::<std::string::String>
+  --> $DIR/generic_drop_glue.rs:51:5
+   |
+LL |     drop_slice(s);
+   |     ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           drop_strings()
+             └─ drop_slice::<std::string::String>()
+                  └─ std::ptr::drop_in_place::<[std::string::String]>()
+                       └─ std::ptr::drop_glue::<[std::string::String]>()
+                            └─ drop_in_place<std::string::String>()
+                                 └─ allocator::deallocate()
+note: the lint level is defined here
+  --> $DIR/generic_drop_glue.rs:49:8
+   |
+LL | #[warn(heap_deallocation)]
+   |        ^^^^^^^^^^^^^^^^^
+
+warning: 3 warnings emitted
+

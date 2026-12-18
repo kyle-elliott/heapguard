@@ -18,11 +18,13 @@ The claim is about MIR, before LLVM optimizes:
 ## Unknown effects
 
 `heap_unknown_effect` and `effects.incomplete: true` mean heapguard could not see what a call
-does: a `dyn` call, a trait method of a type parameter in a generic body, a function pointer that
-no immutable static table holds (or a table of more than `--max-fn-targets` functions), foreign
-code, a dependency without MIR (use `--mode deep`), or a call past `--max-depth`. An unknown
-effect is neither allocation-free nor allocating. Gates fail on it. `--no-unknown` hides unknown
-diagnostics from the report and from `--deny-alloc`; it removes no unknown from a function.
+does: a `dyn` call, a trait method of a type parameter in a generic body, the drop glue of a type
+of the type parameters (`ptr::drop_in_place::<[T]>`, unless the bounds make `T: Copy`), a function
+pointer that no immutable static table holds (or a table of more than `--max-fn-targets`
+functions), foreign code, a dependency without MIR (use `--mode deep`), or a call past
+`--max-depth`. An unknown effect is neither allocation-free nor allocating. Gates fail on it.
+`--no-unknown` hides unknown diagnostics from the report and from `--deny-alloc`; it removes no
+unknown from a function.
 
 A generic body whose only unknowns are calls through its type parameters has
 `incomplete_reason: "type_parameter"`. An assertion on it holds when every instance that the run

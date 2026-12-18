@@ -40,14 +40,16 @@ value on its hot path and allocates only on a cold one is cold, and the drop sta
 
 A call whose effects HeapGuard cannot resolve is a `heap_unknown_effect`, and the function that
 makes it has `effects.incomplete`: a `dyn` call that neither the local code, the privacy of the
-trait nor `--closed-world` resolves, a trait method of a type parameter in a generic body, a
-function pointer that no immutable static table holds, foreign code, a dependency without MIR
-(`--mode fast` or `cached`), or a call past `--max-depth`. An incomplete function also carries
-`unknown_witness` in the JSON report: the frames and locations of the shortest path to a call whose
-effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`). Its primary
-witness shows a known allocation first, so the effect card of a failed assertion prints both. When
-the unknown lies in another crate below a known allocation of its summary, the path ends at that
-crate's function, whose own entry names the call.
+trait nor `--closed-world` resolves, a trait method of a type parameter in a generic body, the drop
+glue that `ptr::drop_in_place` runs on a type of the type parameters (`[T]` in the `Drop` of a
+buffer), a function pointer that no immutable static table holds, foreign code, a dependency
+without MIR (`--mode fast` or `cached`), or a call past `--max-depth`. A drop of a type that needs
+none under the bounds of the generic body (`[T]` with `T: Copy`) has no effect. An incomplete
+function also carries `unknown_witness` in the JSON report: the frames and locations of the
+shortest path to a call whose effects are unknown, and its `condition` (such as `unresolved dynamic
+dispatch`). Its primary witness shows a known allocation first, so the effect card of a failed
+assertion prints both. When the unknown lies in another crate below a known allocation of its
+summary, the path ends at that crate's function, whose own entry names the call.
 
 `--no-unknown` leaves `heap_unknown_effect` diagnostics out of the report and `--deny-alloc`; it
 makes no function allocation-free.
@@ -55,13 +57,14 @@ makes no function allocation-free.
 ### Polymorphic bodies
 
 A polymorphic body whose only unknowns are calls through its type parameters (`s.put(2)` in
-`fn total<S: Store>(s: &S)`) has `"incomplete_reason": "type_parameter"` in the JSON report; other
-incomplete functions have `"unresolved"`. The assertions check such a body through its monomorphic
-instances that the run analyzed, in its own crate and in the crates that call it (the report of a
-crate lists its instances of other crates' bodies under `instances`; that takes the summary caches
-of `--mode cached` or `--mode deep`): `--assert-alloc-free total` passes when each instance passes,
-such as `total::<Mem>`, and fails when one may allocate or when there is none. This trusts the
-closed world of the workspace: a crate outside it may instantiate the body with another type.
+`fn total<S: Store>(s: &S)`, or the drop glue of a `[T]`) has `"incomplete_reason":
+"type_parameter"` in the JSON report; other incomplete functions have `"unresolved"`. The
+assertions check such a body through its monomorphic instances that the run analyzed, in its own
+crate and in the crates that call it (the report of a crate lists its instances of other crates'
+bodies under `instances`; that takes the summary caches of `--mode cached` or `--mode deep`):
+`--assert-alloc-free total` passes when each instance passes, such as `total::<Mem>`, and fails
+when one may allocate or when there is none. This trusts the closed world of the workspace: a crate
+outside it may instantiate the body with another type.
 
 ### Witnesses
 
