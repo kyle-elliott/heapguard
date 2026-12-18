@@ -1,5 +1,5 @@
 warning: Transitive allocation · 2 call edges
-  --> $DIR/std_leaves_without_mir.rs:41:5
+  --> $DIR/std_leaves_without_mir.rs:43:5
    |
 LL |     std::env::split_paths(value).count()
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -14,7 +14,7 @@ LL |     std::env::split_paths(value).count()
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
 warning: Transitive allocation · 1 call edge
-  --> $DIR/std_leaves_without_mir.rs:46:14
+  --> $DIR/std_leaves_without_mir.rs:48:14
    |
 LL |     unsafe { std::env::set_var(key, value) }
    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -27,22 +27,22 @@ LL |     unsafe { std::env::set_var(key, value) }
    = note: condition: input-dependent
 
 warning: Transitive allocation · 3 call edges
-  --> $DIR/std_leaves_without_mir.rs:51:13
+  --> $DIR/std_leaves_without_mir.rs:53:13
    |
 LL |     let _ = std::thread::spawn(|| ()).join();
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: allocation witness:
            spawn_and_join()
-             └─ std::thread::spawn::<{closure@$DIR/std_leaves_without_mir.rs:51:32: 51:34}, ()>()
-                  └─ std::thread::B$DIRlder::spawn_unchecked::<{closure@$DIR/std_leaves_without_mir.rs:51:32: 51:34}, ()>()
-                       └─ std::thread::lifecycle::spawn_unchecked::<'_, {closure@$DIR/std_leaves_without_mir.rs:51:32: 51:34}, ()>()
+             └─ std::thread::spawn::<{closure@$DIR/std_leaves_without_mir.rs:53:32: 53:34}, ()>()
+                  └─ std::thread::B$DIRlder::spawn_unchecked::<{closure@$DIR/std_leaves_without_mir.rs:53:32: 53:34}, ()>()
+                       └─ std::thread::lifecycle::spawn_unchecked::<'_, {closure@$DIR/std_leaves_without_mir.rs:53:32: 53:34}, ()>()
                             └─ std::thread::Thread::new()
                                  └─ alloc::sync::Arc::new()
                                       └─ allocator::allocate()
 
 warning: Potential allocation · input-dependent
-  --> $DIR/std_leaves_without_mir.rs:56:5
+  --> $DIR/std_leaves_without_mir.rs:58:5
    |
 LL |     fmt::Debug::fmt(file, f)
    |     ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -54,5 +54,56 @@ LL |     fmt::Debug::fmt(file, f)
    = note: condition: input-dependent
    = note: `#[warn(heap_conditional_allocation)]` on by default
 
-warning: 4 warnings emitted
+warning: Transitive allocation · 1 call edge
+  --> $DIR/std_leaves_without_mir.rs:68:5
+   |
+LL |     std::fs::hard_link(from, to).is_ok() && std::fs::set_permissions(to, perm).is_ok()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           link_and_chmod()
+             └─ std::fs::hard_link::<&std::path::Path, &std::path::Path>()
+                  └─ std::sys::fs::hard_link()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/std_leaves_without_mir.rs:68:45
+   |
+LL |     std::fs::hard_link(from, to).is_ok() && std::fs::set_permissions(to, perm).is_ok()
+   |                                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           link_and_chmod()
+             └─ std::fs::set_permissions::<&std::path::Path>()
+                  └─ std::sys::fs::set_permissions()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Potential allocation · input-dependent
+  --> $DIR/std_leaves_without_mir.rs:73:5
+   |
+LL |     std::thread::available_parallelism().map_or(1, usize::from)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           parallelism()
+             └─ std::thread::available_parallelism()
+                  └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Conditional allocation · first call initializes the buffer
+  --> $DIR/std_leaves_without_mir.rs:78:5
+   |
+LL |     std::io::stdout().flush().is_ok()
+   |     ^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           flush_stdout()
+             └─ std::io::stdout()
+                  └─ std::sync::OnceLock::get_or_init()
+                       └─ allocator::allocate()
+   = note: condition: first call initializes the buffer
+
+warning: 8 warnings emitted
 

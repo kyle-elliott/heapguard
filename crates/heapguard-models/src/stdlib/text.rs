@@ -4,6 +4,9 @@ use super::{CollectionOp, Query, SemanticModelSummary};
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::{AbstractPredicate, AbstractSize};
 
+/// The condition of the allocation of `std::io::stdin` and `std::io::stdout`.
+const FIRST_CALL_BUFFER: &str = "first call initializes the buffer";
+
 impl Query<'_> {
     /// `String` constructors, growth and conversions.
     pub(super) fn string(&self) -> Option<SemanticModelSummary> {
@@ -235,6 +238,9 @@ impl Query<'_> {
                 | "std::sys::env::unix::setenv"
                 | "std::sys::env::unix::unsetenv"
                 | "std::sys::fs::symlink"
+                | "std::sys::fs::hard_link"
+                | "std::sys::fs::set_permissions"
+                | "std::thread::available_parallelism"
                 | "std::sys::process::unix::common::Command::pre_exec"
                 | "std::io::Stdin::read_line"
                 | "std::sys::net::connection::socket::TcpStream::connect::inner"
@@ -297,6 +303,19 @@ impl Query<'_> {
                     AbstractPredicate::InputDependent,
                 )
                 .via(&["allocator::allocate"]),
+            );
+        }
+
+        // `stdin()` and `stdout()` build their buffered handle in a `OnceLock` on the first call
+        // (a `BufReader` and a `LineWriter`); `stderr()` is unbuffered and allocates nothing.
+        if matches!(self.norm, "std::io::stdin" | "std::io::stdout") {
+            return Some(
+                Self::conditional_alloc(
+                    CollectionOp::IoAlloc,
+                    AbstractSize::Unknown,
+                    AbstractPredicate::Custom(FIRST_CALL_BUFFER.to_owned()),
+                )
+                .via(&["std::sync::OnceLock::get_or_init", "allocator::allocate"]),
             );
         }
 
