@@ -10,6 +10,10 @@
   body of a `#[cold]` function are cold. `--ignore-cold` reports and `--ignore-cold --deny-alloc`
   no longer count allocations that `--ignore-cold --assert-alloc-free` passes; a drop on a hot
   path stays a hot `heap_deallocation` (#36).
+- `--mode cached` (the default) checks the selected packages in one `cargo check`, as `fast` and
+  `deep` do, so it builds with the features that Cargo unifies across the workspace. A member that
+  compiles only with a feature that another member enables no longer fails, and the analysis sees
+  the code that `cargo check` builds. (#37)
 
 ## 0.1.0 (2026-12-18)
 
