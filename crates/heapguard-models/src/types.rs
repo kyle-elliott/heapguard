@@ -158,6 +158,9 @@ pub enum AbstractPredicate {
     /// Depends on the implementation of a trait method for a type parameter (a call in a generic
     /// body that only a monomorphized instance resolves).
     UnresolvedTypeParameter,
+    /// Depends on the destructor of a type parameter (the drop of a value in a generic body that
+    /// only a monomorphized instance resolves).
+    UnresolvedTypeParameterDrop,
     /// Depends on an unresolved function pointer call.
     UnresolvedFunctionPointer,
     /// Depends on an opaque external / FFI / missing-MIR function.
@@ -178,6 +181,13 @@ pub enum AbstractPredicate {
 }
 
 impl AbstractPredicate {
+    /// True for the drop of a type parameter, the unknown that a witness shows after every other
+    /// one: nearly every generic body that takes a value has it.
+    #[must_use]
+    pub const fn is_type_parameter_drop(&self) -> bool {
+        matches!(self, Self::UnresolvedTypeParameterDrop)
+    }
+
     /// Short human-readable reason phrase matching HeapGuard diagnostic style.
     #[must_use]
     pub fn short_label(&self) -> &str {
@@ -191,6 +201,7 @@ impl AbstractPredicate {
             Self::IteratorDependent => "iterator-dependent",
             Self::UnresolvedDynamicDispatch => UnresolvedReason::DynamicDispatch.label(),
             Self::UnresolvedTypeParameter => UnresolvedReason::TypeParameter.label(),
+            Self::UnresolvedTypeParameterDrop => UnresolvedReason::TypeParameterDrop.label(),
             Self::UnresolvedFunctionPointer => UnresolvedReason::FunctionPointer.label(),
             Self::OpaqueExternal => UnresolvedReason::OpaqueExternal.label(),
             Self::ForeignFunction => UnresolvedReason::ForeignFunction.label(),
@@ -216,6 +227,8 @@ pub enum UnresolvedReason {
     DynamicDispatch,
     /// A trait method of a type parameter in a polymorphic body.
     TypeParameter,
+    /// The drop of a value whose destructor depends on a type parameter in a polymorphic body.
+    TypeParameterDrop,
     /// A call through a function pointer.
     FunctionPointer,
     /// A foreign function without a body.
@@ -237,6 +250,7 @@ impl UnresolvedReason {
         match self {
             Self::DynamicDispatch => AbstractPredicate::UnresolvedDynamicDispatch,
             Self::TypeParameter => AbstractPredicate::UnresolvedTypeParameter,
+            Self::TypeParameterDrop => AbstractPredicate::UnresolvedTypeParameterDrop,
             Self::FunctionPointer => AbstractPredicate::UnresolvedFunctionPointer,
             Self::ForeignFunction => AbstractPredicate::ForeignFunction,
             Self::OpaqueExternal => AbstractPredicate::OpaqueExternal,
@@ -252,6 +266,7 @@ impl UnresolvedReason {
         match self {
             Self::DynamicDispatch => "unresolved dynamic dispatch",
             Self::TypeParameter => "trait method of a type parameter",
+            Self::TypeParameterDrop => "drop of a type parameter",
             Self::FunctionPointer => "unresolved function pointer",
             Self::ForeignFunction => "FFI boundary",
             Self::OpaqueExternal => "opaque external call",
@@ -259,6 +274,13 @@ impl UnresolvedReason {
             Self::RecursionDepthLimit => "call depth limit reached",
             Self::InlineAsm => "inline assembly",
         }
+    }
+
+    /// True if the unknown goes through the type parameters of a polymorphic body, which its
+    /// instances resolve.
+    #[must_use]
+    pub const fn is_type_parameter(self) -> bool {
+        matches!(self, Self::TypeParameter | Self::TypeParameterDrop)
     }
 }
 

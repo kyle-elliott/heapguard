@@ -133,6 +133,17 @@ LL |     o.map(|x| f(x))
              └─ <F as std::ops::Fn<(u32,)>>::call (trait method of a type parameter)
    = note: condition: trait method of a type parameter
 
+warning: Unknown · drop of a type parameter
+  --> $DIR/generic_trait_parameter.rs:44:1
+   |
+LL | }
+   | ^
+   |
+   = note: allocation witness:
+           apply::<F>()
+             └─ drop(F) (drop of a type parameter)
+   = note: condition: drop of a type parameter
+
 warning: Heap allocation · 4 bytes
   --> $DIR/generic_trait_parameter.rs:53:19
    |
@@ -159,5 +170,5 @@ LL |     add_in_closure!(o, *Box::new(1))
                        └─ allocator::allocate()
    = note: allocation size: 4 bytes
 
-warning: 12 warnings emitted
+warning: 13 warnings emitted
 

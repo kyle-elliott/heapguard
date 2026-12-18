@@ -1,7 +1,7 @@
 //! The walk of one body: an edge for each call and heap-owning drop, the refinements of
 //! collection calls, and the call sites that `--assume-alloc-free` trusts.
 
-use super::drops::collect_custom_destructors;
+use super::drops::{DropDestructors, collect_custom_destructors};
 use super::facts::{CompanionCall, CompanionCallee, is_heap_owning_drop_ty};
 use super::formatting::{deferred_formatting_calls, writes_formatter_writer};
 use super::resolve::{CallSite, CompanionJoin, Resolved};
@@ -21,7 +21,7 @@ use heapguard_analysis::{
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CollectionOp, EffectSummary, ExtendedEffects,
-    HeapEffects,
+    HeapEffects, UnresolvedReason,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::LocalDefId;
@@ -602,7 +602,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     }
 
     /// Edges for non-stdlib `Drop::drop` implementations reached by dropping `inst_ty`, so
-    /// allocations inside custom destructors are reported even when `include_drops` is false.
+    /// allocations inside custom destructors are reported even when `include_drops` is false,
+    /// and the unknown of the destructor of a type parameter that `inst_ty` owns.
     fn walk_custom_drop(
         &mut self,
         walk: &mut BodyWalk<'_, 'tcx>,
@@ -611,8 +612,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         raw_span: Span,
     ) {
         let item = walk.item;
-        let dtors = collect_custom_destructors(self.tcx, item.typing_env, inst_ty);
-        if dtors.is_empty() {
+        let DropDestructors {
+            custom: dtors,
+            type_param,
+        } = collect_custom_destructors(self.tcx, item.typing_env, inst_ty);
+        if dtors.is_empty() && type_param.is_none() {
             return;
         }
         let source_span = to_source_span(self.tcx, raw_span);
@@ -647,6 +651,31 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                         is_cold,
                     )
                 },
+            );
+            if let Some(rule) = assumed_by {
+                walk.assumed.push((edge_id, rule));
+            }
+        }
+        // The drop glue of a type parameter, which only an instance knows: a call through the
+        // type parameters.
+        if let Some((param_ty, definite)) = type_param {
+            let resolved = Resolved::unresolved(
+                UnresolvedReason::TypeParameterDrop,
+                format!("drop({})", self.names.ty(param_ty)),
+                ExtendedEffects::empty(),
+            );
+            let assumed_by = self.site_rule(walk, &resolved, &source_span, raw_span);
+            let edge_id = self.record_edge(
+                walk,
+                resolved.target,
+                source_span,
+                raw_span,
+                resolved.display,
+                EdgeFlags::call(
+                    false,
+                    definite && walk.must_exec_blocks.contains(&bb),
+                    walk.cold_calls[bb.as_usize()],
+                ),
             );
             if let Some(rule) = assumed_by {
                 walk.assumed.push((edge_id, rule));

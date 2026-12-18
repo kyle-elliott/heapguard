@@ -53,8 +53,8 @@ exits.
 1. `cargo heapguard inspect '<path>' --mode deep -p <package>` shows no heap allocation, no
    reallocation and a complete summary on the current code.
 2. Gate a monomorphic function or instance. A generic body that calls trait methods of its type
-   parameters holds only through the instances that the run analyzed, and only when it allocates
-   nothing apart from those calls.
+   parameters or drops a value of one holds only through the instances that the run analyzed, and
+   only when it allocates nothing apart from those calls.
 3. Gate all paths (no `--ignore-cold`) unless the repository's gates already leave cold paths out.
 4. Prove the gate fires: add an allocation to the function, see the gate exit 1 with a witness,
    revert, see it exit 0.

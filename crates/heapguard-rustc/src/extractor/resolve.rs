@@ -96,7 +96,11 @@ impl Resolved<'_> {
     }
 
     /// A call without a known callee.
-    fn unresolved(reason: UnresolvedReason, display: String, extended: ExtendedEffects) -> Self {
+    pub(super) fn unresolved(
+        reason: UnresolvedReason,
+        display: String,
+        extended: ExtendedEffects,
+    ) -> Self {
         Self::new(CallTarget::Unresolved(reason), display, extended)
     }
 
@@ -280,7 +284,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             })) => Resolved::omitted(ExtendedEffects::empty()),
             // The drop glue of a type of the type parameters that may need a drop (`T`, `[T]`,
             // `[T; N]`, `Vec<T>`): the compiler builds it only for an instance, which drops its
-            // own type, so it is a call through the type parameters.
+            // own type, so it is a drop of a type parameter.
             Ok(resolved)
                 if callee_args.has_param()
                     && matches!(
@@ -293,7 +297,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     && self.tcx.is_lang_item(callee_def_id, LangItem::DropGlue) =>
             {
                 Resolved::unresolved(
-                    UnresolvedReason::TypeParameter,
+                    UnresolvedReason::TypeParameterDrop,
                     strip_global_alloc_suffix(self.names.with_args(callee_def_id, callee_args)),
                     ExtendedEffects::empty(),
                 )

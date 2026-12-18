@@ -591,3 +591,68 @@ fn cli_several_checks_print_each_crate_once() {
         );
     }
 }
+
+/// kyle-elliott/heapguard#48: the drop of a value of a type parameter is an unknown of the type
+/// parameter, so an assertion on the generic body fails without an instance and holds through an
+/// instance whose type needs no drop. It ranks after every other unknown: a body that also calls
+/// through `dyn` names the dynamic call, though the drop is closer.
+#[test]
+fn cli_drop_of_a_type_parameter_is_an_unknown_that_ranks_last() {
+    let source = r"pub fn drop_it<T>(x: T) {
+    drop(x)
+}
+
+pub trait Sink {
+    fn put(&self, n: u8);
+}
+
+#[inline(never)]
+fn put_one(sink: &dyn Sink) {
+    sink.put(1);
+}
+
+pub fn both<T>(x: T, sink: &dyn Sink) -> usize {
+    put_one(sink);
+    let _keep = x;
+    0
+}
+";
+    let gate = ["--assert-alloc-free", "drop_it"];
+    let (report, stderr) = check_package("tdrop", source, &gate);
+    assert!(
+        stderr.contains("FAILED allocation-free assertion for `tdrop::drop_it::<T>`"),
+        "no instance shows the drop of `T`:\n{stderr}"
+    );
+    let entry = |name: &str| {
+        functions(&report)
+            .iter()
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {report}"))
+    };
+    let drop_it = entry("drop_it::<T>");
+    assert_eq!(drop_it["incomplete_reason"], "type_parameter", "{drop_it}");
+    assert_eq!(
+        drop_it["unknown_witness"]["frames"],
+        serde_json::json!([
+            "drop_it::<T>",
+            "std::mem::drop::<T>",
+            "drop(T) (drop of a type parameter)"
+        ]),
+        "{drop_it}"
+    );
+    let both = entry("both::<T>");
+    assert_eq!(
+        both["unknown_witness"]["condition"], "unresolved dynamic dispatch",
+        "the dynamic call ranks before the drop of `T`: {both}"
+    );
+
+    let (_, stderr) = check_package(
+        "tdrop",
+        &format!("{source}\npub fn drop_u32() {{\n    drop_it(0u32)\n}}\n"),
+        &gate,
+    );
+    assert!(
+        !stderr.contains("FAILED allocation-free assertion"),
+        "the only instance drops a `u32`, which needs no drop:\n{stderr}"
+    );
+}
