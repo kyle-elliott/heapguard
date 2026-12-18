@@ -19,7 +19,10 @@ use crate::assume::AssumeRules;
 use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_methods};
 use crate::cold::mark_cold_only_closures;
 use crate::indirect::{CrateIndirectIndex, SpecContext};
-use crate::rustc_util::{canonical_def_key, is_analyzable_body_owner, polymorphic_instance};
+use crate::rustc_util::{
+    canonical_def_key, instantiate_ty, is_analyzable_body_owner, is_definition_up_to_regions,
+    polymorphic_instance,
+};
 use callee::Summaries;
 use facts::has_alloc_free_marker;
 use heapguard_analysis::{
@@ -40,7 +43,9 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{CoroutineKind, CoroutineSource};
-use rustc_middle::ty::{Instance, List, Ty, TyCtxt, TypingEnv};
+use rustc_middle::ty::{
+    Instance, InstanceKind, List, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
+};
 use rustc_span::Span;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -97,7 +102,8 @@ pub struct CrateAnalysis<'tcx> {
     /// Maps each local `LocalDefId` to its root `NodeId` in the call graph.
     pub local_nodes: FxHashMap<LocalDefId, NodeId>,
     /// The node of the coroutine body (`name::{closure#0}`) of each local `async fn` or `gen fn`
-    /// item, by the node of the item: the item only builds the future that runs the body.
+    /// item and of each instance of one, by the node of the item or instance: the item only
+    /// builds the future that runs the body.
     pub async_bodies: FxHashMap<NodeId, NodeId>,
     /// True for local nodes whose item definition originates from a `#[derive(...)]` macro.
     pub derive_owners: FxHashSet<LocalDefId>,
@@ -124,6 +130,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
         let mut extractor = MirExtractor::new(tcx, config);
         extractor.discover_local_crate();
         extractor.run_worklist();
+        extractor.mark_unwalked_local_nodes();
         mark_cold_only_closures(tcx, &mut extractor.graph, &extractor.local_nodes);
         let solver_config = SolverConfig {
             include_unwind_paths: config.include_unwind_paths,
@@ -209,6 +216,8 @@ struct MirExtractor<'cfg, 'tcx> {
     edge_owners: FxHashMap<EdgeId, LocalDefId>,
     local_nodes: FxHashMap<LocalDefId, NodeId>,
     async_bodies: FxHashMap<NodeId, NodeId>,
+    /// The coroutine body of each local `async fn` or `gen fn` item, by the item.
+    fn_bodies: FxHashMap<LocalDefId, LocalDefId>,
     inherited_default_nodes: Vec<(String, DefId, NodeId)>,
     /// The trait methods of the `dyn Trait` and type-parameter calls that stay unresolved.
     unresolved_virtual_methods: FxHashSet<DefId>,
@@ -251,6 +260,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             edge_owners: FxHashMap::default(),
             local_nodes: FxHashMap::default(),
             async_bodies: FxHashMap::default(),
+            fn_bodies: FxHashMap::default(),
             inherited_default_nodes: Vec::new(),
             unresolved_virtual_methods: FxHashSet::default(),
             derive_owners: FxHashSet::default(),
@@ -283,9 +293,12 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             if self.tcx.def_kind(body) == DefKind::Closure
                 && let Some(CoroutineKind::Desugared(_, CoroutineSource::Fn)) =
                     self.tcx.coroutine_kind(body)
-                && let Some(&item_node) = self.local_nodes.get(&self.tcx.local_parent(body))
             {
-                self.async_bodies.insert(item_node, body_node);
+                let item = self.tcx.local_parent(body);
+                if let Some(&item_node) = self.local_nodes.get(&item) {
+                    self.async_bodies.insert(item_node, body_node);
+                    self.fn_bodies.insert(item, body);
+                }
             }
         }
 
@@ -328,6 +341,35 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             })
             .map(|node| node.id)
             .collect()
+    }
+
+    /// Gives each local node that the walk registered but never entered unknown effects (`call
+    /// depth limit reached`): an instance that calls first reached at the call depth limit, whose
+    /// body nobody read. Its entry is a function of the report, so it must not claim to have no
+    /// effects (kyle-elliott/heapguard#49); its callers are unknown through the call already.
+    /// Walking such an instance instead could go on without end: a polymorphic recursion
+    /// (`f::<T>` calling `f::<Vec<T>>`) compiles under `cargo check`, which never monomorphizes.
+    fn mark_unwalked_local_nodes(&mut self) {
+        let unwalked: Vec<NodeId> = self
+            .graph
+            .nodes()
+            .iter()
+            .filter(|node| {
+                node.is_local && !node.is_model_derived && !self.visited.contains(&node.id)
+            })
+            .map(|node| node.id)
+            .collect();
+        for node_id in unwalked {
+            let node = self.graph.node_mut(node_id);
+            node.local_effects = EffectSummary::unknown();
+            node.local_fact = Some(LocalEffectFact {
+                kind: AllocationKind::Unknown,
+                size: AbstractSize::Unknown,
+                predicate: AbstractPredicate::RecursionDepthLimit,
+                head_span: None,
+                witness_tail: Vec::new(),
+            });
+        }
     }
 
     fn run_worklist(&mut self) {
@@ -417,9 +459,12 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     /// The node of `instance` under `typing_env`, a local root when `is_local`, or of its 1-CFA
     /// specialization whose key is `spec_key`. A polymorphic instance whose caller knows more of
     /// its type parameters to need no drop than its declaration gets a node for those facts, which
-    /// is no local root either. A new node gets the effects of the rule that describes the
-    /// instance without its body ([`MirExtractor::bodyless`]), else of a foreign function, else
-    /// none yet: the walk enters its body.
+    /// is no local root either. Any other instance that stands for a local definition
+    /// ([`MirExtractor::definition_node`]) shares its node; another polymorphic instance of a
+    /// local definition gets a node that is no local root ([`MirExtractor::is_reported`]). A new
+    /// node gets the effects of the rule that describes the instance without its body
+    /// ([`MirExtractor::bodyless`]), else of a foreign function, else none yet: the walk enters
+    /// its body.
     fn register_instance(
         &mut self,
         instance: Instance<'tcx>,
@@ -437,6 +482,12 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             key
         } else if let Some(&existing) = self.instance_nodes.get(&(instance, drop_free)) {
             return existing;
+        } else if drop_free.is_empty()
+            && let Some(definition) = self.definition_node(instance)
+        {
+            self.instance_nodes
+                .insert((instance, drop_free), definition);
+            return definition;
         } else {
             let mut key = self.names.instance_key(instance);
             key.push_drop_free(drop_free);
@@ -457,10 +508,12 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         };
         let rule = self.bodyless(&callee, summaries);
         let is_foreign = callee.is_foreign;
-        // Never mark 1-CFA specialized clones or the nodes of a caller's facts as local roots so
-        // `CrateReport.functions` counts each local function exactly once.
-        let node_id =
-            self.insert_callee_node(callee, is_local && !specialized && drop_free.is_empty());
+        // Never mark 1-CFA specialized clones, the nodes of a caller's facts or the instances of a
+        // generic caller as local roots so `CrateReport.functions` counts each local function
+        // exactly once.
+        let is_root =
+            is_local && !specialized && drop_free.is_empty() && self.is_reported(instance);
+        let node_id = self.insert_callee_node(callee, is_root);
         if !specialized {
             self.instance_nodes.insert((instance, drop_free), node_id);
         }
@@ -483,5 +536,82 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             None => {}
         }
         node_id
+    }
+
+    /// Whether the report lists the unspecialized `instance` of a local function: its definition,
+    /// which [`MirExtractor::discover_local_crate`] registers first, or a monomorphic instance.
+    /// Another polymorphic instance (`Crew::<'_, D>::home`, called from a generic `perform::<D>`)
+    /// is the generic body under the environment of a generic caller: its entry would only repeat
+    /// that of the definition, whose instances resolve both (kyle-elliott/heapguard#38). Its node
+    /// stays apart, so its callers keep what that environment tells about its type parameters.
+    fn is_reported(&self, instance: Instance<'tcx>) -> bool {
+        !instance.args.has_non_region_param()
+            || instance
+                .def_id()
+                .as_local()
+                .is_none_or(|def_id| !self.local_nodes.contains_key(&def_id))
+    }
+
+    /// The root node of the local definition that `instance` stands for: an instance of a call
+    /// whose arguments are those of the definition up to the regions that the call erases
+    /// (`S::<'_>::copy` of `impl<'a> S<'a>`). The calls share the node of the definition, its
+    /// entry, its diagnostics and the abstract interpretation of its body (kyle-elliott/heapguard#38).
+    fn definition_node(&self, instance: Instance<'tcx>) -> Option<NodeId> {
+        let InstanceKind::Item(def_id) = instance.def else {
+            return None;
+        };
+        let &node = self.local_nodes.get(&def_id.as_local()?)?;
+        is_definition_up_to_regions(self.tcx, def_id, instance.args).then_some(node)
+    }
+
+    /// Gives `item_node`, the node of `item` under `typing_env`, the node of its coroutine body
+    /// in `async_bodies` when `item` is an instance of a local `async fn` or `gen fn` with a report
+    /// entry of its own (`fetch::<u32>`), and walks that body at `depth` and the specialization
+    /// depth `spec_depth`: the entry holds the effects of the body, as that of the item does
+    /// (kyle-elliott/heapguard#34). An instance of another crate's `async fn` needs none: the
+    /// summary of the item only builds the future, so its instances are not listed.
+    fn link_fn_body(
+        &mut self,
+        item_node: NodeId,
+        item: Instance<'tcx>,
+        typing_env: TypingEnv<'tcx>,
+        depth: usize,
+        spec_depth: usize,
+    ) {
+        if !self.graph.node(item_node).is_local || self.async_bodies.contains_key(&item_node) {
+            return;
+        }
+        let InstanceKind::Item(def_id) = item.def else {
+            return;
+        };
+        let Some(&body_def) = def_id
+            .as_local()
+            .and_then(|def_id| self.fn_bodies.get(&def_id))
+        else {
+            return;
+        };
+        // The type of the body is generic over the parameters of the item.
+        let body_ty = self
+            .tcx
+            .type_of(body_def)
+            .instantiate_identity()
+            .skip_normalization();
+        let Some(ty) = instantiate_ty(self.tcx, item, typing_env, body_ty) else {
+            return;
+        };
+        let TyKind::Coroutine(body_def, body_args) = *ty.kind() else {
+            return;
+        };
+        let body = Instance::new_raw(body_def, body_args);
+        let body_node = self.register_instance(body, typing_env, true, None);
+        self.async_bodies.insert(item_node, body_node);
+        self.enqueue(
+            body_node,
+            body,
+            typing_env,
+            depth,
+            SpecContext::new(),
+            spec_depth,
+        );
     }
 }

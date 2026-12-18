@@ -15,7 +15,8 @@ it, and the JSON report keeps it in the `effects` of the function.
 
 The entry of an `async fn` (or `gen fn`) holds the effects of its body too: the item only builds
 the future, and the body (`name::{closure#0}`, which keeps an entry of its own) runs when the
-future is polled. So `--assert-alloc-free name` checks the body.
+future is polled. So `--assert-alloc-free name` checks the body. The entry of each instance of a
+generic `async fn` (`name::<u32>`) holds the effects of the body of that instance.
 
 ### Cold effects
 
@@ -43,13 +44,15 @@ makes it has `effects.incomplete`: a `dyn` call that neither the local code, the
 trait nor `--closed-world` resolves, a trait method of a type parameter in a generic body, the drop
 glue that `ptr::drop_in_place` runs on a type of the type parameters (`[T]` in the `Drop` of a
 buffer), a function pointer that no immutable static table holds, foreign code, a dependency
-without MIR (`--mode fast` or `cached`), or a call past `--max-depth`. A drop of a type that needs
-none under the bounds of the generic body (`[T]` with `T: Copy`) has no effect. An incomplete
-function also carries `unknown_witness` in the JSON report: the frames and locations of the
-shortest path to a call whose effects are unknown, and its `condition` (such as `unresolved dynamic
-dispatch`). Its primary witness shows a known allocation first, so the effect card of a failed
-assertion prints both. When the unknown lies in another crate below a known allocation of its
-summary, the path ends at that crate's function, whose own entry names the call.
+without MIR (`--mode fast` or `cached`), or a call past `--max-depth`. A local instance that only
+such calls reach (`b::<String>` calling `c::<String>` at the limit) is not walked: its own entry is
+unknown too, with the condition `call depth limit reached`. A drop of a type that needs none under
+the bounds of the generic body (`[T]` with `T: Copy`) has no effect. An incomplete function also
+carries `unknown_witness` in the JSON report: the frames and locations of the shortest path to a
+call whose effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`). Its
+primary witness shows a known allocation first, so the effect card of a failed assertion prints
+both. When the unknown lies in another crate below a known allocation of its summary, the path ends
+at that crate's function, whose own entry names the call.
 
 `--no-unknown` leaves `heap_unknown_effect` diagnostics out of the report and `--deny-alloc`; it
 makes no function allocation-free.
@@ -64,7 +67,12 @@ crate and in the crates that call it (the report of a crate lists its instances 
 bodies under `instances`; that takes the summary caches of `--mode cached` or `--mode deep`):
 `--assert-alloc-free total` passes when each instance passes, such as `total::<Mem>`, and fails
 when one may allocate or when there is none. This trusts the closed world of the workspace: a crate
-outside it may instantiate the body with another type.
+outside it may instantiate the body with another type. A body that may allocate or reallocate apart
+from the calls through its type parameters (`may` of its `effects` holds `ALLOCATE` or
+`REALLOCATE`; of its `hot_effects` under `--ignore-cold`) fails whatever its instances do, as a
+function that is not generic: `vec![x.clone()]` allocates for every `T`. This holds even when each
+analyzed instance passes: `fn make<T: Default>() -> Box<T>` fails although its only instance,
+`make::<()>`, boxes a zero-sized value, since another `T` allocates.
 
 ### Witnesses
 
@@ -90,6 +98,16 @@ name the items of the standard library that `std` does not re-export by their cr
 names `Disassembler::<A, D>::decode_at::<S>`). `Instruction::operand` does not name
 `Instruction::operands_at_length`, and a path that names no function fails the check. `inspect`
 matches substrings.
+
+Each function has one entry. A method of an impl that is generic over lifetimes only
+(`impl<'a> S<'a>`) is named with the lifetimes of its definition (`S::<'a>::copy`), and its calls
+share that entry. A generic function has the entry of its definition (`Crew::<'a, D>::home`) and
+one for each monomorphic instance; a call from another generic function (`Crew::<'_, D>::home` in
+`perform::<D>`) adds none. The compiler prints a closure of the crate by its span, which is the
+same for each instance of the generic function that holds it; an instance whose arguments hold
+such a closure names it by its path with the arguments of its parent instead, as the compiler
+prints a closure of another crate: `apply::<{closure@parse::<u8>::{closure#0}}>`, also inside the
+arguments of another closure.
 
 `check` evaluates every gate, prints the effect card and the witness of each failure, and exits
 with 1 when one fails.

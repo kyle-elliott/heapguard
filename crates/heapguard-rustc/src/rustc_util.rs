@@ -152,22 +152,24 @@ pub(crate) fn is_concrete_monomorphic<'tcx, T: TypeVisitable<TyCtxt<'tcx>>>(valu
         && !value.references_error()
 }
 
-/// Appends `#` and a hash to `name`, the printed path of `def_id` with `args`, when the path
-/// does not tell monomorphic `args` apart (kyle-elliott/heapguard#14). The compiler prints a local
-/// closure, coroutine or coroutine closure by its span alone, without the generic arguments of
-/// its parent, and a closure that a macro expands by the span in the macro: two instances whose
-/// arguments differ only in such types print alike. Appends nothing to any other path, nor to
-/// the path of a polymorphic instance: those keep sharing a node, whose calls through type
-/// parameters stay unknown, while each monomorphic instance gets one of its own.
-pub(crate) fn append_unprinted_identity<'tcx>(
+/// The hash of the monomorphic `args` of `def_id` that `name`, its printed path, does not tell
+/// apart (kyle-elliott/heapguard#14), if any; `found` receives each closure-like type that the
+/// hash covers, in the order of the path. The compiler prints a local closure, coroutine or
+/// coroutine closure by its span alone, without the generic arguments of its parent, and a
+/// closure that a macro expands by the span in the macro: two instances whose arguments differ
+/// only in such types print alike. No hash for any other path, nor for the path of a polymorphic
+/// instance: those keep sharing a node, whose calls through type parameters stay unknown, while
+/// each monomorphic instance gets one of its own.
+pub(crate) fn unprinted_identity<'tcx>(
     tcx: TyCtxt<'tcx>,
-    name: &mut String,
+    name: &str,
     def_id: DefId,
     args: GenericArgs<'tcx>,
-) {
+    found: Option<&mut Vec<Ty<'tcx>>>,
+) -> Option<u64> {
     // Every closure-like type prints with `@`: most paths need no walk.
     if !name.contains('@') || args.has_param() {
-        return;
+        return None;
     }
     // The path of a closure shows the arguments of its parent, which determine the others.
     let printed = if tcx.is_closure_like(def_id) {
@@ -175,13 +177,30 @@ pub(crate) fn append_unprinted_identity<'tcx>(
     } else {
         args.as_slice()
     };
-    let mut visitor = UnprintedIdentity { tcx, hasher: None };
+    let mut visitor = UnprintedIdentity {
+        tcx,
+        hasher: None,
+        found,
+    };
     visitor.visit_args(printed);
-    visitor.append_hash(name);
+    visitor.hash()
+}
+
+/// Appends `#` and the hash of [`unprinted_identity`] to `name`, the printed path of `def_id`
+/// with `args`, when it has one.
+pub(crate) fn append_unprinted_identity<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    name: &mut String,
+    def_id: DefId,
+    args: GenericArgs<'tcx>,
+) {
+    if let Some(hash) = unprinted_identity(tcx, name, def_id, args, None) {
+        push_identity_hash(name, hash);
+    }
 }
 
 /// Appends `#` and a hash to `name`, which ends in the printed `ty`, when the printed `ty` does
-/// not tell it apart; see [`append_unprinted_identity`].
+/// not tell it apart; see [`unprinted_identity`].
 pub(crate) fn append_unprinted_ty_identity<'tcx>(
     tcx: TyCtxt<'tcx>,
     name: &mut String,
@@ -190,19 +209,32 @@ pub(crate) fn append_unprinted_ty_identity<'tcx>(
     if !name.contains('@') || ty.has_param() {
         return;
     }
-    let mut visitor = UnprintedIdentity { tcx, hasher: None };
+    let mut visitor = UnprintedIdentity {
+        tcx,
+        hasher: None,
+        found: None,
+    };
     ty.visit_with(&mut visitor);
-    visitor.append_hash(name);
+    if let Some(hash) = visitor.hash() {
+        push_identity_hash(name, hash);
+    }
 }
 
-/// The visitor of [`append_unprinted_identity`].
-struct UnprintedIdentity<'tcx> {
+/// Appends `#` and `hash`, a hash of [`unprinted_identity`], to `name`.
+pub(crate) fn push_identity_hash(name: &mut String, hash: u64) {
+    let _ = write!(name, "#{hash:016x}");
+}
+
+/// The visitor of [`unprinted_identity`].
+struct UnprintedIdentity<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     /// The hash of the types found so far; `None` before the first.
     hasher: Option<FxHasher>,
+    /// Receives each type found, when the caller names them.
+    found: Option<&'a mut Vec<Ty<'tcx>>>,
 }
 
-impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for UnprintedIdentity<'tcx> {
+impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for UnprintedIdentity<'_, 'tcx> {
     fn visit_ty(&mut self, ty: Ty<'tcx>) {
         match *ty.kind() {
             TyKind::Closure(did, args) => {
@@ -223,7 +255,7 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for UnprintedIdentity<'tcx> {
     }
 }
 
-impl<'tcx> UnprintedIdentity<'tcx> {
+impl<'tcx> UnprintedIdentity<'_, 'tcx> {
     fn visit_args(&mut self, args: &[ty::GenericArg<'tcx>]) {
         for arg in args {
             arg.visit_with(self);
@@ -246,6 +278,9 @@ impl<'tcx> UnprintedIdentity<'tcx> {
             self.hasher
                 .get_or_insert_default()
                 .write_u128(self.tcx.type_id_hash(ty).as_u128());
+            if let Some(found) = self.found.as_deref_mut() {
+                found.push(ty);
+            }
         }
     }
 
@@ -261,11 +296,9 @@ impl<'tcx> UnprintedIdentity<'tcx> {
         span.from_expansion() && span.desugaring_kind().is_none()
     }
 
-    /// Appends `#` and the hash of the types found to `name`, when any was found.
-    fn append_hash(self, name: &mut String) {
-        if let Some(hasher) = self.hasher {
-            let _ = write!(name, "#{:016x}", hasher.finish());
-        }
+    /// The hash of the types found, when any was found.
+    fn hash(&self) -> Option<u64> {
+        self.hasher.as_ref().map(FxHasher::finish)
     }
 }
 
@@ -349,6 +382,31 @@ pub(crate) fn polymorphic_instance(
         Instance::new_raw(def_id, GenericArgs::identity_for_item(tcx, def_id)),
         TypingEnv::non_body_analysis(tcx, def_id),
     )
+}
+
+/// Whether `args` of `def_id` are the arguments of its [`polymorphic_instance`] up to their
+/// regions, which a call erases: the instance of a call that stands for the definition itself
+/// (`S::<'_>::copy` for `S::<'a>::copy`). Of a closure, coroutine or coroutine closure, the
+/// arguments of its parent decide: they determine its signature and captures.
+pub(crate) fn is_definition_up_to_regions<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    args: GenericArgs<'tcx>,
+) -> bool {
+    let identity = GenericArgs::identity_for_item(tcx, def_id);
+    let decisive = if tcx.is_closure_like(def_id) {
+        tcx.generics_of(def_id).parent_count
+    } else {
+        identity.len()
+    };
+    args.len() == identity.len()
+        && args
+            .iter()
+            .zip(identity.iter())
+            .take(decisive)
+            .all(|(arg, own)| {
+                arg == own || (arg.as_region().is_some() && own.as_region().is_some())
+            })
 }
 
 /// The typing environment of `inst` when it is a [`polymorphic_instance`] of a generic item: its

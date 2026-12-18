@@ -7,20 +7,26 @@
 //! sysroot (`pub extern crate alloc;`) makes it visible through that dependency, so the compiler
 //! prints `dep::alloc::collections::btree::node::NodeRef`; [`Names`] prints
 //! `alloc::collections::btree::node::NodeRef` (kyle-elliott/heapguard#40).
+//!
+//! The compiler prints a local closure by its span, which does not tell apart its instances in
+//! the instances of a generic function; [`Names::instance_key`] names such a closure by its path
+//! with the arguments of its parent (kyle-elliott/heapguard#38).
 
-use crate::rustc_util::{SysrootCrate, append_unprinted_identity};
+use crate::rustc_util::{SysrootCrate, push_identity_hash, unprinted_identity};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
-use rustc_middle::ty::{GenericArgs, Instance, List, Ty, TyCtxt};
+use rustc_middle::ty::{GenericArgs, Instance, List, Ty, TyCtxt, TyKind};
 
 /// The key of an instance in the call graph and its name.
 #[derive(Debug)]
 pub(crate) struct InstanceKey {
     /// The path of the instance with its generic arguments, then `#` and a hash of the
-    /// arguments whose identity the path leaves out, when it leaves out any: each instance has a
-    /// key of its own. The key of a polymorphic instance that a caller walks knowing more of its
-    /// type parameters to need no drop goes on with those ([`InstanceKey::push_drop_free`]), and
-    /// that of a 1-CFA specialization with the suffix of the specialization.
+    /// arguments whose identity the printed path leaves out, when it leaves out any: each
+    /// instance has a key of its own. The path names such arguments by their paths
+    /// ([`Names::instance_key`]). The key of a polymorphic instance that a caller walks knowing
+    /// more of its type parameters to need no drop goes on with those
+    /// ([`InstanceKey::push_drop_free`]), and that of a 1-CFA specialization with the suffix of
+    /// the specialization.
     pub(crate) key: String,
     /// The length of the path at the start of `key`.
     name_len: usize,
@@ -108,12 +114,66 @@ impl<'tcx> Names<'tcx> {
     }
 
     /// The key of an instance in the call graph: its path with its generic arguments, and a hash
-    /// of the arguments that the path does not tell apart.
+    /// of the arguments that the printed path does not tell apart. The path names each closure
+    /// of those arguments by its own path ([`Names::name_by_path`]), so their instances differ
+    /// by name too.
     pub(crate) fn instance_key(&self, instance: Instance<'tcx>) -> InstanceKey {
         let mut key = self.with_args(instance.def_id(), instance.args);
+        let hash = self.name_unprinted(&mut key, instance.def_id(), instance.args);
         let name_len = key.len();
-        append_unprinted_identity(self.tcx, &mut key, instance.def_id(), instance.args);
+        if let Some(hash) = hash {
+            push_identity_hash(&mut key, hash);
+        }
         InstanceKey { key, name_len }
+    }
+
+    /// Names by their paths ([`Names::name_by_path`]) the closure-like types of `args` that
+    /// `name`, the printed path of `def_id` with `args`, does not tell apart, and returns their
+    /// hash ([`unprinted_identity`]), if any.
+    fn name_unprinted(
+        &self,
+        name: &mut String,
+        def_id: DefId,
+        args: GenericArgs<'tcx>,
+    ) -> Option<u64> {
+        let mut unprinted = Vec::new();
+        let hash = unprinted_identity(self.tcx, name, def_id, args, Some(&mut unprinted));
+        self.name_by_path(name, &unprinted);
+        hash
+    }
+
+    /// Names each closure-like type of `types` in `name`, which prints it by its span
+    /// (`{closure@src/lib.rs:6:11: 6:18}`), by its path with the arguments of its parent instead
+    /// (`{closure@parse::<u8>::{closure#0}}`), as the compiler prints a closure of another crate:
+    /// the span is the same for every instance of the parent. The path names the closures of
+    /// those arguments the same way, down to any depth. `types` come in the order of `name`; one
+    /// that `name` does not print by its span (the body of an `async fn`, printed with its
+    /// arguments) stays.
+    fn name_by_path(&self, name: &mut String, types: &[Ty<'tcx>]) {
+        let mut from = 0;
+        for ty in types {
+            let (TyKind::Closure(def_id, args)
+            | TyKind::Coroutine(def_id, args)
+            | TyKind::CoroutineClosure(def_id, args)
+            | TyKind::CoroutineWitness(def_id, args)) = *ty.kind()
+            else {
+                continue;
+            };
+            let span = self
+                .tcx
+                .sess
+                .source_map()
+                .span_to_diagnostic_string(self.tcx.def_span(def_id));
+            let printed = format!("@{span}}}");
+            let Some(at) = name[from..].find(&printed) else {
+                continue;
+            };
+            let start = from + at + 1;
+            let mut path = self.with_args(def_id, args);
+            self.name_unprinted(&mut path, def_id, args);
+            name.replace_range(start..start + span.len(), &path);
+            from = start + path.len();
+        }
     }
 
     /// The name of a type in witnesses, without the global allocator argument.

@@ -30,6 +30,7 @@
 | `effects.may` | Effects of some path: `"ALLOCATE \| REALLOCATE \| DEALLOCATE"` or a subset, `""` for none |
 | `effects.must` | Effects of every path |
 | `effects.incomplete` | Some call has unknown effects; `may` can miss effects |
+| `hot_effects` | `may`, `must` and `incomplete` outside cold paths; only when they differ from `effects` |
 | `extended_effects` | `HEAP_*`, `ATOMIC`, `LOCK`, `BLOCKING`, `PANIC`, `IO`, `FFI` |
 | `allocation_free` | Neither allocates nor reallocates on any path, cold ones included, and nothing unknown. A deallocation does not count |
 | `hot_allocation_free` | The same, leaving out cold paths (what `--ignore-cold` gates check) |

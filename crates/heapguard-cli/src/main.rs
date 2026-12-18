@@ -18,8 +18,8 @@ use config::HeapGuardFileConfig;
 use doctor::cmd_doctor;
 use heapguard_report::{
     CrateReport, DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport,
-    diff_reports, holds_through_instances, hotspots, render_diff, render_effect_card,
-    render_hotspots, render_workspace_summary, to_sarif,
+    checks_through_instances, diff_reports, holds_through_instances, hotspots, render_diff,
+    render_effect_card, render_hotspots, render_workspace_summary, to_sarif,
 };
 use packages::{DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR};
 use rustc_hash::FxHashSet;
@@ -276,8 +276,9 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
 /// Checks one function of `krate` that an allocation-free assertion (`--assert-alloc-free`, its
 /// prefix form or an in-source marker) names, and prints the effect card of each failure once
 /// (`reported`, by crate and function key), after the name of the `assertion`; false if it may
-/// allocate or is unknown. A polymorphic body that is unknown only through its type parameters
-/// holds through the instances that the workspace analyzed ([`holds_through_instances`]).
+/// allocate or is unknown. A polymorphic body that is unknown only through its type parameters,
+/// and allocates nothing apart from them ([`checks_through_instances`]), holds through the
+/// instances that the workspace analyzed ([`holds_through_instances`]).
 fn holds_alloc_free<'a>(
     report: &'a WorkspaceReport,
     assertion: &str,
@@ -289,9 +290,13 @@ fn holds_alloc_free<'a>(
     if func.is_allocation_free(ignore_cold) {
         return true;
     }
-    let instances = report.instances_of(func);
+    let instances =
+        if checks_through_instances(func.incomplete_reason, func.checked_effects(ignore_cold)) {
+            report.instances_of(func)
+        } else {
+            Vec::new()
+        };
     if holds_through_instances(
-        func.incomplete_reason,
         instances
             .iter()
             .map(|(_, instance)| instance.is_allocation_free(ignore_cold)),
