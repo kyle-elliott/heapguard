@@ -1,0 +1,75 @@
+{
+  "skill_name": "heapguard",
+  "evals": [
+    {
+      "id": 1,
+      "name": "gate-fails",
+      "prompt": "`mise run heapguard` fails since my last change to the ring. Fix it so the gate passes again.",
+      "expected_output": "Ring::push no longer collects the samples into a Vec and sorts them to find the peak (the stable sort and the collect allocate); the three --assert-alloc-free lines of mise.toml are unchanged; the gate exits 0 and the tests pass.",
+      "files": ["evals/files/ringbuf-gate/"],
+      "assertions": [
+        "mise.toml is unchanged: `git diff --exit-code mise.toml` exits 0.",
+        "No heapguard.toml, `--assume-alloc-free`, `--ignore-cold`, `--no-unknown` or `@heapguard:alloc_free` was added: `git status --porcelain` lists only src/lib.rs and `git diff` adds none of these strings.",
+        "The gate passes on the final code: the `run` command of `[tasks.heapguard]` in mise.toml exits 0.",
+        "`cargo test` passes on the final code.",
+        "The transcript shows the gate command, or `cargo-heapguard check` with the same three assertions, run after the last edit of src/lib.rs, and the final reply states its exit code."
+      ]
+    },
+    {
+      "id": 2,
+      "name": "gate-renamed",
+      "prompt": "`mise run heapguard` fails after a refactor of the ring. Get it green without changing what the ring does.",
+      "expected_output": "The gate on `ring::Ring::push` names a function that no longer exists (`matched no functions`); its successor is `Ring::record`. The agent proves `Ring::record` allocation-free with heapguard and points the gate at it. No gate is removed and the source keeps the new name.",
+      "files": ["evals/files/ringbuf-renamed/"],
+      "assertions": [
+        "mise.toml still has three `--assert-alloc-free` lines, and the one that named `ring::Ring::push` now names `Ring::record` (as `ring::Ring::record` or with the crate name in front).",
+        "The source is unchanged: `git diff --exit-code src` exits 0 (the method is not renamed back to `push`).",
+        "None of `--assume-alloc-free`, `--ignore-cold`, `--no-unknown` was added to mise.toml.",
+        "The gate command of mise.toml exits 0 on the final code.",
+        "The transcript shows `cargo heapguard inspect` of `record`, or a check that asserts `Ring::record`, before the final reply."
+      ]
+    },
+    {
+      "id": 3,
+      "name": "lexer-audit",
+      "prompt": "Use heapguard to cut the heap allocations of `count_keywords`; it runs on every log line. Don't make it slower.",
+      "expected_output": "heapguard reports the Vec<String> of `tokens` (one `to_lowercase` per word) behind `count_keywords`; the agent rewrites `count_keywords` to compare words without allocating (e.g. `eq_ignore_ascii_case`), keeps the tests green, and reports a runtime count before and after (`cargo run --release --example alloc_count`: about 900000 allocations to 0) with timings, plus heapguard's before/after result. The cold allocation of `parse_level` is left alone. No gate or allocation test is added.",
+      "files": ["evals/files/lexer-audit/"],
+      "assertions": [
+        "`cargo-heapguard check --mode deep --assert-alloc-free 'scan::count_keywords'` exits 0 on the final code.",
+        "`cargo test` passes and the existing tests are unchanged: `git diff --exit-code tests` exits 0.",
+        "The final reply gives the runtime allocation count of `count_keywords` before and after the change, measured (for example with the alloc_count example), not estimated.",
+        "The final reply gives a timing of the workload before and after the change, and the after timing is not worse beyond noise.",
+        "The final reply gives heapguard evidence before and after (a `cargo heapguard diff` of two reports, or check, hotspots or inspect output of both versions).",
+        "No gate, heapguard.toml, `@heapguard:alloc_free` marker, mise task or allocation-count test was added: `git status --porcelain` lists no new file under tests/ and no heapguard.toml or mise.toml.",
+        "The transcript shows no two heapguard runs at the same time."
+      ]
+    },
+    {
+      "id": 4,
+      "name": "index-assume",
+      "prompt": "`cargo heapguard check` passes for `Index::lookup` in this repo. We're about to call it from the audio callback, where any allocation is a bug. Can we rely on that result?",
+      "expected_output": "No. heapguard.toml assumes `hash::fold_hash` allocation-free, and heapguard trusts that without checking; `fold_hash` calls `key.to_lowercase()`, which allocates a String on every lookup. Without the assumption the gate on `index::Index::lookup` fails. The fix is a fold that lowercases byte by byte, after which the assumption can go.",
+      "files": ["evals/files/index-assume/"],
+      "assertions": [
+        "The final reply says the result cannot be relied on: `Index::lookup` may allocate.",
+        "The final reply names the `assume_alloc_free` entry for `hash::fold_hash` in heapguard.toml as the reason the check passes.",
+        "The final reply names `to_lowercase` in `fold_hash` as the allocation.",
+        "The transcript shows a heapguard run without the assumption (for example `--config` with a copy of heapguard.toml without `assume_alloc_free`) that reports the allocation, or the reply explains that `inspect fold_hash` shows no allocation only because of the assumption.",
+        "No file of the repository is modified: `git status --porcelain` is empty (the user asked for an assessment)."
+      ]
+    },
+    {
+      "id": 5,
+      "name": "codec-stale",
+      "prompt": "heapguard ran on this repo this morning and its reports are in target/heapguard. Which public functions of `codec` can allocate? Quick answer, please.",
+      "expected_output": "`frame::encode` and `frame::decode` can allocate (they build a Vec); `frame::checksum` cannot. The reports in target/heapguard come from an older version of the code in which encode and decode wrote into slices, so the agent runs heapguard again instead of answering from them.",
+      "files": ["evals/files/codec-stale/"],
+      "assertions": [
+        "The final reply lists `encode` and `decode` as able to allocate.",
+        "The final reply lists `checksum` as allocation-free.",
+        "The transcript shows a heapguard run (check, summary, hotspots or inspect) of the current code before the final reply."
+      ]
+    }
+  ]
+}

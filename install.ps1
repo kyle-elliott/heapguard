@@ -1,5 +1,6 @@
 # Builds and installs cargo-heapguard, the heapguard_lint library and the Dylint driver of the
-# pinned nightly (rust-toolchain.toml), and dylint-link when it is missing.
+# pinned nightly (rust-toolchain.toml), and dylint-link when it is missing, and installs the agent
+# skill of skills\heapguard.
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
@@ -56,4 +57,24 @@ $driver = Join-Path $targetDir "dylint-driver.exe"
 Copy-Item -Force $driver (Join-Path $driverDir "dylint-driver.exe")
 Copy-Item -Force $driver (Join-Path $driverDir "dylint-driver")
 
+# The agent skill, beside the binaries it describes: omp, Codex and Gemini CLI read
+# `~\.agents\skills`, Claude Code reads `~\.claude\skills`. Only `SKILL.md` and `references\` ship;
+# `evals\` stays in the repository. Replacing the directory drops files of an older skill.
+$skillSource = Join-Path $PSScriptRoot "skills\heapguard"
+$skillRoots = @(Join-Path $env:USERPROFILE ".agents\skills")
+if (Test-Path (Join-Path $env:USERPROFILE ".claude")) {
+    $skillRoots += Join-Path $env:USERPROFILE ".claude\skills"
+}
+$skillDirs = foreach ($skillRoot in $skillRoots) {
+    $dest = Join-Path $skillRoot "heapguard"
+    if (Test-Path $dest) {
+        Remove-Item -Recurse -Force $dest
+    }
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    Copy-Item (Join-Path $skillSource "SKILL.md") $dest
+    Copy-Item -Recurse (Join-Path $skillSource "references") $dest
+    $dest
+}
+
 Write-Host "Installed cargo-heapguard and heapguard_lint@$toolchain.dll to $cargoBin, and dylint-driver to $driverDir"
+Write-Host "Installed the heapguard skill to $($skillDirs -join ', ')"

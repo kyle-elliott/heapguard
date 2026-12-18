@@ -1,0 +1,5 @@
+mode = "deep"
+# fold_hash is a pure hash function.
+assume_alloc_free = ["hash::fold_hash"]
+# The audio callback looks up parameters by name.
+assert_alloc_free = ["index::Index::lookup"]

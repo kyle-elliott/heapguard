@@ -1,0 +1,8 @@
+# The metering thread must not allocate: cargo-heapguard proves that the ring methods it calls
+# allocate nothing (https://github.com/napbat/heapguard).
+[tasks.heapguard]
+description = "Allocation-free gates of the metering ring (cargo-heapguard)"
+run = '''cargo-heapguard check --mode deep -p ring \
+  --assert-alloc-free 'ring::Ring::push' \
+  --assert-alloc-free 'ring::Ring::peak' \
+  --assert-alloc-free 'ring::Ring::mean' '''

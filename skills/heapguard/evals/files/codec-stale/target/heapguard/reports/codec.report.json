@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "crate_name": "codec",
+  "is_bin": false,
+  "functions": [
+    {
+      "key": "frame::encode",
+      "display_name": "frame::encode",
+      "is_local": true,
+      "effects": {
+        "may": "",
+        "must": "",
+        "incomplete": false
+      },
+      "extended_effects": "",
+      "allocation_free": true,
+      "hot_allocation_free": true,
+      "asserted_alloc_free": false,
+      "primary_witness": null,
+      "primary_witness_locations": null
+    },
+    {
+      "key": "frame::decode",
+      "display_name": "frame::decode",
+      "is_local": true,
+      "effects": {
+        "may": "",
+        "must": "",
+        "incomplete": false
+      },
+      "extended_effects": "",
+      "allocation_free": true,
+      "hot_allocation_free": true,
+      "asserted_alloc_free": false,
+      "primary_witness": null,
+      "primary_witness_locations": null
+    },
+    {
+      "key": "frame::checksum",
+      "display_name": "frame::checksum",
+      "is_local": true,
+      "effects": {
+        "may": "",
+        "must": "",
+        "incomplete": false
+      },
+      "extended_effects": "PANIC",
+      "allocation_free": true,
+      "hot_allocation_free": true,
+      "asserted_alloc_free": false,
+      "primary_witness": null,
+      "primary_witness_locations": null
+    },
+    {
+      "key": "frame::checksum::{closure#0}",
+      "display_name": "frame::checksum::{closure#0}",
+      "is_local": true,
+      "effects": {
+        "may": "",
+        "must": "",
+        "incomplete": false
+      },
+      "extended_effects": "",
+      "allocation_free": true,
+      "hot_allocation_free": true,
+      "asserted_alloc_free": false,
+      "primary_witness": null,
+      "primary_witness_locations": null
+    }
+  ],
+  "diagnostics": []
+}

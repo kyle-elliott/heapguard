@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 # Builds and installs cargo-heapguard, the heapguard_lint library and the Dylint driver of the
-# pinned nightly (rust-toolchain.toml), and dylint-link when it is missing.
+# pinned nightly (rust-toolchain.toml), and dylint-link when it is missing, and installs the agent
+# skill of skills/heapguard.
 set -eu
 
 root=$(cd "$(dirname "$0")" && pwd)
@@ -47,4 +48,22 @@ driver_dir=$HOME/.dylint_drivers/$toolchain
 mkdir -p "$driver_dir"
 cp -f "$root/target/release/dylint-driver" "$driver_dir/dylint-driver"
 
+# The agent skill, beside the binaries it describes: omp, Codex and Gemini CLI read
+# `~/.agents/skills`, Claude Code reads `~/.claude/skills`. Only `SKILL.md` and `references/` ship;
+# `evals/` stays in the repository. Replacing the directory drops files of an older skill.
+install_skill() {
+    dest=$1/heapguard
+    rm -rf "$dest"
+    mkdir -p "$dest"
+    cp "$root/skills/heapguard/SKILL.md" "$dest/"
+    cp -R "$root/skills/heapguard/references" "$dest/"
+    skill_dirs="$skill_dirs $dest"
+}
+skill_dirs=
+install_skill "$HOME/.agents/skills"
+if [ -d "$HOME/.claude" ]; then
+    install_skill "$HOME/.claude/skills"
+fi
+
 echo "Installed cargo-heapguard and $(basename "$lint_lib") to $cargo_bin, and dylint-driver to $driver_dir"
+echo "Installed the heapguard skill to$skill_dirs"

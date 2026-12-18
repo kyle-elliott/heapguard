@@ -49,9 +49,35 @@ pwsh ./install.ps1   # Windows
 sh ./install.sh      # Linux and macOS
 ```
 
+The install scripts also install the agent skill of [`skills/heapguard`](skills/heapguard) into `~/.agents/skills/heapguard` (read by omp, Codex and Gemini CLI) and, when `~/.claude` exists, into `~/.claude/skills/heapguard` (Claude Code). `cargo heapguard doctor` checks an install.
+
 The driver is built from this workspace (`heapguard-driver`), not by Dylint's driver builder: that one builds `dylint_driver` 6.4.0 from crates.io, which does not compile on the pinned nightly (it names the private `rustc_session::config::ErrorOutputType`).
 
 `cargo-heapguard` runs the toolchain of the lint library installed beside it (override with `HEAPGUARD_TOOLCHAIN`) with that toolchain's own `cargo` and `rustc`, whatever a version manager such as mise sets in `RUSTUP_TOOLCHAIN`, and without a configured `rustc-wrapper` (sccache would replay cached outputs instead of running the lint).
+
+## With a coding agent
+
+The skill in [`skills/heapguard`](skills/heapguard/SKILL.md) teaches a coding agent to use HeapGuard the way this README does: choose the mode and the profile, query the JSON reports instead of reading them, check each finding against the source, fix a failed gate without weakening it, and prove an allocation cut with runtime counts. To install HeapGuard and run it on a repository, start an agent (omp, Claude Code, Codex, Gemini CLI) in that repository and give it this prompt:
+
+```text
+Install heapguard and audit the heap allocations of this repository with it.
+
+1. If `cargo heapguard doctor` does not exit 0, clone https://github.com/napbat/heapguard
+   beside this repository and run its install script (`sh install.sh` on Linux and macOS,
+   `pwsh ./install.ps1` on Windows), then run `cargo heapguard doctor` again. The script also
+   installs the heapguard skill; if you did not load it, read
+   https://github.com/napbat/heapguard/blob/main/skills/heapguard/SKILL.md and follow it.
+2. Run one analysis of the workspace:
+   `cargo heapguard check --mode deep --profile release --workspace --format json -o target/heapguard-report.json`
+   (add `--closed-world` if this is an application). On a large workspace it takes minutes and
+   gigabytes of memory: run it in the background with a timeout, never two at once.
+3. Query the report with jq: rank the functions that allocate outside cold paths, and read the
+   source behind every finding you report.
+4. Report the heapguard version, the counts (functions, allocation-free, incomplete), the hot
+   allocations worth removing with file:line and witness, the unknown effects and why, and
+   anything heapguard got wrong. Do not change code, add gates or add a heapguard.toml unless
+   I ask.
+```
 
 ## CLI Usage (`cargo-heapguard`)
 

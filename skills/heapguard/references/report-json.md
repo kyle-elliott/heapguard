@@ -1,0 +1,106 @@
+# The JSON reports of cargo-heapguard
+
+## Files
+
+| File | Content |
+| --- | --- |
+| `-o <file>` of `check --format json` | The workspace report: `{"schema_version", "crates": [<crate report>, ...]}` |
+| `target/heapguard/reports/<crate>.report.json` | One crate report per analyzed crate of the last run; each run deletes the directory first |
+| `target/heapguard/run_config.json` | The options of the last run |
+| `-o <file>` of `hotspots --format json` | The ranked rows of the hotspots table |
+| `-o <file>` of `diff --format json` | The comparison of two workspace reports |
+
+`target/heapguard` is `<cargo target dir>/heapguard`; `--target-dir` moves it.
+
+## Crate report
+
+| Field | Meaning |
+| --- | --- |
+| `crate_name`, `is_bin` | The crate; a binary and a library can share a name, so key on both |
+| `functions[]` | The local functions (below) |
+| `instances[]` | Instances of other crates' generic functions that this crate analyzed |
+| `diagnostics[]` | One entry per allocating, unknown or deallocating expression (below) |
+
+### `functions[]`
+
+| Field | Meaning |
+| --- | --- |
+| `display_name` | The path without the crate name (`scan::count_keywords`, `<Heap as Source>::size`). Terminal output and `hotspots` print the crate first (`lexer::scan::count_keywords`) |
+| `key` | The instance key; unique within the crate |
+| `effects.may` | Effects of some path: `"ALLOCATE \| REALLOCATE \| DEALLOCATE"` or a subset, `""` for none |
+| `effects.must` | Effects of every path |
+| `effects.incomplete` | Some call has unknown effects; `may` can miss effects |
+| `extended_effects` | `HEAP_*`, `ATOMIC`, `LOCK`, `BLOCKING`, `PANIC`, `IO`, `FFI` |
+| `allocation_free` | Neither allocates nor reallocates on any path, cold ones included, and nothing unknown. A deallocation does not count |
+| `hot_allocation_free` | The same, leaving out cold paths (what `--ignore-cold` gates check) |
+| `asserted_alloc_free` | An in-source marker asserts it; `--assert-alloc-free` does not set it |
+| `primary_witness`, `primary_witness_locations` | Frames from the function to its most important allocation, and the `file:line:col` where each frame calls the next (`null` inside models) |
+| `unknown_witness` | When incomplete: `frames`, `locations` and `condition` of the shortest path to an unknown call |
+| `incomplete_reason` | `type_parameter` (a generic body whose instances resolve it) or `unresolved` |
+| `generic_def` | The generic function of an instance or of a polymorphic body |
+
+### `diagnostics[]`
+
+| Field | Meaning |
+| --- | --- |
+| `function` | The `display_name` of the function that holds the expression |
+| `span` | `file`, `line`, `col`, `byte_start`, `byte_end` of the expression |
+| `category` | `heap_allocation`, `heap_reallocation`, `heap_conditional_allocation`, `heap_transitive_allocation`, `heap_unknown_effect`, `heap_deallocation` |
+| `headline` | The first line of the terminal diagnostic |
+| `condition` | `condition: capacity exhausted (16/16)`, `condition: iterator-dependent`, `condition: input-dependent`, `condition: unresolved dynamic dispatch`, ... or `null` |
+| `size` | `allocation size: 8 bytes` when known |
+| `call_edges` | Calls between the expression and the allocation |
+| `cold` | Runs only on the way to a panic or an `Err` return |
+| `witness`, `witness_locations` | Frames and locations from the function to the allocation |
+
+## `hotspots --format json`
+
+An array in rank order (most allocation sites first):
+`{"crate_name", "is_bin", "function", "sites", "direct", "cond", "trans", "max_call_edges"}`.
+`sites` counts allocation diagnostics, cold ones included; `function` is the `display_name`.
+
+## `diff --format json`
+
+`{"crates": [...], "totals": {...}, "regressions": [...], "improvements": [...]}`. Each entry of
+`regressions` and `improvements` is `{"crate_name", "function", "kind", "sites_before",
+"sites_after", "primary_witness"}`, with `kind` one of `became_allocating`, `became_unknown`,
+`more_allocation_sites`, `became_allocation_free`, `fewer_allocation_sites`. `--fail-on-regression`
+exits 1 when `regressions` is not empty.
+
+## jq recipes
+
+`R=target/hg.json` (a workspace report written with `-o`).
+
+```bash
+# Counts: functions, allocation-free, incomplete
+jq '[.crates[].functions[]] | {functions: length,
+    free: map(select(.allocation_free)) | length,
+    incomplete: map(select(.effects.incomplete)) | length}' "$R"
+
+# One function, by its display name
+jq '.crates[].functions[] | select(.display_name == "scan::count_keywords")' "$R"
+
+# The functions that may allocate outside cold paths, with crate
+jq -r '.crates[] | .crate_name as $c | .functions[]
+       | select(.hot_allocation_free | not) | "\($c)\t\(.display_name)"' "$R"
+
+# Hot allocation diagnostics per file, most first
+jq '[.crates[].diagnostics[] | select((.cold | not) and
+     (.category | IN("heap_deallocation", "heap_unknown_effect") | not))]
+    | group_by(.span.file) | map({file: .[0].span.file, n: length}) | sort_by(-.n)' "$R"
+
+# What is at one line
+jq '.crates[].diagnostics[] | select(.span.file == "src/lib.rs" and .span.line == 27)
+    | {category, headline, condition, cold, witness}' "$R"
+
+# Why functions are incomplete, most common reason first
+jq '[.crates[].functions[] | .unknown_witness.condition // empty]
+    | group_by(.) | map({condition: .[0], n: length}) | sort_by(-.n)' "$R"
+
+# One JSONL slice per crate for subagents (hot findings only)
+jq -c '.crates[] | .crate_name as $c | .diagnostics[] | select(.cold | not) | {crate: $c} + .' "$R" \
+  > target/hg-findings.jsonl
+jq -r '.crate' target/hg-findings.jsonl | sort -u | while read -r c; do
+  jq -c --arg c "$c" 'select(.crate == $c)' target/hg-findings.jsonl > "target/hg-slice-$c.jsonl"
+done
+```

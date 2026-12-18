@@ -1,0 +1,22 @@
+[
+  {"query": "Can we use heapguard with deep and closed-world to audit the allocations within the private workspace? Go wide and deep.", "should_trigger": true},
+  {"query": "mise run heapguard is failing on CI after my refactor, can you fix it", "should_trigger": true},
+  {"query": "Does Decoder::next_frame allocate? It runs on the audio thread and we have cargo-heapguard installed.", "should_trigger": true},
+  {"query": "use cargo-heapguard to find the hot allocations in the parser crate and cut them", "should_trigger": true},
+  {"query": "heapguard: --assert-alloc-free `dataflow::worklist::Worklist::insert` matched no functions", "should_trigger": true},
+  {"query": "compare the heap allocation effects of main and this branch with heapguard diff", "should_trigger": true},
+  {"query": "cargo heapguard check reports heap_unknown_effect for half of my functions, what does that mean and how do I resolve them?", "should_trigger": true},
+  {"query": "add an allocation-free gate for RingBuffer::push so CI catches allocations on the hot path", "should_trigger": true},
+  {"query": "Reduce the number of allocations in the private workspace using heapguard, as long as that doesn't regress performance", "should_trigger": true},
+  {"query": "FAILED allocation-free assertion for `x86_decoder::generated::instruction::Instruction::admit` - what do I do?", "should_trigger": true},
+  {"query": "Profile the memory usage of the indexer with dhat and tell me which call sites dominate", "should_trigger": false},
+  {"query": "Fix the false negative in heapguard's Arc::make_mut model and add a ui fixture for it", "should_trigger": false},
+  {"query": "Our service's RSS keeps growing over a day; find the memory leak", "should_trigger": false},
+  {"query": "Add a counting global allocator to the benchmarks so they print allocations per iteration", "should_trigger": false},
+  {"query": "Why does cargo clippy fail in the heapguard repository?", "should_trigger": false},
+  {"query": "Speed up the tokenizer; perf says it's CPU-bound in the regex engine", "should_trigger": false},
+  {"query": "Write a bump arena allocator for the AST nodes of the parser", "should_trigger": false},
+  {"query": "Set up Semgrep and SARIF upload in CI for this Rust repository", "should_trigger": false},
+  {"query": "Run cargo-geiger and cargo-audit on our dependencies", "should_trigger": false},
+  {"query": "Rebase the heapguard branch onto main and fix the merge conflicts in the lint crate", "should_trigger": false}
+]
