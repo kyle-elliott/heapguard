@@ -2,6 +2,8 @@
 //! analysis runs with.
 
 use super::cli_bin;
+use std::env::consts::{DLL_PREFIX, DLL_SUFFIX, EXE_SUFFIX};
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -14,6 +16,79 @@ const PARTS: [(&str, &str); 3] = [
     ("lint_library", "path"),
     ("driver", "path"),
 ];
+
+/// An installed `cargo-heapguard` (an executable with its lint library beside it, outside a target
+/// directory) runs the driver installed for its toolchain under `$DYLINT_HOME`, not the one of the
+/// workspace it was compiled in nor the one in `target/release` of the current directory
+/// (napbat/heapguard#32). The parts are hard links of this build's, in a directory of the target
+/// directory.
+#[test]
+fn cli_installed_binary_runs_the_installed_driver() {
+    let built = cli_bin();
+    let built_dir = built.parent().expect("profile directory");
+    let target = built_dir.parent().expect("target directory");
+    let tmp = tempfile::Builder::new()
+        .prefix("installed-")
+        .tempdir_in(target)
+        .expect("tempdir in the target directory");
+    let link = |from: &Path, to: &Path| {
+        fs::create_dir_all(to.parent().expect("parent")).expect("create directory");
+        fs::hard_link(from, to)
+            .unwrap_or_else(|err| panic!("link {} to {}: {err}", from.display(), to.display()));
+    };
+
+    let bin = tmp.path().join("bin");
+    let installed = bin.join(built.file_name().expect("executable name"));
+    link(&built, &installed);
+    let prefix = format!("{DLL_PREFIX}heapguard_lint@");
+    let lint_lib = fs::read_dir(built_dir)
+        .expect("read the profile directory")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.starts_with(&prefix))
+        .expect("the lint library beside cargo-heapguard");
+    link(&built_dir.join(&lint_lib), &bin.join(&lint_lib));
+    let toolchain = lint_lib
+        .strip_prefix(&prefix)
+        .and_then(|name| name.strip_suffix(DLL_SUFFIX))
+        .expect("the toolchain of the lint library");
+
+    let driver_name = format!("dylint-driver{EXE_SUFFIX}");
+    let driver = built_dir.join(&driver_name);
+    let dylint_home = tmp.path().join("dylint");
+    let installed_driver = dylint_home
+        .join("drivers")
+        .join(toolchain)
+        .join(&driver_name);
+    link(&driver, &installed_driver);
+    let work = tmp.path().join("work");
+    link(&driver, &work.join("target/release").join(&driver_name));
+
+    let out = Command::new(&installed)
+        .args(["doctor", "--json"])
+        .current_dir(&work)
+        .env("DYLINT_HOME", &dylint_home)
+        .env_remove("HEAPGUARD_TOOLCHAIN")
+        .env_remove("HEAPGUARD_LINT_LIB")
+        .output()
+        .expect("run the installed cargo-heapguard doctor --json");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+        panic!(
+            "`doctor --json` printed no JSON ({err}):\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(
+        report["driver"]["path"],
+        installed_driver.to_str().expect("UTF-8 path"),
+        "{report:#}"
+    );
+    assert_eq!(
+        report["lint_library"]["path"],
+        bin.join(&lint_lib).to_str().expect("UTF-8 path"),
+        "{report:#}"
+    );
+}
 
 /// `doctor --json` reports every part, the failed ones with their error, and fails when one does
 /// not resolve. `cli_bin` has the lint library and the driver beside it; the lint library of a

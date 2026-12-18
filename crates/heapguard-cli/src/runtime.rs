@@ -136,30 +136,25 @@ pub(crate) fn discover_runtime(common: &CommonArgs) -> Result<RuntimeEnv> {
     })
 }
 
-/// Candidate build/install directories shared by [`find_lint_library`] and [`find_driver`].
+/// The directories of the parts built with this executable, which [`find_lint_library`] and
+/// [`find_driver`] search first: its own directory (where the install scripts put the lint
+/// library, and where a build in a target directory has its parts) and the `release` and `debug`
+/// directories beside it (the other profile of the same target directory). Neither the workspace
+/// this executable was compiled in nor the current directory counts, so an installed executable
+/// runs the parts installed for it, wherever it runs and whatever its source checkout holds.
 fn candidate_build_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        dirs.push(dir.to_path_buf());
-        if let Some(parent) = dir.parent() {
-            dirs.push(parent.join("release"));
-            dirs.push(parent.join("debug"));
-        }
-    }
-    if let Some(ws_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let Some(dir) = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    else {
+        return Vec::new();
+    };
+    let siblings = dir
         .parent()
-        .and_then(Path::parent)
-    {
-        dirs.push(ws_root.join("target").join("release"));
-        dirs.push(ws_root.join("target").join("debug"));
-    }
-    if let Ok(cwd) = env::current_dir() {
-        dirs.push(cwd.join("target").join("release"));
-        dirs.push(cwd.join("target").join("debug"));
-    }
-    dirs
+        .map(|parent| [parent.join("release"), parent.join("debug")]);
+    std::iter::once(dir)
+        .chain(siblings.into_iter().flatten())
+        .collect()
 }
 
 pub(crate) fn find_lint_library(toolchain: &str) -> Result<PathBuf> {
@@ -192,8 +187,8 @@ pub(crate) fn find_lint_library(toolchain: &str) -> Result<PathBuf> {
     );
 }
 
-/// The Dylint driver: the `dylint-driver` built beside this executable or in the workspace target
-/// directories, else under `$DYLINT_HOME/drivers/<toolchain>/`, else `~/.dylint_drivers/<toolchain>/`.
+/// The Dylint driver: the `dylint-driver` built with this executable ([`candidate_build_dirs`]),
+/// else under `$DYLINT_HOME/drivers/<toolchain>/`, else `~/.dylint_drivers/<toolchain>/`.
 pub(crate) fn find_driver(toolchain: &str) -> Result<PathBuf> {
     let driver_name = format!("dylint-driver{}", env::consts::EXE_SUFFIX);
     for dir in candidate_build_dirs() {
