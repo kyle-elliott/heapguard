@@ -211,7 +211,11 @@ pub(super) struct CompanionCall<'tcx> {
 impl<'tcx> CompanionCall<'tcx> {
     /// The call of the function item `def_id` with `args`, on the receiver argument
     /// `receiver_arg`.
-    fn item(def_id: DefId, args: GenericArgs<'tcx>, receiver_arg: Option<usize>) -> Self {
+    pub(super) fn item(
+        def_id: DefId,
+        args: GenericArgs<'tcx>,
+        receiver_arg: Option<usize>,
+    ) -> Self {
         Self {
             callee: CompanionCallee::Item(def_id, args),
             receiver_arg,

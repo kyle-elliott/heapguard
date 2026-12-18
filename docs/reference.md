@@ -265,6 +265,15 @@ summarizes each function bottom-up over the strongly connected components of tha
     exhausted (20 > 16)`.
 - **Local devirtualization and constant function pointers**: resolves `let f: fn() = helper; f();`
   and local `&Concrete as &dyn Trait` coercions before falling back to `heap_unknown_effect`.
+- **Formatting**: an argument of `format_args!` (`write!`, `format!`, `println!`, ...), and a
+  value that `#[derive(Debug)]` or a debug builder (`debug_struct`, `debug_list`, ...) formats
+  as a `&dyn Debug`, runs the formatting trait implementation of its type: `write!(f, "{}", x)`
+  has the effects of `<X as Display>::fmt`, a derived `Debug` those of the `Debug` of each field,
+  and a `&dyn Display` argument is `heap_unknown_effect`. The writes of a `Formatter` count where
+  it is built over its writer: `x.to_string()` grows the `String` that it returns, and a
+  `Display::fmt` that only writes text and numbers to its `Formatter` stays allocation-free. The
+  `Display` and `Debug` of `io::Error` are `heap_unknown_effect`: they format a custom error
+  through `dyn Error`, and an OS error through `std`.
 - **Function-pointer tables in immutable statics**: a call through a function pointer read from a
   `static` or `const` table (arrays, slices, structs, `Option<fn>`, also of another crate and
   through the references, structs and closures that carry the table into other functions) resolves

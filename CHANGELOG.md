@@ -43,6 +43,11 @@
 - A local instance that the walk first reaches at `--max-depth` (and so does not walk) has an
   unknown entry (`call depth limit reached`) instead of an allocation-free one, so an assertion on
   its generic body no longer passes through it (#49).
+- `to_string()` of a `Display` type allocates the `String` that it returns, and a `write!` or
+  `format!` argument, a field of a derived `Debug` and an entry of a debug builder have the
+  effects of their `Display` or `Debug` implementation: all were reported allocation-free. The
+  `Display` and `Debug` of `io::Error`, which format a custom error through `dyn Error`, are
+  unknown instead of allocation-free (#33).
 
 ## 0.1.0 (2026-12-18)
 

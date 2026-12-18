@@ -341,18 +341,28 @@ pub(crate) fn instantiate_ty<'tcx>(
 }
 
 /// The `Self` type of the trait object that the unsizing coercion of `source` to `target` makes:
-/// the type that becomes `dyn Trait`, found by walking both pointer types in step down to the
-/// `dyn` (`&F` for `&&F` to `&dyn Trait`, `F` for `Pin<Box<F>>` to `Pin<Box<dyn Trait>>`). `None`
-/// when the coercion makes no trait object of a concrete type: an unsizing to a slice or `str`, or
-/// of a trait object to another.
+/// the type that becomes `dyn Trait` ([`unsized_pointees`]). `None` when the coercion makes no
+/// trait object of a concrete type: an unsizing to a slice or `str`, or of a trait object to
+/// another.
 pub(crate) fn unsized_self_ty<'tcx>(source: Ty<'tcx>, target: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    unsized_pointees(source, target)
+        .and_then(|(source, _)| (!matches!(source.kind(), TyKind::Dynamic(..))).then_some(source))
+}
+
+/// The type that the unsizing coercion of `source` to `target` makes a trait object of, and that
+/// trait object, found by walking both pointer types in step down to the `dyn` (`&F` and
+/// `dyn Trait` for `&&F` to `&dyn Trait`, `F` for `Pin<Box<F>>` to `Pin<Box<dyn Trait>>`); the
+/// first is itself a trait object for an upcast. `None` for an unsizing to a slice or `str`.
+pub(crate) fn unsized_pointees<'tcx>(
+    source: Ty<'tcx>,
+    target: Ty<'tcx>,
+) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
     match (source.kind(), target.kind()) {
-        (TyKind::Dynamic(..), _) => None,
-        (_, TyKind::Dynamic(..)) => Some(source),
+        (_, TyKind::Dynamic(..)) => Some((source, target)),
         (
             TyKind::Ref(_, source, _) | TyKind::RawPtr(source, _),
             TyKind::Ref(_, target, _) | TyKind::RawPtr(target, _),
-        ) => unsized_self_ty(*source, *target),
+        ) => unsized_pointees(*source, *target),
         (TyKind::Adt(source_adt, source_args), TyKind::Adt(target_adt, target_args))
             if source_adt == target_adt =>
         {
@@ -360,7 +370,7 @@ pub(crate) fn unsized_self_ty<'tcx>(source: Ty<'tcx>, target: Ty<'tcx>) -> Optio
                 .types()
                 .zip(target_args.types())
                 .find(|(source, target)| source != target)?;
-            unsized_self_ty(source, target)
+            unsized_pointees(source, target)
         }
         _ => None,
     }

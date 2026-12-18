@@ -273,8 +273,12 @@ pub fn core_purity(def_path: &str) -> CorePurity {
             .iter()
             .any(|suffix| def_path.ends_with(suffix))
         || def_path.contains("::future::Future::poll")
-        // `fmt::write` calls the writer and the `Display` of each argument.
-        || module_path.is_some_and(|path| path == "fmt::write" || path.starts_with("fmt::Write::"))
+        || formats_io_error(def_path)
+        // `fmt::write` calls the writer and the `Display` of each argument; a formatter writes
+        // into the writer that it is built over.
+        || module_path.is_some_and(|path| {
+            path == "fmt::write" || path.starts_with("fmt::Write::") || builds_formatter(path)
+        })
     {
         return CorePurity::BodyDecides;
     }
@@ -302,6 +306,28 @@ fn runs_type_argument_code(path: &str) -> bool {
             ""
         ) | ("mem::ManuallyDrop", "::drop")
             | ("mem::MaybeUninit", "::assume_init_drop")
+    )
+}
+
+/// Whether `def_path` is a formatting implementation of `io::Error`, which lives in `core` and has
+/// no type arguments, but formats a custom error through its `dyn Error` and an OS error through a
+/// function that `std` installs.
+fn formats_io_error(def_path: &str) -> bool {
+    def_path.strip_prefix('<').is_some_and(|impl_path| {
+        (impl_path.starts_with("core::io::Error as ")
+            || impl_path.starts_with("std::io::Error as "))
+            && impl_path.ends_with(">::fmt")
+    })
+}
+
+/// Whether the function `path` below `core` builds a `Formatter` over the writer that it takes
+/// (`fmt::Formatter::<'a>::new`, `fmt::FormattingOptions::create_formatter`). The functions of the
+/// formatter write into the writer without type arguments, so the walk adds those writes where a
+/// body builds the formatter: in the body of these functions unless they are inlined.
+fn builds_formatter(path: &str) -> bool {
+    matches!(
+        split_generic_args(path),
+        ("fmt::Formatter", "::new") | ("fmt::FormattingOptions::create_formatter", "")
     )
 }
 
