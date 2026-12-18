@@ -13,6 +13,7 @@ mod formatting;
 mod gates;
 mod output;
 mod target;
+mod toolchain;
 mod workspace;
 
 /// The target besides the host whose standard library `rust-toolchain.toml` installs.

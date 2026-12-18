@@ -3,12 +3,15 @@
 
 use crate::AnalysisMode;
 use crate::args::CommonArgs;
+use crate::cargo_output::{
+    ToolchainFailures, forward_and_scan, keep_terminal_output, print_errors,
+};
 use crate::packages::{
     SelectedPkg, invalidate_package_fingerprints, select_packages, workspace_members,
 };
 use crate::runtime::{RuntimeEnv, discover_runtime, target_spec_name};
 use anyhow::{Context, Result, bail};
-use cargo_metadata::MetadataCommand;
+use cargo_metadata::{Metadata, MetadataCommand};
 use heapguard_report::{
     CONFIG_PATH_ENV, CrateReport, CrateSummaryCache, DiagnosticFilter, LEGACY_ENV_VARS,
     LintRunConfig, WorkspaceChaIndex, WorkspaceReport,
@@ -16,9 +19,11 @@ use heapguard_report::{
 use rustc_hash::FxHashSet;
 use std::env;
 use std::fs;
+use std::io::{self, BufReader};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::thread;
 
 /// The rounds of closed-world Pass 2 at most, each a `cargo check` of the affected packages with
 /// the index of trait implementations of the round before; the rounds stop early when the effects
@@ -104,6 +109,7 @@ pub(crate) fn execute_analysis(
 
     let session = CheckSession {
         rt: &rt,
+        metadata: &metadata,
         common,
         filter,
         mode,
@@ -273,6 +279,8 @@ fn check_every_package_reported(
 #[derive(Clone, Copy)]
 pub(crate) struct CheckSession<'a> {
     rt: &'a RuntimeEnv,
+    /// The packages of the workspace and of its dependencies, which explain a failed check.
+    metadata: &'a Metadata,
     common: &'a CommonArgs,
     filter: DiagnosticFilter,
     /// The analysis mode, which sets the target subdirectory and `-Zalways-encode-mir`.
@@ -287,7 +295,8 @@ pub(crate) struct CheckSession<'a> {
     report_dir: &'a Path,
 }
 
-/// What a `cargo check` run of the lint prints.
+/// What a `cargo check` run of the lint prints. Each prints the errors of a failed build, and
+/// what the pinned toolchain explains of them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompilerOutput {
     /// The errors of a failed build only; the lint emits no diagnostics.
@@ -315,6 +324,7 @@ pub(crate) struct CheckPass<'a> {
 pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) -> Result<()> {
     let CheckSession {
         rt,
+        metadata,
         common,
         filter,
         mode,
@@ -450,44 +460,49 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         cmd.env("RUSTFLAGS", rustflags.trim());
     }
 
-    if output == CompilerOutput::Shown {
-        let status = cmd.status().context("failed to execute `cargo check`")?;
-        if !status.success() {
-            bail!("`cargo check` failed with exit code {:?}", status.code());
-        }
-        return Ok(());
-    }
-
+    // Cargo's error output goes through this process, which scans it for the failures that the
+    // pinned toolchain explains, with the colors and the progress bar of a terminal; a quiet run
+    // has no progress bar.
+    keep_terminal_output(&mut cmd, output != CompilerOutput::Quiet);
+    cmd.stderr(Stdio::piped());
     // Cargo replays the cached diagnostics of every fresh crate (those of an earlier run that was
     // not quiet included), whatever `HEAPGUARD_QUIET` says. As JSON messages on stdout they never
     // reach the terminal; only the errors of a failed build are printed, and cargo's progress
     // unless the run is quiet.
-    if output == CompilerOutput::Quiet {
-        cmd.arg("--quiet");
-    }
-    cmd.arg("--message-format=json")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    let captured = cmd.output().context("failed to execute `cargo check`")?;
-    if !captured.status.success() {
-        for line in captured.stdout.split(|&b| b == b'\n') {
-            let Ok(msg) = serde_json::from_slice::<serde_json::Value>(line) else {
-                continue;
-            };
-            let message = &msg["message"];
-            if msg["reason"] == "compiler-message"
-                && message["level"]
-                    .as_str()
-                    .is_some_and(|l| l.starts_with("error"))
-                && let Some(rendered) = message["rendered"].as_str()
-            {
-                eprint!("{rendered}");
-            }
+    if output != CompilerOutput::Shown {
+        if output == CompilerOutput::Quiet {
+            cmd.arg("--quiet");
         }
-        bail!(
-            "`cargo check` failed with exit code {:?}",
-            captured.status.code()
-        );
+        cmd.arg("--message-format=json").stdout(Stdio::piped());
+    }
+    let mut child = cmd.spawn().context("failed to execute `cargo check`")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("no error output of `cargo check`")?;
+    let stdout = child.stdout.take();
+    let (status, failures) = thread::scope(|scope| -> Result<_> {
+        let forwarded = scope.spawn(move || forward_and_scan(BufReader::new(stderr), io::stderr()));
+        let mut failures = ToolchainFailures::default();
+        if let Some(stdout) = stdout {
+            print_errors(BufReader::new(stdout), &mut failures)
+                .context("failed to read the output of `cargo check`")?;
+        }
+        let status = child.wait().context("failed to wait for `cargo check`")?;
+        let scanned = forwarded
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            .context("failed to read the error output of `cargo check`")?;
+        failures.merge(scanned);
+        Ok((status, failures))
+    })?;
+    if !status.success() {
+        let mut message = format!("`cargo check` failed with exit code {:?}", status.code());
+        for explanation in failures.explain(metadata, &rt.toolchain) {
+            message.push_str("\n  ");
+            message.push_str(&explanation);
+        }
+        bail!(message);
     }
     Ok(())
 }

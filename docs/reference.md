@@ -392,6 +392,21 @@ toolchain of the lint library installed beside it (`heapguard_lint@<toolchain>`;
 such as mise sets in `RUSTUP_TOOLCHAIN`, and without a configured `rustc-wrapper` (sccache would
 replay cached outputs instead of running the lint).
 
+So a crate that builds with stable Rust can fail to build under `cargo heapguard`, in two ways that
+the error explains after cargo's own errors, which it shows unchanged:
+
+- A dependency enables an unstable feature that the pinned nightly does not have (`error[E0635]`,
+  unknown feature, or `error[E0554]`), as releases of `proc-macro2` before 1.0.60 enable
+  `proc_macro_span_shrink` on every nightly. The error names the dependency and the
+  `cargo update -p <crate>@<version>` that moves it to a newer release, once no version requirement
+  pins it with `=`.
+- A crate's `rust-version` is newer than the pinned nightly. The error names the crate, the rustc
+  that it requires and the pinned toolchain, and for a dependency the
+  `cargo update -p <crate>@<version> --precise <version>` that selects an older release.
+
+Any other failed build, such as an error in a workspace member, ends with the plain error that
+`cargo check` failed.
+
 It takes the lint library from `HEAPGUARD_LINT_LIB`, else from beside the executable or the
 `release` and `debug` directories next to it; the driver from beside the executable or those
 directories, else from `$DYLINT_HOME/drivers/<toolchain>/`, else from

@@ -49,6 +49,12 @@
   Cargo builds for the host, finish under `warnings = "deny"` as the other crates do. A
   `build.target` of the Cargo configuration no longer fails the second run with `the lint wrote no
   report` (#59).
+- A build that fails because of the pinned nightly says why after cargo's errors: a dependency
+  that enables an unstable feature that the nightly does not have (`error[E0635]` or
+  `error[E0554]`, as `proc-macro2` before 1.0.60 does) is named with the `cargo update` that moves
+  it to a newer release, and a crate whose `rust-version` is newer than the nightly is named with
+  the rustc that it requires and the pinned toolchain. Under `--format json`, `inspect`, `summary`
+  and `hotspots`, the compiler's errors now appear as they come instead of after cargo's (#60).
 
 ## 0.1.1 (2026-12-18)
 
