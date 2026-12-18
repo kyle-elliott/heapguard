@@ -4,6 +4,9 @@
 the performance rules. They apply to people and agents alike. This file covers the build, the
 layout and how to check a change.
 
+A contribution is dual licensed under the Apache License, Version 2.0 and the MIT license, as the
+[README](README.md#license) states.
+
 ## Build and test
 
 The workspace builds with the nightly of [`rust-toolchain.toml`](rust-toolchain.toml) and its

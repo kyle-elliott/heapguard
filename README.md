@@ -175,3 +175,17 @@ Install heapguard and audit the heap allocations of this repository with it.
 - [docs/reference.md](docs/reference.md): what each result means, gate names, assumptions, the
   outputs, the analysis, and how `cargo heapguard` runs the compiler.
 - [CONTRIBUTING.md](CONTRIBUTING.md): building, testing and the layout of the code.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.
