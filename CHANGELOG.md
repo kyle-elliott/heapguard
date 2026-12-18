@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The `byte_start` and `byte_end` of a diagnostic's `span` in the JSON report are offsets in its
+  file as it is on disk, as those of rustc's JSON diagnostics; they were positions in the
+  compiler's source map, which point past the end of every file but the first (#39).
+
 ## 0.1.0 (2026-12-18)
 
 The first public release.

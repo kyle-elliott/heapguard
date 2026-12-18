@@ -1,5 +1,6 @@
-//! The terminal output of runs that take several `cargo check` passes: each crate prints its final
-//! diagnostics once, the ones of the report.
+//! The output of runs: the terminal output of runs that take several `cargo check` passes, where
+//! each crate prints its final diagnostics once, the ones of the report, and the source locations
+//! that the report gives.
 
 use super::cli_bin;
 use std::fs;
@@ -47,6 +48,66 @@ fn shown_report_diagnostics(report: &serde_json::Value) -> Vec<(String, String)>
         .collect();
     diagnostics.sort();
     diagnostics
+}
+
+/// kyle-elliott/heapguard#39: the `byte_start..byte_end` of a diagnostic in the JSON report is the
+/// expression in its file as it is on disk: in a module file, which the compiler loads after the
+/// crate root, and after a byte order mark and `\r\n` line ends, which the compiler drops.
+#[test]
+fn cli_report_span_bytes_are_offsets_in_the_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"offsets\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "//! The crate root, whose text comes before `m.rs` in the compiler's source map.\n\n\
+         pub mod m;\n",
+    )
+    .unwrap();
+    let module = "\u{feff}pub fn in_module() -> Vec<u8> {\r\n    vec![1, 2, 3]\r\n}\r\n";
+    fs::write(root.join("src/m.rs"), module).unwrap();
+    let report_path = root.join("report.json");
+    let out = Command::new(cli_bin())
+        .arg("check")
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .args(["--format", "json", "-o"])
+        .arg(&report_path)
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "check failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).expect("read the report"))
+            .expect("parse the report");
+    let spans: Vec<&serde_json::Value> = report["crates"]
+        .as_array()
+        .expect("crates")
+        .iter()
+        .flat_map(|c| c["diagnostics"].as_array().expect("diagnostics"))
+        .map(|d| &d["span"])
+        .filter(|span| span["file"].as_str().expect("file").replace('\\', "/") == "src/m.rs")
+        .collect();
+    assert!(!spans.is_empty(), "a diagnostic in `src/m.rs`: {report}");
+    for span in spans {
+        let offset = |field: &str| {
+            usize::try_from(span[field].as_u64().expect(field)).expect("an offset in memory")
+        };
+        assert_eq!(
+            module.get(offset("byte_start")..offset("byte_end")),
+            Some("vec![1, 2, 3]"),
+            "the bytes of {span} in `src/m.rs`"
+        );
+    }
 }
 
 /// Writes a workspace of four members into `root`: `traits` with its workspace traits and a `dyn`

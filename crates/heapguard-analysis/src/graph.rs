@@ -40,9 +40,9 @@ pub struct SourceSpan {
     pub line: u32,
     /// The column, from 1.
     pub col: u32,
-    /// The byte offset of the start in the source map.
+    /// The byte offset of the start in the file.
     pub byte_start: u32,
-    /// The byte offset of the end in the source map.
+    /// The byte offset of the end in the file, past the last byte of the span.
     pub byte_end: u32,
 }
 

@@ -398,8 +398,8 @@ fn witness_entries(witness: &Witness) -> (Vec<String>, Vec<Option<String>>) {
         .unzip()
 }
 
-/// The span of a `file:line:col` location of [`witness_entries`], without the byte offsets: they
-/// belong to the source map of the crate that wrote the location.
+/// The span of a `file:line:col` location of [`witness_entries`], without the byte offsets, which a
+/// location does not hold.
 fn parse_location(location: &str) -> Option<SourceSpan> {
     let mut parts = location.rsplitn(3, ':');
     let col = parts.next()?.parse().ok()?;
