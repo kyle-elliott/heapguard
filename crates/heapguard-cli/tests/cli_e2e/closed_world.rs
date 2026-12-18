@@ -48,6 +48,10 @@ pub fn run_pure_codec(c: &dyn PureCodec, x: u64) -> u64 {
     c.encode(x)
 }
 
+pub fn box_pure_codec(c: &dyn PureCodec, x: u64) -> Box<u64> {
+    Box::new(c.encode(x))
+}
+
 pub fn run_alloc_codec(c: &dyn AllocCodec, x: u64) -> Box<u64> {
     c.encode_box(x)
 }
@@ -99,6 +103,7 @@ fn main() {
     let manifest = root.join("Cargo.toml");
 
     // 1. Without `--closed-world`: `codec_traits::run_pure_codec` is open-world -> must FAIL --assert-alloc-free!
+    let open_json_path = root.join("open.json");
     let open_out = Command::new(cli_bin())
         .args([
             "check",
@@ -108,6 +113,8 @@ fn main() {
             manifest.to_str().unwrap(),
             "--format",
             "json",
+            "-o",
+            open_json_path.to_str().unwrap(),
             "--assert-alloc-free",
             "run_pure_codec",
         ])
@@ -194,6 +201,33 @@ fn main() {
     assert!(
         !open_trait_out.status.success(),
         "--open-trait codec_traits::PureCodec must keep run_pure_codec unresolved"
+    );
+
+    // 4. `box_pure_codec` allocates in both reports and has an unknown effect only in the open
+    //    world: diff sees it become complete, and the other way unknown, a regression (#52).
+    let diff = |from: &std::path::Path, to: &std::path::Path| {
+        let out = Command::new(cli_bin())
+            .args(["diff", "--format", "json", "--fail-on-regression"])
+            .args([from, to])
+            .output()
+            .expect("run heapguard diff");
+        let d: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse diff JSON");
+        let kind = |list: &str| {
+            d[list].as_array().unwrap().iter().find_map(|e| {
+                (e["function"] == "box_pure_codec").then(|| e["kind"].as_str().unwrap().to_owned())
+            })
+        };
+        (out.status.code(), kind("regressions"), kind("improvements"))
+    };
+    let (_, regression, improvement) = diff(&open_json_path, &cw_json_path);
+    assert_eq!(
+        (regression, improvement.as_deref()),
+        (None, Some("became_complete"))
+    );
+    let (code, regression, improvement) = diff(&cw_json_path, &open_json_path);
+    assert_eq!(
+        (code, regression.as_deref(), improvement),
+        (Some(1), Some("became_unknown"), None)
     );
 }
 

@@ -48,6 +48,11 @@
   effects of their `Display` or `Debug` implementation: all were reported allocation-free. The
   `Display` and `Debug` of `io::Error`, which format a custom error through `dyn Error`, are
   unknown instead of allocation-free (#33).
+- `diff`: a function that gains an unknown effect is a `became_unknown` regression
+  (`complete -> unknown`) even when it already allocated, so `--fail-on-regression` fails on it;
+  one that loses its unknown effects but may still allocate is a new `became_complete` improvement
+  (`unknown -> complete`). A function gets one kind, and a regression wins over an improvement
+  (#52).
 
 ## 0.1.0 (2026-12-18)
 

@@ -194,8 +194,11 @@ more diagnostics ranks first; a tie goes to the one with more allocations in its
 ### Diff
 
 `diff before.json after.json` compares two reports per crate and lists the functions that became
-allocating or unknown or gained allocation sites (`regressions`), and those that became
-allocation-free or lost sites (`improvements`). `--format json` writes them;
+allocating, gained an unknown effect or gained allocation sites (`regressions`), and those that
+became allocation-free, lost their unknown effects (became complete) or lost sites
+(`improvements`). A function appears once, with the first kind of
+[`diff --format json`](../skills/heapguard/references/report-json.md#diff---format-json) that
+applies: a regression wins over an improvement. `--format json` writes them;
 `--fail-on-regression` exits with 1 when there is a regression. Produce both reports with one
 version of HeapGuard, or the diff mixes changes of the analysis into changes of the code.
 

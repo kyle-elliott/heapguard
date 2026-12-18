@@ -64,9 +64,18 @@ An array in rank order (most allocation sites first):
 
 `{"crates": [...], "totals": {...}, "regressions": [...], "improvements": [...]}`. Each entry of
 `regressions` and `improvements` is `{"crate_name", "function", "kind", "sites_before",
-"sites_after", "primary_witness"}`, with `kind` one of `became_allocating`, `became_unknown`,
-`more_allocation_sites`, `became_allocation_free`, `fewer_allocation_sites`. `--fail-on-regression`
-exits 1 when `regressions` is not empty.
+"sites_after", "primary_witness"}`. A function gets the first `kind` of this table that applies, so
+a regression wins over an improvement. `--fail-on-regression` exits 1 when `regressions` is not
+empty.
+
+| `kind` | In | Terminal label | Change |
+| --- | --- | --- | --- |
+| `became_allocating` | `regressions` | `alloc-free -> allocating` | Was allocation-free, now may allocate |
+| `became_unknown` | `regressions` | `complete -> unknown` | `effects.incomplete` turned true, whatever `effects.may` is |
+| `more_allocation_sites` | `regressions` | `more alloc sites` | More allocation diagnostics |
+| `became_allocation_free` | `improvements` | `now alloc-free` | Was not allocation-free, now is |
+| `became_complete` | `improvements` | `unknown -> complete` | `effects.incomplete` turned false, but the function may still allocate |
+| `fewer_allocation_sites` | `improvements` | `fewer alloc sites` | Fewer allocation diagnostics |
 
 ## jq recipes
 

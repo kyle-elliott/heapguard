@@ -54,18 +54,24 @@ impl CrateDiff {
 }
 
 /// Classification of a per-function allocation change between two reports.
+///
+/// A function gets one kind per diff: the first variant, in declaration order, that applies. A
+/// regression wins over an improvement, and a change of state over a change of the count of sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FunctionDiffKind {
-    /// Was proven allocation-free, now allocates.
+    /// Regression: was proven allocation-free, now may allocate.
     BecameAllocating,
-    /// Was proven allocation-free, now has unresolved/unknown effects.
+    /// Regression: had no unknown effect, now has one (`effects.incomplete` turned true).
     BecameUnknown,
-    /// Still allocating, but gained allocation sites.
+    /// Regression: gained allocation sites.
     MoreAllocationSites,
-    /// Was allocating or unknown, now proven allocation-free!
+    /// Improvement: was allocating or unknown, now proven allocation-free.
     BecameAllocationFree,
-    /// Still allocating, but reduced allocation sites!
+    /// Improvement: had an unknown effect, now has none (`effects.incomplete` turned false), but
+    /// may still allocate.
+    BecameComplete,
+    /// Improvement: lost allocation sites.
     FewerAllocationSites,
 }
 
@@ -75,10 +81,49 @@ impl FunctionDiffKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::BecameAllocating => "alloc-free -> allocating",
-            Self::BecameUnknown => "alloc-free -> unknown",
+            Self::BecameUnknown => "complete -> unknown",
             Self::MoreAllocationSites => "more alloc sites",
             Self::BecameAllocationFree => "now alloc-free",
+            Self::BecameComplete => "unknown -> complete",
             Self::FewerAllocationSites => "fewer alloc sites",
+        }
+    }
+
+    /// The change makes the function worse: `--fail-on-regression` fails on it.
+    const fn is_regression(self) -> bool {
+        matches!(
+            self,
+            Self::BecameAllocating | Self::BecameUnknown | Self::MoreAllocationSites
+        )
+    }
+
+    /// The kind of the change of a function from `before` to `after`, with `sites_before` and
+    /// `sites_after` allocation sites, or `None` when it changed in nothing that a diff reports.
+    fn of_change(
+        before: &FunctionReportEntry,
+        after: &FunctionReportEntry,
+        sites_before: usize,
+        sites_after: usize,
+    ) -> Option<Self> {
+        let (was_free, is_free) = (
+            before.is_allocation_free(false),
+            after.is_allocation_free(false),
+        );
+        let (was_incomplete, is_incomplete) = (before.effects.incomplete, after.effects.incomplete);
+        if was_free && after.effects.may.allocates_or_reallocates() {
+            Some(Self::BecameAllocating)
+        } else if !was_incomplete && is_incomplete {
+            Some(Self::BecameUnknown)
+        } else if sites_after > sites_before {
+            Some(Self::MoreAllocationSites)
+        } else if !was_free && is_free {
+            Some(Self::BecameAllocationFree)
+        } else if was_incomplete && !is_incomplete {
+            Some(Self::BecameComplete)
+        } else if sites_after < sites_before {
+            Some(Self::FewerAllocationSites)
+        } else {
+            None
         }
     }
 }
@@ -190,54 +235,21 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
                 let fn_name = af.display_name.as_str();
                 let sb = b_sites.get(fn_name).copied().unwrap_or(0);
                 let sa = a_sites.get(fn_name).copied().unwrap_or(0);
-
-                let (was_free, is_free) =
-                    (bf.is_allocation_free(false), af.is_allocation_free(false));
-                if was_free && !is_free {
-                    let kind = if af.effects.may.allocates_or_reallocates() {
-                        Some(FunctionDiffKind::BecameAllocating)
-                    } else if af.effects.incomplete {
-                        Some(FunctionDiffKind::BecameUnknown)
-                    } else {
-                        None
-                    };
-                    if let Some(kind) = kind {
-                        regressions.push(FunctionDiff {
-                            crate_name: label.clone(),
-                            function: af.display_name.clone(),
-                            kind,
-                            sites_before: sb,
-                            sites_after: sa,
-                            primary_witness: af.primary_witness.clone(),
-                        });
-                    }
-                } else if !was_free && is_free {
-                    improvements.push(FunctionDiff {
-                        crate_name: label.clone(),
-                        function: af.display_name.clone(),
-                        kind: FunctionDiffKind::BecameAllocationFree,
-                        sites_before: sb,
-                        sites_after: sa,
-                        primary_witness: None,
-                    });
-                } else if sa > sb {
-                    regressions.push(FunctionDiff {
-                        crate_name: label.clone(),
-                        function: af.display_name.clone(),
-                        kind: FunctionDiffKind::MoreAllocationSites,
-                        sites_before: sb,
-                        sites_after: sa,
-                        primary_witness: af.primary_witness.clone(),
-                    });
-                } else if sa < sb {
-                    improvements.push(FunctionDiff {
-                        crate_name: label.clone(),
-                        function: af.display_name.clone(),
-                        kind: FunctionDiffKind::FewerAllocationSites,
-                        sites_before: sb,
-                        sites_after: sa,
-                        primary_witness: af.primary_witness.clone(),
-                    });
+                let Some(kind) = FunctionDiffKind::of_change(bf, af, sb, sa) else {
+                    continue;
+                };
+                let entry = FunctionDiff {
+                    crate_name: label.clone(),
+                    function: af.display_name.clone(),
+                    kind,
+                    sites_before: sb,
+                    sites_after: sa,
+                    primary_witness: af.primary_witness.clone(),
+                };
+                if kind.is_regression() {
+                    regressions.push(entry);
+                } else {
+                    improvements.push(entry);
                 }
             }
         }
