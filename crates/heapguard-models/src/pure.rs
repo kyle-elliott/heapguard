@@ -9,7 +9,9 @@ use std::borrow::Cow;
 /// The functions of `alloc` and `std` that never use the heap, by the path of
 /// [`normalize_def_path`](crate::normalize_def_path); a trait method by the path of its self type
 /// (`std::fs::File::read`, `&std::fs::File::read` for the implementation on `&File`). Sorted by
-/// bytes for the binary search of [`is_pure_stdlib_path`].
+/// bytes for the binary search of [`is_pure_stdlib_path`]. A `fmt` is the formatting
+/// implementations of a type that only write to the formatter, whose writer the owner of the
+/// formatter pays for: the standard library ships no MIR for them.
 const PURE_FUNCTIONS: &[&str] = &[
     "&alloc::string::String::into_searcher",
     "&std::fs::File::flush",
@@ -33,6 +35,8 @@ const PURE_FUNCTIONS: &[&str] = &[
     "alloc::rc::rc_inner_layout_for_value_layout",
     "alloc::rcs::arc::arcinner_layout_for_value_layout",
     "alloc::string::Drain::as_str",
+    "alloc::string::FromUtf16Error::fmt",
+    "alloc::string::FromUtf8Error::fmt",
     "alloc::string::String::as_bytes",
     "alloc::string::String::as_str",
     "alloc::string::String::capacity",
@@ -50,11 +54,13 @@ const PURE_FUNCTIONS: &[&str] = &[
     "alloc::vec::Vec::is_empty",
     "alloc::vec::Vec::len",
     "alloc::wtf8::Wtf8Buf::into_string",
+    "std::ffi::OsStr::fmt",
     "std::ffi::OsStr::is_empty",
     "std::ffi::OsStr::len",
     "std::ffi::OsStr::to_str",
     "std::ffi::OsString::as_os_str",
     "std::ffi::OsString::deref",
+    "std::ffi::OsString::fmt",
     "std::fs::File::flush",
     "std::fs::File::metadata",
     "std::fs::File::read",
@@ -74,6 +80,7 @@ const PURE_FUNCTIONS: &[&str] = &[
     "std::fs::File::write_at",
     "std::fs::File::write_vectored",
     "std::fs::Metadata::modified",
+    "std::hash::RandomState::fmt",
     "std::io::BufWriter::flush_buf::BufGuard::remaining",
     "std::io::Stderr::as_raw_fd",
     "std::io::Stderr::as_raw_handle",
@@ -130,6 +137,7 @@ const PURE_FUNCTIONS: &[&str] = &[
     "std::path::Path::file_name",
     "std::path::Path::file_prefix",
     "std::path::Path::file_stem",
+    "std::path::Path::fmt",
     "std::path::Path::has_root",
     "std::path::Path::is_absolute",
     "std::path::Path::is_relative",
@@ -138,6 +146,7 @@ const PURE_FUNCTIONS: &[&str] = &[
     "std::path::Path::parent",
     "std::path::PathBuf::as_path",
     "std::path::PathBuf::deref",
+    "std::path::PathBuf::fmt",
     "std::path::PathBuf::pop",
     "std::path::compare_components",
     "std::process::Child::kill",
@@ -151,6 +160,7 @@ const PURE_FUNCTIONS: &[&str] = &[
     "std::process::ChildStdout::read",
     "std::process::ChildStdout::read_exact",
     "std::process::Command::env_clear",
+    "std::process::ExitStatus::fmt",
     "std::process::abort",
     "std::process::exit",
     "std::process::id",

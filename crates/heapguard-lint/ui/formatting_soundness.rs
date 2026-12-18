@@ -96,3 +96,15 @@ pub fn debug_entries(f: &mut fmt::Formatter<'_>, values: &[BoxedDebug]) -> fmt::
 pub fn display_io_error(f: &mut fmt::Formatter<'_>, e: &std::io::Error) -> fmt::Result {
     fmt::Display::fmt(e, f)
 }
+
+/// The `Debug` of `PathBuf`, which the standard library ships without MIR, only writes to the
+/// formatter.
+pub struct SetFile {
+    pub path: std::path::PathBuf,
+}
+
+impl fmt::Debug for SetFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetFile").field("path", &self.path).finish()
+    }
+}
