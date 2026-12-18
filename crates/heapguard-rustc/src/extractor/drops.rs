@@ -1,10 +1,14 @@
 //! The destructors that the drop of a value runs: the `Drop` impls of the types that the value
-//! owns, without the values that a guard, a borrow or a weak reference only points to.
+//! owns, without the values that a guard, a borrow or a weak reference only points to. And the
+//! type parameters that a caller knows to need no drop, which a walk of a polymorphic body under
+//! the caller's typing environment relies on.
 
 use crate::rustc_util::assoc_named;
 use rustc_hash::FxHashSet;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{self, GenericArgs, Ty, TyCtxt, TyKind, TypingEnv};
+use rustc_middle::ty::{
+    self, GenericArg, GenericArgs, Instance, List, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
+};
 
 /// The types of `core`, `alloc` and `std` whose drop never drops a value of their type
 /// parameters: the lock guards, which release the lock (`std::sync` and `std::sync::nonpoison`),
@@ -26,6 +30,47 @@ const NON_OWNING_STD_ADTS: [&str; 12] = [
     "Weak",
     "MaybeUninit",
 ];
+
+/// The type parameters and projections in the arguments of `instance` that `typing_env` proves
+/// need no drop (`T: Copy`) while the declaration of `instance` does not. A walk of the
+/// polymorphic body of `instance` under `typing_env` drops a value of them as nothing, so its
+/// node must not stand for the call of a caller that lacks these facts.
+pub(super) fn caller_drop_free_params<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+) -> &'tcx List<Ty<'tcx>> {
+    if !instance.args.has_non_region_param() {
+        return List::empty();
+    }
+    let mut drop_free = Vec::new();
+    let mut declared_env = None;
+    for leaf in instance
+        .args
+        .iter()
+        .flat_map(GenericArg::walk)
+        .filter_map(GenericArg::as_type)
+    {
+        if !matches!(leaf.kind(), TyKind::Param(_) | TyKind::Alias(..))
+            || !leaf.has_param()
+            || leaf.has_escaping_bound_vars()
+            || drop_free.contains(&leaf)
+            || leaf.needs_drop(tcx, typing_env)
+        {
+            continue;
+        }
+        let declared = *declared_env.get_or_insert_with(|| {
+            let param_env = ty::EarlyBinder::bind(tcx, tcx.param_env(instance.def_id()))
+                .instantiate(tcx, instance.args)
+                .skip_normalization();
+            TypingEnv::new(param_env, typing_env.typing_mode())
+        });
+        if leaf.needs_drop(tcx, declared) {
+            drop_free.push(leaf);
+        }
+    }
+    tcx.mk_type_list(&drop_free)
+}
 
 /// Collects non-stdlib `Drop::drop` destructors reachable when a value of `ty` is dropped.
 ///

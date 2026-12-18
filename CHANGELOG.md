@@ -23,6 +23,10 @@
   `alloc::collections::btree::node::NodeRef`, not `smallvec::alloc::collections::…` (#40).
 - `Arc<[T]>::from(Vec<T>)` and `Rc<[T]>::from(Vec<T>)` are complete: the layout helpers of `Arc`
   and `Rc` use no heap (#41).
+- In a generic body, `ptr::drop_in_place` of `[T]`, `[T; N]` or `T` (also in the `Drop` of
+  `SmallVec<[T; N]>`) has no effect when the bounds make `T: Copy`. Otherwise it is an unknown
+  through the type parameter (`incomplete_reason: type_parameter`), which the instances resolve,
+  not an opaque external call (#42).
 
 ## 0.1.0 (2026-12-18)
 
