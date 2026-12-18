@@ -231,7 +231,7 @@ when the toolchain does not have it:
 ```json
 {
   "ok": true,
-  "version": "0.1.1 (15b2c85282c3 2026-12-18)",
+  "version": "0.1.2 (15b2c85282c3 2026-12-18)",
   "toolchain": {
     "name": "nightly-2026-12-07-x86_64-unknown-linux-gnu",
     "source": "lint_library",

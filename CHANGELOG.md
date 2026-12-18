@@ -1,7 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 (2026-12-18)
 
+Fewer false unknowns from C library calls, standard-library functions and `write!`, an
+option to analyze another target, explanations for builds that the pinned nightly breaks,
+and five standard-library functions that were wrongly reported allocation-free.
+
+- Soundness: `fs::hard_link`, `fs::set_permissions` and `thread::available_parallelism` were
+  reported allocation-free although they allocate (a C string for a path of 384 bytes or more,
+  the cgroup files that the last one reads), and so were `io::stdout()` and `io::stdin()`, whose
+  first call builds the buffer of the stream. They now allocate conditionally, so a function that
+  only locks, flushes or reads the standard output or input shows that first-call allocation
+  (#58).
 - On Linux with glibc or musl, a call of a `libc` function that wraps a system call (`syscall`,
   `read`, `getsockopt`, `setsockopt`, `epoll_ctl`, `prctl`, `fcntl`, `ioctl`, `isatty`,
   `pthread_self`, ...), maps pages (`mmap`, `munmap`, `madvise`: memory of the operating system,
@@ -26,12 +36,6 @@
   the hooks of the unstable `thread::add_spawn_hook` run (libtest registers one). A `no_std`
   crate whose dependency prints with `eprintln!` no longer has an opaque `std::io::stdio::_eprint`:
   the models also apply to the items of `std::io` printed by their defining module (#58).
-- Soundness: `fs::hard_link`, `fs::set_permissions` and `thread::available_parallelism` were
-  reported allocation-free although they allocate (a C string for a path of 384 bytes or more,
-  the cgroup files that the last one reads), and so were `io::stdout()` and `io::stdin()`, whose
-  first call builds the buffer of the stream. They now allocate conditionally, so a function that
-  only locks, flushes or reads the standard output or input shows that first-call allocation
-  (#58).
 - `write!` into a writer (`fmt::write`, which `fmt::Write::write_fmt` and `io::Write::write_fmt`
   call) has the effects of the `write_str` and `write_char` of the writer instead of an opaque
   external call: a writer that counts bytes or writes to a `File` or a socket is allocation-free
