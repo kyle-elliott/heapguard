@@ -50,7 +50,7 @@
 | `condition` | `condition: capacity exhausted (16/16)`, `condition: iterator-dependent`, `condition: input-dependent`, `condition: unresolved dynamic dispatch`, ... or `null` |
 | `size` | `allocation size: 8 bytes` when known |
 | `call_edges` | Calls between the expression and the allocation |
-| `cold` | Runs only on the way to a panic or an `Err` return |
+| `cold` | Allocates, reallocates or reaches an unknown effect only on the way to a panic or an `Err` return, or in a `#[cold]` function (a deallocation: runs only there). Every allocation and unknown diagnostic of a `hot_allocation_free` function is cold |
 | `witness`, `witness_locations` | Frames and locations from the function to the allocation |
 
 ## `hotspots --format json`

@@ -37,9 +37,11 @@ pub struct AllocationSite {
     /// The facts behind the condition, such as the capacity that the call exceeds.
     pub detail: Option<String>,
     /// The effects of the site on paths that are not cold: none when the call runs only on the
-    /// way to a panic or an `Err` return, or reaches allocations only through such paths.
+    /// way to a panic or an `Err` return or in a `#[cold]` function, or reaches allocations only
+    /// through such paths.
     pub hot_effects: EffectSummary,
-    /// True if the site has effects but no hot ones (`hot_effects` is allocation-free).
+    /// True if the hot paths of the site hold none of the effects that its diagnostic reports:
+    /// no allocation, reallocation or unknown effect when the site has one, else no deallocation.
     pub cold: bool,
 }
 
@@ -52,7 +54,8 @@ pub struct UnknownSite {
     pub condition: AbstractPredicate,
     /// The call edges between the function and the unknown call.
     pub call_edges: usize,
-    /// True if the path runs only on the way to a panic or an `Err` return.
+    /// True if the path runs only on the way to a panic or an `Err` return, or in a `#[cold]`
+    /// function.
     pub cold: bool,
 }
 
@@ -212,6 +215,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     let edge_eval = evaluate_edge(
                         edge,
                         node.display_name.as_str(),
+                        node.is_cold,
                         &summaries,
                         &mut witnesses,
                         config,
@@ -255,15 +259,11 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                         if edge.always_executed {
                             // Sequential accumulation on guaranteed-executed normal-path edges
                             new_effects = new_effects.seq(site.effects);
-                            if !node.is_cold {
-                                new_hot = new_hot.seq(site.hot_effects);
-                            }
+                            new_hot = new_hot.seq(site.hot_effects);
                         } else {
                             // Conditional/branch edge: `may` unions, `must` does NOT accumulate
                             new_effects = new_effects.seq_conditional(site.effects);
-                            if !node.is_cold {
-                                new_hot = new_hot.seq_conditional(site.hot_effects);
-                            }
+                            new_hot = new_hot.seq_conditional(site.hot_effects);
                         }
                         new_extended |= ExtendedEffects::from(site.effects.may);
                         edge_sites.insert(edge_id, site.clone());
@@ -319,7 +319,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
 fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionSummary {
     let mut primary_site = None;
     let node_hot = node.local_hot_effects();
-    let node_cold = !node.local_effects.is_allocation_free() && node_hot.is_allocation_free();
+    let node_cold = is_cold_site(node.local_effects, node_hot);
     let initial_edges = node.cached_call_edges.unwrap_or(0);
 
     if let Some(fact) = &node.local_fact {
@@ -505,7 +505,8 @@ fn unknown_through_edge(
             Some((callee, callee.unknown_site.as_ref()?))
         })
         .min_by_key(|(_, unknown)| unknown.priority())?;
-    let cold = edge.is_cold || unknown.cold;
+    // A cold site has no unknown on its hot paths.
+    let cold = site.cold || unknown.cold;
     let call_edges = unknown.call_edges + 1;
     if !UnknownSite::comes_before(UnknownSite::priority_of(cold, call_edges), best) {
         return None;
@@ -542,38 +543,55 @@ fn unknowns_of(site: AllocationSite, unknown: Option<&UnknownSite>) -> Option<Al
     if !site.effects.incomplete {
         return None;
     }
+    let effects = EffectSummary::unknown();
     let hot_effects = if site.hot_effects.incomplete {
-        EffectSummary::unknown()
+        effects
     } else {
         EffectSummary::bottom()
     };
     Some(AllocationSite {
         kind: AllocationKind::Unknown,
-        effects: EffectSummary::unknown(),
+        effects,
         size: AbstractSize::Unknown,
         condition: unknown.map_or(AbstractPredicate::Unknown, |u| u.condition.clone()),
         witness: unknown.map_or(site.witness, |u| u.witness),
         call_edges: unknown.map_or(site.call_edges, |u| u.call_edges),
         detail: None,
         hot_effects,
-        cold: hot_effects.is_allocation_free(),
+        cold: is_cold_site(effects, hot_effects),
         ..site
     })
 }
 
-/// The allocation site of a call edge, with its hot effects: none on a cold edge.
+/// True if a site with `effects`, of which `hot_effects` run outside cold paths, is cold: its
+/// hot paths hold none of the effects that its diagnostic reports. A site that allocates,
+/// reallocates or has an unknown effect is cold when its hot paths do none of these, as the
+/// allocation-free checks of hot paths count them: a deallocation on its hot paths stays a
+/// diagnostic of the call that deallocates. A site that only deallocates is cold when its hot
+/// paths do not deallocate.
+const fn is_cold_site(effects: EffectSummary, hot_effects: EffectSummary) -> bool {
+    if effects.is_alloc_and_realloc_free() {
+        !effects.is_allocation_free() && hot_effects.is_allocation_free()
+    } else {
+        hot_effects.is_alloc_and_realloc_free()
+    }
+}
+
+/// The allocation site of a call edge of a caller that is cold when `caller_cold`, with its hot
+/// effects: none on a cold edge or in a cold caller.
 fn evaluate_edge(
     edge: &CallEdge,
     caller_name: &str,
+    caller_cold: bool,
     summaries: &FxHashMap<NodeId, FunctionSummary>,
     witnesses: &mut WitnessStore,
     config: &SolverConfig,
 ) -> Option<AllocationSite> {
     let mut site = evaluate_callee(edge, caller_name, summaries, witnesses, config)?;
-    if edge.is_cold {
+    if edge.is_cold || caller_cold {
         site.hot_effects = EffectSummary::bottom();
     }
-    site.cold = site.hot_effects.is_allocation_free();
+    site.cold = is_cold_site(site.effects, site.hot_effects);
     Some(site)
 }
 
@@ -626,7 +644,7 @@ fn evaluate_callee(
                     witnesses,
                     config,
                 ) {
-                    site.cold = site.hot_effects.is_allocation_free();
+                    site.cold = is_cold_site(site.effects, site.hot_effects);
                     combined = Some(match combined {
                         Some((effects, hot)) => {
                             (effects.join(site.effects), hot.join(site.hot_effects))

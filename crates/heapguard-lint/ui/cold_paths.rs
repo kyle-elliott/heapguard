@@ -80,3 +80,24 @@ impl Future for Countdown {
         Poll::Ready(Ok(*Box::new(self.0) + 1))
     }
 }
+
+// kyle-elliott/heapguard#36: a call is cold when its hot paths neither allocate nor have an
+// unknown effect, as the `--ignore-cold` gates count them; a drop on its hot paths stays a hot
+// deallocation of its own.
+
+#[cold]
+#[inline(never)]
+fn slow_buffer() -> Vec<u32> {
+    Vec::with_capacity(64)
+}
+
+/// The call into the `#[cold]` function is cold; the drop of its `Vec` is on the hot path.
+#[warn(heap_deallocation)]
+fn buffer_len(slow: bool) -> usize {
+    if slow { slow_buffer().len() } else { 0 }
+}
+
+/// `buffer_len` allocates only through its cold call: the call is cold.
+pub fn through_wrapper(slow: bool) -> usize {
+    buffer_len(slow)
+}

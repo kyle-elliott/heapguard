@@ -5,6 +5,11 @@
 - The `byte_start` and `byte_end` of a diagnostic's `span` in the JSON report are offsets in its
   file as it is on disk, as those of rustc's JSON diagnostics; they were positions in the
   compiler's source map, which point past the end of every file but the first (#39).
+- The `cold` flag of a diagnostic agrees with `hot_allocation_free`: a call that allocates only on
+  cold paths is cold also when its callee drops a value on its hot path, and the allocations in the
+  body of a `#[cold]` function are cold. `--ignore-cold` reports and `--ignore-cold --deny-alloc`
+  no longer count allocations that `--ignore-cold --assert-alloc-free` passes; a drop on a hot
+  path stays a hot `heap_deallocation` (#36).
 
 ## 0.1.0 (2026-12-18)
 

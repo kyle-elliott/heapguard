@@ -195,8 +195,8 @@ pub struct FunctionNode {
     /// A model, a cached summary or an assumption gives the effects; the walk does not enter the
     /// body.
     pub is_model_derived: bool,
-    /// True if calls into this function are cold: a `#[cold]` function, or a cached summary whose
-    /// allocations are all cold.
+    /// True if calls into this function and the calls of its body are cold: a `#[cold]`
+    /// function, or a cached summary whose allocations are all cold.
     #[serde(default)]
     pub is_cold: bool,
     /// The instance has type or const arguments: an instance of a generic function, or its
