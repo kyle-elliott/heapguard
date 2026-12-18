@@ -3,7 +3,7 @@
 
 use super::drops::collect_custom_destructors;
 use super::facts::{CompanionCall, CompanionCallee, is_heap_owning_drop_ty};
-use super::formatting::deferred_formatting_calls;
+use super::formatting::{deferred_formatting_calls, writes_formatter_writer};
 use super::resolve::{CallSite, CompanionJoin, Resolved};
 use super::{MirExtractor, WorkItem};
 use crate::assume::{CalleeNames, Site};
@@ -287,6 +287,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         args: &'a [Spanned<Operand<'tcx>>],
         raw_span: Span,
     ) {
+        if writes_formatter_writer(self.tcx, walk.body, func, args) {
+            return;
+        }
         let item = walk.item;
         let site = CallSite {
             caller: item.instance,

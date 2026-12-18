@@ -77,3 +77,66 @@ impl Display for Outer {
         String::from_utf8_lossy(&rec.stderr)
     );
 }
+
+/// A dependency that builds with `opt-level = 3` inlines `Formatter::write_fmt` into its
+/// `Display`, which then writes to the writer of the formatter itself: like the methods of the
+/// formatter, that write is paid for by the owner of the writer. A panic message that formats
+/// such a value passes the gate; `to_string` of it fails, for the `String` that it grows.
+#[test]
+fn cli_inlined_formatter_writes_of_an_optimized_dependency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("idlib/src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"inlined\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nidlib = { path = \"idlib\" }\n\n[workspace]\nexclude = [\"idlib\"]\n\n\
+         [profile.dev.package.idlib]\nopt-level = 3\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("idlib/Cargo.toml"),
+        "[package]\nname = \"idlib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("idlib/src/lib.rs"),
+        r#"pub struct Plain(pub u32);
+
+impl std::fmt::Display for Plain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "p{}", self.0) }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"pub fn check_plain(ok: bool, id: &idlib::Plain) { assert!(ok, "edge {id} has been removed"); }
+
+pub fn show(id: &idlib::Plain) -> String { id.to_string() }
+"#,
+    )
+    .unwrap();
+    let gate = |name: &str| {
+        Command::new(cli_bin())
+            .args(["check", "--mode", "deep", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .args(["--assert-alloc-free", name])
+            .output()
+            .expect("run cargo-heapguard check")
+    };
+
+    let check = gate("check_plain");
+    assert!(
+        check.status.success(),
+        "`check_plain` formats `Plain` into the panic message only:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let show = gate("show");
+    assert!(
+        !show.status.success(),
+        "`show` grows the `String` of `to_string`:\n{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+}

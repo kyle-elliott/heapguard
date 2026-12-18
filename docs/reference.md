@@ -271,7 +271,8 @@ summarizes each function bottom-up over the strongly connected components of tha
   has the effects of `<X as Display>::fmt`, a derived `Debug` those of the `Debug` of each field,
   and a `&dyn Display` argument is `heap_unknown_effect`. The writes of a `Formatter` count where
   it is built over its writer: `x.to_string()` grows the `String` that it returns, and a
-  `Display::fmt` that only writes text and numbers to its `Formatter` stays allocation-free. The
+  `Display::fmt` that only writes text and numbers to its `Formatter` stays allocation-free, also
+  in a dependency built with `opt-level = 3` that inlines the methods of the `Formatter`. The
   `Display` and `Debug` of `io::Error` are `heap_unknown_effect`: they format a custom error
   through `dyn Error`, and an OS error through `std`.
 - **Function-pointer tables in immutable statics**: a call through a function pointer read from a

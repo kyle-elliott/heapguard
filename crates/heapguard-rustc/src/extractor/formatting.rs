@@ -12,19 +12,118 @@
 //! - A `Formatter` writes into its writer, a `&mut dyn fmt::Write`. The body that builds a
 //!   formatter over a writer (`ToString::to_string` over its `String`) stands for the writes of
 //!   the formatter and of every implementation that formats into it, which therefore stays
-//!   allocation-free as long as it only writes to the formatter.
+//!   allocation-free as long as it only writes to the formatter, also where an optimized body
+//!   inlines the methods of the formatter and writes to its writer itself.
 
 use super::facts::CompanionCall;
 use crate::rustc_util::{assoc_named, instantiate_ty, is_formatter_adt, unsized_pointees};
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::{AggregateKind, Body, CastKind, Operand, Rvalue};
+use rustc_middle::mir::{
+    AggregateKind, Body, CastKind, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
+};
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::{Instance, TyCtxt, TyKind, TypingEnv};
-use rustc_span::sym;
+use rustc_span::{Spanned, Symbol, sym};
 
 /// The methods of `fmt::Write` that a `Formatter` calls on its writer: `write_str` for text and
 /// `write_char` for padding.
 const FORMATTER_WRITER_METHODS: [&str; 2] = ["write_str", "write_char"];
+
+/// The most locals between the read of the writer of a `Formatter` and the call that takes it
+/// that [`is_formatter_writer`] follows, each a copy or a reborrow: an inlined
+/// `Formatter::write_fmt` passes a copy of the writer, and a reborrow of it adds one. A longer
+/// chain leaves the call to its resolution.
+const MAX_WRITER_COPIES: usize = 4;
+
+/// Whether the call of `func` with `args` in `body` writes to the writer of a `Formatter` that
+/// the body reads from the formatter: a method of `fmt::Write` or `fmt::write` on it, which an
+/// optimized body makes where it inlines `Formatter::write_fmt` or `Formatter::write_str`. Like
+/// the methods of the formatter, the call writes to the writer, whose owner pays for the writes
+/// ([`deferred_formatting_calls`]), and the arguments of `fmt::write` are counted where
+/// `format_args!` captures them.
+pub(super) fn writes_formatter_writer<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+) -> bool {
+    let Some(&TyKind::FnDef(def_id, _)) = func.constant().map(|c| c.const_.ty().kind()) else {
+        return false;
+    };
+    let writes = match tcx.opt_item_name(def_id).as_ref().map(Symbol::as_str) {
+        Some("write") => matches!(tcx.def_kind(def_id), DefKind::Fn) && is_in_core_fmt(tcx, def_id),
+        Some("write_str" | "write_char" | "write_fmt") => tcx
+            .trait_of_assoc(def_id)
+            .is_some_and(|trait_id| is_core_fmt_item(tcx, trait_id, "Write")),
+        _ => false,
+    };
+    writes
+        && args.first().is_some_and(|writer| match &writer.node {
+            Operand::Copy(place) | Operand::Move(place) => {
+                is_formatter_writer(tcx, body, *place, MAX_WRITER_COPIES)
+            }
+            _ => false,
+        })
+}
+
+/// Whether `place` holds the writer of a `Formatter`: its field, or a local that every
+/// assignment sets to a copy or a reborrow of the writer, through at most `copies` locals.
+fn is_formatter_writer<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    place: Place<'tcx>,
+    copies: usize,
+) -> bool {
+    match place.as_ref().last_projection() {
+        Some((base, ProjectionElem::Field(..))) => matches!(
+            base.ty(body, tcx).ty.kind(),
+            TyKind::Adt(adt, _) if is_formatter_adt(tcx, adt.did())
+        ),
+        None => copies > 0 && is_formatter_writer_local(tcx, body, place.local, copies - 1),
+        Some(_) => false,
+    }
+}
+
+/// Whether `local` is assigned, and only to a copy of the writer of a `Formatter` or to a
+/// reborrow of a local that holds it ([`is_formatter_writer`]).
+fn is_formatter_writer_local<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    local: Local,
+    copies: usize,
+) -> bool {
+    let mut assigned = false;
+    for bb_data in body.basic_blocks.iter() {
+        for stmt in &bb_data.statements {
+            let StatementKind::Assign(assign) = &stmt.kind else {
+                continue;
+            };
+            let (target, rvalue) = &**assign;
+            if target.local != local {
+                continue;
+            }
+            let holds_writer = target.projection.is_empty()
+                && match rvalue {
+                    Rvalue::Use(Operand::Copy(source) | Operand::Move(source), _) => {
+                        is_formatter_writer(tcx, body, *source, copies)
+                    }
+                    Rvalue::Ref(_, _, source) => {
+                        matches!(source.as_ref().last_projection(), Some((base, ProjectionElem::Deref))
+                            if base.projection.is_empty()
+                                && copies > 0
+                                && is_formatter_writer_local(tcx, body, base.local, copies - 1))
+                    }
+                    _ => false,
+                };
+            if !holds_writer {
+                return false;
+            }
+            assigned = true;
+        }
+    }
+    assigned
+}
 
 /// The calls that `rvalue` of `body`, the body of `instance`, sets up for `core::fmt`, with the
 /// operand that they take as receiver: the `fmt` method of a formatting trait that a
@@ -107,10 +206,21 @@ pub(super) fn deferred_formatting_calls<'a, 'tcx>(
 /// Whether `trait_id` is a formatting trait of `core::fmt` (`Display`, `Debug`, `LowerHex`, ...):
 /// a trait of that module with a `fmt` method, which `fmt::Write` lacks.
 fn is_formatting_trait(tcx: TyCtxt<'_>, trait_id: DefId) -> bool {
-    tcx.crate_name(trait_id.krate) == sym::core
+    is_in_core_fmt(tcx, trait_id) && assoc_named(tcx, trait_id, sym::fmt.as_str()).is_some()
+}
+
+/// Whether `def_id` is the item `name` of `core::fmt`.
+fn is_core_fmt_item(tcx: TyCtxt<'_>, def_id: DefId, name: &str) -> bool {
+    tcx.opt_item_name(def_id)
+        .is_some_and(|item| item.as_str() == name)
+        && is_in_core_fmt(tcx, def_id)
+}
+
+/// Whether `def_id` is an item of the module `core::fmt`.
+fn is_in_core_fmt(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    tcx.crate_name(def_id.krate) == sym::core
         && tcx
-            .opt_parent(trait_id)
+            .opt_parent(def_id)
             .and_then(|module| tcx.opt_item_name(module))
             == Some(sym::fmt)
-        && assoc_named(tcx, trait_id, sym::fmt.as_str()).is_some()
 }
