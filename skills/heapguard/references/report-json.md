@@ -10,7 +10,8 @@
 | `-o <file>` of `hotspots --format json` | The ranked rows of the hotspots table |
 | `-o <file>` of `diff --format json` | The comparison of two workspace reports |
 
-`target/heapguard` is `<cargo target dir>/heapguard`; `--target-dir` moves it.
+`target/heapguard` is `<cargo target dir>/heapguard`; `--target-dir` moves it. A run with
+`--target <triple>` writes its `reports/` and `run_config.json` in `target/heapguard/<triple>/`.
 
 ## Crate report
 

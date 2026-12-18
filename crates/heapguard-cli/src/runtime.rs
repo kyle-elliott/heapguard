@@ -8,6 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The extension of a target specification file, which `--target` takes in place of a triple.
+const TARGET_SPEC_EXTENSION: &str = "json";
+
 /// The toolchain and the Dylint parts of an analysis.
 pub(crate) struct RuntimeEnv {
     /// The full name of the nightly toolchain.
@@ -114,9 +117,43 @@ pub(crate) fn resolve_toolchain(requested: &str) -> Result<Toolchain> {
     Ok(Toolchain { name, rustc, bin })
 }
 
+/// The name of the target specification file that `target` names (`specs/my-os.json` names
+/// `my-os`), as Cargo names the directory of its build; `None` for a target triple.
+pub(crate) fn target_spec_name(target: &str) -> Option<&str> {
+    let path = Path::new(target);
+    if path.extension()? != TARGET_SPEC_EXTENSION {
+        return None;
+    }
+    path.file_stem()?.to_str()
+}
+
+/// The standard library of `target` in the toolchain `name` with its `bin` directory: the
+/// directory `<sysroot>/lib/rustlib/<target>/lib` where `rustup target add` installs it. Fails with
+/// the command that installs it. `None` for a target specification file, whose standard library
+/// Cargo builds itself (`-Zbuild-std`).
+pub(crate) fn find_target_std(name: &str, bin: &Path, target: &str) -> Result<Option<PathBuf>> {
+    if target_spec_name(target).is_some() {
+        return Ok(None);
+    }
+    let sysroot = bin
+        .parent()
+        .ok_or_else(|| anyhow!("could not determine the sysroot of `{name}`"))?;
+    let dir = sysroot.join("lib").join("rustlib").join(target).join("lib");
+    if !dir.is_dir() {
+        bail!(
+            "the standard library of `{target}` is not installed for the toolchain `{name}`: \
+             install it with `rustup target add --toolchain {name} {target}`"
+        );
+    }
+    Ok(Some(dir))
+}
+
 pub(crate) fn discover_runtime(common: &CommonArgs) -> Result<RuntimeEnv> {
     let (requested, _) = requested_toolchain();
     let Toolchain { name, bin, .. } = resolve_toolchain(&requested)?;
+    if let Some(target) = &common.target {
+        find_target_std(&name, &bin, target)?;
+    }
 
     let driver_path = match &common.driver {
         Some(p) => p.clone(),

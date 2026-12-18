@@ -11,7 +11,9 @@ A contribution is dual licensed under the Apache License, Version 2.0 and the MI
 
 The workspace builds with the nightly of [`rust-toolchain.toml`](rust-toolchain.toml) and its
 `rustc-dev` and `llvm-tools-preview` components: the lint links `rustc_driver`. `dylint-link` (the
-linker of `.cargo/config.toml`) links the lint library.
+linker of `.cargo/config.toml`) links the lint library. The tests of `--target` analyze for
+`wasm32-unknown-unknown`, the target of the toolchain file; `rustup toolchain install` in the
+checkout installs it, or `rustup target add --toolchain nightly-2026-12-07 wasm32-unknown-unknown`.
 
 ```bash
 cargo install dylint-link --version 6.7.0 --locked

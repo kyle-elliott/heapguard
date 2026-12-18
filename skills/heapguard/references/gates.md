@@ -64,7 +64,7 @@ exits.
 
 Read from `--config <file>`, else from `heapguard.toml` beside `--manifest-path` or in the current
 directory. Unknown keys are errors. Keys: `mode`, `closed_world`, `open_traits`, `profile`,
-`features`, `all_features`, `no_default_features`, `include_derives`, `include_unwind`,
+`target`, `features`, `all_features`, `no_default_features`, `include_derives`, `include_unwind`,
 `max_depth`, `max_fn_targets`, `custom_allocators`, `assume_alloc_free`, `assert_alloc_free`,
 `assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`, `ignore_cold`. Command-line flags add to
 the lists of the file.

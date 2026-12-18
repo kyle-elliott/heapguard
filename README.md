@@ -64,7 +64,9 @@ cargo heapguard check --mode deep --workspace --format summary
 `--mode deep` also reads the code of your dependencies and gives the most complete answer. The
 default, `cached`, analyzes the crates of the workspace in dependency order and passes summaries
 between them; `fast` analyzes one crate in one pass. `--profile release` analyzes the code that
-ships, without `cfg(debug_assertions)` code.
+ships, without `cfg(debug_assertions)` code. `--target <triple>` analyzes the code of another
+target, such as `cfg(target_arch = "wasm32")` code, after `rustup target add --toolchain
+nightly-2026-12-07 <triple>` installs its standard library for HeapGuard's toolchain.
 
 ## Read the results
 
@@ -176,7 +178,7 @@ Install heapguard and audit the heap allocations of this repository with it.
 | `cargo heapguard summary` | Prints a table of allocation-free and allocating functions per crate |
 | `cargo heapguard hotspots` | Lists the functions with the most allocations (`--format json` for a JSON array) |
 | `cargo heapguard diff <before> <after>` | Compares two JSON reports |
-| `cargo heapguard doctor` | Checks the toolchain, the lint library and the driver of the install |
+| `cargo heapguard doctor` | Checks the toolchain, the lint library and the driver of the install (`--target <triple>`: and the target's standard library) |
 
 `cargo heapguard <command> --help` lists the options of each.
 

@@ -95,6 +95,13 @@ pub(crate) struct CommonArgs {
     ))]
     pub(crate) profile: Option<String>,
 
+    #[arg(long, value_name = "TRIPLE", help = help_with_default(
+        "The target to analyze, as `cargo check --target` takes it: its `cfg` code and its \
+         standard library, which `rustup target add` installs for the pinned toolchain",
+        "the host",
+    ))]
+    pub(crate) target: Option<String>,
+
     /// Include compiler-generated `#[derive(...)]` macro implementations in diagnostics.
     #[arg(long)]
     pub(crate) include_derives: bool,
@@ -189,6 +196,9 @@ impl CommonArgs {
         }
         if self.profile.is_none() {
             self.profile = cfg.profile;
+        }
+        if self.target.is_none() {
+            self.target = cfg.target;
         }
         self.closed_world |= cfg.closed_world;
         self.include_derives |= cfg.include_derives;
@@ -327,6 +337,10 @@ pub(crate) struct DoctorArgs {
     /// Print the report as JSON.
     #[arg(long)]
     pub(crate) json: bool,
+
+    /// Also check that the standard library of this target is installed for the toolchain.
+    #[arg(long, value_name = "TRIPLE")]
+    pub(crate) target: Option<String>,
 }
 
 #[derive(Args, Debug)]

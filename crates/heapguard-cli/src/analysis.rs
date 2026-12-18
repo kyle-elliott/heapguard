@@ -6,7 +6,7 @@ use crate::args::CommonArgs;
 use crate::packages::{
     SelectedPkg, invalidate_package_fingerprints, select_packages, workspace_members,
 };
-use crate::runtime::{RuntimeEnv, discover_runtime};
+use crate::runtime::{RuntimeEnv, discover_runtime, target_spec_name};
 use anyhow::{Context, Result, bail};
 use cargo_metadata::MetadataCommand;
 use heapguard_report::{
@@ -27,6 +27,11 @@ use std::process::{Command, Stdio};
 /// (an impl that calls through another workspace trait). A deeper chain keeps the effects of the
 /// second round: each further round costs another `cargo check`.
 const MAX_CHA_ROUNDS: usize = 2;
+
+/// The flag that caps lints at `warn`, so that workspaces with `[workspace.lints.rust] warnings =
+/// "deny"` still finish compiling and emit complete HeapGuard diagnostics and reports; the gates
+/// are `--deny-alloc` and `--assert-alloc-free`.
+const CAP_LINTS_WARN: &str = "--cap-lints=warn";
 
 pub(crate) fn execute_analysis(
     common: &CommonArgs,
@@ -61,8 +66,18 @@ pub(crate) fn execute_analysis(
         default_target_dir = metadata.target_directory.as_std_path().join("heapguard");
         default_target_dir.as_path()
     };
-    let report_dir = target_dir.join("reports");
-    let cache_dir = target_dir.join("cache");
+    // The files of a run for `--target` stay apart from those of the host and the other targets,
+    // in a directory named as Cargo names the directory of the target's build.
+    let target_run_dir;
+    let run_dir: &Path = match common.target.as_deref() {
+        Some(target) => {
+            target_run_dir = target_dir.join(target_spec_name(target).unwrap_or(target));
+            target_run_dir.as_path()
+        }
+        None => target_dir,
+    };
+    let report_dir = run_dir.join("reports");
+    let cache_dir = run_dir.join("cache");
     let uses_caches = mode.uses_summary_caches(common.closed_world);
 
     // Clear stale reports from previous runs so the returned WorkspaceReport only includes this run
@@ -94,6 +109,7 @@ pub(crate) fn execute_analysis(
         mode,
         cache_dir: uses_caches.then_some(cache_dir.as_path()),
         target_dir,
+        run_dir,
         report_dir: &report_dir,
     };
     // Every selected package in one `cargo check`, so that Cargo unifies the features of the
@@ -162,7 +178,10 @@ fn run_closed_world_rounds(
     output: CompilerOutput,
 ) -> Result<Option<PathBuf>> {
     let CheckSession {
-        common, target_dir, ..
+        common,
+        target_dir,
+        run_dir,
+        ..
     } = *session;
     let (caches, mut cha_index) = load_cha_index(cache_dir, &common.open_traits);
     if cha_index.trait_impls.is_empty() {
@@ -186,7 +205,7 @@ fn run_closed_world_rounds(
         return Ok(None);
     }
 
-    let cha_path = target_dir.join("workspace_cha.json");
+    let cha_path = run_dir.join("workspace_cha.json");
     for _ in 0..MAX_CHA_ROUNDS {
         cha_index.save_json(&cha_path)?;
         let prev_fp = cha_index.effect_fingerprint();
@@ -260,7 +279,11 @@ pub(crate) struct CheckSession<'a> {
     mode: AnalysisMode,
     /// The directory of the summary caches that the runs read and write, when the mode uses them.
     cache_dir: Option<&'a Path>,
+    /// HeapGuard's target directory, with the build directory of each mode.
     target_dir: &'a Path,
+    /// The directory of the files of the run (`run_config.json`, the index of `--closed-world`):
+    /// `target_dir`, or its subdirectory of the `--target`.
+    run_dir: &'a Path,
     report_dir: &'a Path,
 }
 
@@ -297,6 +320,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         mode,
         cache_dir,
         target_dir,
+        run_dir,
         report_dir,
     } = *session;
     let CheckPass {
@@ -355,15 +379,22 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     if let Some(profile) = &common.profile {
         cmd.arg("--profile").arg(profile);
     }
+    if let Some(target) = &common.target {
+        cmd.arg("--target").arg(target);
+    }
 
-    // Cap lints at `warn` so target workspaces with `[workspace.lints.rust] warnings = "deny"`
-    // still finish compiling and emit complete HeapGuard diagnostics/reports; CI gating is handled
-    // explicitly via `--deny-alloc` and `--assert-alloc-free`.
     let mut rustflags = env::var("RUSTFLAGS").unwrap_or_default();
-    rustflags.push_str(" --cap-lints=warn");
+    rustflags.push(' ');
+    rustflags.push_str(CAP_LINTS_WARN);
     if mode.encodes_all_mir() {
         rustflags.push_str(" -Zalways-encode-mir");
     }
+    // Cargo applies `RUSTFLAGS` only to the crates of the target when it builds for another one
+    // (`--target`, a `build.target`): the driver adds the cap to each workspace crate that it
+    // checks, so to the procedural macros that Cargo builds for the host too.
+    let mut driver_rustflags = env::var("DYLINT_RUSTFLAGS").unwrap_or_default();
+    driver_rustflags.push(' ');
+    driver_rustflags.push_str(CAP_LINTS_WARN);
 
     // The driver links to the toolchain's `rustc_driver` library: Windows finds it on `PATH` (the
     // toolchain's `bin`), Linux and macOS on the dynamic library path (the toolchain's `lib`).
@@ -400,7 +431,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         cha_index_path: cha_index_path.map(Path::to_path_buf),
         ..LintRunConfig::default()
     };
-    let run_config_path = target_dir.join("run_config.json");
+    let run_config_path = run_dir.join("run_config.json");
     run_config.save_json(&run_config_path)?;
 
     // An empty `RUSTC_WRAPPER` overrides a configured `build.rustc-wrapper`: a caching wrapper
@@ -409,6 +440,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         .env("RUSTC_WRAPPER", "")
         .env("RUSTUP_TOOLCHAIN", &rt.toolchain)
         .env("DYLINT_LIBS", dylint_libs)
+        .env("DYLINT_RUSTFLAGS", driver_rustflags.trim_start())
         .env("RUSTC_WORKSPACE_WRAPPER", &rt.driver_path)
         .env(CONFIG_PATH_ENV, &run_config_path);
     for var in LEGACY_ENV_VARS {
