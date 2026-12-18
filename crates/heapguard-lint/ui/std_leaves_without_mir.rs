@@ -2,7 +2,9 @@
 //! kyle-elliott/heapguard#58: the functions of `std` without MIR that real code calls most resolve
 //! to reviewed models, not to opaque calls: the system calls on descriptors and sockets and the
 //! formatting implementations that only write to their `Formatter` are allocation-free;
-//! `SplitPaths::next`, `set_var`, `Thread::new` and the `Debug` of a `File` allocate.
+//! `SplitPaths::next`, `set_var`, `Thread::new` and the `Debug` of a `File` allocate. Some were
+//! wrongly listed as allocation-free and now allocate conditionally: the path functions that copy
+//! a path into a C string, `available_parallelism`, and `stdout()` and `stdin()`.
 #![crate_type = "lib"]
 
 use std::fmt;
@@ -54,4 +56,24 @@ pub fn spawn_and_join() {
 /// The `Debug` of a `File` reads the path of its descriptor into a `PathBuf`.
 pub fn debug_file(file: &std::fs::File, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     fmt::Debug::fmt(file, f)
+}
+
+/// A hard link and a change of permissions copy each path into a C string, on the heap from 384
+/// bytes on.
+pub fn link_and_chmod(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    perm: std::fs::Permissions,
+) -> bool {
+    std::fs::hard_link(from, to).is_ok() && std::fs::set_permissions(to, perm).is_ok()
+}
+
+/// `available_parallelism` reads the cgroup files of the process into a `Vec` and a `PathBuf`.
+pub fn parallelism() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// The first call of `stdout()` builds the buffer of the standard output.
+pub fn flush_stdout() -> bool {
+    std::io::stdout().flush().is_ok()
 }
