@@ -32,6 +32,10 @@ pub fn is_from_derive_macro(span: Span) -> bool {
 }
 
 /// Convert a `rustc_span::Span` into a compiler-independent `SourceSpan`.
+///
+/// The byte offsets count from the start of the file as it is on disk, as those of rustc's JSON
+/// diagnostics do: the source map places each loaded file after the previous ones and drops a
+/// byte order mark and the `\r` of each `\r\n`, so its positions are not offsets in the file.
 #[must_use]
 pub fn to_source_span(tcx: TyCtxt<'_>, span: Span) -> SourceSpan {
     let projected = project_to_user_span(span);
@@ -45,7 +49,7 @@ pub fn to_source_span(tcx: TyCtxt<'_>, span: Span) -> SourceSpan {
         file,
         line: u32::try_from(loc.line).unwrap_or(u32::MAX),
         col: u32::try_from(loc.col_display + 1).unwrap_or(u32::MAX),
-        byte_start: projected.lo().0,
-        byte_end: projected.hi().0,
+        byte_start: loc.file.original_relative_byte_pos(projected.lo()).0,
+        byte_end: loc.file.original_relative_byte_pos(projected.hi()).0,
     }
 }

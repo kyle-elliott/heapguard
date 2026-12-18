@@ -44,7 +44,7 @@
 | Field | Meaning |
 | --- | --- |
 | `function` | The `display_name` of the function that holds the expression |
-| `span` | `file`, `line`, `col`, `byte_start`, `byte_end` of the expression |
+| `span` | `file`, `line`, `col` of the expression, and `byte_start`, `byte_end`: its offsets in the file as it is on disk, end exclusive |
 | `category` | `heap_allocation`, `heap_reallocation`, `heap_conditional_allocation`, `heap_transitive_allocation`, `heap_unknown_effect`, `heap_deallocation` |
 | `headline` | The first line of the terminal diagnostic |
 | `condition` | `condition: capacity exhausted (16/16)`, `condition: iterator-dependent`, `condition: input-dependent`, `condition: unresolved dynamic dispatch`, ... or `null` |
