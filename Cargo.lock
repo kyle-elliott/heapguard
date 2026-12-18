@@ -130,7 +130,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "cfglib"
 version = "0.1.0"
-source = "git+https://github.com/napbat/cfglib#385cf9e6e6fd51c54d791c2cc7d7642b5f8e72b9"
+source = "git+https://github.com/napbat/cfglib?rev=385cf9e6e6fd51c54d791c2cc7d7642b5f8e72b9#385cf9e6e6fd51c54d791c2cc7d7642b5f8e72b9"
 dependencies = [
  "smallvec",
 ]

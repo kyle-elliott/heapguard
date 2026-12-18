@@ -14,12 +14,12 @@ resolver = "2"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/napbat/heapguard"
+repository = "https://github.com/kyle-elliott/heapguard"
 authors = ["HeapGuard Contributors"]
 
 [workspace.dependencies]
 bitflags = { version = "2", features = ["serde"] }
-cfglib = { git = "https://github.com/napbat/cfglib" }
+cfglib = { git = "https://github.com/napbat/cfglib", rev = "385cf9e6e6fd51c54d791c2cc7d7642b5f8e72b9" }
 dylint_driver = { git = "https://github.com/trailofbits/dylint", rev = "59a0a21ff5ca4910cd66389efe9bcb15d727f298" }
 dylint_linting = { git = "https://github.com/trailofbits/dylint", rev = "59a0a21ff5ca4910cd66389efe9bcb15d727f298" }
 dylint_testing = { git = "https://github.com/trailofbits/dylint", rev = "59a0a21ff5ca4910cd66389efe9bcb15d727f298" }
