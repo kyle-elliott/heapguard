@@ -210,6 +210,7 @@ impl Query<'_> {
                 | "std::env::var_os"
                 | "std::env::args"
                 | "std::env::args_os"
+                | "std::env::vars"
                 | "std::env::vars_os"
                 | "std::backtrace::Backtrace::capture"
                 | "std::backtrace::Backtrace::force_capture"
@@ -231,6 +232,11 @@ impl Query<'_> {
                 | "std::sys::env::windows::getenv"
                 | "std::sys::env::windows::setenv"
                 | "std::sys::env::windows::unsetenv"
+                | "std::sys::env::unix::setenv"
+                | "std::sys::env::unix::unsetenv"
+                | "std::sys::fs::symlink"
+                | "std::sys::process::unix::common::Command::pre_exec"
+                | "std::io::Stdin::read_line"
                 | "std::sys::net::connection::socket::TcpStream::connect::inner"
                 | "std::sys::net::connection::socket::UdpSocket::bind::inner"
                 | "std::sys::thread_local::destructors::list::register"
@@ -241,7 +247,11 @@ impl Query<'_> {
                 | "std::io::_print"
                 | "std::io::_eprint"
                 | "alloc::ffi::c_str::CString::new"
-        ) || (self.def_path.starts_with("<std::fs::ReadDir as ")
+                | "alloc::ffi::c_str::CString::default"
+                | "alloc::ffi::c_str::CString::from_vec_unchecked"
+                | "alloc::ffi::c_str::CString::from_vec_with_nul_unchecked"
+        ) || ((self.def_path.starts_with("<std::fs::ReadDir as ")
+            || self.def_path.starts_with("<std::env::SplitPaths<"))
             && self.def_path.ends_with("::next"))
             || ((self.def_path.starts_with("<std::io::Stdout as ")
                 || self.def_path.starts_with("<std::io::Stderr as ")
@@ -257,9 +267,14 @@ impl Query<'_> {
                     || self.def_path.ends_with("::write")
                     || self.def_path.ends_with("::write_all")))
             || ((self.def_path.starts_with("<std::fs::File as ")
-                || self.def_path.starts_with("<&std::fs::File as "))
+                || self.def_path.starts_with("<&std::fs::File as ")
+                || self.def_path.starts_with("<std::io::Stdin as ")
+                || self.def_path.starts_with("<&std::io::Stdin as "))
                 && (self.def_path.ends_with("::read_to_end")
                     || self.def_path.ends_with("::read_to_string")))
+            // The `Debug` of a `File` reads the path of its descriptor into a `PathBuf`.
+            || (self.def_path.starts_with("<std::fs::File as ") && self.def_path.ends_with("::fmt"))
+            || (self.norm == "alloc::ffi::c_str::CString::from" && self.def_path.contains("From<&"))
             || (self.def_path.starts_with("<std::ffi::OsString as ")
                 && self.def_path.ends_with("::from_wide"))
             || ((self.def_path.starts_with("<std::env::Args as ")

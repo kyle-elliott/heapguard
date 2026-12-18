@@ -77,6 +77,8 @@ trusts the drop of every owner without checking it.
   stack, or a read of the caller's memory or of the state of the C library, with no allocation
   known). Their calls keep the `FFI` extended effect. The handler of a signal that `raise` or
   `kill` sends is outside the analysis.
+- **Spawn hooks.** `thread::spawn` runs the hooks that the unstable `thread::add_spawn_hook`
+  registers (libtest registers one); its model does not see what they run.
 
 ## What changes the answer
 

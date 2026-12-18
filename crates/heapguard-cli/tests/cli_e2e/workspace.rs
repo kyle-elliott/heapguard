@@ -591,3 +591,123 @@ fn cli_cached_mode_unifies_the_features_of_the_workspace() {
         "`uses_x` allocates through the summary of `fdep` with `x`: {uses_x}"
     );
 }
+
+/// kyle-elliott/heapguard#58: the calls of `std` functions without MIR resolve to complete
+/// models: splitting `PATH`, spawning a thread and `set_var` on its hot path (its panic message
+/// formats an `io::Error`) allocate, cloning a descriptor does not. A `no_std` crate reaches `std`
+/// only through a dependency, so the compiler prints the `std` items of the dependency's MIR by
+/// the module that defines them (`std::io::stdio::_eprint`, not the re-export
+/// `std::io::_eprint`): the models still apply, and the `eprintln!` of the dependency allocates.
+#[test]
+fn cli_std_calls_without_mir_resolve_to_complete_models() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    for dir in ["bare/src", "stdcalls/src", "warnlib/src"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"bare\", \"stdcalls\"]\nexclude = [\"warnlib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for name in ["stdcalls", "warnlib"] {
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("bare/Cargo.toml"),
+        "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nwarnlib = { path = \"../warnlib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("warnlib/src/lib.rs"),
+        "pub fn warn(x: u32) {\n    eprintln!(\"warn {x}\");\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("bare/src/lib.rs"),
+        "#![no_std]\n\npub fn warn_once(x: u32) {\n    warnlib::warn(x);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("stdcalls/src/lib.rs"),
+        r"#[cfg(unix)]
+pub fn clone_fd(file: &std::fs::File) -> std::io::Result<std::os::fd::OwnedFd> {
+    std::os::fd::AsFd::as_fd(file).try_clone_to_owned()
+}
+
+pub fn count_paths(value: &std::ffi::OsStr) -> usize {
+    std::env::split_paths(value).count()
+}
+
+pub fn set(key: &str, value: &str) {
+    unsafe { std::env::set_var(key, value) }
+}
+
+pub fn spawn_and_join() {
+    let _ = std::thread::spawn(|| ()).join();
+}
+",
+    )
+    .unwrap();
+    let report_path = root.join("report.json");
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "deep", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .args(["--format", "json", "-o"])
+        .arg(&report_path)
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "`check` runs:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let functions: Vec<&serde_json::Value> = report["crates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|krate| krate["functions"].as_array().unwrap())
+        .collect();
+    // The effects of `set` on its hot path, the effects of the others on every path; the report
+    // gives `hot_effects` where they differ from `effects`. The thread and descriptor functions of
+    // `std` are checked on Linux, where their models are reviewed.
+    let linux = cfg!(target_os = "linux");
+    for (name, effects, allocates, checked) in [
+        ("warn_once", "effects", true, true),
+        ("count_paths", "effects", true, true),
+        ("set", "hot_effects", true, true),
+        ("spawn_and_join", "effects", true, linux),
+        ("clone_fd", "effects", false, linux),
+    ] {
+        if !checked {
+            continue;
+        }
+        let function = functions
+            .iter()
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in the report: {report}"));
+        let effects = function.get(effects).unwrap_or(&function["effects"]);
+        let may = effects["may"].as_str().unwrap_or_default();
+        assert!(
+            effects["incomplete"] == false
+                && if allocates {
+                    may.contains("ALLOCATE")
+                } else {
+                    may.is_empty()
+                },
+            "`{name}` is complete and {}: {function}",
+            if allocates {
+                "allocates"
+            } else {
+                "allocation-free"
+            }
+        );
+    }
+}

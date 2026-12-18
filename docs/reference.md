@@ -330,7 +330,9 @@ summarizes each function bottom-up over the strongly connected components of tha
 HeapGuard reports allocation effects of the source and MIR, not the allocator calls of the
 optimized machine code. LLVM may remove a heap allocation, and foreign code or a dependency whose
 MIR is not available can have effects that MIR does not show; HeapGuard marks those conservatively
-as `heap_unknown_effect`.
+as `heap_unknown_effect`. The functions of the standard library without MIR that HeapGuard has
+reviewed have models instead; the model of `thread::spawn` does not see what the hooks of the
+unstable `thread::add_spawn_hook` run (libtest registers one).
 
 ## How `cargo heapguard` runs
 

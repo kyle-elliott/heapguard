@@ -594,6 +594,7 @@ fn model_of(def_path: &str, norm: &str, ctx: &CallTypeContext) -> Option<Semanti
         .or_else(|| query.string())
         .or_else(|| query.shared())
         .or_else(|| query.once())
+        .or_else(|| query.threads())
         .or_else(|| query.collections())
         .or_else(|| query.text())
         .or_else(|| query.proc_macro())
