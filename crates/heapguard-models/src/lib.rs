@@ -2,6 +2,7 @@
 //! and Layer 2 standard library semantic models for HeapGuard.
 
 mod effects;
+mod foreign;
 mod pure;
 mod stdlib;
 mod terminals;
@@ -12,6 +13,8 @@ pub use effects::{
     EffectSummary, ExtendedEffects, HeapEffects, classify_extended_effects, is_stdlib_panic_path,
 };
 #[doc(inline)]
+pub use foreign::{TargetLibc, is_pure_foreign_function};
+#[doc(inline)]
 pub use pure::{CorePurity, core_purity, is_pure_stdlib_path};
 #[doc(inline)]
 pub use stdlib::{
@@ -21,8 +24,8 @@ pub use stdlib::{
 };
 #[doc(inline)]
 pub use terminals::{
-    AllocatorTerminal, AllocatorTerminalKind, is_pure_foreign_function, match_allocator_terminal,
-    normalize_def_path, normalize_def_path_cow, path_ends_with,
+    AllocatorTerminal, AllocatorTerminalKind, match_allocator_terminal, normalize_def_path,
+    normalize_def_path_cow, path_ends_with,
 };
 #[doc(inline)]
 pub use types::{AbstractPredicate, AbstractSize, AllocationKind, UnresolvedReason};

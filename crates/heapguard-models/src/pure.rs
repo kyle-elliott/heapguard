@@ -364,7 +364,7 @@ fn split_generic_args(path: &str) -> (&str, &str) {
 }
 
 /// Whether `items` ascend strictly by bytes.
-const fn is_sorted(items: &[&str]) -> bool {
+pub(crate) const fn is_sorted(items: &[&str]) -> bool {
     let mut idx = 1;
     while idx < items.len() {
         if !precedes(items[idx - 1].as_bytes(), items[idx].as_bytes()) {

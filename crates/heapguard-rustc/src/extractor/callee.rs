@@ -15,14 +15,15 @@ use crate::rustc_util::{SysrootCrate, apply_cached_summary, canonical_def_key};
 use crate::span::to_source_span;
 use heapguard_analysis::NodeId;
 use heapguard_models::{
-    CallTypeContext, EffectSummary, ExtendedEffects, ModelLookup, classify_extended_effects,
-    has_dependency_models, is_pure_foreign_function,
+    CallTypeContext, EffectSummary, ExtendedEffects, ModelLookup, TargetLibc,
+    classify_extended_effects, has_dependency_models, is_pure_foreign_function,
 };
 use heapguard_report::CachedFunctionSummary;
 use rustc_hir::def::DefKind;
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
-use rustc_middle::ty::{Instance, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{Instance, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::Symbol;
+use rustc_target::spec::{Env, Os};
 
 /// A callee and the names that the rules of [`MirExtractor::bodyless`] read.
 pub(super) struct Callee<'tcx> {
@@ -158,6 +159,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 && is_pure_foreign_function(
                     self.tcx.crate_name(def_id.krate).as_str(),
                     self.tcx.item_name(def_id).as_str(),
+                    target_libc(self.tcx),
                 )))
         .then_some(Bodyless::Free)
     }
@@ -269,5 +271,16 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 apply_cached_summary(self.graph.node_mut(node_id), summary);
             }
         }
+    }
+}
+
+/// The C library of the target, which decides whether the `libc` functions that use no heap are
+/// allocation-free ([`is_pure_foreign_function`]).
+fn target_libc(tcx: TyCtxt<'_>) -> TargetLibc {
+    let target = &tcx.sess.target;
+    if target.os == Os::Linux && matches!(target.env, Env::Gnu | Env::Musl) {
+        TargetLibc::GlibcOrMusl
+    } else {
+        TargetLibc::Other
     }
 }

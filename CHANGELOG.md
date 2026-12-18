@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- On Linux with glibc or musl, a call of a `libc` function that wraps a system call (`syscall`,
+  `read`, `getsockopt`, `setsockopt`, `epoll_ctl`, `prctl`, `fcntl`, `ioctl`, `isatty`,
+  `pthread_self`, ...), maps pages (`mmap`, `munmap`, `madvise`: memory of the operating system,
+  not of the heap) or computes on memory (`sigemptyset`, `memchr`) is allocation-free instead of an
+  unknown `FFI boundary`, and so is `psm::rust_psm_stack_pointer`, which `stacker` calls. The
+  calls keep the `FFI` extended effect. A `libc` function that may allocate (`sysconf`, `dlsym`,
+  `localtime_r`, `getaddrinfo`, `strdup`, `opendir`) stays unknown, and so does every `libc`
+  function on other targets (#56).
+
 ## 0.1.1 (2026-12-18)
 
 Fixes from running HeapGuard over a large workspace: four ways in which allocating code was

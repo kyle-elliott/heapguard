@@ -1,5 +1,5 @@
-//! Layer 1: the allocator entry points (`__rust_alloc`, `GlobalAlloc`, `malloc`), the foreign
-//! functions that never use the heap, and the normalization of the paths that name them.
+//! Layer 1: the allocator entry points (`__rust_alloc`, `GlobalAlloc`, `malloc`) and the
+//! normalization of the paths that name them.
 
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::{AbstractPredicate, AbstractSize, AllocationKind};
@@ -534,32 +534,6 @@ fn match_allocator_terminal_normalized(norm: &str) -> Option<AllocatorTerminal> 
             HeapEffects::DEALLOCATE,
         )),
         _ => None,
-    }
-}
-
-/// Whether the foreign function `item` of `krate` computes on its arguments without the heap:
-/// the marker that `alloc` calls before each allocation to keep the allocator shim required, and
-/// the SIMD kernels of `blake3`, which hash caller buffers.
-#[must_use]
-pub fn is_pure_foreign_function(krate: &str, item: &str) -> bool {
-    match krate {
-        "alloc" => item == "__rust_no_alloc_shim_is_unstable_v2",
-        "blake3" => matches!(
-            item,
-            "blake3_compress_in_place_avx512"
-                | "blake3_compress_in_place_sse41"
-                | "blake3_compress_in_place_sse2"
-                | "blake3_compress_xof_avx512"
-                | "blake3_compress_xof_sse41"
-                | "blake3_compress_xof_sse2"
-                | "blake3_hash_many_avx512"
-                | "blake3_hash_many_avx2"
-                | "blake3_hash_many_sse41"
-                | "blake3_hash_many_sse2"
-                | "blake3_hash_many_neon"
-                | "blake3_xof_many_avx512"
-        ),
-        _ => false,
     }
 }
 
