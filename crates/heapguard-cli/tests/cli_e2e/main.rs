@@ -12,7 +12,11 @@ mod foreign;
 mod formatting;
 mod gates;
 mod output;
+mod target;
 mod workspace;
+
+/// The target besides the host whose standard library `rust-toolchain.toml` installs.
+const INSTALLED_TARGET: &str = "wasm32-unknown-unknown";
 
 /// `cargo-heapguard` of this build. It runs the lint library and the Dylint driver beside it, which
 /// `cargo test` does not build (a `cdylib` and another package's binary): build them here, so the

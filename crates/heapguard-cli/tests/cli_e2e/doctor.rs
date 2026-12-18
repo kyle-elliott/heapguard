@@ -1,7 +1,7 @@
 //! `cargo heapguard doctor`: the report of the toolchain, the lint library and the driver that an
 //! analysis runs with.
 
-use super::cli_bin;
+use super::{INSTALLED_TARGET, cli_bin};
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX, EXE_SUFFIX};
 use std::fs;
 use std::path::Path;
@@ -9,6 +9,9 @@ use std::process::Command;
 
 /// A toolchain that no rustup installation has.
 const MISSING_TOOLCHAIN: &str = "nightly-1999-01-01";
+
+/// A target that no toolchain has a standard library for.
+const MISSING_TARGET: &str = "heapguard-unknown-none";
 
 /// Each part of the report, with the key of its path.
 const PARTS: [(&str, &str); 3] = [
@@ -157,6 +160,54 @@ fn cli_doctor_reports_every_part() {
                     "{name}: {part} must resolve to an existing file: {report:#}"
                 );
             }
+        }
+    }
+}
+
+/// kyle-elliott/heapguard#59: `doctor --target` reports the standard library of the target, and
+/// fails with the command that installs it when the toolchain has none.
+#[test]
+fn cli_doctor_checks_the_standard_library_of_a_target() {
+    for (target, installed) in [(INSTALLED_TARGET, true), (MISSING_TARGET, false)] {
+        let out = Command::new(cli_bin())
+            .args(["doctor", "--json", "--target", target])
+            .env_remove("HEAPGUARD_TOOLCHAIN")
+            .env_remove("HEAPGUARD_LINT_LIB")
+            .output()
+            .expect("run cargo-heapguard doctor --json --target");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+            panic!(
+                "{target}: `doctor --json` printed no JSON ({err}):\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(
+            out.status.success(),
+            installed,
+            "{target}: exit code of {report:#}"
+        );
+        let check = &report["target"];
+        assert_eq!(check["name"], target, "{report:#}");
+        if installed {
+            assert!(
+                check["std"]
+                    .as_str()
+                    .is_some_and(|dir| Path::new(dir).is_dir())
+                    && check["error"].is_null(),
+                "{target}: the standard library must resolve to a directory: {report:#}"
+            );
+        } else {
+            let toolchain = report["toolchain"]["name"]
+                .as_str()
+                .expect("toolchain name");
+            let install = format!("rustup target add --toolchain {toolchain} {target}");
+            assert!(
+                check["std"].is_null()
+                    && check["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains(&install)),
+                "{target}: the error must name `{install}`: {report:#}"
+            );
         }
     }
 }

@@ -223,7 +223,10 @@ reports each part, a failed one with its error, and exits with 1 when one does n
 JSON report, `toolchain.source` tells where the toolchain comes from: `env` (`HEAPGUARD_TOOLCHAIN`),
 `lint_library` (the lint library installed beside `cargo-heapguard`) or `default` (`nightly`);
 `toolchain.name` is the full name when `rustup` resolves it, else the requested one. A part that
-does not resolve has a null `path` (`rustc` for the toolchain) and its `error`:
+does not resolve has a null `path` (`rustc` for the toolchain) and its `error`.
+`doctor --target <TRIPLE>` also reports the standard library of that target (`target.std`, the
+directory where `rustup target add` installs it) and fails, with the command that installs it,
+when the toolchain does not have it:
 
 ```json
 {
@@ -354,6 +357,16 @@ across them, so the analysis sees the code that `cargo check` of those packages 
 checks a crate after the workspace crates that it depends on, so `cached` and `deep` find their
 summaries; `--closed-world` checks the affected packages again in its rounds.
 
+`--target <TRIPLE>` (or `target` in `heapguard.toml`) passes the target to each `cargo check`: the
+analysis sees the `cfg` code of that target (`cfg(target_os = "windows")`,
+`cfg(target_arch = "wasm32")`) and the target's standard library, which must be installed for the
+pinned toolchain (`rustup target add --toolchain nightly-2026-12-07 <TRIPLE>`; a run without it
+fails and names that command). A target specification file (`<name>.json`) needs no installed
+standard library: Cargo builds it with `-Zbuild-std` from your configuration. Cargo builds the
+procedural macros and build scripts for the host and applies `RUSTFLAGS` to the target's crates
+only, so in `deep` mode the dependencies of a workspace procedural macro keep only the MIR that
+they export.
+
 ### Files
 
 `cargo heapguard` builds in `<cargo target dir>/heapguard` (`--target-dir` moves it):
@@ -364,7 +377,8 @@ summaries; `--closed-world` checks the affected packages again in its rounds.
 | `cache/` | The summary caches of the crates |
 | `run_config.json` | The options of the last run, which the lint reads |
 | `workspace_cha.json` | The index of trait implementations of `--closed-world` |
-| `std/`, `deep/` | The build directories of the modes |
+| `<TRIPLE>/` | The `reports/`, `cache/`, `run_config.json` and `workspace_cha.json` of the last run with `--target <TRIPLE>` |
+| `std/`, `deep/` | The build directories of the modes; Cargo builds for a `--target` (or a `build.target` of its configuration) in `<TRIPLE>/` of each |
 
 Two runs in one target directory at a time overwrite each other's reports. A run fails when a
 selected package wrote no report, so a gate never passes without data.
@@ -386,16 +400,18 @@ directories, else from `$DYLINT_HOME/drivers/<toolchain>/`, else from
 The install scripts install the pinned nightly with `rustc-dev` and `llvm-tools-preview`, install
 `dylint-link` when it is missing, and install `cargo-heapguard` and the lint library into
 `~/.cargo/bin` and the driver into `~/.dylint_drivers/<toolchain>/dylint-driver`, where
-`<toolchain>` is the full name, such as `nightly-2026-12-07-x86_64-pc-windows-msvc`.
+`<toolchain>` is the full name, such as `nightly-2026-12-07-x86_64-pc-windows-msvc`. The nightly
+has the standard library of the host only: `rustup target add --toolchain nightly-2026-12-07
+<TRIPLE>` adds that of another target for `--target`.
 
 ### Configuration
 
 `heapguard.toml` (beside `--manifest-path`, else in the current directory, or `--config <file>`)
 sets the options of every command; unknown keys are errors. Its keys: `mode`, `closed_world`,
-`open_traits`, `profile`, `features`, `all_features`, `no_default_features`, `include_derives`,
-`include_unwind`, `max_depth`, `max_fn_targets`, `custom_allocators`, `assume_alloc_free`,
-`assert_alloc_free`, `assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`, `ignore_cold`.
-Command-line options add to its lists.
+`open_traits`, `profile`, `target`, `features`, `all_features`, `no_default_features`,
+`include_derives`, `include_unwind`, `max_depth`, `max_fn_targets`, `custom_allocators`,
+`assume_alloc_free`, `assert_alloc_free`, `assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`,
+`ignore_cold`. Command-line options add to its lists.
 
 When the lint runs through `cargo dylint` rather than `cargo heapguard`, it reads `[heapguard_lint]`
 of `dylint.toml`:

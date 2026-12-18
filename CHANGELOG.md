@@ -40,6 +40,15 @@
   writer of a type parameter a trait method of a type parameter. An `--assume-alloc-free
   std::fmt::write` rule no longer matches anything: the effects of the writer replace that
   call (#57).
+- `--target <TRIPLE>` on `check`, `inspect`, `summary` and `hotspots`, and `target` in
+  `heapguard.toml`, analyze the code of another target, such as `cfg(target_arch = "wasm32")` or
+  `cfg(target_os = "windows")` code, with the target's standard library. A run for a target keeps
+  its reports in `target/heapguard/<TRIPLE>/`, beside those of the host. Without the target's
+  standard library for the pinned toolchain, the run fails and names the `rustup target add`
+  command; `doctor --target <TRIPLE>` checks it. The procedural macros of the workspace, which
+  Cargo builds for the host, finish under `warnings = "deny"` as the other crates do. A
+  `build.target` of the Cargo configuration no longer fails the second run with `the lint wrote no
+  report` (#59).
 
 ## 0.1.1 (2026-12-18)
 

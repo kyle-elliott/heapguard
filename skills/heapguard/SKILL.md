@@ -72,6 +72,9 @@ Options that change the answer:
   product.
 - Features select the code: features that only tests enable (dev-dependency unification) bring
   test-support code into the analysis. Pass `-F`/`--no-default-features` to match the product.
+- `--target <triple>` selects the `cfg` code of that target (`cfg(target_os = "windows")`, wasm,
+  embedded); without it heapguard analyzes the host's. `cargo heapguard doctor --target <triple>`
+  checks that the target's standard library is installed for heapguard's toolchain.
 - `--closed-world` resolves `dyn` calls of traits that the workspace defines through the workspace's
   implementations. It assumes no crate outside implements them: right for an application, wrong
   for a library that others extend (`--open-trait <Trait>` keeps a trait open).

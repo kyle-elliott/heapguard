@@ -65,40 +65,57 @@ fn is_fingerprint_of(entry_name: &str, pkg_name: &str) -> bool {
 }
 
 /// Removes the fingerprints of `packages` in the target subdirectory of every mode, so that the
-/// next `cargo check` runs the lint on them again.
+/// next `cargo check` runs the lint on them again: in the profile directory of the host, and in
+/// that of each target that Cargo built for (`<target>/<profile>`, of `--target` or of a
+/// `build.target` of the Cargo configuration).
 pub(crate) fn invalidate_package_fingerprints(
     target_dir: &Path,
     profile_dir: &str,
     packages: &[SelectedPkg],
 ) {
     for sub in TARGET_SUBDIRS {
-        let profile_root = target_dir.join(sub).join(profile_dir);
-        // Legacy Cargo layout: <profile>/.fingerprint/<pkg>-*
-        let fp_dir = profile_root.join(".fingerprint");
-        if let Ok(entries) = fs::read_dir(&fp_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if packages
-                    .iter()
-                    .any(|p| is_fingerprint_of(&name_str, &p.name))
-                {
-                    let _ = fs::remove_dir_all(entry.path());
-                }
+        let mode_dir = target_dir.join(sub);
+        let Ok(entries) = fs::read_dir(&mode_dir) else {
+            continue;
+        };
+        let target_profile_roots = entries
+            .flatten()
+            .map(|entry| entry.path().join(profile_dir))
+            .filter(|root| root.is_dir());
+        for profile_root in std::iter::once(mode_dir.join(profile_dir)).chain(target_profile_roots)
+        {
+            invalidate_in_profile_dir(&profile_root, packages);
+        }
+    }
+}
+
+/// Removes the fingerprints of `packages` in the profile directory `profile_root` of one target.
+fn invalidate_in_profile_dir(profile_root: &Path, packages: &[SelectedPkg]) {
+    // Legacy Cargo layout: <profile>/.fingerprint/<pkg>-*
+    let fp_dir = profile_root.join(".fingerprint");
+    if let Ok(entries) = fs::read_dir(&fp_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if packages
+                .iter()
+                .any(|p| is_fingerprint_of(&name_str, &p.name))
+            {
+                let _ = fs::remove_dir_all(entry.path());
             }
         }
-        // Modern Cargo build-dir layout: <profile>/build/<pkg>/
-        let build_dir = profile_root.join("build");
-        for pkg in packages {
-            let pkg_dir = build_dir.join(&pkg.name);
-            if pkg_dir.exists() {
-                let _ = fs::remove_dir_all(&pkg_dir);
-            }
-            if pkg.name.contains('-') {
-                let u_dir = build_dir.join(crate_name_of(&pkg.name));
-                if u_dir.exists() {
-                    let _ = fs::remove_dir_all(&u_dir);
-                }
+    }
+    // Modern Cargo build-dir layout: <profile>/build/<pkg>/
+    let build_dir = profile_root.join("build");
+    for pkg in packages {
+        let pkg_dir = build_dir.join(&pkg.name);
+        if pkg_dir.exists() {
+            let _ = fs::remove_dir_all(&pkg_dir);
+        }
+        if pkg.name.contains('-') {
+            let u_dir = build_dir.join(crate_name_of(&pkg.name));
+            if u_dir.exists() {
+                let _ = fs::remove_dir_all(&u_dir);
             }
         }
     }
