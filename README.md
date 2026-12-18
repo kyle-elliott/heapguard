@@ -27,12 +27,13 @@ that way in CI, and to see whether a change added or removed allocations.
 
 ## Install
 
-HeapGuard needs [rustup](https://rustup.rs). The install script installs the nightly toolchain that
-HeapGuard is built for (your projects keep their own toolchain), builds HeapGuard and installs
+HeapGuard runs on Linux, macOS and Windows and needs [rustup](https://rustup.rs). The install
+script installs the nightly toolchain that HeapGuard is built for, with the `rustc-dev` component
+(about 1.4 GB; your projects keep their own toolchain), builds HeapGuard and installs
 `cargo heapguard`:
 
 ```bash
-git clone https://github.com/napbat/heapguard && cd heapguard
+git clone https://github.com/kyle-elliott/heapguard && cd heapguard
 sh ./install.sh      # Linux and macOS
 pwsh ./install.ps1   # Windows
 cargo heapguard doctor
@@ -40,6 +41,10 @@ cargo heapguard doctor
 
 `doctor` checks the install and `cargo heapguard --version` names the commit it was built from. To
 update, `git pull` and run the script again.
+
+A small crate takes seconds. A `--mode deep --closed-world` run over a workspace of about 30,000
+functions took about 3 minutes and 5 GB of memory. Like `cargo check`, an analysis runs the build
+scripts and procedural macros of the code it analyzes: see [SECURITY.md](SECURITY.md).
 
 ## Quick start
 
@@ -134,17 +139,22 @@ The skill in [`skills/heapguard`](skills/heapguard/SKILL.md) teaches a coding ag
 the way this README does: choose the mode and the profile, query the JSON reports instead of reading
 them, check each finding against the source, fix a failed gate without weakening it, and prove an
 allocation cut with runtime counts. The install script installs it into `~/.agents/skills` (omp,
-Codex, Gemini CLI) and, when `~/.claude` exists, `~/.claude/skills` (Claude Code). To install
-HeapGuard and run it on a repository, start an agent in that repository and give it this prompt:
+Codex, Gemini CLI) and, when `~/.claude` exists, `~/.claude/skills` (Claude Code). This repository
+is also a plugin marketplace, so the skill installs without a clone: in Claude Code,
+`/plugin marketplace add kyle-elliott/heapguard` and `/plugin install heapguard@heapguard`; in omp,
+`/marketplace add kyle-elliott/heapguard` and `/marketplace install heapguard@heapguard`.
+
+To install HeapGuard and run it on a repository, start an agent in that repository and give it
+this prompt:
 
 ```text
 Install heapguard and audit the heap allocations of this repository with it.
 
-1. If `cargo heapguard doctor` does not exit 0, clone https://github.com/napbat/heapguard
+1. If `cargo heapguard doctor` does not exit 0, clone https://github.com/kyle-elliott/heapguard
    beside this repository and run its install script (`sh install.sh` on Linux and macOS,
    `pwsh ./install.ps1` on Windows), then run `cargo heapguard doctor` again. The script also
    installs the heapguard skill; if you did not load it, read
-   https://github.com/napbat/heapguard/blob/main/skills/heapguard/SKILL.md and follow it.
+   https://github.com/kyle-elliott/heapguard/blob/main/skills/heapguard/SKILL.md and follow it.
 2. Run one analysis of the workspace:
    `cargo heapguard check --mode deep --profile release --workspace --format json -o target/heapguard-report.json`
    (add `--closed-world` if this is an application). On a large workspace it takes minutes and
@@ -175,6 +185,9 @@ Install heapguard and audit the heap allocations of this repository with it.
 - [docs/reference.md](docs/reference.md): what each result means, gate names, assumptions, the
   outputs, the analysis, and how `cargo heapguard` runs the compiler.
 - [CONTRIBUTING.md](CONTRIBUTING.md): building, testing and the layout of the code.
+- [CHANGELOG.md](CHANGELOG.md): the changes of each release.
+- [SECURITY.md](SECURITY.md): what an analysis and the install run, and how to report a
+  vulnerability.
 
 ## License
 

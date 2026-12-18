@@ -1,0 +1,11 @@
+{
+  "name": "heapguard",
+  "description": "Teaches coding agents to run cargo-heapguard, read its reports, fix failed allocation-free gates and prove allocation cuts",
+  "author": {
+    "name": "HeapGuard Contributors"
+  },
+  "homepage": "https://github.com/kyle-elliott/heapguard",
+  "repository": "https://github.com/kyle-elliott/heapguard",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["rust", "allocation", "static-analysis", "performance"]
+}

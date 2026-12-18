@@ -1,0 +1,69 @@
+# The checks of `mise run ci`, and an install of HeapGuard from this checkout on each platform
+# that analyzes the eval fixtures of the skill as a user's project would.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: mise run ci
+    runs-on: ubuntu-latest
+    env:
+      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+      # Without arguments, rustup installs the toolchain and components of rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # mise installs the cargo tools of mise.toml with cargo-binstall when it is present.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+      - run: cargo binstall --no-confirm --locked dylint-link@6.4.0
+      - uses: jdx/mise-action@v2
+      - run: mise run ci
+
+  install:
+    name: install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os != 'Windows'
+        run: sh ./install.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./install.ps1
+      - run: cargo heapguard doctor
+      # A copy outside this checkout, as a user's project. The gate of `ringbuf-renamed` holds on
+      # `Ring::record`; the one of `ringbuf-gate` must fail, so the analysis did run.
+      - name: Analyze the fixtures
+        shell: bash
+        run: |
+          set -eu
+          files="$GITHUB_WORKSPACE/skills/heapguard/evals/files"
+          cp -R "$files/ringbuf-renamed" "$RUNNER_TEMP/renamed"
+          cp -R "$files/ringbuf-gate" "$RUNNER_TEMP/gate"
+          cd "$RUNNER_TEMP/renamed"
+          cargo heapguard check --mode deep --assert-alloc-free 'ring::Ring::record'
+          test -s target/heapguard/reports/ring.report.json
+          cd "$RUNNER_TEMP/gate"
+          if cargo heapguard check --mode deep --assert-alloc-free 'ring::Ring::push'; then
+            echo "the gate on the allocating Ring::push passed" >&2
+            exit 1
+          fi

@@ -1,0 +1,4 @@
+interface:
+  display_name: "HeapGuard"
+  short_description: "Find, gate and cut Rust heap allocations with cargo-heapguard"
+  default_prompt: "Use heapguard to find the heap allocations on the hot paths of this workspace."

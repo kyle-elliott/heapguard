@@ -58,8 +58,9 @@ Copy-Item -Force $driver (Join-Path $driverDir "dylint-driver.exe")
 Copy-Item -Force $driver (Join-Path $driverDir "dylint-driver")
 
 # The agent skill, beside the binaries it describes: omp, Codex and Gemini CLI read
-# `~\.agents\skills`, Claude Code reads `~\.claude\skills`. Only `SKILL.md` and `references\` ship;
-# `evals\` stays in the repository. Replacing the directory drops files of an older skill.
+# `~\.agents\skills`, Claude Code reads `~\.claude\skills`. `SKILL.md`, `references\` and
+# `agents\` (the metadata of Codex) ship; `evals\` stays in the repository. Replacing the directory
+# drops files of an older skill.
 $skillSource = Join-Path $PSScriptRoot "skills\heapguard"
 $skillRoots = @(Join-Path $env:USERPROFILE ".agents\skills")
 if (Test-Path (Join-Path $env:USERPROFILE ".claude")) {
@@ -73,6 +74,7 @@ $skillDirs = foreach ($skillRoot in $skillRoots) {
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     Copy-Item (Join-Path $skillSource "SKILL.md") $dest
     Copy-Item -Recurse (Join-Path $skillSource "references") $dest
+    Copy-Item -Recurse (Join-Path $skillSource "agents") $dest
     $dest
 }
 

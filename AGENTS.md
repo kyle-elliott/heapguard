@@ -1,9 +1,10 @@
 # Agent rules
 
-No CI runs the checks of this repository. Before you report a change as complete, run
-`mise run lint` and `cargo nextest run -p <each changed package>`. Before a push, run
-`mise run ci`. The repositories that gate their hot paths with `cargo heapguard` (a private disassembler,
-napbat/cfglib, a private IR library) run `mise run heapguard`; after a change of the analysis, install it
+GitHub Actions (`.github/workflows/ci.yml`) runs `mise run ci` and an install smoke test on
+Linux, macOS and Windows after a push to `main` and on each pull request. Before you report a
+change as complete, run `mise run lint` and `cargo nextest run -p <each changed package>`. Before
+a push, run `mise run ci`. The repositories that gate their hot paths with `cargo heapguard`
+(such as napbat/cfglib) run `mise run heapguard`; after a change of the analysis, install it
 (`install.ps1` or `install.sh`) and run those tasks.
 
 ## Toolchain

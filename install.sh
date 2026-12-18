@@ -49,14 +49,15 @@ mkdir -p "$driver_dir"
 cp -f "$root/target/release/dylint-driver" "$driver_dir/dylint-driver"
 
 # The agent skill, beside the binaries it describes: omp, Codex and Gemini CLI read
-# `~/.agents/skills`, Claude Code reads `~/.claude/skills`. Only `SKILL.md` and `references/` ship;
-# `evals/` stays in the repository. Replacing the directory drops files of an older skill.
+# `~/.agents/skills`, Claude Code reads `~/.claude/skills`. `SKILL.md`, `references/` and
+# `agents/` (the metadata of Codex) ship; `evals/` stays in the repository. Replacing the directory
+# drops files of an older skill.
 install_skill() {
     dest=$1/heapguard
     rm -rf "$dest"
     mkdir -p "$dest"
     cp "$root/skills/heapguard/SKILL.md" "$dest/"
-    cp -R "$root/skills/heapguard/references" "$dest/"
+    cp -R "$root/skills/heapguard/references" "$root/skills/heapguard/agents" "$dest/"
     skill_dirs="$skill_dirs $dest"
 }
 skill_dirs=

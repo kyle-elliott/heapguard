@@ -1,0 +1,20 @@
+{
+  "name": "heapguard",
+  "owner": {
+    "name": "Kyle Elliott"
+  },
+  "metadata": {
+    "description": "The agent skill of HeapGuard, the interprocedural heap-allocation analyzer for Rust"
+  },
+  "plugins": [
+    {
+      "name": "heapguard",
+      "source": "./",
+      "description": "Teaches coding agents to run cargo-heapguard, read its reports, fix failed allocation-free gates and prove allocation cuts",
+      "category": "development",
+      "keywords": ["rust", "allocation", "static-analysis", "performance"],
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/kyle-elliott/heapguard"
+    }
+  ]
+}

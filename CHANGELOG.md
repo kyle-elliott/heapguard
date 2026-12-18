@@ -1,0 +1,26 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+The first public release.
+
+- `cargo heapguard check`: an interprocedural analysis of the heap effects of each function of a
+  crate or workspace, over the MIR of its monomorphic instances, with a witness (the chain of
+  calls and source locations) for each allocation. Three modes: `fast`, `cached` (summaries
+  between the crates of the workspace) and `deep` (the MIR of every dependency).
+- Six lints: `heap_allocation`, `heap_reallocation`, `heap_conditional_allocation`,
+  `heap_transitive_allocation`, `heap_unknown_effect` and `heap_deallocation`.
+- Abstract interpretation of lengths and capacities of `Vec`, `String` and `VecDeque`, counted
+  loops and capacities from runtime values, so a push within the reserved capacity is
+  allocation-free.
+- Gates: `--assert-alloc-free`, `--assert-alloc-free-prefix`, in-source
+  `/// @heapguard:alloc_free` markers and `--deny-alloc`; `--ignore-cold` for the path that
+  succeeds; `--assume-alloc-free` for trusted callees, instances and call sites;
+  `--closed-world` and `--open-trait` for the traits of the workspace; `--profile release`.
+- `inspect`, `summary`, `hotspots` (also as JSON), `diff` (with `--fail-on-regression`) and
+  `doctor`; JSON and SARIF 2.1.0 reports; `heapguard.toml`.
+- `install.sh` and `install.ps1` install the pinned nightly, `cargo-heapguard`, the lint library,
+  the Dylint driver and the agent skill.
+- The agent skill `skills/heapguard`, with its evals, also installable as a plugin.
+
+[docs/reference.md](docs/reference.md) lists what the analysis resolves and its limitations.

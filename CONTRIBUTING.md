@@ -21,8 +21,16 @@ mise run lint   # formatting and Clippy, as the pre-push hooks of prek.toml
 mise run ci     # every check: lint, tests, doc tests, rustdoc, `[lints]` and the 1000-line gate
 ```
 
-No CI service runs these checks. Run `mise run lint` and the tests of each changed package before
-you report a change, and `mise run ci` before a push.
+Without [mise](https://mise.jdx.dev), run the commands of the `lint` and `ci` tasks of
+[`mise.toml`](mise.toml) directly: `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`,
+`cargo test --workspace --doc`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
+Tests need [cargo-nextest](https://nexte.st).
+
+Run `mise run lint` and the tests of each changed package before you report a change, and
+`mise run ci` before a push. [GitHub Actions](.github/workflows/ci.yml) runs `mise run ci`, and
+installs HeapGuard on Linux, macOS and Windows to analyze the skill's fixtures, after a push to
+`main` and on each pull request.
 
 When `RUSTUP_TOOLCHAIN` is set (mise sets it to `stable` in projects with `rust = "stable"`), it
 overrides `rust-toolchain.toml`: unset it, or run `cargo +nightly-2026-12-07 …` instead; the mise
@@ -31,6 +39,14 @@ short one.
 
 The tests build the lint library and the driver of the workspace and run those, not the installed
 ones.
+
+### Moving to a newer nightly
+
+The lint loads only into the `rustc_driver` it was built against, so the nightly is pinned. A move
+to a newer nightly changes `channel` in `rust-toolchain.toml`, the toolchain named in the
+`RUSTUP_TOOLCHAIN` note above and in [docs/reference.md](docs/reference.md), and, when the
+compiler's private API changed, the Dylint revision of `Cargo.toml` and the code of the three
+compiler crates. Everyone reinstalls with the install script afterwards.
 
 ## Layout
 
@@ -69,12 +85,14 @@ private `rustc_session::config::ErrorOutputType`).
 
 ## Check an analysis change on real code
 
-The repositories that gate their hot paths with `cargo heapguard` (a private disassembler, napbat/cfglib,
-a private IR library) run `mise run heapguard`. After a change of the analysis:
+Repositories that gate their hot paths with `cargo heapguard`, such as
+[napbat/cfglib](https://github.com/napbat/cfglib), run `mise run heapguard`. After a change of the
+analysis:
 
 1. Install the build with `sh install.sh` (or `pwsh ./install.ps1`); `cargo heapguard --version`
    then names its commit.
-2. Run `mise run heapguard` in each of those repositories (with `RUSTUP_TOOLCHAIN` unset).
+2. Run the gates of such repositories (`mise run heapguard`, with `RUSTUP_TOOLCHAIN` unset) and
+   compare a JSON report of a large workspace before and after with `cargo heapguard diff`.
 3. For a change that can cost time, time the old and the new build on a large workspace with the
    same command, alternating the runs.
 
