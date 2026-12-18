@@ -72,28 +72,38 @@ pub(super) fn caller_drop_free_params<'tcx>(
     tcx.mk_type_list(&drop_free)
 }
 
-/// Collects non-stdlib `Drop::drop` destructors reachable when a value of `ty` is dropped.
-///
-/// Each entry is `(drop_fn_def_id, drop_args, definite)`, where `definite` is true when the
-/// destructor is guaranteed to run whenever `ty` is dropped (not behind an enum, collection,
-/// or shared pointer).
+/// The destructors that the drop of a value runs.
+#[derive(Default)]
+pub(super) struct DropDestructors<'tcx> {
+    /// The non-stdlib `Drop::drop` destructors, each as `(drop_fn_def_id, drop_args, definite)`,
+    /// where `definite` is true when the destructor is guaranteed to run whenever the value is
+    /// dropped (not behind an enum, collection, or shared pointer).
+    pub(super) custom: Vec<(DefId, GenericArgs<'tcx>, bool)>,
+    /// The first type parameter (or projection of one) that needs a drop among the values that
+    /// the value owns, with whether some of them is dropped whenever the value is: its destructor
+    /// is known only in an instance.
+    pub(super) type_param: Option<(Ty<'tcx>, bool)>,
+}
+
+/// Collects the destructors reachable when a value of `ty` is dropped: the non-stdlib
+/// `Drop::drop` impls, and the type parameters whose destructors only an instance knows.
 pub(super) fn collect_custom_destructors<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
-) -> Vec<(DefId, GenericArgs<'tcx>, bool)> {
+) -> DropDestructors<'tcx> {
     if !ty.needs_drop(tcx, typing_env) {
-        return Vec::new();
+        return DropDestructors::default();
     }
     let drop_method = tcx
         .lang_items()
         .drop_trait()
         .and_then(|drop_trait| assoc_named(tcx, drop_trait, "drop"));
     let Some(drop_method) = drop_method else {
-        return Vec::new();
+        return DropDestructors::default();
     };
     let mut visited = None;
-    let mut out = Vec::new();
+    let mut out = DropDestructors::default();
     collect_custom_destructors_rec(
         tcx,
         typing_env,
@@ -119,7 +129,7 @@ fn collect_custom_destructors_rec<'tcx>(
     definite: bool,
     depth: usize,
     visited: &mut Option<FxHashSet<Ty<'tcx>>>,
-    out: &mut Vec<(DefId, GenericArgs<'tcx>, bool)>,
+    out: &mut DropDestructors<'tcx>,
 ) {
     if depth > 16 || (depth > 0 && !ty.needs_drop(tcx, typing_env)) {
         return;
@@ -143,7 +153,7 @@ fn collect_custom_destructors_rec<'tcx>(
                 && !crate::rustc_util::is_stdlib_crate(tcx, dtor.did)
             {
                 let drop_args = tcx.mk_args(&[ty::GenericArg::from(ty)]);
-                out.push((drop_method, drop_args, definite));
+                out.custom.push((drop_method, drop_args, definite));
             }
             if adt.is_union() {
                 return;
@@ -224,6 +234,12 @@ fn collect_custom_destructors_rec<'tcx>(
                 visited,
                 out,
             );
+        }
+        // A type parameter that may need a drop: the drop glue of an instance runs its
+        // destructor.
+        TyKind::Param(_) | TyKind::Alias(..) if ty.has_non_region_param() => {
+            let leaf = out.type_param.get_or_insert((ty, definite));
+            leaf.1 |= definite;
         }
         _ => {}
     }

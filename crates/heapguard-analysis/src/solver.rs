@@ -8,7 +8,6 @@ use crate::graph::{
 use crate::witness::{WitnessFrame, WitnessStore};
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects, HeapEffects,
-    UnresolvedReason,
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -60,17 +59,21 @@ pub struct UnknownSite {
 }
 
 /// The order of unknown sites: lower comes first.
-type UnknownPriority = (bool, usize);
+type UnknownPriority = (bool, bool, usize);
 
 impl UnknownSite {
-    /// The order of an unknown site with `cold` and `call_edges`: hot before cold, then fewer call
-    /// edges.
-    const fn priority_of(cold: bool, call_edges: usize) -> UnknownPriority {
-        (cold, call_edges)
+    /// The order of an unknown site with `cold`, `condition` and `call_edges`: hot before cold,
+    /// then a drop of a type parameter after every other unknown, then fewer call edges.
+    const fn priority_of(
+        cold: bool,
+        condition: &AbstractPredicate,
+        call_edges: usize,
+    ) -> UnknownPriority {
+        (cold, condition.is_type_parameter_drop(), call_edges)
     }
 
     const fn priority(&self) -> UnknownPriority {
-        Self::priority_of(self.cold, self.call_edges)
+        Self::priority_of(self.cold, &self.condition, self.call_edges)
     }
 
     /// True if an unknown site of `priority` comes before `best`, if any.
@@ -425,9 +428,7 @@ fn edge_unknowns_unresolved(
     summaries: &FxHashMap<NodeId, FunctionSummary>,
 ) -> bool {
     match edge.callee {
-        CallTarget::Unresolved(reason) => {
-            !(polymorphic_caller && reason == UnresolvedReason::TypeParameter)
-        }
+        CallTarget::Unresolved(reason) => !(polymorphic_caller && reason.is_type_parameter()),
         CallTarget::Direct(_) | CallTarget::Indirect(_) => {
             edge.callee.targets().iter().any(|target| {
                 summaries
@@ -488,13 +489,13 @@ fn unknown_through_edge(
     if let CallTarget::Unresolved(_) = edge.callee {
         // The unknown is the callee of the edge.
         let call_edges = 1;
-        return UnknownSite::comes_before(UnknownSite::priority_of(site.cold, call_edges), best)
-            .then(|| UnknownSite {
-                witness: site.witness,
-                condition: site.condition.clone(),
-                call_edges,
-                cold: site.cold,
-            });
+        let priority = UnknownSite::priority_of(site.cold, &site.condition, call_edges);
+        return UnknownSite::comes_before(priority, best).then(|| UnknownSite {
+            witness: site.witness,
+            condition: site.condition.clone(),
+            call_edges,
+            cold: site.cold,
+        });
     }
     let (callee, unknown) = edge
         .callee
@@ -508,7 +509,10 @@ fn unknown_through_edge(
     // A cold site has no unknown on its hot paths.
     let cold = site.cold || unknown.cold;
     let call_edges = unknown.call_edges + 1;
-    if !UnknownSite::comes_before(UnknownSite::priority_of(cold, call_edges), best) {
+    if !UnknownSite::comes_before(
+        UnknownSite::priority_of(cold, &unknown.condition, call_edges),
+        best,
+    ) {
         return None;
     }
     // The site of a direct call already prepends the caller to the callee's primary witness.
@@ -770,17 +774,19 @@ fn evaluate_direct_callee(
 }
 
 /// Sort key returned by [`site_priority`]: lower values represent higher-priority sites.
-pub type SitePriority = (bool, bool, u8, usize);
+pub type SitePriority = (bool, bool, u8, bool, usize);
 
 /// Canonical priority ordering for selecting a representative allocation site at a span or
 /// function summary: lower tuple wins (allocating/unknown sites before pure deallocations, hot
-/// before cold, `AllocationKind::priority_rank`, shorter witness chain).
+/// before cold, `AllocationKind::priority_rank`, a drop of a type parameter after every other
+/// unknown, shorter witness chain).
 #[must_use]
 pub const fn site_priority(site: &AllocationSite) -> SitePriority {
     (
         matches!(site.kind, AllocationKind::Deallocation),
         site.cold,
         site.kind.priority_rank(),
+        site.condition.is_type_parameter_drop(),
         site.call_edges,
     )
 }

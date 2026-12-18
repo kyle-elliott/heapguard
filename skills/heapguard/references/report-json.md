@@ -36,7 +36,7 @@
 | `hot_allocation_free` | The same, leaving out cold paths (what `--ignore-cold` gates check) |
 | `asserted_alloc_free` | An in-source marker asserts it; `--assert-alloc-free` does not set it |
 | `primary_witness`, `primary_witness_locations` | Frames from the function to its most important allocation, and the `file:line:col` where each frame calls the next (`null` inside models) |
-| `unknown_witness` | When incomplete: `frames`, `locations` and `condition` of the shortest path to an unknown call |
+| `unknown_witness` | When incomplete: `frames`, `locations` and `condition` of the shortest path to an unknown call, hot before cold; a `drop of a type parameter` after every other unknown as hot |
 | `incomplete_reason` | `type_parameter` (a generic body whose instances resolve it) or `unresolved` |
 | `generic_def` | The generic function of an instance or of a polymorphic body |
 
@@ -48,7 +48,7 @@
 | `span` | `file`, `line`, `col` of the expression, and `byte_start`, `byte_end`: its offsets in the file as it is on disk, end exclusive |
 | `category` | `heap_allocation`, `heap_reallocation`, `heap_conditional_allocation`, `heap_transitive_allocation`, `heap_unknown_effect`, `heap_deallocation` |
 | `headline` | The first line of the terminal diagnostic |
-| `condition` | `condition: capacity exhausted (16/16)`, `condition: iterator-dependent`, `condition: input-dependent`, `condition: unresolved dynamic dispatch`, ... or `null` |
+| `condition` | `condition: capacity exhausted (16/16)`, `condition: iterator-dependent`, `condition: input-dependent`, `condition: unresolved dynamic dispatch`, `condition: drop of a type parameter`, ... or `null` |
 | `size` | `allocation size: 8 bytes` when known |
 | `call_edges` | Calls between the expression and the allocation |
 | `cold` | Allocates, reallocates or reaches an unknown effect only on the way to a panic or an `Err` return, or in a `#[cold]` function (a deallocation: runs only there). Every allocation and unknown diagnostic of a `hot_allocation_free` function is cold |

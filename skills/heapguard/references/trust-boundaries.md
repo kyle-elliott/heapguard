@@ -17,21 +17,34 @@ The claim is about MIR, before LLVM optimizes:
 
 ## Unknown effects
 
-`heap_unknown_effect` and `effects.incomplete: true` mean heapguard could not see what a call
-does: a `dyn` call, a trait method of a type parameter in a generic body, the drop glue of a type
-of the type parameters (`ptr::drop_in_place::<[T]>`, unless the bounds make `T: Copy`), a function
-pointer that no immutable static table holds (or a table of more than `--max-fn-targets`
-functions), foreign code, a dependency without MIR (use `--mode deep`), or a call past
-`--max-depth` (a local instance that only such calls reach has an unknown entry of its own: `call
-depth limit reached`). An unknown effect is neither allocation-free nor allocating. Gates fail on
-it. `--no-unknown` hides unknown diagnostics from the report and from `--deny-alloc`; it removes no
-unknown from a function.
+`heap_unknown_effect` and `effects.incomplete: true` mean heapguard could not see what a call does:
+a `dyn` call, a trait method of a type parameter in a generic body, the drop of a value whose
+destructor depends on a type parameter of a generic body (`drop(x)` or the end of the scope of an
+`x: T`, an `Option<T>`, the elements of a `Vec<T>`, `ptr::drop_in_place::<[T]>`; condition
+`drop of a type parameter`; none when the bounds make `T: Copy`), a function pointer that no
+immutable static table holds (or a table of more than `--max-fn-targets` functions), foreign code,
+a dependency without MIR (use `--mode deep`), or a call past `--max-depth` (a local instance that
+only such calls reach has an unknown entry of its own: `call depth limit reached`). An unknown
+effect is neither allocation-free nor allocating. Gates fail on it. `--no-unknown` hides unknown
+diagnostics from the report and from `--deny-alloc`; it removes no unknown from a function.
 
 A generic body whose only unknowns are calls through its type parameters has
 `incomplete_reason: "type_parameter"`. An assertion on it holds when every instance that the run
 analyzed holds and at least one exists, unless the body allocates or reallocates apart from those
 calls (`effects.may`, or `hot_effects.may` under `--ignore-cold`): then it fails like any other
-function. A crate outside the workspace may instantiate it with another type.
+function. A crate outside the workspace may instantiate it with another type, whose `Drop` or trait
+methods may allocate. This applies to nearly every generic body that takes a value of a type
+parameter, since it drops the value; `unknown_witness` names any other unknown of the body that is
+as hot before the drop.
+
+A function pointer to a generic function whose type argument the pointer erases reaches the generic
+body, not an instance, so a function that is not generic gets an unknown that no instance resolves
+(`incomplete_reason: "unresolved"`). The drop of a `bytes::Bytes` is one: a `Bytes` made by
+`Bytes::from_owner` drops its owner through `bytes::bytes::owned_drop::<T>` in its vtable, so every
+function that drops a `Bytes` shows `drop(T) (drop of a type parameter)` below
+`<bytes::Bytes as std::ops::Drop>::drop`. If no owner that the program passes to `from_owner`
+allocates in its `Drop`, trust the call with `--assume-alloc-free bytes::bytes::owned_drop`; that
+trusts the drop of every owner without checking it.
 
 ## Assumptions that the result trusts
 

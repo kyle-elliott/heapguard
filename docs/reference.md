@@ -42,17 +42,22 @@ value on its hot path and allocates only on a cold one is cold, and the drop sta
 A call whose effects HeapGuard cannot resolve is a `heap_unknown_effect`, and the function that
 makes it has `effects.incomplete`: a `dyn` call that neither the local code, the privacy of the
 trait nor `--closed-world` resolves, a trait method of a type parameter in a generic body, the drop
-glue that `ptr::drop_in_place` runs on a type of the type parameters (`[T]` in the `Drop` of a
-buffer), a function pointer that no immutable static table holds, foreign code, a dependency
-without MIR (`--mode fast` or `cached`), or a call past `--max-depth`. A local instance that only
-such calls reach (`b::<String>` calling `c::<String>` at the limit) is not walked: its own entry is
-unknown too, with the condition `call depth limit reached`. A drop of a type that needs none under
-the bounds of the generic body (`[T]` with `T: Copy`) has no effect. An incomplete function also
-carries `unknown_witness` in the JSON report: the frames and locations of the shortest path to a
-call whose effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`). Its
-primary witness shows a known allocation first, so the effect card of a failed assertion prints
-both. When the unknown lies in another crate below a known allocation of its summary, the path ends
-at that crate's function, whose own entry names the call.
+of a value whose destructor depends on a type parameter of a generic body (`drop(x)` or the end of
+the scope of an `x: T`, an `Option<T>` or a `(T, u8)`, the elements of a `Vec<T>`, the drop glue
+that `ptr::drop_in_place` runs on `[T]` in the `Drop` of a buffer; condition
+`drop of a type parameter`), a function pointer that no immutable static table holds, foreign
+code, a dependency without MIR (`--mode fast` or `cached`), or a call past `--max-depth`. A local
+instance that only such calls reach (`b::<String>` calling `c::<String>` at the limit) is not
+walked: its own entry is unknown too, with the condition `call depth limit reached`. A drop of a
+type that needs none under the bounds of the generic body or of its caller (`T` or `[T]` with
+`T: Copy`) has no effect, and a value that only borrows, guards or weakly points to a `T` (`&T`,
+`MutexGuard<'_, T>`, `Weak<T>`, `PhantomData<T>`) drops none. An incomplete function also carries
+`unknown_witness` in the JSON report: the frames and locations of the shortest path to a call whose
+effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`): a hot unknown
+before a cold one, and a drop of a type parameter after every other unknown that is as hot, however
+long their paths. Its primary witness shows a known allocation first, so the effect card of a
+failed assertion prints both. When the unknown lies in another crate below a known allocation of
+its summary, the path ends at that crate's function, whose own entry names the call.
 
 `--no-unknown` leaves `heap_unknown_effect` diagnostics out of the report and `--deny-alloc`; it
 makes no function allocation-free.
@@ -60,19 +65,22 @@ makes no function allocation-free.
 ### Polymorphic bodies
 
 A polymorphic body whose only unknowns are calls through its type parameters (`s.put(2)` in
-`fn total<S: Store>(s: &S)`, or the drop glue of a `[T]`) has `"incomplete_reason":
-"type_parameter"` in the JSON report; other incomplete functions have `"unresolved"`. The
-assertions check such a body through its monomorphic instances that the run analyzed, in its own
-crate and in the crates that call it (the report of a crate lists its instances of other crates'
-bodies under `instances`; that takes the summary caches of `--mode cached` or `--mode deep`):
-`--assert-alloc-free total` passes when each instance passes, such as `total::<Mem>`, and fails
-when one may allocate or when there is none. This trusts the closed world of the workspace: a crate
-outside it may instantiate the body with another type. A body that may allocate or reallocate apart
-from the calls through its type parameters (`may` of its `effects` holds `ALLOCATE` or
-`REALLOCATE`; of its `hot_effects` under `--ignore-cold`) fails whatever its instances do, as a
-function that is not generic: `vec![x.clone()]` allocates for every `T`. This holds even when each
-analyzed instance passes: `fn make<T: Default>() -> Box<T>` fails although its only instance,
-`make::<()>`, boxes a zero-sized value, since another `T` allocates.
+`fn total<S: Store>(s: &S)`, or the drop of a `T`) has `"incomplete_reason": "type_parameter"` in
+the JSON report; other incomplete functions have `"unresolved"`. The assertions check such a body
+through its monomorphic instances that the run analyzed, in its own crate and in the crates that
+call it (the report of a crate lists its instances of other crates' bodies under `instances`; that
+takes the summary caches of `--mode cached` or `--mode deep`): `--assert-alloc-free total` passes
+when each instance passes, such as `total::<Mem>`, and fails when one may allocate or when there is
+none. This trusts the closed world of the workspace: a crate outside it may instantiate the body
+with another type. A body that may allocate or reallocate apart from the calls through its type
+parameters (`may` of its `effects` holds `ALLOCATE` or `REALLOCATE`; of its `hot_effects` under
+`--ignore-cold`) fails whatever its instances do, as a function that is not generic:
+`vec![x.clone()]` allocates for every `T`. This holds even when each analyzed instance passes:
+`fn make<T: Default>() -> Box<T>` fails although its only instance, `make::<()>`, boxes a
+zero-sized value, since another `T` allocates. A function that is not generic and calls a
+polymorphic body through a function pointer that erases its type arguments (the drop of a
+`bytes::Bytes` made by `Bytes::from_owner` calls `bytes::bytes::owned_drop::<T>`, which drops the
+owner) has `"unresolved"`: no instance resolves the call.
 
 ### Witnesses
 

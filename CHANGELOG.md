@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- The drop of a value whose destructor depends on a type parameter of a generic body (`drop(x)` or
+  the end of the scope of an `x: T`, an `Option<T>` or a `(T, u8)`, the elements of a `Vec<T>`) is
+  an unknown with the condition `drop of a type parameter` and `incomplete_reason:
+  "type_parameter"`, as the drop glue of `[T]` already was (now with the same condition). It had no
+  effect, so `--assert-alloc-free` passed a generic body that an instance outside the workspace
+  makes allocate in its `Drop`; the assertion now holds only through the instances that the run
+  analyzed. `T: Copy` drops nothing. `unknown_witness` names any other unknown that is as hot
+  before such a drop. A function that drops a `bytes::Bytes` now has an unresolved unknown: the
+  vtable of `Bytes::from_owner` drops the owner in a generic function (#48).
 - The `byte_start` and `byte_end` of a diagnostic's `span` in the JSON report are offsets in its
   file as it is on disk, as those of rustc's JSON diagnostics; they were positions in the
   compiler's source map, which point past the end of every file but the first (#39).

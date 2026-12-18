@@ -74,7 +74,7 @@ ships, without `cfg(debug_assertions)` code.
 | `heap_reallocation` | `warn` | Buffer growth |
 | `heap_conditional_allocation` | `warn` | An allocation under a condition (`Vec::push`, `format!`, `collect`, `HashMap::insert`) |
 | `heap_transitive_allocation` | `warn` | An allocation in a function that this one calls |
-| `heap_unknown_effect` | `warn` | A call HeapGuard cannot see through: `dyn Trait`, a function pointer, foreign code, a trait method of a type parameter |
+| `heap_unknown_effect` | `warn` | A call HeapGuard cannot see through: `dyn Trait`, a function pointer, foreign code, a trait method or the drop of a type parameter |
 | `heap_deallocation` | `allow` | A deallocation or the drop of a heap value |
 
 - An **unknown** effect is neither allocation-free nor allocating. `--closed-world` resolves the
