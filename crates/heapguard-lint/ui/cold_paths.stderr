@@ -90,6 +90,7 @@ LL |     Box::new(x)
                   └─ alloc::alloc::exchange_malloc()
                        └─ allocator::allocate()
    = note: allocation size: 1 byte
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
    = note: `#[warn(heap_allocation)]` on by default
 
 warning: Transitive allocation · 1 call edge
@@ -179,6 +180,51 @@ LL |         Poll::Ready(Ok(*Box::new(self.0) + 1))
                        └─ allocator::allocate()
    = note: allocation size: 4 bytes
 
+warning: Heap allocation · 256 bytes
+  --> $DIR/cold_paths.rs:91:5
+   |
+LL |     Vec::with_capacity(64)
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           slow_buffer()
+             └─ std::vec::Vec::<u32>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: 256 bytes
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/cold_paths.rs:97:15
+   |
+LL |     if slow { slow_buffer().len() } else { 0 }
+   |               ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           buffer_len()
+             └─ slow_buffer()
+                  └─ std::vec::Vec::<u32>::with_capacity()
+                       └─ RawVec::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: allocation size: 256 bytes
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/cold_paths.rs:102:5
+   |
+LL |     buffer_len(slow)
+   |     ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           through_wrapper()
+             └─ buffer_len()
+                  └─ slow_buffer()
+                       └─ std::vec::Vec::<u32>::with_capacity()
+                            └─ RawVec::with_capacity_in()
+                                 └─ allocator::allocate()
+   = note: allocation size: 256 bytes
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
 warning: Potential allocation · input-dependent
   --> $DIR/cold_paths.rs:21:21
    |
@@ -223,5 +269,21 @@ LL |     r.map_err(|e| format!("bad {e}"))
    = note: condition: input-dependent
    = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
 
-warning: 15 warnings emitted
+warning: Heap deallocation · drop_in_place<std::vec::Vec<u32>>
+  --> $DIR/cold_paths.rs:97:33
+   |
+LL |     if slow { slow_buffer().len() } else { 0 }
+   |                                 ^
+   |
+   = note: allocation witness:
+           buffer_len()
+             └─ drop_in_place<std::vec::Vec<u32>>()
+                  └─ allocator::deallocate()
+note: the lint level is defined here
+  --> $DIR/cold_paths.rs:95:8
+   |
+LL | #[warn(heap_deallocation)]
+   |        ^^^^^^^^^^^^^^^^^
+
+warning: 19 warnings emitted
 

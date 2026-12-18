@@ -23,15 +23,18 @@ A **cold** effect runs only on the way to a panic or an `Err` return: `return Er
 (in an `async fn` too), the error a `?` returns, `Poll::Ready(Err(..))` of a `Future::poll`, the
 closures of `ok_or_else`/`map_err` (a local closure that only cold calls reach is cold as a whole,
 its own diagnostics included), the message of a `panic!`. A call that only a
-`core::hint::cold_path()` reaches is cold, and so is a call of a `#[cold]` function, in crates
-outside the standard library. The standard library's `#[cold]` functions and hints are not: they
-mark the amortized growth of collections and the large-input branch of the sort, which a hot path
-pays.
+`core::hint::cold_path()` reaches is cold, and so are a call of a `#[cold]` function and the effects
+of its body, in crates outside the standard library. The standard library's `#[cold]` functions and
+hints are not: they mark the amortized growth of collections and the large-input branch of the
+sort, which a hot path pays.
 
 Cold diagnostics carry the note `cold path`, the JSON report marks them `"cold": true` and gives
 each function `hot_allocation_free`. `--ignore-cold` (`ignore_cold = true` in `heapguard.toml`)
 drops them from the report and from `--deny-alloc`, and the allocation-free assertions check
-`hot_allocation_free`.
+`hot_allocation_free`. A diagnostic is cold when its hot paths neither allocate, reallocate nor
+reach an unknown effect, the effects that `hot_allocation_free` counts: a call whose callee drops a
+value on its hot path and allocates only on a cold one is cold, and the drop stays a hot
+`heap_deallocation` in the callee. A `heap_deallocation` is cold when it runs only on cold paths.
 
 ### Unknown effects
 

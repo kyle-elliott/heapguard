@@ -231,8 +231,9 @@ pub struct ProjectedDiagnostic {
     pub size: Option<String>,
     /// The call edges between the site and the allocation.
     pub call_edges: usize,
-    /// True if the site is cold: it runs only on the way to a panic or an `Err` return, or calls
-    /// a `#[cold]` function (`--ignore-cold` leaves it out).
+    /// True if the site is cold: it runs only on the way to a panic or an `Err` return, calls a
+    /// `#[cold]` function or is in one, or allocates only through such paths (`--ignore-cold`
+    /// leaves it out).
     #[serde(default)]
     pub cold: bool,
 }
