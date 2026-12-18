@@ -65,7 +65,9 @@ pub struct FunctionReportEntry {
     #[serde(default)]
     pub hot_allocation_free: bool,
     #[serde(default)]
-    /// A `--assert-alloc-free` query names the function.
+    /// The function carries an in-source allocation-free marker (`/// @heapguard:alloc_free` or
+    /// `#[doc(alias = "heapguard::alloc_free")]`, [`ReportNodes::asserted_alloc_free`]); a
+    /// `--assert-alloc-free` query does not set it.
     pub asserted_alloc_free: bool,
     /// The frames of the primary witness, when the function may allocate.
     pub primary_witness: Option<Vec<String>>,
@@ -532,10 +534,15 @@ impl WorkspaceReport {
     /// crate when the report also holds a library crate of the same name, else `name`.
     #[must_use]
     pub fn crate_label(&self, krate: &CrateReport) -> String {
-        crate_label(&krate.crate_name, krate.is_bin, || {
+        self.crate_name_label(&krate.crate_name, krate.is_bin)
+    }
+
+    /// The label of [`Self::crate_label`] for the crate named `crate_name`.
+    pub(crate) fn crate_name_label(&self, crate_name: &str, is_bin: bool) -> String {
+        crate_label(crate_name, is_bin, || {
             self.crates
                 .iter()
-                .any(|c| c.crate_name == krate.crate_name && !c.is_bin)
+                .any(|c| c.crate_name == crate_name && !c.is_bin)
         })
     }
 

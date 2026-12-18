@@ -115,7 +115,9 @@ fn cli_end_to_end_cached_must_may_sarif_assertions_and_custom_allocator() {
         "calls_alloc_dep allocates transitively and must fail --assert-alloc-free"
     );
 
-    // 4. `hotspots` and `--mode deep` smoke test
+    // 4. `hotspots --format json` in `--mode deep`: the allocating functions, most allocations in
+    //    themselves first, then by crate and name; the allocation-free ones are left out.
+    let hotspots_path = ws.path().join("out/hotspots.json");
     let hotspots = Command::new(cli_bin())
         .args([
             "hotspots",
@@ -123,6 +125,10 @@ fn cli_end_to_end_cached_must_may_sarif_assertions_and_custom_allocator() {
             "deep",
             "--manifest-path",
             manifest.to_str().unwrap(),
+            "--format",
+            "json",
+            "-o",
+            hotspots_path.to_str().unwrap(),
         ])
         .output()
         .expect("run hotspots --mode deep");
@@ -131,8 +137,31 @@ fn cli_end_to_end_cached_must_may_sarif_assertions_and_custom_allocator() {
         "hotspots --mode deep failed:\n{}",
         String::from_utf8_lossy(&hotspots.stderr)
     );
-    let hs_stdout = String::from_utf8_lossy(&hotspots.stdout);
-    assert!(hs_stdout.contains("HeapGuard Top Allocation Hotspots"));
+    let rows: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&hotspots_path).expect("read hotspots"))
+            .expect("parse hotspots");
+    let row = |crate_name: &str, function: &str, direct: u64, trans: u64, max_call_edges: u64| {
+        serde_json::json!({
+            "crate_name": crate_name,
+            "is_bin": crate_name == "app_bin",
+            "function": function,
+            "sites": direct + trans,
+            "direct": direct,
+            "cond": 0,
+            "trans": trans,
+            "max_call_edges": max_call_edges,
+        })
+    };
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            row("dep_lib", "maybe_box", 1, 0, 0),
+            row("dep_lib", "must_box", 1, 0, 0),
+            row("app_bin", "calls_alloc_dep", 0, 1, 1),
+            row("app_bin", "main", 0, 1, 2),
+        ]),
+        "hotspots --format json:\n{rows:#}"
+    );
 }
 
 /// The library of `trait_lib` is named `codec_traits`: its summary cache and report carry the

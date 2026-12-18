@@ -5,6 +5,7 @@ use crate::diagnostic::{COLD_PATH_NOTE, CategoryBucket, LintCategory, write_witn
 use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
 use heapguard_models::ExtendedEffects;
 use rustc_hash::FxHashMap;
+use serde::Serialize;
 use std::fmt::Write;
 use std::ops::AddAssign;
 
@@ -282,33 +283,79 @@ pub fn render_workspace_summary(report: &WorkspaceReport, ignore_cold: bool) -> 
     out
 }
 
-/// Render the top allocating functions across a workspace ranked by allocation site count, with
-/// the `Direct`, `Cond` and `Trans` columns of [`render_workspace_summary`].
+/// An allocating function of a workspace in the ranking of [`hotspots`], with the `Direct`,
+/// `Cond` and `Trans` columns of [`render_workspace_summary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Hotspot<'a> {
+    /// The name of the crate whose report holds the function.
+    pub crate_name: &'a str,
+    /// The crate is a binary crate.
+    pub is_bin: bool,
+    /// The function, as the diagnostics name it.
+    pub function: &'a str,
+    /// The allocation diagnostics of the function: `direct + cond + trans`.
+    pub sites: usize,
+    /// The allocations and reallocations in the function itself.
+    pub direct: usize,
+    /// The allocations under a condition in the function itself.
+    pub cond: usize,
+    /// The allocations in callees.
+    pub trans: usize,
+    /// The most call edges from the function to one of its allocations.
+    pub max_call_edges: usize,
+}
+
+/// The `top_n` functions of `report` with the most allocation diagnostics, most first; a tie goes
+/// to the one with more allocations in itself (`direct + cond`), then by crate and function name.
 #[must_use]
-pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
-    let mut by_function: FxHashMap<(&str, bool, &str), (&CrateReport, DiagnosticCounts, usize)> =
+pub fn hotspots(report: &WorkspaceReport, top_n: usize) -> Vec<Hotspot<'_>> {
+    let mut by_function: FxHashMap<(&str, bool, &str), (DiagnosticCounts, usize)> =
         FxHashMap::default();
     for c in &report.crates {
         for d in &c.diagnostics {
             let diagnostic = &d.diagnostic;
             if diagnostic.category.is_allocation() {
-                let (_, counts, max_depth) = by_function
+                let (counts, max_call_edges) = by_function
                     .entry((c.crate_name.as_str(), c.is_bin, d.function.as_str()))
-                    .or_insert((c, DiagnosticCounts::default(), 0));
+                    .or_default();
                 counts.add(diagnostic.category);
-                *max_depth = (*max_depth).max(diagnostic.call_edges);
+                *max_call_edges = (*max_call_edges).max(diagnostic.call_edges);
             }
         }
     }
 
-    let mut ranked: Vec<_> = by_function.into_iter().collect();
-    ranked.sort_by(|(a_key, (_, a, _)), (b_key, (_, b, _))| {
-        b.allocations()
-            .cmp(&a.allocations())
-            .then_with(|| b.direct_cond().cmp(&a.direct_cond()))
-            .then_with(|| a_key.cmp(b_key))
+    let mut ranked: Vec<_> = by_function
+        .into_iter()
+        .map(
+            |((crate_name, is_bin, function), (counts, max_call_edges))| Hotspot {
+                crate_name,
+                is_bin,
+                function,
+                sites: counts.allocations(),
+                direct: counts.direct,
+                cond: counts.cond,
+                trans: counts.trans,
+                max_call_edges,
+            },
+        )
+        .collect();
+    // The key of a function is unique, so the order is total.
+    ranked.sort_unstable_by(|a, b| {
+        b.sites
+            .cmp(&a.sites)
+            .then_with(|| (b.direct + b.cond).cmp(&(a.direct + a.cond)))
+            .then_with(|| {
+                (a.crate_name, a.is_bin, a.function).cmp(&(b.crate_name, b.is_bin, b.function))
+            })
     });
+    ranked.truncate(top_n);
+    ranked
+}
 
+/// Render the top allocating functions across a workspace ranked by allocation site count
+/// ([`hotspots`]), with the `Direct`, `Cond` and `Trans` columns of [`render_workspace_summary`].
+#[must_use]
+pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "HeapGuard Top Allocation Hotspots (top {top_n})");
     let _ = writeln!(
@@ -324,15 +371,12 @@ pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
         out,
         "--------------------------------------------------------------------------------"
     );
-    for ((_, _, func), (krate, counts, max_depth)) in ranked.into_iter().take(top_n) {
-        let label = report.crate_label(krate);
+    for h in hotspots(report, top_n) {
+        let label = report.crate_name_label(h.crate_name, h.is_bin);
         let _ = writeln!(
             out,
-            "{:>5}  {:>6}  {:>6}  {:>6}  {max_depth:>5}  {label}::{func}",
-            counts.allocations(),
-            counts.direct,
-            counts.cond,
-            counts.trans
+            "{:>5}  {:>6}  {:>6}  {:>6}  {:>5}  {label}::{}",
+            h.sites, h.direct, h.cond, h.trans, h.max_call_edges, h.function
         );
     }
     out

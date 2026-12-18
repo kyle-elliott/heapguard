@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
+mod doctor;
 mod gates;
 mod output;
 mod workspace;

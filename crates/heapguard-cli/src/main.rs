@@ -4,18 +4,22 @@
 mod analysis;
 mod args;
 mod config;
+mod doctor;
 mod packages;
 mod runtime;
 
 use analysis::execute_analysis;
 use anyhow::{Context, Result};
-use args::{CheckArgs, CommonArgs, DiffArgs, FilterArgs, HotspotsArgs, InspectArgs, SummaryArgs};
+use args::{
+    CheckArgs, CommonArgs, DiffArgs, DoctorArgs, FilterArgs, HotspotsArgs, InspectArgs, SummaryArgs,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::HeapGuardFileConfig;
+use doctor::cmd_doctor;
 use heapguard_report::{
     CrateReport, DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport,
-    diff_reports, holds_through_instances, render_diff, render_effect_card, render_hotspots,
-    render_workspace_summary, to_sarif,
+    diff_reports, holds_through_instances, hotspots, render_diff, render_effect_card,
+    render_hotspots, render_workspace_summary, to_sarif,
 };
 use packages::{DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR};
 use rustc_hash::FxHashSet;
@@ -25,9 +29,18 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+/// The version of this executable: the package version, and in a build from a git checkout the
+/// hash and the date of its commit (`build.rs`).
+pub(crate) const VERSION: &str = env!("HEAPGUARD_VERSION");
+
 /// HeapGuard: interprocedural heap-allocation effect analyzer for Rust.
 #[derive(Parser, Debug)]
-#[command(name = "cargo-heapguard", bin_name = "cargo heapguard", version, about)]
+#[command(
+    name = "cargo-heapguard",
+    bin_name = "cargo heapguard",
+    version = VERSION,
+    about
+)]
 struct Cli {
     #[command(subcommand)]
     command: SubCmd,
@@ -46,6 +59,9 @@ enum SubCmd {
     Hotspots(HotspotsArgs),
     /// Compare two structured JSON reports (`before.json` vs `after.json`) for regressions and improvements.
     Diff(DiffArgs),
+    /// Check the installation: resolve the toolchain, the lint library and the Dylint driver as an
+    /// analysis does, and report each. Fails when one does not resolve.
+    Doctor(DoctorArgs),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
@@ -108,6 +124,14 @@ enum DiffFormat {
     Json,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum HotspotsFormat {
+    /// Human-readable terminal table.
+    Terminal,
+    /// A JSON array of the ranked functions (`Hotspot`).
+    Json,
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -132,6 +156,7 @@ fn run() -> Result<ExitCode> {
         SubCmd::Summary(args) => cmd_summary(args),
         SubCmd::Hotspots(args) => cmd_hotspots(args),
         SubCmd::Diff(args) => cmd_diff(&args),
+        SubCmd::Doctor(args) => cmd_doctor(&args),
     }
 }
 
@@ -372,7 +397,12 @@ fn cmd_summary(mut args: SummaryArgs) -> Result<ExitCode> {
 
 fn cmd_hotspots(mut args: HotspotsArgs) -> Result<ExitCode> {
     let (_, report) = run_quiet_analysis(&mut args.common)?;
-    print!("{}", render_hotspots(&report, args.top));
+    let output = match args.format {
+        HotspotsFormat::Terminal => render_hotspots(&report, args.top),
+        HotspotsFormat::Json => serde_json::to_string_pretty(&hotspots(&report, args.top))?,
+    };
+    // `write_or_print` ends the output on stdout with a newline: that of the table goes.
+    write_or_print(output.trim_end(), args.output.as_deref())?;
     Ok(ExitCode::SUCCESS)
 }
 

@@ -165,6 +165,55 @@ Primary allocation witness:
 cargo-heapguard summary --mode cached --workspace
 ```
 
+### List the top allocating functions
+```bash
+# The 20 functions with the most allocation diagnostics, with the `Direct`, `Cond` and `Trans`
+# columns of the summary and the most call edges to an allocation (`Depth`)
+cargo-heapguard hotspots --workspace
+
+# The same rows as a JSON array, in rank order
+cargo-heapguard hotspots --top 50 --format json -o target/heapguard-hotspots.json --workspace
+```
+
+Each JSON row holds `crate_name`, `is_bin`, `function`, `sites` (`direct + cond + trans`), `direct`, `cond`, `trans` and `max_call_edges`. A function with more diagnostics ranks first; a tie goes to the one with more allocations in itself (`direct + cond`), then by crate and function name.
+
+### Check an installation
+```bash
+# The version, with the commit and its date in a build from a git checkout
+cargo-heapguard --version
+
+# Resolve the toolchain, the lint library and the Dylint driver as an analysis does
+cargo-heapguard doctor
+cargo-heapguard doctor --json
+```
+
+```text
+cargo-heapguard 0.1.0 (15b2c85282c3 2026-12-14)
+```
+
+`doctor` reports each part, a failed one with its error, and exits with 1 when one does not resolve. In the JSON report, `toolchain.source` tells where the toolchain comes from: `env` (`HEAPGUARD_TOOLCHAIN`), `lint_library` (the lint library installed beside `cargo-heapguard`) or `default` (`nightly`); `toolchain.name` is the full name when `rustup` resolves it, else the requested one. A part that does not resolve has a null `path` (`rustc` for the toolchain) and its `error`:
+
+```json
+{
+  "ok": true,
+  "version": "0.1.0 (15b2c85282c3 2026-12-14)",
+  "toolchain": {
+    "name": "nightly-2026-12-07-x86_64-unknown-linux-gnu",
+    "source": "lint_library",
+    "rustc": "/home/me/.rustup/toolchains/nightly-2026-12-07-x86_64-unknown-linux-gnu/bin/rustc",
+    "error": null
+  },
+  "lint_library": {
+    "path": "/home/me/.cargo/bin/libheapguard_lint@nightly-2026-12-07-x86_64-unknown-linux-gnu.so",
+    "error": null
+  },
+  "driver": {
+    "path": "/home/me/.dylint_drivers/nightly-2026-12-07-x86_64-unknown-linux-gnu/dylint-driver",
+    "error": null
+  }
+}
+```
+
 ## Registered Lints
 
 | Lint | Default Level | Purpose |

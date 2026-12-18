@@ -2,6 +2,7 @@
 
 use crate::args::CommonArgs;
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Serialize;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,12 +32,35 @@ fn lint_lib_file_name(toolchain: &str) -> String {
     )
 }
 
-/// The nightly toolchain the analysis runs on: `HEAPGUARD_TOOLCHAIN`, else the toolchain the
-/// `heapguard_lint@<toolchain>` library installed next to this executable was built for (the lint
-/// only loads into that exact `rustc_driver`), else `nightly`.
-pub(crate) fn requested_toolchain() -> String {
+/// Where the name of the toolchain of an analysis comes from ([`requested_toolchain`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolchainSource {
+    /// `HEAPGUARD_TOOLCHAIN`.
+    Env,
+    /// The toolchain that the lint library installed beside this executable was built for.
+    LintLibrary,
+    /// `nightly`, when neither of the others names one.
+    Default,
+}
+
+/// A toolchain that `rustup` resolved.
+pub(crate) struct Toolchain {
+    /// The full name, such as `nightly-2026-12-07-x86_64-unknown-linux-gnu`.
+    pub(crate) name: String,
+    /// The `rustc` of the toolchain.
+    pub(crate) rustc: PathBuf,
+    /// The `bin` directory of the toolchain.
+    pub(crate) bin: PathBuf,
+}
+
+/// The nightly toolchain the analysis runs on, and where its name comes from:
+/// `HEAPGUARD_TOOLCHAIN`, else the toolchain the `heapguard_lint@<toolchain>` library installed
+/// next to this executable was built for (the lint only loads into that exact `rustc_driver`),
+/// else `nightly`.
+pub(crate) fn requested_toolchain() -> (String, ToolchainSource) {
     if let Ok(tc) = env::var("HEAPGUARD_TOOLCHAIN") {
-        return tc;
+        return (tc, ToolchainSource::Env);
     }
     let prefix = lint_lib_prefix();
     let installed = env::current_exe().ok().and_then(|exe| {
@@ -59,44 +83,54 @@ pub(crate) fn requested_toolchain() -> String {
         toolchains.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         toolchains.pop().map(|(_, tc)| tc)
     });
-    installed.unwrap_or_else(|| "nightly".to_owned())
+    installed.map_or_else(
+        || ("nightly".to_owned(), ToolchainSource::Default),
+        |tc| (tc, ToolchainSource::LintLibrary),
+    )
 }
 
-pub(crate) fn discover_runtime(common: &CommonArgs) -> Result<RuntimeEnv> {
-    let requested = requested_toolchain();
+/// Resolves the toolchain that `requested` names with `rustup which rustc`.
+pub(crate) fn resolve_toolchain(requested: &str) -> Result<Toolchain> {
     let rustc_out = Command::new("rustup")
-        .args(["which", "rustc", "--toolchain", &requested])
+        .args(["which", "rustc", "--toolchain", requested])
         .output()
         .with_context(|| format!("failed to run `rustup which rustc --toolchain {requested}`"))?;
     if !rustc_out.status.success() {
         bail!("toolchain `{requested}` not found; install it with the `rustc-dev` component");
     }
-    let rustc_path = PathBuf::from(String::from_utf8_lossy(&rustc_out.stdout).trim());
-    let toolchain_bin = rustc_path
+    let rustc = PathBuf::from(String::from_utf8_lossy(&rustc_out.stdout).trim());
+    let bin = rustc
         .parent()
         .ok_or_else(|| anyhow!("could not determine nightly toolchain bin directory"))?
         .to_path_buf();
 
-    let toolchain = toolchain_bin
+    let name = bin
         .parent()
         .and_then(Path::file_name)
         .and_then(|s| s.to_str())
         .ok_or_else(|| anyhow!("could not determine nightly toolchain name"))?
         .to_owned();
 
+    Ok(Toolchain { name, rustc, bin })
+}
+
+pub(crate) fn discover_runtime(common: &CommonArgs) -> Result<RuntimeEnv> {
+    let (requested, _) = requested_toolchain();
+    let Toolchain { name, bin, .. } = resolve_toolchain(&requested)?;
+
     let driver_path = match &common.driver {
         Some(p) => p.clone(),
-        None => find_driver(&toolchain)?,
+        None => find_driver(&name)?,
     };
 
     let lint_lib_path = match &common.lint_lib {
         Some(p) => p.clone(),
-        None => find_lint_library(&toolchain)?,
+        None => find_lint_library(&name)?,
     };
 
     Ok(RuntimeEnv {
-        toolchain,
-        toolchain_bin,
+        toolchain: name,
+        toolchain_bin: bin,
         driver_path,
         lint_lib_path,
     })

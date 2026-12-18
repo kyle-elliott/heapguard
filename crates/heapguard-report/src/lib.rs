@@ -33,7 +33,9 @@ pub use report::{
 #[doc(inline)]
 pub use sarif::to_sarif;
 #[doc(inline)]
-pub use summary::{render_effect_card, render_hotspots, render_workspace_summary};
+pub use summary::{
+    Hotspot, hotspots, render_effect_card, render_hotspots, render_workspace_summary,
+};
 
 #[cfg(test)]
 mod tests {

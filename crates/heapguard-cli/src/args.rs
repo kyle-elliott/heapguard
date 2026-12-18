@@ -1,7 +1,7 @@
 //! The command-line arguments of each subcommand.
 
 use crate::config::HeapGuardFileConfig;
-use crate::{AnalysisMode, DiffFormat, OutputFormat};
+use crate::{AnalysisMode, DiffFormat, HotspotsFormat, OutputFormat};
 use clap::{Args, ValueEnum};
 use heapguard_report::{DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_FN_TARGETS, DiagnosticFilter};
 use std::fmt::Display;
@@ -310,8 +310,23 @@ pub(crate) struct HotspotsArgs {
     #[arg(long, default_value_t = 20)]
     pub(crate) top: usize,
 
+    /// Output format (`terminal` or `json`).
+    #[arg(long, value_enum, default_value_t = HotspotsFormat::Terminal)]
+    pub(crate) format: HotspotsFormat,
+
+    /// Write the hotspots to a file instead of stdout.
+    #[arg(short = 'o', long)]
+    pub(crate) output: Option<PathBuf>,
+
     #[command(flatten)]
     pub(crate) common: CommonArgs,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct DoctorArgs {
+    /// Print the report as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[derive(Args, Debug)]
