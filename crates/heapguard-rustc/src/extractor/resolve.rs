@@ -628,6 +628,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 spec_ctx,
                 next_spec_depth,
             );
+            self.link_fn_body(
+                callee_node,
+                callee_inst,
+                callee_env,
+                site.depth + 1,
+                next_spec_depth,
+            );
             CallTarget::Direct(callee_node)
         } else {
             CallTarget::Unresolved(UnresolvedReason::RecursionDepthLimit)

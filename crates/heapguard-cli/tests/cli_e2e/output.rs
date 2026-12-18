@@ -1,6 +1,8 @@
 //! The output of runs: the terminal output of runs that take several `cargo check` passes, where
-//! each crate prints its final diagnostics once, the ones of the report, the source locations that
-//! the report gives, and the names of the items of the standard library, by their crate.
+//! each crate prints its final diagnostics once, the ones of the report; the source locations that
+//! the report gives, and the names of the items of the standard library, by their crate; the
+//! entries of the report, one for each function and instance, and the failures that the gates print
+//! for them.
 
 use super::cli_bin;
 use std::fs;
@@ -307,6 +309,239 @@ fn cli_report_names_std_items_by_their_crate() {
             "a witness names `alloc` through `reexport`: {entry}"
         );
     }
+}
+
+/// Runs `check --mode deep --format json` with `args` on a package `name` whose `src/lib.rs` is
+/// `source`: the JSON report on stdout, and the terminal output.
+fn check_package(name: &str, source: &str, args: &[&str]) -> (serde_json::Value, String) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), source).unwrap();
+    let out = Command::new(cli_bin())
+        .args([
+            "check",
+            "--mode",
+            "deep",
+            "--format",
+            "json",
+            "--manifest-path",
+        ])
+        .arg(root.join("Cargo.toml"))
+        .args(args)
+        .output()
+        .expect("run cargo-heapguard check");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let report = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|err| panic!("no JSON report ({err}):\n{stderr}"));
+    (report, stderr)
+}
+
+/// The `functions` of the only crate of `report`.
+fn functions(report: &serde_json::Value) -> &[serde_json::Value] {
+    report["crates"][0]["functions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no functions in {report}"))
+}
+
+/// kyle-elliott/heapguard#38: each function has one entry, with a name of its own. The calls of a
+/// method of an impl that is generic over lifetimes only share the entry of its definition, so
+/// an assertion on it fails once; a call from a generic function (`Crew::<'_, D>::home`) adds no
+/// entry either. Each instance of a function that takes a closure of a generic function names the
+/// instance whose closure it takes, also of a closure inside the arguments of another closure.
+#[test]
+fn cli_each_function_has_one_entry_with_a_name_of_its_own() {
+    let (report, stderr) = check_package(
+        "names",
+        r"pub struct S<'a>(pub &'a [u8]);
+
+impl<'a> S<'a> {
+    pub fn copy(&self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+}
+
+pub fn use_s(s: &S<'_>) -> usize {
+    s.copy().len()
+}
+
+pub struct Crew<'a, D>(pub &'a D);
+
+impl<'a, D: Clone> Crew<'a, D> {
+    pub fn home(&self) -> usize {
+        1
+    }
+}
+
+pub fn perform<D: Clone>(d: &D) -> usize {
+    Crew(d).home()
+}
+
+pub fn each_leaf<F: FnMut(u32)>(mut f: F) {
+    f(1);
+}
+
+pub fn names<G: FnMut(u32)>(mut g: G) {
+    each_leaf(|x| g(x));
+}
+
+pub fn outer<T: Copy + Into<u64>>(t: T) -> u64 {
+    let mut s = 0;
+    names(&mut |x: u32| s += u64::from(x) + t.into());
+    s
+}
+
+pub fn both() -> u64 {
+    outer(1u8) + outer(2u16)
+}
+",
+        &["--assert-alloc-free", "S::copy"],
+    );
+    let mut names: Vec<&str> = functions(&report)
+        .iter()
+        .map(|f| f["display_name"].as_str().expect("display_name"))
+        .collect();
+    for name in [
+        "S::<'a>::copy",
+        "Crew::<'a, D>::home",
+        "names::<&mut {closure@outer::<u8>::{closure#0}}>",
+        "each_leaf::<{closure@names::<&mut {closure@outer::<u8>::{closure#0}}>::{closure#0}}>",
+        "each_leaf::<{closure@names::<&mut {closure@outer::<u16>::{closure#0}}>::{closure#0}}>",
+    ] {
+        assert!(names.contains(&name), "no `{name}` in {names:?}");
+    }
+    for method in ["::copy", "::home"] {
+        assert_eq!(
+            names.iter().filter(|name| name.ends_with(method)).count(),
+            1,
+            "one entry ends in `{method}`, that of the definition: {names:?}"
+        );
+    }
+    let entries = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(
+        names.len(),
+        entries,
+        "each entry has a name of its own: {names:?}"
+    );
+    assert_eq!(
+        stderr.matches("FAILED allocation-free assertion").count(),
+        1,
+        "`S::copy` fails once:\n{stderr}"
+    );
+}
+
+/// kyle-elliott/heapguard#34: the entry of each instance of an `async fn` holds the effects of its
+/// body, also of a future that the crate does not await, so its assertion fails. A generic body
+/// that allocates apart from the calls through its type parameters fails its assertion even when
+/// each of its analyzed instances holds (`make::<()>` boxes a zero-sized value).
+#[test]
+fn cli_async_fn_instances_and_generic_bodies_that_allocate_fail() {
+    let (report, stderr) = check_package(
+        "instances",
+        r"pub async fn fetch<T: Clone>(x: &T) -> Vec<T> {
+    vec![x.clone()]
+}
+
+pub async fn drive(x: &u32) -> usize {
+    fetch(x).await.len()
+}
+
+pub fn build(x: &u64) -> impl Future<Output = Vec<u64>> + '_ {
+    fetch(x)
+}
+
+pub fn make<T: Default>() -> Box<T> {
+    Box::new(T::default())
+}
+
+pub fn make_unit() -> Box<()> {
+    make::<()>()
+}
+",
+        &[
+            "--assert-alloc-free",
+            "fetch",
+            "--assert-alloc-free",
+            "make",
+        ],
+    );
+    let entry = |name: &str| {
+        functions(&report)
+            .iter()
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {report}"))
+    };
+    for name in ["fetch::<u32>", "fetch::<u64>"] {
+        let instance = entry(name);
+        assert!(
+            instance["allocation_free"] == false
+                && instance["effects"]["may"]
+                    .as_str()
+                    .is_some_and(|may| may.contains("ALLOCATE")),
+            "the body of `{name}` allocates: {instance}"
+        );
+    }
+    assert_eq!(entry("make::<()>")["allocation_free"], true);
+    for failed in [
+        "instances::fetch::<T>",
+        "instances::fetch::<u32>",
+        "instances::fetch::<u64>",
+        "instances::make::<T>",
+    ] {
+        assert!(
+            stderr.contains(&format!("FAILED allocation-free assertion for `{failed}`:")),
+            "`{failed}` allocates:\n{stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("analyzed instances"),
+        "the bodies allocate apart from their type parameters, whatever their instances do:\n\
+         {stderr}"
+    );
+}
+
+/// kyle-elliott/heapguard#49: a local instance that calls first reach at `--max-depth` is not
+/// walked, so its entry is unknown (`call depth limit reached`), not allocation-free, and the
+/// assertion on its generic body does not hold through it.
+#[test]
+fn cli_instance_at_the_depth_limit_is_unknown() {
+    let (report, stderr) = check_package(
+        "depth",
+        r"pub fn c<T: Clone>(x: &T) -> T {
+    x.clone()
+}
+
+pub fn b<T: Clone>(x: &T) -> T {
+    c(x)
+}
+
+pub fn a(s: &String) -> String {
+    b(s)
+}
+",
+        &["--max-depth", "1", "--assert-alloc-free", "c"],
+    );
+    let instance = functions(&report)
+        .iter()
+        .find(|f| f["display_name"] == "c::<std::string::String>")
+        .unwrap_or_else(|| panic!("no `c::<std::string::String>` in {report}"));
+    assert!(
+        instance["allocation_free"] == false
+            && instance["effects"]["incomplete"] == true
+            && instance["unknown_witness"]["condition"] == "call depth limit reached",
+        "the body of the instance was not read: {instance}"
+    );
+    assert!(
+        stderr.contains("FAILED allocation-free assertion for `depth::c::<T>`"),
+        "`c::<T>` does not hold through an instance that is unknown:\n{stderr}"
+    );
 }
 
 /// `--mode cached` checks the workspace once. `--closed-world` checks it and then, for two rounds

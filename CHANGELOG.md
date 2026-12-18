@@ -27,6 +27,22 @@
   `SmallVec<[T; N]>`) has no effect when the bounds make `T: Copy`. Otherwise it is an unknown
   through the type parameter (`incomplete_reason: type_parameter`), which the instances resolve,
   not an opaque external call (#42).
+- A method of an impl that is generic over lifetimes only has one entry (`S::<'a>::copy`), which
+  its calls share: an assertion on it fails once, and `summary`, `diff` and the JSON report count
+  it once. A call of a generic function from another generic function adds no entry next to that
+  of the definition. An instance of a function that takes a closure of a generic function names that
+  closure by its path with the arguments of its parent (`apply::<{closure@parse::<u8>::{closure#0}}>`)
+  instead of its span, so such instances no longer share a name. An `--assume-alloc-free` rule
+  that named such a closure instance or an `S::<'_>::` instance by its old printed form needs the
+  new name from the witness output (#38).
+- The entry of each instance of a generic `async fn` (`fetch::<u32>`) holds the effects of its
+  body, as the entry of the item does. An assertion on a generic body that allocates or
+  reallocates apart from the calls through its type parameters fails, even when each of its
+  instances passes: a body that boxes a `T` fails although its only instance boxes a zero-sized
+  type. The JSON report gives `hot_effects` where they differ from `effects` (#34).
+- A local instance that the walk first reaches at `--max-depth` (and so does not walk) has an
+  unknown entry (`call depth limit reached`) instead of an allocation-free one, so an assertion on
+  its generic body no longer passes through it (#49).
 
 ## 0.1.0 (2026-12-18)
 

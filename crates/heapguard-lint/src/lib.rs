@@ -19,8 +19,8 @@ extern crate rustc_span;
 use heapguard_analysis::{IncompleteReason, NodeId};
 use heapguard_report::{
     CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
-    ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, holds_through_instances, project_site,
-    select_diagnostic_sites,
+    ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, checks_through_instances,
+    holds_through_instances, project_site, select_diagnostic_sites,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, project_to_user_span};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
@@ -277,13 +277,15 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 else {
                     continue;
                 };
-                if !function.is_allocation_free(filter.ignore_cold)
-                    && !holds_through_instances(
+                let holds = function.is_allocation_free(filter.ignore_cold)
+                    || (checks_through_instances(
                         function.incomplete_reason,
+                        function.checked_effects(filter.ignore_cold),
+                    ) && holds_through_instances(
                         crate_instances(&analysis, node_id)
                             .map(|instance| instance.is_allocation_free(filter.ignore_cold)),
-                    )
-                {
+                    ));
+                if !holds {
                     let span = tcx.def_span(owner.to_def_id());
                     let projected = if let Some(site) = function.primary_site {
                         let mut p = project_site(site, &analysis.result.witnesses);

@@ -28,7 +28,7 @@ pub use report::{
     CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects,
     FunctionMatch, FunctionReportEntry, MAX_WORKSPACE_CHA_TARGETS, ReportNodes, TraitImplSummary,
     UnknownWitness, UnresolvedTraitMethod, WorkspaceChaIndex, WorkspaceReport,
-    holds_through_instances,
+    checks_through_instances, holds_through_instances,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
@@ -123,6 +123,7 @@ decode_instruction()
             display_name: "decode_instruction".into(),
             is_local: true,
             effects: EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
+            hot_effects: None,
             extended_effects: ExtendedEffects::HEAP_ALLOCATE
                 | ExtendedEffects::HEAP_REALLOCATE
                 | ExtendedEffects::PANIC,
@@ -401,6 +402,7 @@ decode_instruction()
             } else {
                 EffectSummary::unknown()
             },
+            hot_effects: None,
             extended_effects: ExtendedEffects::empty(),
             allocation_free: free,
             hot_allocation_free: free,
@@ -480,6 +482,7 @@ decode_instruction()
             display_name: name.into(),
             is_local: true,
             effects: EffectSummary::bottom(),
+            hot_effects: None,
             extended_effects: ExtendedEffects::empty(),
             allocation_free: true,
             hot_allocation_free: true,
@@ -633,6 +636,7 @@ decode_instruction()
             allocation_free: effects.is_alloc_and_realloc_free(),
             hot_allocation_free: effects.is_alloc_and_realloc_free(),
             effects,
+            hot_effects: None,
             extended_effects: ExtendedEffects::empty(),
             asserted_alloc_free: false,
             primary_witness: None,

@@ -54,6 +54,9 @@ pub struct FunctionReportEntry {
     pub is_local: bool,
     /// The heap effects of the function.
     pub effects: EffectSummary,
+    /// The heap effects of the function outside cold paths, when they differ from `effects`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_effects: Option<EffectSummary>,
     #[serde(default)]
     /// The auxiliary effects of the function.
     pub extended_effects: ExtendedEffects,
@@ -107,21 +110,38 @@ impl FunctionReportEntry {
     pub const fn is_allocation_free(&self, ignore_cold: bool) -> bool {
         self.allocation_free || (ignore_cold && self.hot_allocation_free)
     }
+
+    /// The heap effects that an allocation-free check under `ignore_cold` reads: those outside
+    /// cold paths under `ignore_cold`, else all.
+    #[must_use]
+    pub const fn checked_effects(&self, ignore_cold: bool) -> EffectSummary {
+        match self.hot_effects {
+            Some(hot) if ignore_cold => hot,
+            _ => self.effects,
+        }
+    }
 }
 
-/// Whether an allocation-free assertion holds for a function that is not allocation-free itself:
-/// a polymorphic body whose only unknowns are calls through its type parameters
-/// (`incomplete_reason`) holds when at least one of its instances was analyzed and each holds
+/// Whether an allocation-free assertion checks a function that is not allocation-free itself
+/// through its instances: a polymorphic body whose only unknowns are calls through its type
+/// parameters (`incomplete_reason`), and that neither allocates nor reallocates apart from them
+/// (`effects`, those that the assertion reads). A body that does fails whatever its type
+/// parameters do (kyle-elliott/heapguard#34).
+#[must_use]
+pub const fn checks_through_instances(
+    incomplete_reason: Option<IncompleteReason>,
+    effects: EffectSummary,
+) -> bool {
+    matches!(incomplete_reason, Some(IncompleteReason::TypeParameter))
+        && !effects.may.allocates_or_reallocates()
+}
+
+/// Whether an allocation-free assertion holds for a body that it checks through its instances
+/// ([`checks_through_instances`]): when at least one of its instances was analyzed and each holds
 /// (`instances_hold`). `cargo heapguard` passes the instances of the workspace
 /// ([`WorkspaceReport::instances_of`]); the lint passes those of the crate.
 #[must_use]
-pub fn holds_through_instances(
-    incomplete_reason: Option<IncompleteReason>,
-    instances_hold: impl IntoIterator<Item = bool>,
-) -> bool {
-    if incomplete_reason != Some(IncompleteReason::TypeParameter) {
-        return false;
-    }
+pub fn holds_through_instances(instances_hold: impl IntoIterator<Item = bool>) -> bool {
     let mut analyzed = false;
     instances_hold.into_iter().all(|holds| {
         analyzed = true;
@@ -136,7 +156,8 @@ pub struct ReportNodes<'a> {
     pub skip: &'a rustc_hash::FxHashSet<NodeId>,
     /// The local functions with an in-source allocation-free assertion.
     pub asserted_alloc_free: &'a rustc_hash::FxHashSet<NodeId>,
-    /// The coroutine body of each local `async fn` or `gen fn` item, by the node of the item.
+    /// The coroutine body of each local `async fn` or `gen fn` item and of each instance of one,
+    /// by the node of the item or instance.
     pub async_bodies: &'a FxHashMap<NodeId, NodeId>,
     /// The instances of other crates' polymorphic bodies that the crate analyzed.
     pub polymorphic_body_instances: &'a [NodeId],
@@ -217,6 +238,17 @@ impl<'a> FunctionEffects<'a> {
     pub fn is_allocation_free(&self, ignore_cold: bool) -> bool {
         self.effects.is_alloc_and_realloc_free()
             || (ignore_cold && self.hot_effects.is_alloc_and_realloc_free())
+    }
+
+    /// The heap effects that an allocation-free check under `ignore_cold` reads: those outside
+    /// cold paths under `ignore_cold`, else all.
+    #[must_use]
+    pub const fn checked_effects(&self, ignore_cold: bool) -> EffectSummary {
+        if ignore_cold {
+            self.hot_effects
+        } else {
+            self.effects
+        }
     }
 }
 
@@ -370,6 +402,7 @@ fn function_entry(
         display_name: function.summary.display_name.clone(),
         is_local: node.is_local,
         effects: function.effects,
+        hot_effects: (function.hot_effects != function.effects).then_some(function.hot_effects),
         extended_effects: function.extended_effects,
         allocation_free: function.is_allocation_free(false),
         hot_allocation_free: function.is_allocation_free(true),

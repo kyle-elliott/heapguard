@@ -62,7 +62,7 @@ LL |     apply(o, |x| *Box::new(x))
    = note: allocation witness:
            apply_alloc()
              └─ apply::<{closure@$DIR/generic_trait_parameter.rs:53:14: 53:17}>()
-                  └─ std::option::Option::<u32>::map::<u32, {closure@$DIR/generic_trait_parameter.rs:43:11: 43:14}>()
+                  └─ std::option::Option::<u32>::map::<u32, {closure@apply::<{closure@$DIR/generic_trait_parameter.rs:53:14: 53:17}>::{closure#0}}>()
                        └─ apply::<{closure@$DIR/generic_trait_parameter.rs:53:14: 53:17}>::{closure#0}()
                             └─ apply_alloc::{closure#0}()
                                  └─ std::boxed::Box::<u32>::new()
@@ -78,7 +78,7 @@ LL |     add_in_closure!(o, *Box::new(1))
    |
    = note: allocation witness:
            add_alloc()
-             └─ std::option::Option::<u32>::map::<u32, {closure@$DIR/generic_trait_parameter.rs:59:16: 59:19}>()
+             └─ std::option::Option::<u32>::map::<u32, {closure@add_alloc::{closure#0}}>()
                   └─ add_alloc::{closure#0}()
                        └─ std::boxed::Box::<u32>::new()
                             └─ alloc::alloc::exchange_malloc()

@@ -22,14 +22,16 @@ does: a `dyn` call, a trait method of a type parameter in a generic body, the dr
 of the type parameters (`ptr::drop_in_place::<[T]>`, unless the bounds make `T: Copy`), a function
 pointer that no immutable static table holds (or a table of more than `--max-fn-targets`
 functions), foreign code, a dependency without MIR (use `--mode deep`), or a call past
-`--max-depth`. An unknown effect is neither allocation-free nor allocating. Gates fail on it.
-`--no-unknown` hides unknown diagnostics from the report and from `--deny-alloc`; it removes no
+`--max-depth` (a local instance that only such calls reach has an unknown entry of its own: `call
+depth limit reached`). An unknown effect is neither allocation-free nor allocating. Gates fail on
+it. `--no-unknown` hides unknown diagnostics from the report and from `--deny-alloc`; it removes no
 unknown from a function.
 
 A generic body whose only unknowns are calls through its type parameters has
 `incomplete_reason: "type_parameter"`. An assertion on it holds when every instance that the run
-analyzed holds and at least one exists. A crate outside the workspace may instantiate it with
-another type.
+analyzed holds and at least one exists, unless the body allocates or reallocates apart from those
+calls (`effects.may`, or `hot_effects.may` under `--ignore-cold`): then it fails like any other
+function. A crate outside the workspace may instantiate it with another type.
 
 ## Assumptions that the result trusts
 
@@ -60,7 +62,8 @@ another type.
   two versions mixes changes of the analysis into changes of the code; produce both with one
   version.
 - An `async fn` item holds the effects of its body (the body runs when the future is polled), so an
-  assertion on the item checks the body.
+  assertion on the item checks the body. Each instance of a generic `async fn` (`fetch::<u32>`)
+  holds the effects of the body of that instance.
 
 ## Analyzer defects
 
