@@ -14,6 +14,15 @@
   `deep` do, so it builds with the features that Cargo unifies across the workspace. A member that
   compiles only with a feature that another member enables no longer fails, and the analysis sees
   the code that `cargo check` builds. (#37)
+- `std::alloc::alloc` (and `alloc_zeroed`, `realloc`, `dealloc`) and the `Allocator` methods of
+  `Global`, as a crate that uses `std` names them, end the walk as allocator calls: a function that
+  reaches them (`vec![0; n]`, the growth of a collection) is no longer incomplete through the call
+  of `__rust_no_alloc_shim_is_unstable_v2` (#35).
+- Witness frames name the items of `alloc`, `core` and `std` by their crate, also when a dependency
+  re-exports the crate (`pub extern crate alloc;`, as `smallvec` does):
+  `alloc::collections::btree::node::NodeRef`, not `smallvec::alloc::collections::…` (#40).
+- `Arc<[T]>::from(Vec<T>)` and `Rc<[T]>::from(Vec<T>)` are complete: the layout helpers of `Arc`
+  and `Rc` use no heap (#41).
 
 ## 0.1.0 (2026-12-18)
 

@@ -1,6 +1,6 @@
 //! The output of runs: the terminal output of runs that take several `cargo check` passes, where
-//! each crate prints its final diagnostics once, the ones of the report, and the source locations
-//! that the report gives.
+//! each crate prints its final diagnostics once, the ones of the report, the source locations that
+//! the report gives, and the names of the items of the standard library, by their crate.
 
 use super::cli_bin;
 use std::fs;
@@ -190,6 +190,122 @@ impl traits::Codec for Chain<'_> {
         )
         .unwrap();
         fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
+    }
+}
+
+/// The library of `std_paths`: functions that reach the allocator through the standard library,
+/// in a crate whose dependency `reexport` re-exports `alloc`.
+const STD_PATHS_LIB: &str = r"pub use reexport;
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// # Safety
+///
+/// `layout` has a non-zero size.
+pub unsafe fn raw(layout: std::alloc::Layout) -> *mut u8 {
+    unsafe { std::alloc::alloc(layout) }
+}
+
+pub fn zeroed(n: usize) -> Vec<u8> {
+    vec![0u8; n]
+}
+
+pub fn arc_slice(v: Vec<u32>) -> Arc<[u32]> {
+    v.into()
+}
+
+pub fn rc_slice(v: Vec<u32>) -> Rc<[u32]> {
+    v.into()
+}
+
+pub fn insert(m: &mut BTreeMap<u32, u32>) {
+    *m.entry(1).or_default() += 1;
+}
+";
+
+/// kyle-elliott/heapguard#35: `std::alloc::alloc` and `vec![0; n]` are complete: the walk stops at
+/// the allocator entry points that `std` prints, and the marker that `alloc` calls before an
+/// allocation uses no heap. kyle-elliott/heapguard#41: so are `Arc<[T]>` and `Rc<[T]>` from a
+/// `Vec<T>`, whose layout helpers use no heap. kyle-elliott/heapguard#40: the dependency `reexport`
+/// re-exports `alloc` (`pub extern crate alloc;`), through which the compiler prints the items of
+/// `alloc` that `std` does not re-export; the witnesses name them by their crate.
+#[test]
+fn cli_report_names_std_items_by_their_crate() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("reexport/src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"std_paths\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nreexport = { path = \"reexport\" }\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), STD_PATHS_LIB).unwrap();
+    fs::write(
+        root.join("reexport/Cargo.toml"),
+        "[package]\nname = \"reexport\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("reexport/src/lib.rs"),
+        "#![no_std]\n\npub extern crate alloc;\n",
+    )
+    .unwrap();
+    let out = Command::new(cli_bin())
+        .args([
+            "check",
+            "--mode",
+            "deep",
+            "--format",
+            "json",
+            "--manifest-path",
+        ])
+        .arg(root.join("Cargo.toml"))
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "check failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON report");
+    let functions: Vec<&serde_json::Value> = report["crates"]
+        .as_array()
+        .expect("crates")
+        .iter()
+        .flat_map(|c| c["functions"].as_array().expect("functions"))
+        .collect();
+    let function = |name: &str| {
+        functions
+            .iter()
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {report}"))
+    };
+    for name in ["raw", "zeroed", "arc_slice", "rc_slice"] {
+        let entry = function(name);
+        assert_eq!(
+            entry["effects"]["incomplete"], false,
+            "`{name}` is complete: {entry}"
+        );
+    }
+    let insert = function("insert");
+    let frames = insert["primary_witness"]
+        .as_array()
+        .expect("primary witness");
+    assert!(
+        frames.iter().any(|frame| frame.as_str().is_some_and(|f| f.starts_with(
+            "alloc::collections::btree::node::NodeRef::<alloc::collections::btree::node::marker::Owned"
+        ))),
+        "`insert` creates a leaf of the B-tree: {insert}"
+    );
+    for entry in functions {
+        assert!(
+            !entry["primary_witness"].to_string().contains("reexport::"),
+            "a witness names `alloc` through `reexport`: {entry}"
+        );
     }
 }
 

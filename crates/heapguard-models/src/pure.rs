@@ -30,6 +30,8 @@ const PURE_FUNCTIONS: &[&str] = &[
     "alloc::ffi::c_str::CString::into_bytes",
     "alloc::raw_vec::handle_error",
     "alloc::rc::Rc::deref",
+    "alloc::rc::rc_inner_layout_for_value_layout",
+    "alloc::rcs::arc::arcinner_layout_for_value_layout",
     "alloc::string::Drain::as_str",
     "alloc::string::String::as_bytes",
     "alloc::string::String::as_str",

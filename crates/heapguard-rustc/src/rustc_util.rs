@@ -53,6 +53,13 @@ impl SysrootCrate {
     pub(crate) fn is_stdlib(self) -> bool {
         self != Self::ProcMacro
     }
+
+    /// Whether `name` is the name of a crate of the standard library.
+    pub(crate) fn is_stdlib_name(name: &str) -> bool {
+        Self::ALL
+            .into_iter()
+            .any(|krate| krate.is_stdlib() && krate.name().as_str() == name)
+    }
 }
 
 /// Returns true if `def_id` belongs to `core`, `alloc`, or `std`.

@@ -3,7 +3,10 @@
 //! The compiler prints a path through the shortest visible re-export. A crate that declares
 //! `extern crate alloc;` in a module (`block`) makes the standard library visible through that
 //! module, so the compiler prints `block::alloc::vec::Vec::push`; [`Names`] prints
-//! `alloc::vec::Vec::push` (kyle-elliott/heapguard#6).
+//! `alloc::vec::Vec::push` (kyle-elliott/heapguard#6). A dependency that re-exports a crate of the
+//! sysroot (`pub extern crate alloc;`) makes it visible through that dependency, so the compiler
+//! prints `dep::alloc::collections::btree::node::NodeRef`; [`Names`] prints
+//! `alloc::collections::btree::node::NodeRef` (kyle-elliott/heapguard#40).
 
 use crate::rustc_util::{SysrootCrate, append_unprinted_identity};
 use rustc_hir::def::DefKind;
@@ -32,16 +35,17 @@ impl InstanceKey {
 /// The printer of the names of one crate.
 pub(crate) struct Names<'tcx> {
     tcx: TyCtxt<'tcx>,
-    /// Each `extern crate` of a module other than the crate root: the path that the compiler
-    /// prints for it with a trailing `::` (`block::alloc::`), and the name of the crate with a
-    /// trailing `::` (`alloc::`). The longest paths come first.
+    /// Each `extern crate` of a module other than the crate root, and each crate of the sysroot
+    /// that the compiler prints by another path than its name: the path that the compiler prints
+    /// for it with a trailing `::` (`block::alloc::`, `dep::alloc::`), and the name of the crate
+    /// with a trailing `::` (`alloc::`). The longest paths come first.
     aliases: Vec<(String, String)>,
 }
 
 impl<'tcx> Names<'tcx> {
     /// The printer of the local crate of `tcx`.
     pub(crate) fn new(tcx: TyCtxt<'tcx>) -> Self {
-        let mut aliases: Vec<(String, String)> = tcx
+        let local = tcx
             .hir_crate_items(())
             .definitions()
             .filter(|&def_id| {
@@ -54,8 +58,18 @@ impl<'tcx> Names<'tcx> {
                     format!("{}::", tcx.def_path_str(def_id.to_def_id())),
                     format!("{}::", tcx.crate_name(krate)),
                 ))
+            });
+        // The items of a sysroot crate that `std` does not re-export print through the path of
+        // its crate root, which is a dependency's `pub extern crate` when one re-exports it.
+        let sysroot = tcx.crates(()).iter().filter_map(|&krate| {
+            let name = SysrootCrate::of(tcx, krate)?.name();
+            let mut printed = tcx.def_path_str(krate.as_def_id());
+            (printed != name.as_str()).then(|| {
+                printed.push_str("::");
+                (printed, format!("{name}::"))
             })
-            .collect();
+        });
+        let mut aliases: Vec<(String, String)> = local.chain(sysroot).collect();
         aliases.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         aliases.dedup();
         Self { tcx, aliases }
@@ -136,7 +150,7 @@ fn canonicalize_stdlib_reexport(tcx: TyCtxt<'_>, def_id: DefId, def_path: String
     }
 }
 
-/// `def_path` of an item of `krate` rooted at `krate`.
+/// `def_path` of an item of `krate` rooted at `krate`, or at the `std` facade that prints it.
 fn canonicalize_stdlib_reexport_path(krate: SysrootCrate, def_path: String) -> String {
     let name = krate.name();
     let k = name.as_str();
@@ -144,8 +158,13 @@ fn canonicalize_stdlib_reexport_path(krate: SysrootCrate, def_path: String) -> S
         Some(inner) => (true, inner),
         None => (false, def_path.as_str()),
     };
-    // Already rooted at its own crate (`alloc::...` or `<alloc::...`).
-    if rest.starts_with(k) && rest[k.len()..].starts_with("::") {
+    // Already rooted at its own crate (`alloc::...` or `<alloc::...`), or at the `std` facade
+    // (`std::alloc::alloc` of `alloc::alloc::alloc`), whose paths the models name: its `alloc`
+    // segment is a module of `std`, not a re-export of the crate.
+    if rest
+        .split_once("::")
+        .is_some_and(|(root, _)| root == k || SysrootCrate::is_stdlib_name(root))
+    {
         return def_path;
     }
     // Anonymous re-exports (`extern crate alloc as _;`) print `_::...` or `<_::...`.
@@ -250,6 +269,18 @@ mod tests {
                 SysrootCrate::Std,
                 "std_foo::std::io::stdout",
                 "std::io::stdout",
+            ),
+            (
+                "alloc function through the std facade",
+                SysrootCrate::Alloc,
+                "std::alloc::alloc",
+                "std::alloc::alloc",
+            ),
+            (
+                "alloc trait method through the std facade",
+                SysrootCrate::Alloc,
+                "<std::alloc::Global as std::alloc::Allocator>::allocate_zeroed",
+                "<std::alloc::Global as std::alloc::Allocator>::allocate_zeroed",
             ),
         ] {
             // The names of the sysroot crates are symbols of the compiler's interner.

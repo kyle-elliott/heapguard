@@ -1,0 +1,30 @@
+warning: Heap allocation
+  --> $DIR/std_allocator_paths.rs:14:14
+   |
+LL |     unsafe { std::alloc::alloc(layout) }
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           raw()
+             └─ std::alloc::alloc()
+                  └─ alloc::alloc::alloc()
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 4 call edges
+  --> $DIR/std_allocator_paths.rs:19:5
+   |
+LL |     v.into()
+   |     ^^^^^^^^
+   |
+   = note: allocation witness:
+           arc_slice()
+             └─ <std::vec::Vec<u32> as std::convert::Into<std::sync::Arc<[u32]>>>::into()
+                  └─ <std::sync::Arc<[u32]> as std::convert::From<std::vec::Vec<u32>>>::from()
+                       └─ std::sync::Arc::<[u32]>::allocate_for_layout::<{closure@std::sync::Arc<[u32]>::allocate_for_slice_in::{closure#0}}, {closure@std::sync::Arc<[u32]>::allocate_for_slice_in::{closure#1}}>()
+                            └─ std::sync::Arc::<[u32]>::allocate_for_slice_in::{closure#0}()
+                                 └─ <std::alloc::Global as std::alloc::Allocator>::allocate()
+                                      └─ allocator::allocate()
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: 2 warnings emitted
+

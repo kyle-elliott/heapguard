@@ -92,6 +92,12 @@ mod tests {
                 "alloc::collections::VecDeque::<T>::new",
                 "alloc::collections::vec_deque::VecDeque::new",
             ),
+            // `std::rc` is the `rc` module of `alloc`, with its private functions.
+            (
+                "std::rc::rc_inner_layout_for_value_layout",
+                "alloc::rc::rc_inner_layout_for_value_layout",
+                "alloc::rc::rc_inner_layout_for_value_layout",
+            ),
         ] {
             assert_eq!(normalize_def_path(std_facade), defining);
             assert_eq!(normalize_def_path(alloc_facade), defining);
@@ -136,6 +142,40 @@ mod tests {
             alloc,
             ModelLookup::Terminal(t) if t.effects.must_allocate()
         ));
+
+        // A `std` crate prints the helpers of `Global` under the `std` facade; each `_impl` runs
+        // its `_runtime` variant through `const_eval_select`.
+        for (path, effect) in [
+            (
+                "std::alloc::Global::alloc_impl_runtime",
+                HeapEffects::ALLOCATE,
+            ),
+            (
+                "std::alloc::Global::grow_impl_runtime",
+                HeapEffects::REALLOCATE,
+            ),
+            ("std::alloc::Global::shrink_impl", HeapEffects::REALLOCATE),
+            (
+                "std::alloc::Global::shrink_impl_runtime",
+                HeapEffects::REALLOCATE,
+            ),
+            (
+                "std::alloc::Global::deallocate_impl",
+                HeapEffects::DEALLOCATE,
+            ),
+            (
+                "std::alloc::Global::deallocate_impl_runtime",
+                HeapEffects::DEALLOCATE,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    reg.lookup(path, None, &ctx),
+                    Some(ModelLookup::Terminal(t)) if t.effects == EffectSummary::definite(effect)
+                ),
+                "`{path}` is not a terminal of {effect:?}"
+            );
+        }
 
         let shim = reg.lookup("some_fn", Some("__rust_realloc"), &ctx).unwrap();
         assert!(matches!(
