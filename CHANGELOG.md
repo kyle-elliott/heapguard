@@ -1,7 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (2026-12-18)
 
+Fixes from running HeapGuard over a large workspace: four ways in which allocating code was
+reported allocation-free, unknowns that the standard library's allocator paths and formatting
+caused, and the default `cached` mode, which ignored the features that Cargo unifies across a
+workspace.
+
+- `to_string()` of a `Display` type allocates the `String` that it returns, and a `write!` or
+  `format!` argument, a field of a derived `Debug` and an entry of a debug builder have the
+  effects of their `Display` or `Debug` implementation: all were reported allocation-free. The
+  `Display` and `Debug` of `io::Error`, which format a custom error through `dyn Error`, are
+  unknown instead of allocation-free (#33).
+- The entry of each instance of a generic `async fn` (`fetch::<u32>`) holds the effects of its
+  body, as the entry of the item does. An assertion on a generic body that allocates or
+  reallocates apart from the calls through its type parameters fails, even when each of its
+  instances passes: a body that boxes a `T` fails although its only instance boxes a zero-sized
+  type. The JSON report gives `hot_effects` where they differ from `effects` (#34).
+- A local instance that the walk first reaches at `--max-depth` (and so does not walk) has an
+  unknown entry (`call depth limit reached`) instead of an allocation-free one, so an assertion on
+  its generic body no longer passes through it (#49).
 - The drop of a value whose destructor depends on a type parameter of a generic body (`drop(x)` or
   the end of the scope of an `x: T`, an `Option<T>` or a `(T, u8)`, the elements of a `Vec<T>`) is
   an unknown with the condition `drop of a type parameter` and `incomplete_reason:
@@ -11,9 +29,6 @@
   analyzed. `T: Copy` drops nothing. `unknown_witness` names any other unknown that is as hot
   before such a drop. A function that drops a `bytes::Bytes` now has an unresolved unknown: the
   vtable of `Bytes::from_owner` drops the owner in a generic function (#48).
-- The `byte_start` and `byte_end` of a diagnostic's `span` in the JSON report are offsets in its
-  file as it is on disk, as those of rustc's JSON diagnostics; they were positions in the
-  compiler's source map, which point past the end of every file but the first (#39).
 - The `cold` flag of a diagnostic agrees with `hot_allocation_free`: a call that allocates only on
   cold paths is cold also when its callee drops a value on its hot path, and the allocations in the
   body of a `#[cold]` function are cold. `--ignore-cold` reports and `--ignore-cold --deny-alloc`
@@ -27,15 +42,12 @@
   `Global`, as a crate that uses `std` names them, end the walk as allocator calls: a function that
   reaches them (`vec![0; n]`, the growth of a collection) is no longer incomplete through the call
   of `__rust_no_alloc_shim_is_unstable_v2` (#35).
-- Witness frames name the items of `alloc`, `core` and `std` by their crate, also when a dependency
-  re-exports the crate (`pub extern crate alloc;`, as `smallvec` does):
-  `alloc::collections::btree::node::NodeRef`, not `smallvec::alloc::collections::…` (#40).
-- `Arc<[T]>::from(Vec<T>)` and `Rc<[T]>::from(Vec<T>)` are complete: the layout helpers of `Arc`
-  and `Rc` use no heap (#41).
 - In a generic body, `ptr::drop_in_place` of `[T]`, `[T; N]` or `T` (also in the `Drop` of
   `SmallVec<[T; N]>`) has no effect when the bounds make `T: Copy`. Otherwise it is an unknown
   through the type parameter (`incomplete_reason: type_parameter`), which the instances resolve,
   not an opaque external call (#42).
+- `Arc<[T]>::from(Vec<T>)` and `Rc<[T]>::from(Vec<T>)` are complete: the layout helpers of `Arc`
+  and `Rc` use no heap (#41).
 - A method of an impl that is generic over lifetimes only has one entry (`S::<'a>::copy`), which
   its calls share: an assertion on it fails once, and `summary`, `diff` and the JSON report count
   it once. A call of a generic function from another generic function adds no entry next to that
@@ -44,19 +56,12 @@
   instead of its span, so such instances no longer share a name. An `--assume-alloc-free` rule
   that named such a closure instance or an `S::<'_>::` instance by its old printed form needs the
   new name from the witness output (#38).
-- The entry of each instance of a generic `async fn` (`fetch::<u32>`) holds the effects of its
-  body, as the entry of the item does. An assertion on a generic body that allocates or
-  reallocates apart from the calls through its type parameters fails, even when each of its
-  instances passes: a body that boxes a `T` fails although its only instance boxes a zero-sized
-  type. The JSON report gives `hot_effects` where they differ from `effects` (#34).
-- A local instance that the walk first reaches at `--max-depth` (and so does not walk) has an
-  unknown entry (`call depth limit reached`) instead of an allocation-free one, so an assertion on
-  its generic body no longer passes through it (#49).
-- `to_string()` of a `Display` type allocates the `String` that it returns, and a `write!` or
-  `format!` argument, a field of a derived `Debug` and an entry of a debug builder have the
-  effects of their `Display` or `Debug` implementation: all were reported allocation-free. The
-  `Display` and `Debug` of `io::Error`, which format a custom error through `dyn Error`, are
-  unknown instead of allocation-free (#33).
+- Witness frames name the items of `alloc`, `core` and `std` by their crate, also when a dependency
+  re-exports the crate (`pub extern crate alloc;`, as `smallvec` does):
+  `alloc::collections::btree::node::NodeRef`, not `smallvec::alloc::collections::…` (#40).
+- The `byte_start` and `byte_end` of a diagnostic's `span` in the JSON report are offsets in its
+  file as it is on disk, as those of rustc's JSON diagnostics; they were positions in the
+  compiler's source map, which point past the end of every file but the first (#39).
 - `diff`: a function that gains an unknown effect is a `became_unknown` regression
   (`complete -> unknown`) even when it already allocated, so `--fail-on-regression` fails on it;
   one that loses its unknown effects but may still allocate is a new `became_complete` improvement

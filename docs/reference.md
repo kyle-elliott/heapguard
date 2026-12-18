@@ -226,7 +226,7 @@ does not resolve has a null `path` (`rustc` for the toolchain) and its `error`:
 ```json
 {
   "ok": true,
-  "version": "0.1.0 (15b2c85282c3 2026-12-14)",
+  "version": "0.1.1 (15b2c85282c3 2026-12-18)",
   "toolchain": {
     "name": "nightly-2026-12-07-x86_64-unknown-linux-gnu",
     "source": "lint_library",
