@@ -28,6 +28,15 @@ only such calls reach has an unknown entry of its own: `call depth limit reached
 effect is neither allocation-free nor allocating. Gates fail on it. `--no-unknown` hides unknown
 diagnostics from the report and from `--deny-alloc`; it removes no unknown from a function.
 
+Foreign code is an unknown (`FFI boundary`), except the functions that heapguard knows to use no
+heap: the SIMD kernels of `blake3`, the stack pointer read of `psm` (`stacker`), and on Linux
+with glibc or musl the `libc` functions that wrap system calls (`syscall`, `read`, `getsockopt`,
+`epoll_ctl`, `prctl`, `fcntl`, `ioctl`, `isatty`, ...), that map pages (`mmap`, `munmap`,
+`madvise`: memory of the operating system, not of the heap) or that compute on memory
+(`pthread_self`, `sigemptyset`, `memchr`). A `libc` function that may allocate (`sysconf`,
+`dlsym`, `localtime_r`, `getaddrinfo`, `strdup`, `opendir`) stays unknown, and so does every
+`libc` function on Windows, macOS and the BSDs.
+
 A generic body whose only unknowns are calls through its type parameters has
 `incomplete_reason: "type_parameter"`. An assertion on it holds when every instance that the run
 analyzed holds and at least one exists, unless the body allocates or reallocates apart from those
@@ -63,6 +72,11 @@ trusts the drop of every owner without checking it.
   path that is cold for heapguard may run on every call in your program.
 - **What the analysis leaves out by default.** `#[derive]` implementations (`--include-derives`)
   and panic/unwind cleanup (`--include-unwind`).
+- **The foreign functions that use no heap** (above) are a list, not analyzed: the `libc`
+  functions are chosen by what they do in glibc and musl (a system call, a conversion on the
+  stack, or a read of the caller's memory or of the state of the C library, with no allocation
+  known). Their calls keep the `FFI` extended effect. The handler of a signal that `raise` or
+  `kill` sends is outside the analysis.
 
 ## What changes the answer
 

@@ -46,12 +46,14 @@ of a value whose destructor depends on a type parameter of a generic body (`drop
 the scope of an `x: T`, an `Option<T>` or a `(T, u8)`, the elements of a `Vec<T>`, the drop glue
 that `ptr::drop_in_place` runs on `[T]` in the `Drop` of a buffer; condition
 `drop of a type parameter`), a function pointer that no immutable static table holds, foreign
-code, a dependency without MIR (`--mode fast` or `cached`), or a call past `--max-depth`. A local
-instance that only such calls reach (`b::<String>` calling `c::<String>` at the limit) is not
-walked: its own entry is unknown too, with the condition `call depth limit reached`. A drop of a
-type that needs none under the bounds of the generic body or of its caller (`T` or `[T]` with
-`T: Copy`) has no effect, and a value that only borrows, guards or weakly points to a `T` (`&T`,
-`MutexGuard<'_, T>`, `Weak<T>`, `PhantomData<T>`) drops none. An incomplete function also carries
+code other than the [foreign functions that use no heap](#the-analysis) (condition
+`FFI boundary`), a dependency without MIR (`--mode fast` or `cached`), or a call past
+`--max-depth`. A local instance that only such calls reach (`b::<String>` calling `c::<String>` at
+the limit) is not walked: its own entry is unknown too, with the condition
+`call depth limit reached`. A drop of a type that needs none under the bounds of the generic body
+or of its caller (`T` or `[T]` with `T: Copy`) has no effect, and a value that only borrows,
+guards or weakly points to a `T` (`&T`, `MutexGuard<'_, T>`, `Weak<T>`, `PhantomData<T>`) drops
+none. An incomplete function also carries
 `unknown_witness` in the JSON report: the frames and locations of the shortest path to a call whose
 effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`): a hot unknown
 before a cold one, and a drop of a type parameter after every other unknown that is as hot, however
@@ -293,6 +295,28 @@ summarizes each function bottom-up over the strongly connected components of tha
   mutability, or a local table that a mutable borrow may rewrite stays `heap_unknown_effect`, and
   so does a table of more than `--max-fn-targets` functions (64 by default; `max_fn_targets` in
   `heapguard.toml`).
+- **Foreign functions that use no heap**: a call of a foreign function is `heap_unknown_effect`
+  (`FFI boundary`), except the SIMD kernels of `blake3`, the reads of the stack pointer and of the
+  stack direction of `psm` (`rust_psm_stack_pointer`, which `stacker` calls), and, on Linux with
+  glibc or musl, a list of the functions of the `libc` crate, chosen by what they do in glibc and
+  musl (not analyzed):
+  - the wrappers of system calls: `syscall`, `read`, `write`, `close`, `socket`, `accept4`,
+    `recvmsg`, `getsockopt`, `setsockopt`, `epoll_ctl`, `epoll_wait`, `prctl`, `fcntl`, `ioctl`,
+    `isatty`, `sigaction`, `clock_gettime`, `getpid`, `stat`, `kill`, ...;
+  - the functions that map, unmap or advise pages (`mmap`, `munmap`, `madvise`, `mprotect`,
+    `mremap`, `mlock`, ...): they take memory of the operating system, not of the heap, so they
+    have no heap effect;
+  - the functions that compute on the caller's memory or read the state of the thread
+    (`pthread_self`, `__errno_location`, `sigemptyset`, `memchr`, `strlen`, ...).
+
+  A signal that `raise` or `kill` sends runs its handler outside the analysis, as a signal at any
+  other point does. Every other `libc` function stays unknown, among them those that allocate or
+  may allocate: `sysconf` (in glibc, `_SC_TZNAME_MAX` may load the time zone), `dlsym`,
+  `localtime_r`, `strerror_r`, `getcwd`, `getaddrinfo`, `strdup`, `opendir`, `closedir`, `fopen`,
+  `setenv`, `qsort`, `pthread_create`, the `printf` family, and the name service (`getpwnam_r`).
+  On other targets (Windows, macOS, the BSDs) every `libc` function stays unknown. These calls
+  keep the `FFI` extended effect. Trust a call whose arguments rule out the heap with
+  `--assume-alloc-free` (`'sysconf@src/pool.rs:42'` for a `sysconf(_SC_PAGESIZE)`).
 - **Cross-crate summary caching**: per-crate summaries, keyed by the compiler-canonical `DefPath`
   (the same across `pub use` re-exports), let `--mode cached` resolve calls into other workspace
   crates without `-Zalways-encode-mir`.
