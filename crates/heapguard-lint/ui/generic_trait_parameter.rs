@@ -1,4 +1,4 @@
-//! napbat/heapguard#3: a trait-method call through a type parameter in a polymorphic body is
+//! kyle-elliott/heapguard#3: a trait-method call through a type parameter in a polymorphic body is
 //! unknown (any implementation may allocate); a monomorphized instance resolves it to the impl.
 #![crate_type = "lib"]
 
@@ -37,7 +37,7 @@ pub fn stack_size() -> usize {
     generic_size(&Stack)
 }
 
-/// Passes `f` on in a closure (napbat/heapguard#14): each instance calls the instance of
+/// Passes `f` on in a closure (kyle-elliott/heapguard#14): each instance calls the instance of
 /// `Option::map` with its own closure, which the compiler prints alike for every `F`.
 pub fn apply<F: Fn(u32) -> u32>(o: Option<u32>, f: F) -> Option<u32> {
     o.map(|x| f(x))

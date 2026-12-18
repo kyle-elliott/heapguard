@@ -1,5 +1,5 @@
 //! The rules of `--assume-alloc-free`: functions, generic instances and call sites that the user
-//! trusts not to allocate (napbat/heapguard#6).
+//! trusts not to allocate (kyle-elliott/heapguard#6).
 //!
 //! A rule is a callee with an optional site after `@`:
 //!

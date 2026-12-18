@@ -6,9 +6,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// napbat/heapguard#3: `--assert-alloc-free` must not pass a generic function whose trait-method
+/// kyle-elliott/heapguard#3: `--assert-alloc-free` must not pass a generic function whose trait-method
 /// call through a type parameter may allocate; its allocating instance must show the impl.
-/// napbat/heapguard#24: an incomplete function names the call that makes it incomplete, also
+/// kyle-elliott/heapguard#24: an incomplete function names the call that makes it incomplete, also
 /// when its primary witness is a known allocation.
 #[test]
 fn cli_generic_trait_parameter_call_is_not_allocation_free() {
@@ -135,9 +135,9 @@ pub fn calls_boxed_dyn_size(source: &dyn Source) -> usize {
 /// callee has 1-CFA specializations (`MAX_SPECS_PER_NODE` of `heapguard-rustc`, 32).
 const HASHER_CLOSURES: usize = 40;
 
-/// napbat/heapguard#29: the element clones of `Vec::clone` and the steps of the iterator of
+/// kyle-elliott/heapguard#29: the element clones of `Vec::clone` and the steps of the iterator of
 /// `collect` join their caller with their unknowns, while the allocation of the model stays the
-/// primary witness. napbat/heapguard#30: the rehash of a hash map calls its hasher at the call
+/// primary witness. kyle-elliott/heapguard#30: the rehash of a hash map calls its hasher at the call
 /// site, so the growth of `HashMap::entry` stays complete for any number of hashers.
 #[test]
 fn cli_companions_of_allocating_models() {
@@ -238,10 +238,10 @@ counts!({});
     }
 }
 
-/// napbat/heapguard#4: a workspace member analyzed only as a dependency stays in the report of
+/// kyle-elliott/heapguard#4: a workspace member analyzed only as a dependency stays in the report of
 /// every run, and a quiet (`--format json`) run prints no warnings that cargo replays from an
 /// earlier run (here those of `ext`, a path dependency outside the workspace, which stays fresh).
-/// napbat/heapguard#9: a configured cargo `build-dir` does not make a repeat run skip the lint.
+/// kyle-elliott/heapguard#9: a configured cargo `build-dir` does not make a repeat run skip the lint.
 #[test]
 fn cli_warm_runs_keep_dependency_members_and_stay_quiet() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -345,9 +345,9 @@ fn cli_warm_runs_keep_dependency_members_and_stay_quiet() {
     assert_eq!(crates(&again_path), ["a", "b"]);
 }
 
-/// napbat/heapguard#5: `--ignore-cold` gates leave out error-path allocations,
+/// kyle-elliott/heapguard#5: `--ignore-cold` gates leave out error-path allocations,
 /// `--assert-alloc-free` names whole paths (`--assert-alloc-free-prefix` a module), and witness
-/// frames carry their source locations. napbat/heapguard#17: an `async fn` is checked with its
+/// frames carry their source locations. kyle-elliott/heapguard#17: an `async fn` is checked with its
 /// coroutine body.
 #[test]
 fn cli_hot_path_gates_ignore_cold_paths_and_match_whole_paths() {
@@ -492,7 +492,7 @@ pub async fn async_err(ok: bool) -> Result<u32, String> {
     );
 }
 
-/// napbat/heapguard#6: `--assume-alloc-free` trusts one call site (by its caller or its line) or
+/// kyle-elliott/heapguard#6: `--assume-alloc-free` trusts one call site (by its caller or its line) or
 /// one generic instance, and leaves the other calls of the same function to the analysis.
 #[test]
 fn cli_assume_alloc_free_trusts_one_call_site_or_one_instance() {
@@ -641,7 +641,7 @@ fn cli_failed_assertion_prints_the_card_of_the_library_and_of_the_binary() {
     }
 }
 
-/// napbat/heapguard#20: the SIMD kernels of `blake3`, foreign functions without a body, hash
+/// kyle-elliott/heapguard#20: the SIMD kernels of `blake3`, foreign functions without a body, hash
 /// caller buffers: a caller passes `--assert-alloc-free` without an assumption.
 #[test]
 fn cli_blake3_simd_kernel_is_allocation_free() {
@@ -678,7 +678,7 @@ pub fn compress(cv: &mut [u32; 8], block: &[u8; 64]) {
     );
 }
 
-/// napbat/heapguard#25: `http::HeaderMap::with_capacity(0)` allocates nothing, though the body
+/// kyle-elliott/heapguard#25: `http::HeaderMap::with_capacity(0)` allocates nothing, though the body
 /// of `with_capacity` allocates for a non-zero capacity.
 #[test]
 fn cli_header_map_with_zero_capacity_is_allocation_free() {
@@ -747,7 +747,7 @@ pub fn sized(n: usize) -> http::HeaderMap { http::HeaderMap::with_capacity(n) }
     );
 }
 
-/// napbat/heapguard#7: a call through a function pointer of a `static` table of another crate
+/// kyle-elliott/heapguard#7: a call through a function pointer of a `static` table of another crate
 /// resolves to the functions of its initializer, and to none past `--max-fn-targets`.
 #[test]
 fn cli_static_fn_table_of_a_dependency_resolves_within_the_bound() {
@@ -920,7 +920,7 @@ pub fn run_engine(e: &dyn Engine, x: u32) -> u32 { e.score(x) }
     );
 }
 
-/// napbat/heapguard#23: `--profile release` analyzes the code that ships, so a function that
+/// kyle-elliott/heapguard#23: `--profile release` analyzes the code that ships, so a function that
 /// allocates only under `cfg(debug_assertions)` passes its gate; a repeat run of the profile
 /// analyzes the crate again.
 #[test]

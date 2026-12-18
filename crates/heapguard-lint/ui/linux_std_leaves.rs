@@ -1,6 +1,6 @@
 // only-linux
 // ignore-musl
-//! napbat/heapguard#20: the Linux leaves of `std` without MIR (system calls, the registration of
+//! kyle-elliott/heapguard#20: the Linux leaves of `std` without MIR (system calls, the registration of
 //! a thread-local destructor, the `free` of the `libc` of `std`, `Command`) resolve to models,
 //! not to unknown calls. `DirEntry` reads the open directory only with glibc.
 #![crate_type = "lib"]

@@ -146,7 +146,7 @@ pub(crate) fn is_concrete_monomorphic<'tcx, T: TypeVisitable<TyCtxt<'tcx>>>(valu
 }
 
 /// Appends `#` and a hash to `name`, the printed path of `def_id` with `args`, when the path
-/// does not tell monomorphic `args` apart (napbat/heapguard#14). The compiler prints a local
+/// does not tell monomorphic `args` apart (kyle-elliott/heapguard#14). The compiler prints a local
 /// closure, coroutine or coroutine closure by its span alone, without the generic arguments of
 /// its parent, and a closure that a macro expands by the span in the macro: two instances whose
 /// arguments differ only in such types print alike. Appends nothing to any other path, nor to

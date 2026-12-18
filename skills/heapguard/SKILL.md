@@ -1,7 +1,7 @@
 ---
 name: heapguard
 description: "Runs and interprets cargo-heapguard, the interprocedural heap-allocation analyzer for Rust: picks mode, profile and closed-world, queries its JSON reports, checks allocation witnesses against the source, answers failed --assert-alloc-free gates, and proves allocation cuts with runtime counts. Use when asked to audit, find or reduce heap allocations in a Rust crate with heapguard, when `mise run heapguard` or a cargo-heapguard assertion fails, or when a repository gates functions as allocation-free. Not for runtime-only allocation profiling (dhat, counting allocators) or for changing heapguard's analyzer."
-compatibility: "Requires cargo-heapguard from napbat/heapguard, installed by its install.sh or install.ps1 (the pinned nightly with rustc-dev, the lint library and the Dylint driver)."
+compatibility: "Requires cargo-heapguard from kyle-elliott/heapguard, installed by its install.sh or install.ps1 (the pinned nightly with rustc-dev, the lint library and the Dylint driver)."
 ---
 
 # heapguard
@@ -22,7 +22,7 @@ and through what?" It does not count allocations at run time.
 3. **Gates belong to the repository.** Keep every gate the repository has. Do not add a gate, a
    `heapguard.toml`, an in-source marker, an allocation-count test or a task unless the user asks.
 4. **Change the repository the user named.** When heapguard itself looks wrong, write a minimal
-   reproduction and file an issue on napbat/heapguard; change heapguard only when asked.
+   reproduction and file an issue on kyle-elliott/heapguard; change heapguard only when asked.
 5. **Missing data is a failure.** `matched no functions`, `the lint wrote no report`, a report
    without crates, or a crate with zero functions is never a pass.
 
@@ -47,7 +47,7 @@ cargo heapguard doctor        # exit 0: toolchain, lint library and driver resol
 cargo heapguard --version     # 0.1.0 (<commit> <date>): note it in your report
 ```
 
-If `doctor` fails, install from a clone of napbat/heapguard with `sh install.sh` (Linux, macOS) or
+If `doctor` fails, install from a clone of kyle-elliott/heapguard with `sh install.sh` (Linux, macOS) or
 `./install.ps1` (Windows), then run `doctor` again. Do not copy binaries by hand. `cargo-heapguard`
 runs the toolchain of its lint library whatever `RUSTUP_TOOLCHAIN` says; `HEAPGUARD_TOOLCHAIN`
 overrides it.

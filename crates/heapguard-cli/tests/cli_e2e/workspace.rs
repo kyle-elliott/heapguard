@@ -359,7 +359,7 @@ fn main() {
 /// `--closed-world` closes only the traits of workspace members: `ext` is a path dependency outside
 /// the workspace, and its own impl of `Sink` allocates. The impls of the crate under analysis join
 /// its call graph, so a cycle through a workspace trait closes from below, also through a generic
-/// impl and a forwarding impl for `&T`, whose overrides run their own bodies. napbat/heapguard#28:
+/// impl and a forwarding impl for `&T`, whose overrides run their own bodies. kyle-elliott/heapguard#28:
 /// the index holds the default methods that the impls of another crate inherit, also those of a
 /// generic impl and those with type parameters of their own.
 #[test]
@@ -799,9 +799,9 @@ pub fn call_ffi(x: u64) -> u64 {
     );
 }
 
-/// napbat/heapguard#21: a witness that enters another workspace crate through its summary names
+/// kyle-elliott/heapguard#21: a witness that enters another workspace crate through its summary names
 /// the callee once, at the call that it makes, and keeps the locations of the frames below it.
-/// napbat/heapguard#22: a polymorphic body whose only unknowns are its type parameters has its
+/// kyle-elliott/heapguard#22: a polymorphic body whose only unknowns are its type parameters has its
 /// own status, and `--assert-alloc-free` and its in-source marker check it through the instances
 /// of other crates.
 #[test]

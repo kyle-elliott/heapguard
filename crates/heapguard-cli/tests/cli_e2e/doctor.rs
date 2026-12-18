@@ -20,7 +20,7 @@ const PARTS: [(&str, &str); 3] = [
 /// An installed `cargo-heapguard` (an executable with its lint library beside it, outside a target
 /// directory) runs the driver installed for its toolchain under `$DYLINT_HOME`, not the one of the
 /// workspace it was compiled in nor the one in `target/release` of the current directory
-/// (napbat/heapguard#32). The parts are hard links of this build's, in a directory of the target
+/// (kyle-elliott/heapguard#32). The parts are hard links of this build's, in a directory of the target
 /// directory.
 #[test]
 fn cli_installed_binary_runs_the_installed_driver() {

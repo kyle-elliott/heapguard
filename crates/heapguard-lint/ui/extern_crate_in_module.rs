@@ -1,4 +1,4 @@
-//! napbat/heapguard#6: a crate that declares `extern crate alloc;` in a module (`block`) names the
+//! kyle-elliott/heapguard#6: a crate that declares `extern crate alloc;` in a module (`block`) names the
 //! items of the standard library by their crate, not through that module.
 #![no_std]
 #![crate_type = "lib"]

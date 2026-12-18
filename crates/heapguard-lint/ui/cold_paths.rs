@@ -1,4 +1,4 @@
-//! napbat/heapguard#5: allocations that run only on the way to a panic or an `Err` return, or in a
+//! kyle-elliott/heapguard#5: allocations that run only on the way to a panic or an `Err` return, or in a
 //! `#[cold]` function, are cold; `--ignore-cold` gates leave them out.
 #![crate_type = "lib"]
 
@@ -49,7 +49,7 @@ pub fn hot(x: u8) -> Result<Box<u8>, String> {
     Ok(Box::new(x))
 }
 
-// napbat/heapguard#16: the error completions of futures and the closures that only cold calls
+// kyle-elliott/heapguard#16: the error completions of futures and the closures that only cold calls
 // reach are cold too.
 use std::pin::Pin;
 use std::task::{Context, Poll};

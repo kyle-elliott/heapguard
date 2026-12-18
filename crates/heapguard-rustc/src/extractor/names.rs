@@ -3,7 +3,7 @@
 //! The compiler prints a path through the shortest visible re-export. A crate that declares
 //! `extern crate alloc;` in a module (`block`) makes the standard library visible through that
 //! module, so the compiler prints `block::alloc::vec::Vec::push`; [`Names`] prints
-//! `alloc::vec::Vec::push` (napbat/heapguard#6).
+//! `alloc::vec::Vec::push` (kyle-elliott/heapguard#6).
 
 use crate::rustc_util::{SysrootCrate, append_unprinted_identity};
 use rustc_hir::def::DefKind;

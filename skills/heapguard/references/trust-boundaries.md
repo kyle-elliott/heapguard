@@ -71,5 +71,5 @@ count) that no finding reports, or a finding that the source cannot produce (an 
    own `--target-dir` so it never touches the repository's reports.
 2. Record the command, the output (`inspect --json` for the function), the expected result, and
    `cargo heapguard --version`.
-3. File it on napbat/heapguard (`gh issue create -R napbat/heapguard`), then continue the user's task
+3. File it on kyle-elliott/heapguard (`gh issue create -R kyle-elliott/heapguard`), then continue the user's task
    with the defect named in your report. Change heapguard only when the user asks.

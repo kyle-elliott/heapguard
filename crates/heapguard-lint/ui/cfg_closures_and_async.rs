@@ -62,7 +62,7 @@ fn main() {
 }
 
 /// @heapguard:alloc_free
-/// napbat/heapguard#17: the marker of an `async fn` checks its body.
+/// kyle-elliott/heapguard#17: the marker of an `async fn` checks its body.
 async fn marked_async_alloc(n: usize) -> usize {
     vec![0u8; n].len()
 }
