@@ -86,11 +86,35 @@
   `Arc::make_mut` may release the last `Arc`, which drops the value and frees the block, and
   `fs::read`, `read_to_string`, `read_dir`, `canonicalize`, `path::absolute`, `Path::join`,
   `PathBuf::push`, `OsString::push`, `env::var` and `var_os` drop the argument that they take (a
-  `PathBuf` frees its bytes). `HashMap::new`, `HashSet::new` and their `with_capacity` build a
-  `RandomState` (`IO`, `BLOCKING`, `PANIC`); `Path::exists`, `try_exists`, `metadata`, `is_file`
-  and `is_dir` do I/O; `Thread::unpark`, the locks of the platform layer and the CPU feature
-  detection are atomic. No allocation verdict of ten crates of the corpus changes; their effects
-  gain these flags.
+  `PathBuf` frees its bytes). A table that builds its `RandomState` (`HashMap::new`, `default`,
+  `with_capacity`, `from_iter`, `collect`, and those of `HashSet`, not `with_hasher`) reads the
+  random keys of the system on the first use of a thread (`IO`, `BLOCKING`, `PANIC`).
+- The I/O, path, environment and process calls of the standard library report what their code
+  does (#103): those that copy a long path or name into a temporary C string, replace a value
+  (`Command::current_dir`, `Command::env`), spawn a command or fail a `getcwd` free a buffer
+  (`fs::read`, the queries of `fs` and `Path`, `env::var`, `available_parallelism`,
+  `to_socket_addrs`); `env::var`, `vars`, `temp_dir`, `home_dir`, `set_var`, `Command::spawn`,
+  `output` and `status`, `Backtrace::capture`, `Stdin::read_line` and `print!` take a lock and may
+  wait for it (`LOCK`, `BLOCKING`, `ATOMIC`); `Path::exists`, `is_file`, `is_dir`, `metadata`,
+  `current_dir`, `current_exe`, `path::absolute`, the entries of `read_dir`, the `Debug` of a
+  `File`, `available_parallelism` and `to_socket_addrs` do I/O. `Thread::unpark`, the locks of the
+  platform layer and the CPU feature detection are atomic.
+- The pure functions of `core` and `std` panic on the arguments or the state that they check
+  (#103): `chunks`, `windows`, `split_at`, `copy_from_slice`, `rotate_left`,
+  `select_nth_unstable`, `sort_unstable` (an `Ord` that is no total order) and the other checked
+  methods of slices, `str::split_at`, the radix of `char::to_digit`, `from_digit` and
+  `from_str_radix`, `encode_utf8`, `ilog`, `ilog2`, `ilog10`, the `isqrt` of a signed integer, the
+  `strict_` arithmetic, `clamp`, the arithmetic of `Duration`, `Instant` and `SystemTime`, the
+  borrows of a `RefCell` (`borrow_mut`, `replace`, `==`, `clone`), `step_by(0)` and
+  `align_offset`. The call decides the panics of its arguments: an atomic `load`, `store`,
+  `compare_exchange`, `fetch_update` or `fence` panics unless its ordering is a constant that it
+  takes, and the index of a slice, an array, a `str`, a `Vec` or a `String` by a range (`&s[a..b]`)
+  panics, not the full range `&s[..]`. A generic function of `core` instantiated with a `RefCell`,
+  a `Duration` or an atomic shows the effects of its impls (`iter.sum::<Duration>()`, the `Debug`
+  of an atomic). Bounds checks and arithmetic overflow stay assertions of the MIR, without
+  `PANIC`.
+- No allocation verdict of ten crates of the corpus changes, nor any `incomplete` or condition;
+  their effects gain these flags.
 
 ## 0.3.0 (2026-12-19)
 

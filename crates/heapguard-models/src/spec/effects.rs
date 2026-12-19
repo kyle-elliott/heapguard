@@ -3,7 +3,7 @@
 //! `PANIC` effect. A function of another crate gets the effects of the calls that it makes.
 
 use super::TyPattern::Adt;
-use super::{Model, ModelSpec, ModelTarget, NamePattern, TraitImpls, impl_of, item};
+use super::{Model, ModelSpec, ModelTarget, NamePattern, Platform, TraitImpls, impl_of, item};
 use crate::effects::ExtendedEffects;
 
 /// An atomic memory operation.
@@ -28,10 +28,21 @@ const IO_BLOCKING_PANIC: Model = Model::Extended(
         .union(ExtendedEffects::BLOCKING)
         .union(ExtendedEffects::PANIC),
 );
-/// The `RandomState` that a hash table builds: its first use on a thread reads the random keys
-/// of the system, from `/dev/urandom` without the system call, and the access to the thread
-/// local of the keys panics once it is destroyed.
-const RANDOM_STATE: Model = IO_BLOCKING_PANIC;
+/// A call that takes a lock and waits for it: the lock of the environment (`env::var`, the spawn
+/// of a command), of the standard streams, of the backtraces.
+const LOCK_WAIT: Model = Model::Extended(
+    ExtendedEffects::LOCK
+        .union(ExtendedEffects::BLOCKING)
+        .union(ExtendedEffects::ATOMIC),
+);
+/// I/O under the lock of the environment: `env::home_dir` reads `HOME`, else the password
+/// database.
+const LOCK_WAIT_IO: Model = Model::Extended(
+    ExtendedEffects::LOCK
+        .union(ExtendedEffects::BLOCKING)
+        .union(ExtendedEffects::ATOMIC)
+        .union(ExtendedEffects::IO),
+);
 /// The trait impls of the I/O modules and types that do I/O: those of the I/O traits (`File` and
 /// `&File`), not `Clone`, `Debug` or `PartialEq`.
 const IO_TRAITS: TraitImpls = TraitImpls::Only(&[
@@ -95,10 +106,6 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
     item("std::string::String::truncate", PANIC),
     item("hashbrown::raw::Fallibility::capacity_overflow", PANIC),
     item("hashbrown::raw::Fallibility::alloc_err", PANIC),
-    item("std::collections::HashMap::new", RANDOM_STATE),
-    item("std::collections::HashMap::with_capacity", RANDOM_STATE),
-    item("std::collections::HashSet::new", RANDOM_STATE),
-    item("std::collections::HashSet::with_capacity", RANDOM_STATE),
     item("std::sync::Mutex::lock", LOCK_BLOCKING),
     item("std::sync::Mutex::try_lock", LOCK),
     item("std::sync::RwLock::read", LOCK_BLOCKING),
@@ -175,6 +182,46 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
     item("std::path::Path::metadata", IO_BLOCKING),
     item("std::path::Path::is_file", IO_BLOCKING),
     item("std::path::Path::is_dir", IO_BLOCKING),
+    // The other calls whose models stand for I/O: the working directory (`getcwd`), the link of
+    // the executable, the entries of a directory, the path of an open file, the quota files of
+    // the control groups, the resolution of a host name.
+    item("std::env::current_dir", IO_BLOCKING),
+    item("std::env::current_exe", IO_BLOCKING),
+    item("std::path::absolute", IO_BLOCKING),
+    impl_of(
+        "std::iter::Iterator",
+        "next",
+        Adt("std::fs::ReadDir"),
+        IO_BLOCKING,
+    ),
+    impl_of("std::fmt::Debug", "fmt", Adt("std::fs::File"), IO_BLOCKING),
+    item("std::thread::available_parallelism", IO_BLOCKING),
+    impl_of(
+        "std::net::ToSocketAddrs",
+        "to_socket_addrs",
+        super::TyPattern::Any,
+        IO_BLOCKING,
+    ),
+    // The calls whose models take the lock of the environment, of a standard stream or of the
+    // backtraces; `stdin` and `stdout` build their stream once.
+    item("std::env::var", LOCK_WAIT),
+    item("std::env::var_os", LOCK_WAIT),
+    item("std::env::temp_dir", LOCK_WAIT),
+    item("std::env::home_dir", LOCK_WAIT_IO),
+    item("std::env::vars", LOCK_WAIT),
+    item("std::env::vars_os", LOCK_WAIT),
+    item("std::sys::env::unix::setenv", LOCK_WAIT).on(Platform::Unix),
+    item("std::sys::env::unix::unsetenv", LOCK_WAIT).on(Platform::Unix),
+    item("std::process::Command::spawn", LOCK_WAIT),
+    item("std::process::Command::output", LOCK_WAIT),
+    item("std::process::Command::status", LOCK_WAIT),
+    item("std::backtrace::Backtrace::capture", LOCK_WAIT),
+    item("std::backtrace::Backtrace::force_capture", LOCK_WAIT),
+    item("std::io::Stdin::read_line", LOCK_WAIT),
+    item("std::io::_print", LOCK_WAIT),
+    item("std::io::_eprint", LOCK_WAIT),
+    item("std::io::stdin", ATOMIC),
+    item("std::io::stdout", ATOMIC),
     item("std::io::Read::read", IO_BLOCKING),
     item("std::io::Read::read_vectored", IO_BLOCKING),
     item("std::io::Read::read_to_end", IO_BLOCKING),

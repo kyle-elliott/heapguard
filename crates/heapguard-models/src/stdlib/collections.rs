@@ -24,10 +24,12 @@ pub enum CollectionModel {
     /// `BTreeMap::insert` and `BTreeSet::insert`: compare the key with the keys of the tree, may
     /// allocate a node, and drop the key that they get for a key of the tree.
     BTreeInsert,
-    /// `new`, `default` and `with_hasher` of `HashMap` and `HashSet`: never allocate.
+    /// `new`, `default` and `with_hasher` of `HashMap` and `HashSet`: never allocate, and build
+    /// a `RandomState` but in `with_hasher`.
     HashMapNew,
     /// `with_capacity` and `with_capacity_and_hasher` of `HashMap` and `HashSet`: allocate
-    /// unless the capacity is zero.
+    /// unless the capacity is zero, and build a `RandomState` but in
+    /// `with_capacity_and_hasher`.
     HashMapWithCapacity,
     /// `HashMap::reserve` and `HashSet::reserve`: grow when the spare capacity is short, hash
     /// the keys again into the new table, and free the old one.
@@ -127,17 +129,21 @@ impl CollectionModel {
             .via(&["allocator::allocate"])
             .with_companion(CompanionKind::OrdKey)
             .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
-            Self::HashMapNew => SemanticModelSummary::free(CollectionOp::HashMapNew),
-            Self::HashMapWithCapacity => call.with_capacity(
-                CollectionOp::HashMapWithCapacity,
-                &["hashbrown::RawTable::with_capacity", "allocator::allocate"],
-            ),
+            Self::HashMapNew => {
+                SemanticModelSummary::free(CollectionOp::HashMapNew).with_hasher_of(call.ctx)
+            }
+            Self::HashMapWithCapacity => call
+                .with_capacity(
+                    CollectionOp::HashMapWithCapacity,
+                    &["hashbrown::RawTable::with_capacity", "allocator::allocate"],
+                )
+                .with_hasher_of(call.ctx),
             Self::HashMapReserve => call
                 .reserve(
                     CollectionOp::HashMapReserve,
                     &["hashbrown::RawTable::reserve_rehash", "allocator::allocate"],
                 )
-                .frees_old_buffer()
+                .frees_buffer()
                 .with_companion(CompanionKind::HashKey { eq: false }),
             Self::HashMapInsert => SemanticModelSummary::conditional_grow(
                 CollectionOp::HashMapInsert,
@@ -145,7 +151,7 @@ impl CollectionModel {
                 AbstractPredicate::CapacityExhausted,
             )
             .via(&["hashbrown::RawTable::reserve_rehash", "allocator::allocate"])
-            .frees_old_buffer()
+            .frees_buffer()
             .with_companion(CompanionKind::HashKey { eq: true })
             .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             // The entries `(K, V)` of a `HashMap<K, V, S>`.
@@ -220,17 +226,20 @@ impl CollectionModel {
             | Self::HashTableReserveRehash
             | Self::HashTableResize
             | Self::HashTableRehashInPlace
-            | Self::HashMapNew
-            | Self::HashMapWithCapacity
             | Self::HashMapReserve
             | Self::HashMapInsert
             | Self::HashMapClear => ContextNeeds::empty(),
+            Self::HashMapNew | Self::HashMapWithCapacity => ContextNeeds::HASHER,
             Self::IterCollect => ContextNeeds::ELEM_LAYOUT
                 .union(ContextNeeds::COLLECT_TARGET)
-                .union(ContextNeeds::IN_PLACE),
-            Self::VecFromIter | Self::StringFromIter | Self::HashMapFromIter => {
+                .union(ContextNeeds::IN_PLACE)
+                .union(ContextNeeds::HASHER),
+            Self::VecFromIter | Self::StringFromIter => {
                 ContextNeeds::ELEM_LAYOUT.union(ContextNeeds::IN_PLACE)
             }
+            Self::HashMapFromIter => ContextNeeds::ELEM_LAYOUT
+                .union(ContextNeeds::IN_PLACE)
+                .union(ContextNeeds::HASHER),
             Self::DequeNew
             | Self::DequeWithCapacity
             | Self::DequePush
@@ -262,7 +271,7 @@ fn rehash_grow(companion: CompanionKind) -> SemanticModelSummary {
         "hashbrown::raw::RawTableInner::prepare_resize",
         "allocator::allocate",
     ])
-    .frees_old_buffer()
+    .frees_buffer()
     .with_companion(companion)
 }
 
@@ -287,7 +296,8 @@ fn collect(
         return summary;
     }
     summary
-        .frees_old_buffer()
+        .frees_buffer()
+        .with_hasher_of(call.ctx)
         .with_companion(CompanionKind::HashKey { eq: true })
 }
 

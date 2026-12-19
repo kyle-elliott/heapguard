@@ -217,7 +217,7 @@ fn push_items(out: &mut SmallVec<[DefId; 2]>, items: impl Iterator<Item = DefId>
 
 /// The primitive type that a first segment names: its name, `slice` for `[T]`, `array` for
 /// `[T; N]`.
-fn primitive(name: &str) -> Option<SimplifiedType> {
+pub(crate) fn primitive(name: &str) -> Option<SimplifiedType> {
     Some(match name {
         "str" => SimplifiedType::Str,
         "slice" => SimplifiedType::Slice,

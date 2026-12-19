@@ -30,6 +30,9 @@ pub(crate) fn call_type_context<'tcx>(
     if needs.contains(ContextNeeds::BUFFER_MOVE) {
         ctx.zero_alloc_buffer_move = is_zero_alloc_string_from(tcx, instance);
     }
+    if needs.contains(ContextNeeds::HASHER) {
+        ctx.builds_random_state = builds_random_state(tcx, instance);
+    }
     // `Iterator::collect::<B>`: the target `B`, and for a `Vec` the layout of its element.
     if needs.contains(ContextNeeds::COLLECT_TARGET)
         && tcx.is_diagnostic_item(sym::iterator_collect_fn, instance.def_id())
@@ -97,6 +100,32 @@ fn populate_elem_layout<'tcx>(
         printer.write_ty(elem_ty, &mut name);
         ctx.elem_type_name = Some(name);
     }
+}
+
+/// Whether `instance` returns a `HashMap` or a `HashSet` whose hasher is a `RandomState` that it
+/// takes from no argument: one that it builds (`new`, `default`, `from_iter`, `collect`), not one
+/// that the caller passes (`with_hasher`).
+fn builds_random_state<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
+    let sig = instantiated_fn_sig(tcx, instance);
+    let TyKind::Adt(table, table_args) = sig.output().kind() else {
+        return false;
+    };
+    let hasher_index = if tcx.is_diagnostic_item(sym::HashMap, table.did()) {
+        2
+    } else if tcx.is_diagnostic_item(sym::HashSet, table.did()) {
+        1
+    } else {
+        return false;
+    };
+    let Some(hasher) = table_args.types().nth(hasher_index) else {
+        return false;
+    };
+    let TyKind::Adt(hasher_adt, _) = hasher.kind() else {
+        return false;
+    };
+    tcx.crate_name(hasher_adt.did().krate) == sym::std
+        && tcx.item_name(hasher_adt.did()).as_str() == "RandomState"
+        && !sig.inputs().contains(&hasher)
 }
 
 /// Whether `adt_did` is `String`.
