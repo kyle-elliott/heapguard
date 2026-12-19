@@ -14,7 +14,7 @@ use crate::models::call_type_context;
 use crate::rules::RuleCallee;
 use crate::rustc_util::{SysrootCrate, apply_cached_summary};
 use crate::span::to_source_span;
-use heapguard_analysis::{InstanceId, NameId, NodeId};
+use heapguard_analysis::{FrameName, InstanceId, LocalExtendedFact, NameId, NodeId, WitnessFrame};
 use heapguard_models::{
     AllocatorTerminal, CEffect, CFunction, CallTypeContext, EffectSummary, ExtendedEffects, Model,
     ModelLookup, SemanticModel,
@@ -273,6 +273,26 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         node.is_polymorphic = callee.instance.args.has_non_region_param();
         node.local_extended = callee.extended;
         node.is_cold = is_cold;
+        if let Some(CFunction {
+            effect: CEffect::ForeignAllocator(allocator),
+            ..
+        }) = callee.c_function
+        {
+            // The witness of the allocation ends in the allocator that the function allocates
+            // from.
+            let frame = FrameName::Fn(
+                self.graph
+                    .names
+                    .intern_owned(&format!("{allocator} (foreign allocator)")),
+            );
+            self.graph.node_mut(node_id).local_extended_facts = vec![LocalExtendedFact {
+                effect: ExtendedEffects::FOREIGN_ALLOC,
+                head_span: None,
+                witness_tail: vec![WitnessFrame::named(frame)],
+                call_edges: 0,
+                cold: false,
+            }];
+        }
         node_id
     }
 

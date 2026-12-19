@@ -27,7 +27,7 @@ use heapguard_analysis::{ConditionKind, NameRenderer, NodeId};
 use heapguard_report::{
     CrateId, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
     ProjectedDiagnostic, ReportNodes, SELF_CHECK_ENV, SUMMARY_OPTIONS_ENV, WorkspaceChaIndex,
-    project_site, project_unknown_site, select_diagnostic_sites,
+    project_extended_site, project_site, project_unknown_site, select_diagnostic_sites,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, SummarySources, project_to_user_span};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
@@ -337,14 +337,20 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 else {
                     continue;
                 };
-                let free = function.is_allocation_free(filter.ignore_cold);
-                let free_if_conditions =
-                    !free && function.is_allocation_free_if_conditions(filter.ignore_cold);
+                // An allocation of a foreign allocator fails the check under
+                // `--deny-foreign-alloc`.
+                let denied =
+                    |function: &FunctionEffects<'_>| filter.denies(function.extended_effects);
+                let free = function.is_allocation_free(filter.ignore_cold) && !denied(&function);
+                let free_if_conditions = !free
+                    && function.is_allocation_free_if_conditions(filter.ignore_cold)
+                    && !denied(&function);
                 // A generic function that is allocation-free under its conditions fails through
                 // the first instance in the crate that is not allocation-free.
                 let failing_instance = if free_if_conditions {
-                    crate_instances(&analysis, node_id)
-                        .find(|(_, instance)| !instance.is_allocation_free(filter.ignore_cold))
+                    crate_instances(&analysis, node_id).find(|(_, instance)| {
+                        !instance.is_allocation_free(filter.ignore_cold) || denied(instance)
+                    })
                 } else {
                     None
                 };
@@ -378,12 +384,23 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                             && function.primary_site.is_some_and(|site| site.cold)
                     });
                     let witnesses = &analysis.result.witnesses;
-                    let site = match (hot_unknown, function.primary_site) {
-                        (Some(unknown), _) => {
+                    // A function that fails through its foreign allocation alone shows its path
+                    // to the allocator.
+                    let foreign = if function.is_allocation_free(filter.ignore_cold) {
+                        function
+                            .extended_sites
+                            .iter()
+                            .find(|site| filter.denies(site.effect))
+                    } else {
+                        None
+                    };
+                    let site = match (foreign, hot_unknown, function.primary_site) {
+                        (Some(site), _, _) => Some(project_extended_site(site, witnesses, &names)),
+                        (None, Some(unknown), _) => {
                             Some(project_unknown_site(unknown, witnesses, &names))
                         }
-                        (None, Some(site)) => Some(project_site(site, witnesses, &names)),
-                        (None, None) => function
+                        (None, None, Some(site)) => Some(project_site(site, witnesses, &names)),
+                        (None, None, None) => function
                             .unknown_site
                             .map(|unknown| project_unknown_site(unknown, witnesses, &names)),
                     };

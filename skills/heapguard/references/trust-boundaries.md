@@ -53,7 +53,7 @@ binding crate or in any other (`errno`'s `errno_location`, linked to `__errno_lo
   is the heap heapguard reports on.
 - Python's allocator (`PyTuple_New`, `PyLong_FromLong`, `PyList_Append`, `PyTuple_Size`): complete,
   no heap allocation, and the `FOREIGN_ALLOC` extended effect. Assertions pass on it unless
-  `--deny-foreign-alloc`. Only for Python 3.12 and later, where `pyo3-ffi` declares
+  `--deny-foreign-alloc`, whose failure shows the path to the allocator. Only for Python 3.12 and later, where `pyo3-ffi` declares
   `PyErr_GetRaisedException` (not an `abi3` build for an older version): before 3.12 such an
   allocation may run the garbage collector's finalizers, so the call stays unknown.
 

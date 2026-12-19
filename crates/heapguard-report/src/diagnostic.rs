@@ -3,8 +3,8 @@
 
 use crate::config::DiagnosticFilter;
 use heapguard_analysis::{
-    AllocationSite, AnalysisResult, CallEdge, CallGraph, NameRenderer, NodeId, UnknownSite,
-    Witness, WitnessStore, site_priority,
+    AllocationSite, AnalysisResult, CallEdge, CallGraph, ExtendedSite, NameRenderer, NodeId,
+    UnknownSite, Witness, WitnessStore, site_priority,
 };
 use heapguard_models::{AbstractPredicate, AbstractSize, AllocationKind};
 use rustc_hash::FxHashMap;
@@ -407,6 +407,26 @@ pub fn project_site(
         witness_tree,
         condition: condition_note,
         size: size_note,
+        call_edges: site.call_edges,
+        cold: site.cold,
+    }
+}
+
+/// The diagnostic of `site`, the witness of an extended effect that an allocation-free
+/// assertion denies (`--deny-foreign-alloc` and an allocation of a foreign allocator). Its lint is
+/// the allocation-free assertion's, so its category stands for an allocation.
+#[must_use]
+pub fn project_extended_site(
+    site: &ExtendedSite,
+    witnesses: &WitnessStore,
+    names: &NameRenderer<'_>,
+) -> ProjectedDiagnostic {
+    ProjectedDiagnostic {
+        category: LintCategory::HeapAllocation,
+        headline: "Foreign allocation".to_owned(),
+        witness_tree: render_witness_tree(witnesses.get(site.witness), names),
+        condition: None,
+        size: None,
         call_edges: site.call_edges,
         cold: site.cold,
     }

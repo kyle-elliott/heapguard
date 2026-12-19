@@ -153,6 +153,15 @@ pub fn contracts_phrase(contracts: &[Contract]) -> String {
     phrase
 }
 
+/// The title of the witness of a witnessed extended effect on the effect card.
+fn extended_effect_title(effect: ExtendedEffects) -> &'static str {
+    if effect == ExtendedEffects::FOREIGN_ALLOC {
+        "Foreign allocation"
+    } else {
+        "Extended effect"
+    }
+}
+
 /// Render the full per-function effect summary card of `func`, a function of the crate that
 /// `crate_label` names ([`WorkspaceReport::crate_label`]):
 ///
@@ -315,6 +324,29 @@ pub fn render_effect_card(crate_label: &str, func: &FunctionReportEntry) -> Stri
             true,
             unknown.frames.iter().enumerate().map(|(idx, frame)| {
                 let loc = unknown.locations.get(idx).and_then(|l| l.as_deref());
+                (frame.as_str(), None, loc)
+            }),
+        );
+    }
+
+    for witness in &func.extended_witnesses {
+        let cold = if witness.cold {
+            " (cold paths only)"
+        } else {
+            ""
+        };
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{} witness{cold}:",
+            extended_effect_title(witness.effect)
+        );
+        write_witness_tree_lines(
+            &mut out,
+            4,
+            true,
+            witness.frames.iter().enumerate().map(|(idx, frame)| {
+                let loc = witness.locations.get(idx).and_then(|l| l.as_deref());
                 (frame.as_str(), None, loc)
             }),
         );

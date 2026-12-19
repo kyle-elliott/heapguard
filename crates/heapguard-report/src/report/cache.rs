@@ -278,6 +278,10 @@ pub struct CachedFunctionSummary {
     /// elsewhere (to a known allocation); `None` when the primary witness is that path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown: Option<CachedUnknown>,
+    /// The shortest path to a call of each witnessed effect of `extended_effects` (an allocation
+    /// of a foreign allocator), which a crate that calls the function continues.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extended_witnesses: Vec<CachedExtendedWitness>,
     /// The conditions of a polymorphic body (a summary under [`InstanceId::of_item`]), over the
     /// generic parameters of its function: a caller instantiates them with the arguments of its
     /// instance. `effects` are the effects of the function when none of them allocates or is
@@ -411,6 +415,32 @@ impl CachedUnknown {
     }
 }
 
+/// The shortest path of a summary to a call of one of its witnessed extended effects
+/// ([`CachedFunctionSummary::extended_witnesses`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedExtendedWitness {
+    /// The effect, one flag (`FOREIGN_ALLOC`).
+    pub effect: ExtendedEffects,
+    /// The frames of the path.
+    pub witness_frames: Vec<String>,
+    /// The source location (`file:line:col`) of each frame of `witness_frames`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_locations: Vec<Option<String>>,
+    /// The call edges between the function and the call.
+    pub call_edges: usize,
+    /// True if the path runs only on the way to a panic or an `Err` return, or in a `#[cold]`
+    /// function.
+    pub cold: bool,
+}
+
+impl CachedExtendedWitness {
+    /// The path to splice below the frame of the function in a crate that calls it, its names in
+    /// `names` (see [`CachedFunctionSummary::witness_tail`]).
+    pub fn witness_tail(&self, names: &mut NameStore) -> (Option<SourceSpan>, Vec<WitnessFrame>) {
+        witness_tail(&self.witness_frames, &self.witness_locations, names)
+    }
+}
+
 impl CachedFunctionSummary {
     /// The ids of the contracts that the summary rests on in the graph of the reading crate,
     /// whose contracts are `table`: those of its run, else added to it.
@@ -462,6 +492,21 @@ impl CachedFunctionSummary {
                     cold: unknown.cold,
                 }
             });
+        let extended_witnesses = sum
+            .extended_sites
+            .iter()
+            .map(|site| {
+                let (witness_frames, witness_locations) =
+                    witness_entries(witnesses.get(site.witness), names);
+                CachedExtendedWitness {
+                    effect: site.effect,
+                    witness_frames,
+                    witness_locations,
+                    call_edges: site.call_edges,
+                    cold: site.cold,
+                }
+            })
+            .collect();
         let mut cached = Self {
             effects: sum.effects,
             hot_effects: Some(sum.hot_effects),
@@ -471,6 +516,7 @@ impl CachedFunctionSummary {
             call_edges,
             predicate,
             unknown,
+            extended_witnesses,
             conditions: Vec::new(),
             condition_paths: Vec::new(),
             contracts: sum

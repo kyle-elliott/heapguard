@@ -24,8 +24,8 @@ pub use contract::ContractViolation;
 pub use crate_id::{CrateId, TargetKind};
 #[doc(inline)]
 pub use diagnostic::{
-    COLD_PATH_NOTE, LintCategory, ProjectedDiagnostic, project_site, project_unknown_site,
-    render_witness_tree, select_diagnostic_sites,
+    COLD_PATH_NOTE, LintCategory, ProjectedDiagnostic, project_extended_site, project_site,
+    project_unknown_site, render_witness_tree, select_diagnostic_sites,
 };
 #[doc(inline)]
 pub use diff::{
@@ -37,11 +37,11 @@ pub use json::JsonFileError;
 #[doc(inline)]
 pub use report::{
     CachedCondition, CachedConditionPath, CachedConditionSite, CachedConditions,
-    CachedFunctionSummary, CachedUnknown, CrateReport, CrateSummaryCache, ExprReportEntry,
-    FunctionEffects, FunctionMatch, FunctionReportEntry, MAX_CACHED_CONDITION_FRAMES,
-    MAX_WORKSPACE_CHA_TARGETS, ReportCondition, ReportKeys, ReportNodes, RuleFlag, RuleMatches,
-    TraitImplSummary, UnknownWitness, UnresolvedTraitMethod, WorkspaceChaIndex, WorkspaceReport,
-    normalize_path_text, open_trait_matches, spell_type_text,
+    CachedExtendedWitness, CachedFunctionSummary, CachedUnknown, CrateReport, CrateSummaryCache,
+    ExprReportEntry, ExtendedWitness, FunctionEffects, FunctionMatch, FunctionReportEntry,
+    MAX_CACHED_CONDITION_FRAMES, MAX_WORKSPACE_CHA_TARGETS, ReportCondition, ReportKeys,
+    ReportNodes, RuleFlag, RuleMatches, TraitImplSummary, UnknownWitness, UnresolvedTraitMethod,
+    WorkspaceChaIndex, WorkspaceReport, normalize_path_text, open_trait_matches, spell_type_text,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
@@ -178,6 +178,7 @@ decode_instruction()
                 None,
             ]),
             unknown_witness: None,
+            extended_witnesses: Vec::new(),
             conditions: Vec::new(),
             contracts: ["log::Log::log=alloc-free", "std::io::Write=may-allocate"]
                 .map(|text| Contract::parse(text).unwrap())
@@ -325,6 +326,7 @@ decode_instruction()
             primary_witness: None,
             primary_witness_locations: None,
             unknown_witness: None,
+            extended_witnesses: Vec::new(),
             conditions: vec![
                 ReportCondition {
                     text: "drop(T)".into(),
@@ -444,6 +446,7 @@ decode_instruction()
                 condition_paths: Vec::new(),
                 contracts: Vec::new(),
                 unknown: None,
+                extended_witnesses: Vec::new(),
             },
         };
         c1.trait_impls.insert(sink, vec![fast_codec.clone()]);
@@ -476,6 +479,7 @@ decode_instruction()
                     condition_paths: Vec::new(),
                     contracts: Vec::new(),
                     unknown: None,
+                    extended_witnesses: Vec::new(),
                 },
             }],
         );
@@ -573,6 +577,7 @@ decode_instruction()
             },
             primary_witness_locations: None,
             unknown_witness: None,
+            extended_witnesses: Vec::new(),
             conditions: Vec::new(),
             contracts: Vec::new(),
             generic_item: None,
@@ -658,6 +663,7 @@ decode_instruction()
             primary_witness: None,
             primary_witness_locations: None,
             unknown_witness: None,
+            extended_witnesses: Vec::new(),
             conditions: Vec::new(),
             contracts: Vec::new(),
             generic_item: None,
@@ -822,6 +828,7 @@ decode_instruction()
             primary_witness: None,
             primary_witness_locations: None,
             unknown_witness: None,
+            extended_witnesses: Vec::new(),
             conditions: Vec::new(),
             contracts: Vec::new(),
             generic_item: None,

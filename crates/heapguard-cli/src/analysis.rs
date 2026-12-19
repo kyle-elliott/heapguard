@@ -522,6 +522,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         skip_derive_macros: !common.include_derives,
         ignore_cold: filter.ignore_cold,
         no_unknown: filter.no_unknown,
+        deny_foreign_alloc: filter.deny_foreign_alloc,
         quiet: output == CompilerOutput::Quiet,
         custom_allocators: common.custom_allocators.clone(),
         assume_alloc_free: common.assume_alloc_free.clone(),

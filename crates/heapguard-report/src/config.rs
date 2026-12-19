@@ -4,6 +4,7 @@ use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::LintCategory;
 use crate::json;
 use heapguard_analysis::Contract;
+use heapguard_models::ExtendedEffects;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
@@ -167,7 +168,8 @@ const ENV_VAR_NAMES: [&str; ENV_VARS.len()] = {
 /// leak into a CLI run.
 pub const LEGACY_ENV_VARS: &[&str] = &ENV_VAR_NAMES;
 
-/// Filter controlling which diagnostics and cold effects are excluded from output and gates.
+/// Filter controlling which diagnostics and cold effects are excluded from output and gates, and
+/// what else the allocation-free assertions deny.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiagnosticFilter {
@@ -175,9 +177,20 @@ pub struct DiagnosticFilter {
     pub ignore_cold: bool,
     /// Exclude `heap_unknown_effect` diagnostics.
     pub no_unknown: bool,
+    /// An allocation-free assertion also fails on an allocation of a foreign allocator
+    /// (`--deny-foreign-alloc`).
+    pub deny_foreign_alloc: bool,
 }
 
 impl DiagnosticFilter {
+    /// Returns true if an allocation-free assertion fails on the extended effects `extended` of a
+    /// function that is allocation-free: an allocation of a foreign allocator under
+    /// `deny_foreign_alloc`.
+    #[must_use]
+    pub const fn denies(self, extended: ExtendedEffects) -> bool {
+        self.deny_foreign_alloc && extended.contains(ExtendedEffects::FOREIGN_ALLOC)
+    }
+
     /// Returns true if a diagnostic with `category` and `cold` should be kept.
     #[must_use]
     pub const fn allows(self, category: LintCategory, cold: bool) -> bool {
@@ -213,6 +226,9 @@ pub struct LintRunConfig {
     pub ignore_cold: bool,
     /// Suppress `heap_unknown_effect` diagnostics.
     pub no_unknown: bool,
+    /// An in-source allocation-free marker also fails on an allocation of a foreign allocator
+    /// (`--deny-foreign-alloc`).
+    pub deny_foreign_alloc: bool,
     /// Emit no rustc diagnostics (`--format json|sarif` and the commands that print none).
     pub quiet: bool,
     /// The user's allocator functions.
@@ -256,6 +272,7 @@ impl Default for LintRunConfig {
             skip_derive_macros: true,
             ignore_cold: false,
             no_unknown: false,
+            deny_foreign_alloc: false,
             quiet: false,
             custom_allocators: Vec::new(),
             assume_alloc_free: Vec::new(),
@@ -323,12 +340,14 @@ impl LintRunConfig {
         .to_string()
     }
 
-    /// The diagnostic filter corresponding to `ignore_cold` and `no_unknown`.
+    /// The diagnostic filter corresponding to `ignore_cold`, `no_unknown` and
+    /// `deny_foreign_alloc`.
     #[must_use]
     pub const fn filter(&self) -> DiagnosticFilter {
         DiagnosticFilter {
             ignore_cold: self.ignore_cold,
             no_unknown: self.no_unknown,
+            deny_foreign_alloc: self.deny_foreign_alloc,
         }
     }
 
