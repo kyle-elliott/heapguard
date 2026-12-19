@@ -16,8 +16,9 @@ only when the user asks.
 
 ## Names
 
-- The whole path as `display_name` shows it, without the crate name: `ring::Ring::push`,
-  `<dataflow::worklist::Worklist as dataflow::worklist::Queue>::push`.
+- The whole path as the report's `key` shows it, without the crate name: `ring::Ring::push`,
+  `<dataflow::worklist::Worklist as dataflow::worklist::Queue>::push`. Whitespace and lifetimes
+  do not matter (`Parser::<'a>::next` names `Parser::next`).
 - A crate name in front limits it to the crates of that name: `x86_decoder::<...>::flow`. Two
   workspace members with one `[lib] name` are both checked.
 - Generic arguments are optional: `Disassembler::decode_at` names
@@ -26,7 +27,7 @@ only when the user asks.
   `Instruction::operands_at_length`. A name that matches nothing fails the check with
   `matched no functions`.
 - Find the exact name with `cargo heapguard inspect '<substring>' --mode deep -p <package>`, which
-  prints the crate and the full path of each match, or with jq on `display_name`.
+  prints the crate and the full path of each match, or with jq on `key`.
 
 ## Reading a failure
 

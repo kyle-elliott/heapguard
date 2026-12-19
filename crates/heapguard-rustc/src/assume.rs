@@ -1,71 +1,57 @@
 //! The rules of `--assume-alloc-free`: functions, generic instances and call sites that the user
 //! trusts not to allocate (kyle-elliott/heapguard#6).
 //!
-//! A rule is a callee with an optional site after `@`:
+//! A rule is a callee ([`RulePath`]) with an optional site after `@`:
 //!
-//! - `path::to::function` trusts every instance of the function. The path matches the full path
-//!   or a suffix of it that starts after `::`; generic arguments do not take part.
+//! - `path::to::function` trusts every instance of the function: its canonical path, or another
+//!   path of it ([`crate::rules`]), ends with the rule after a `::`.
 //! - A callee with generic arguments, such as
 //!   `<std::slice::Iter<u8> as std::iter::Iterator>::collect::<std::vec::Vec<u8>>`, trusts that
-//!   one instance: it matches the name of the instance in witnesses, or a suffix of it that starts
-//!   after `::`, both without whitespace; lifetimes in the rule do not take part
-//!   ([`normalize_path_text`]).
+//!   one instance: it matches the canonical path of the instance, or a suffix of it that starts
+//!   after `::`.
 //! - `callee@caller::path` trusts the calls of `callee` that `caller::path` makes itself.
 //! - `callee@file.rs:LINE` trusts the calls of `callee` whose expression spans line `LINE` of a
 //!   file whose path ends with `file.rs`.
+//!
+//! Each rule counts its matches in the crate: the callees and the call sites that it trusts.
 
-use heapguard_models::{normalize_def_path, normalize_def_path_cow, path_ends_with};
-use heapguard_report::normalize_path_text;
-use std::borrow::Cow;
+use crate::identity::CanonicalPrinter;
+use crate::rules::{CalleeNames, RuleBuckets, RuleCallee, RulePath, path_ends_with};
+use heapguard_report::{RuleFlag, RuleMatches, normalize_path_text};
+use rustc_hir::def_id::DefId;
+use rustc_middle::ty::TyCtxt;
+use std::cell::Cell;
 
 /// The rules of one analysis.
 #[derive(Debug, Default)]
 pub(crate) struct AssumeRules {
-    /// The rules without a site.
-    callees: Vec<Callee>,
-    /// The rules of call sites.
-    sites: Vec<SiteRule>,
+    /// Every rule, in the order of the configuration.
+    rules: Vec<Rule>,
+    /// The rules without a site, by the name of their callee.
+    callees: RuleBuckets,
+    /// The rules of call sites, by the name of their callee.
+    sites: RuleBuckets,
+    /// Some site rule names a line.
+    has_line_rules: bool,
 }
 
-/// The names of a callee that rules match.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CalleeNames<'a> {
-    /// The path of the function, as the models name it.
-    pub(crate) def_path: &'a str,
-    /// The crate-qualified definition path of the function.
-    pub(crate) cache_key: &'a str,
-    /// The name of the instance in witnesses, with its generic arguments.
-    pub(crate) display: &'a str,
-    /// The link symbol, for a foreign function.
-    pub(crate) link_symbol: Option<&'a str>,
-}
-
-/// A call site that site rules match.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Site<'a> {
-    /// The path of the calling function.
-    pub(crate) caller_path: &'a str,
-    /// The name of the calling instance in witnesses.
-    pub(crate) caller_display: &'a str,
-    /// The file of the call.
-    pub(crate) file: &'a str,
-    /// The first and the last line of the call expression.
-    pub(crate) lines: (u32, u32),
-}
-
-/// What a rule trusts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Callee {
-    /// Every instance of a function, by its normalized path.
-    Path(String),
-    /// One instance, by its name without whitespace.
-    Instance(String),
+/// One rule.
+#[derive(Debug)]
+struct Rule {
+    /// The rule as the user wrote it.
+    text: String,
+    /// The callee that it trusts.
+    callee: RulePath,
+    /// Where it trusts the calls, when it names a site.
+    site: Option<SiteFilter>,
+    /// The callees and call sites that it trusted.
+    matches: Cell<u32>,
 }
 
 /// Where a site rule applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SiteFilter {
-    /// The calls that a function makes, by its normalized path.
+    /// The calls that a function makes, by its path without whitespace.
     Caller(String),
     /// The calls that span a line of a file.
     Line {
@@ -76,13 +62,15 @@ enum SiteFilter {
     },
 }
 
-/// A rule of call sites.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SiteRule {
-    callee: Callee,
-    site: SiteFilter,
-    /// The rule as the user wrote it, for the reason of the refinement.
-    text: String,
+/// A call site that site rules match.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Site<'a> {
+    /// The item of the calling function.
+    pub(crate) caller: DefId,
+    /// The file of the call.
+    pub(crate) file: &'a str,
+    /// The first and the last line of the call expression.
+    pub(crate) lines: (u32, u32),
 }
 
 impl AssumeRules {
@@ -93,16 +81,21 @@ impl AssumeRules {
             if pattern.is_empty() {
                 continue;
             }
-            match pattern.rsplit_once('@') {
+            let (callee, site) = match pattern.rsplit_once('@') {
                 Some((callee, site)) if !callee.trim().is_empty() && !site.trim().is_empty() => {
-                    rules.sites.push(SiteRule {
-                        callee: Callee::parse(callee),
-                        site: SiteFilter::parse(site.trim()),
-                        text: pattern.to_owned(),
-                    });
+                    (callee, Some(SiteFilter::parse(site.trim())))
                 }
-                _ => rules.callees.push(Callee::parse(pattern)),
+                _ => (pattern, None),
+            };
+            let callee = RulePath::parse(callee);
+            let index = rules.rules.len();
+            if let Some(site) = &site {
+                rules.has_line_rules |= matches!(site, SiteFilter::Line { .. });
+                rules.sites.insert(callee.name(), index);
+            } else {
+                rules.callees.insert(callee.name(), index);
             }
+            rules.rules.push(Rule::new(pattern, callee, site));
         }
         rules
     }
@@ -119,137 +112,106 @@ impl AssumeRules {
 
     /// Some site rule names a line.
     pub(crate) fn has_line_rules(&self) -> bool {
-        self.sites
-            .iter()
-            .any(|rule| matches!(rule.site, SiteFilter::Line { .. }))
+        self.has_line_rules
     }
 
-    /// A rule without a site trusts every call of the callee.
-    pub(crate) fn trusts_callee(&self, callee: &CalleeNames<'_>) -> bool {
-        if self.callees.is_empty() {
-            return false;
-        }
-        let mut prepared = PreparedCallee::new(callee);
-        self.callees.iter().any(|rule| rule.matches(&mut prepared))
-    }
-
-    /// The first site rule that trusts the call of `callee` at `site`.
-    pub(crate) fn site_rule(&self, callee: &CalleeNames<'_>, site: &Site<'_>) -> Option<&str> {
-        if self.sites.is_empty() {
-            return None;
-        }
-        let mut prepared_callee = PreparedCallee::new(callee);
-        let mut prepared_site = PreparedSite::new(site);
-        self.sites
-            .iter()
-            .find(|rule| {
-                rule.callee.matches(&mut prepared_callee) && rule.site.matches(&mut prepared_site)
-            })
-            .map(|rule| rule.text.as_str())
-    }
-}
-
-/// Lazily normalized callee names reused across all rules for one call.
-struct PreparedCallee<'a> {
-    raw: &'a CalleeNames<'a>,
-    norm_def_path: Option<Cow<'a, str>>,
-    norm_cache_key: Option<Cow<'a, str>>,
-    compact_display: Option<String>,
-}
-
-impl<'a> PreparedCallee<'a> {
-    fn new(raw: &'a CalleeNames<'a>) -> Self {
-        Self {
-            raw,
-            norm_def_path: None,
-            norm_cache_key: None,
-            compact_display: None,
-        }
-    }
-
-    fn matches_path(&mut self, path: &str) -> bool {
-        let def_path = self
-            .norm_def_path
-            .get_or_insert_with(|| normalize_def_path_cow(self.raw.def_path));
-        if path_ends_with(def_path, path) {
-            return true;
-        }
-        let cache_key = self
-            .norm_cache_key
-            .get_or_insert_with(|| normalize_def_path_cow(self.raw.cache_key));
-        path_ends_with(cache_key, path) || self.raw.link_symbol == Some(path)
-    }
-
-    fn matches_instance(&mut self, name: &str) -> bool {
-        let display = self
-            .compact_display
-            .get_or_insert_with(|| compact(self.raw.display));
-        path_ends_with(display, name)
-    }
-}
-
-/// Lazily normalized call-site strings reused across all site rules for one call.
-struct PreparedSite<'a> {
-    raw: &'a Site<'a>,
-    norm_caller_path: Option<Cow<'a, str>>,
-    norm_caller_display: Option<Cow<'a, str>>,
-    slash_file: Option<Cow<'a, str>>,
-}
-
-impl<'a> PreparedSite<'a> {
-    fn new(raw: &'a Site<'a>) -> Self {
-        Self {
-            raw,
-            norm_caller_path: None,
-            norm_caller_display: None,
-            slash_file: None,
-        }
-    }
-
-    fn matches_caller(&mut self, path: &str) -> bool {
-        let caller_path = self
-            .norm_caller_path
-            .get_or_insert_with(|| normalize_def_path_cow(self.raw.caller_path));
-        if path_ends_with(caller_path, path) {
-            return true;
-        }
-        let caller_display = self
-            .norm_caller_display
-            .get_or_insert_with(|| normalize_def_path_cow(self.raw.caller_display));
-        path_ends_with(caller_display, path)
-    }
-
-    fn matches_file(&mut self, file: &str) -> bool {
-        let path = self.slash_file.get_or_insert_with(|| {
-            if self.raw.file.contains('\\') {
-                Cow::Owned(self.raw.file.replace('\\', "/"))
-            } else {
-                Cow::Borrowed(self.raw.file)
+    /// Whether a rule without a site trusts every call of `callee`; each such rule counts it.
+    pub(crate) fn trusts_callee<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        printer: &CanonicalPrinter<'tcx>,
+        callee: RuleCallee<'tcx>,
+    ) -> bool {
+        let mut names: Option<CalleeNames<'_, 'tcx>> = None;
+        let mut trusted = false;
+        for index in self.callees.of(tcx, callee.def_id, callee.link_symbol) {
+            let names = names.get_or_insert_with(|| CalleeNames::new(tcx, printer, callee));
+            let rule = &self.rules[index];
+            if rule.callee.matches(names) {
+                rule.count();
+                trusted = true;
             }
-        });
-        ends_with_file(path, file)
+        }
+        trusted
+    }
+
+    /// The first site rule that trusts the call of one of `callees` (the callee of the call by
+    /// each of its names) at `site`; it counts the call.
+    pub(crate) fn site_rule<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        printer: &CanonicalPrinter<'tcx>,
+        callees: &[RuleCallee<'tcx>],
+        site: &Site<'_>,
+    ) -> Option<&str> {
+        let mut caller: Option<CalleeNames<'_, 'tcx>> = None;
+        for &callee in callees {
+            let mut names: Option<CalleeNames<'_, 'tcx>> = None;
+            for index in self.sites.of(tcx, callee.def_id, callee.link_symbol) {
+                let rule = &self.rules[index];
+                let names = names.get_or_insert_with(|| CalleeNames::new(tcx, printer, callee));
+                if !rule.callee.matches(names) {
+                    continue;
+                }
+                let at_site = match rule.site.as_ref() {
+                    Some(SiteFilter::Caller(path)) => {
+                        let caller = caller.get_or_insert_with(|| {
+                            CalleeNames::new(
+                                tcx,
+                                printer,
+                                RuleCallee {
+                                    def_id: site.caller,
+                                    instance: None,
+                                    link_symbol: None,
+                                },
+                            )
+                        });
+                        caller.paths().iter().any(|name| path_ends_with(name, path))
+                    }
+                    Some(SiteFilter::Line { file, line }) => {
+                        (site.lines.0..=site.lines.1).contains(line)
+                            && ends_with_file(site.file, file)
+                    }
+                    None => false,
+                };
+                if at_site {
+                    rule.count();
+                    return Some(&rule.text);
+                }
+            }
+        }
+        None
+    }
+
+    /// How often each rule matched, in the order of the configuration.
+    pub(crate) fn match_counts(&self) -> impl Iterator<Item = RuleMatches> {
+        self.rules.iter().map(|rule| RuleMatches {
+            flag: RuleFlag::AssumeAllocFree,
+            rule: rule.text.clone(),
+            matches: rule.matches.get(),
+        })
     }
 }
 
-impl Callee {
-    fn parse(text: &str) -> Self {
-        let compact = compact(text);
-        if compact.contains('<') {
-            Self::Instance(normalize_path_text(text))
-        } else {
-            Self::Path(normalize_def_path(&compact))
+impl Rule {
+    /// The rule `text`, which trusts `callee` at `site`, without a match yet.
+    fn new(text: &str, callee: RulePath, site: Option<SiteFilter>) -> Self {
+        Self {
+            text: text.to_owned(),
+            callee,
+            site,
+            matches: Cell::new(0),
         }
     }
 
-    fn matches(&self, callee: &mut PreparedCallee<'_>) -> bool {
-        match self {
-            Self::Path(path) => callee.matches_path(path),
-            Self::Instance(name) => callee.matches_instance(name),
-        }
+    /// Counts a match.
+    fn count(&self) {
+        self.matches.set(self.matches.get().saturating_add(1));
     }
 }
 
 impl SiteFilter {
+    /// The site of `text`: `file.rs:LINE`, else the path of a caller.
     fn parse(text: &str) -> Self {
         if let Some((file, line)) = text.rsplit_once(':')
             && !file.is_empty()
@@ -261,94 +223,67 @@ impl SiteFilter {
                 line,
             };
         }
-        Self::Caller(normalize_def_path(text))
-    }
-
-    fn matches(&self, site: &mut PreparedSite<'_>) -> bool {
-        match self {
-            Self::Caller(path) => site.matches_caller(path),
-            Self::Line { file, line } => {
-                (site.raw.lines.0..=site.raw.lines.1).contains(line) && site.matches_file(file)
-            }
-        }
+        Self::Caller(normalize_path_text(text))
     }
 }
 
-/// `text` without whitespace.
-fn compact(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-/// `path` is `suffix`, or ends with `/suffix`.
+/// Whether `path`, with `/` or `\` separators, is `suffix` or ends with `/suffix`.
 fn ends_with_file(path: &str, suffix: &str) -> bool {
+    let path = path.replace('\\', "/");
     path.strip_suffix(suffix)
         .is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AssumeRules, CalleeNames, Site};
-
-    const COLLECT: CalleeNames<'static> = CalleeNames {
-        def_path: "core::iter::Iterator::collect",
-        cache_key: "core::iter::traits::iterator::Iterator::collect",
-        display: "<std::slice::Iter<u8> as std::iter::Iterator>::collect::<std::vec::Vec<u8>>",
-        link_symbol: None,
-    };
-
-    const COLLECT_STRING: CalleeNames<'static> = CalleeNames {
-        display: "<std::str::Chars as std::iter::Iterator>::collect::<std::string::String>",
-        ..COLLECT
-    };
-
-    fn site(caller: &'static str, file: &'static str, lines: (u32, u32)) -> Site<'static> {
-        Site {
-            caller_path: caller,
-            caller_display: caller,
-            file,
-            lines,
-        }
-    }
+    use super::{AssumeRules, SiteFilter, ends_with_file};
 
     #[test]
-    fn a_path_trusts_every_instance() {
-        let rules = AssumeRules::new(["Iterator::collect"]);
-        assert!(rules.trusts_callee(&COLLECT));
-        assert!(rules.trusts_callee(&COLLECT_STRING));
-        assert!(!AssumeRules::new(["terator::collect"]).trusts_callee(&COLLECT));
+    fn rules_split_into_callees_and_sites() {
+        rustc_span::create_default_session_globals_then(rules_split);
     }
 
-    #[test]
-    fn generic_arguments_trust_one_instance() {
+    /// The body of [`rules_split_into_callees_and_sites`], which interns the names of the rules.
+    fn rules_split() {
         let rules = AssumeRules::new([
-            "<std::slice::Iter<'_,u8> as std::iter::Iterator>::collect::<std::vec::Vec<u8>>",
+            "Iterator::collect",
+            "collect@src/decode.rs:41",
+            "push@decode::error_arm",
+            "  ",
         ]);
-        assert!(rules.trusts_callee(&COLLECT));
-        assert!(!rules.trusts_callee(&COLLECT_STRING));
-    }
-
-    #[test]
-    fn a_caller_site_trusts_only_the_calls_of_that_caller() {
-        let rules = AssumeRules::new(["Iterator::collect@decode::error_arm"]);
-        assert!(!rules.trusts_callee(&COLLECT));
-        let error_arm = site("my_crate::decode::error_arm", "src/decode.rs", (40, 40));
-        let hot = site("my_crate::decode::hot", "src/decode.rs", (12, 12));
+        assert!(rules.has_callee_rules() && rules.has_site_rules() && rules.has_line_rules());
         assert_eq!(
-            rules.site_rule(&COLLECT, &error_arm),
-            Some("Iterator::collect@decode::error_arm")
+            rules
+                .rules
+                .iter()
+                .map(|rule| rule.site.clone())
+                .collect::<Vec<_>>(),
+            [
+                None,
+                Some(SiteFilter::Line {
+                    file: "src/decode.rs".into(),
+                    line: 41
+                }),
+                Some(SiteFilter::Caller("decode::error_arm".into())),
+            ]
         );
-        assert_eq!(rules.site_rule(&COLLECT, &hot), None);
+        assert_eq!(
+            rules.match_counts().map(|m| m.rule).collect::<Vec<_>>(),
+            [
+                "Iterator::collect",
+                "collect@src/decode.rs:41",
+                "push@decode::error_arm"
+            ]
+        );
     }
 
     #[test]
-    fn a_line_site_trusts_the_calls_that_span_the_line() {
-        let rules = AssumeRules::new(["collect@src/decode.rs:41"]);
-        assert!(rules.has_line_rules());
-        let spanning = site("my_crate::f", r"C:\work\my_crate\src\decode.rs", (40, 42));
-        let before = site("my_crate::f", "src/decode.rs", (38, 40));
-        let other_file = site("my_crate::f", "src/xdecode.rs", (41, 41));
-        assert!(rules.site_rule(&COLLECT, &spanning).is_some());
-        assert!(rules.site_rule(&COLLECT, &before).is_none());
-        assert!(rules.site_rule(&COLLECT, &other_file).is_none());
+    fn a_line_site_names_the_end_of_a_file_path() {
+        assert!(ends_with_file(
+            r"C:\work\my_crate\src\decode.rs",
+            "src/decode.rs"
+        ));
+        assert!(ends_with_file("src/decode.rs", "src/decode.rs"));
+        assert!(!ends_with_file("src/xdecode.rs", "decode.rs"));
     }
 }

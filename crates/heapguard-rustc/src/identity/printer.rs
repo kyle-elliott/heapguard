@@ -26,7 +26,7 @@ use rustc_middle::ty::{self, GenericArg, GenericArgKind, GenericArgs, Ty, TyCtxt
 use rustc_span::hygiene::{AstPass, ExpnKind, MacroKind};
 use rustc_span::sym;
 use smallvec::SmallVec;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -47,6 +47,8 @@ pub(crate) struct CanonicalPrinter<'tcx> {
     /// The mark of each trait impl that takes part in specialization and whose header prints
     /// like that of another impl of its trait: its place among them (`#N`), none for the first.
     specialization_marks: RefCell<FxHashMap<DefId, Option<usize>>>,
+    /// The printer prints definition paths now ([`Self::write_definition_path`]).
+    by_definition: Cell<bool>,
 }
 
 /// The disambiguators of the items of the test harness, by their parent and their segment.
@@ -84,12 +86,14 @@ impl<'tcx> CanonicalPrinter<'tcx> {
             items: RefCell::default(),
             harness: OnceCell::new(),
             specialization_marks: RefCell::default(),
+            by_definition: Cell::new(false),
         }
     }
 
     /// Appends the path of `def_id` without arguments (`std::ops::FnMut::call_mut`).
     pub(crate) fn write_item(&self, def_id: DefId, out: &mut String) {
-        if let Some(path) = self.items.borrow().get(&def_id) {
+        let memo = !self.by_definition.get();
+        if memo && let Some(path) = self.items.borrow().get(&def_id) {
             out.push_str(path);
             return;
         }
@@ -98,8 +102,19 @@ impl<'tcx> CanonicalPrinter<'tcx> {
             Shape::Plain(parent) => self.print_plain(def_id, parent, out),
             _ => self.print_path(def_id, None, out),
         }
-        let path: Rc<str> = Rc::from(&out[from..]);
-        self.items.borrow_mut().insert(def_id, path);
+        if memo {
+            let path: Rc<str> = Rc::from(&out[from..]);
+            self.items.borrow_mut().insert(def_id, path);
+        }
+    }
+
+    /// Appends the definition path of `def_id` without arguments: the path of the modules that
+    /// define the items that it names, never a public path elsewhere (`dep::inner::Foo::make`
+    /// where `dep` re-exports `inner::Foo`).
+    pub(crate) fn write_definition_path(&self, def_id: DefId, out: &mut String) {
+        self.by_definition.set(true);
+        self.write_item(def_id, out);
+        self.by_definition.set(false);
     }
 
     /// Appends the path of the instance of `def_id` with `args` (`std::vec::Vec::<u8>::push`).
@@ -318,6 +333,7 @@ impl<'tcx> CanonicalPrinter<'tcx> {
         let in_module = tcx.def_kind(parent) == DefKind::Mod;
         if in_module
             && !def_id.is_local()
+            && !self.by_definition.get()
             && let Some((segments, hidden)) = self.paths.path(def_id)
         {
             let label = if !hidden && self.spelling.spells_std(def_id.krate, &segments) {

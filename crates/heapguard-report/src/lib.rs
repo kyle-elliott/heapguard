@@ -32,8 +32,9 @@ pub use json::JsonFileError;
 pub use report::{
     CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects,
     FunctionMatch, FunctionReportEntry, MAX_WORKSPACE_CHA_TARGETS, ReportKeys, ReportNodes,
-    TraitImplSummary, UnknownWitness, UnresolvedTraitMethod, WorkspaceChaIndex, WorkspaceReport,
-    checks_through_instances, holds_through_instances, normalize_path_text,
+    RuleFlag, RuleMatches, TraitImplSummary, UnknownWitness, UnresolvedTraitMethod,
+    WorkspaceChaIndex, WorkspaceReport, checks_through_instances, holds_through_instances,
+    normalize_path_text, open_trait_matches,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
@@ -184,6 +185,7 @@ decode_instruction()
             package: "decoder".into(),
             target_kind: TargetKind::Lib,
             is_bin: false,
+            rule_matches: Vec::new(),
             functions: vec![func],
             instances: Vec::new(),
             diagnostics: vec![ExprReportEntry {
@@ -240,6 +242,7 @@ decode_instruction()
             package: "decoder".into(),
             target_kind: TargetKind::Lib,
             is_bin: false,
+            rule_matches: Vec::new(),
             functions: Vec::new(),
             instances: Vec::new(),
             diagnostics: vec![
@@ -365,23 +368,20 @@ decode_instruction()
             }],
         );
 
-        let idx = WorkspaceChaIndex::merge_from_caches(&[core_lib.clone(), c1.clone()], vec![]);
-        assert_eq!(idx.closes(codec, path, path).map(Iterator::count), Some(1));
+        let idx = WorkspaceChaIndex::merge_from_caches(&[core_lib.clone(), c1.clone()], &[]);
+        assert_eq!(idx.closes(codec, path).map(Iterator::count), Some(1));
         // The trait at the same path of the other `core_lib` is not the workspace's: its impls
         // are unknown.
-        assert!(idx.closes(other_codec, path, path).is_none());
+        assert!(idx.closes(other_codec, path).is_none());
         // Non-delegating blanket impl must conservatively decline lookup
         let blanket_path = "core_lib::BlanketTrait::run";
-        assert!(
-            idx.closes(blanket_trait, blanket_path, blanket_path)
-                .is_none()
-        );
+        assert!(idx.closes(blanket_trait, blanket_path).is_none());
         // A trait of a crate outside the workspace stays open: its impls elsewhere are unknown.
         let sink_path = "ext_lib::Sink::put";
-        assert!(idx.closes(sink, sink_path, sink_path).is_none());
+        assert!(idx.closes(sink, sink_path).is_none());
         // A trait method with more impls than the bound stays open.
         let wide_path = "core_lib::Wide::run";
-        assert!(idx.closes(wide, wide_path, wide_path).is_none());
+        assert!(idx.closes(wide, wide_path).is_none());
         // Two workspace members with one `[lib] name`: `plat_b` implements `Codec` as `plat_a`
         // does, at the same path, and another `core_lib` implements its own `Codec`, at the same
         // path as that of `core_lib`. A call closes over both impls of its own trait.
@@ -415,40 +415,25 @@ decode_instruction()
         );
         let idx_twins = WorkspaceChaIndex::merge_from_caches(
             &[core_lib.clone(), c1.clone(), plat_b, core_lib_twin],
-            vec![],
+            &[],
         );
         let impl_crates = |method| {
             idx_twins
-                .closes(method, path, path)
+                .closes(method, path)
                 .map(|impls| impls.map(|e| e.impl_block.crate_id()).collect::<Vec<_>>())
         };
         assert_eq!(impl_crates(codec), Some(vec![PLAT_A, PLAT_B]));
         assert_eq!(impl_crates(codec_twin), Some(vec![CORE_LIB_TWIN]));
 
         // Without the cache of its defining crate, a workspace trait counts as one of another crate.
-        let idx_partial = WorkspaceChaIndex::merge_from_caches(&[c1.clone()], vec![]);
-        assert!(idx_partial.closes(codec, path, path).is_none());
-
-        // A pattern of `--open-trait` that names the trait by its re-export matches its path, not
-        // its cache key.
-        let idx_open_path = WorkspaceChaIndex::merge_from_caches(
-            &[core_lib.clone(), c1.clone()],
-            vec!["prelude::Codec".into()],
-        );
-        assert!(
-            idx_open_path
-                .closes(codec, path, "core_lib::prelude::Codec::encode")
-                .is_none()
-        );
+        let idx_partial = WorkspaceChaIndex::merge_from_caches(&[c1.clone()], &[]);
+        assert!(idx_partial.closes(codec, path).is_none());
 
         // Explicit `--open-trait` keeps a workspace trait open by segment, not substring.
         let idx_open =
-            WorkspaceChaIndex::merge_from_caches(&[core_lib, c1], vec!["core_lib::Codec".into()]);
-        assert!(idx_open.closes(codec, path, path).is_none());
-        assert!(!idx_open.is_trait_open(
-            "core_lib::CodecExtra::encode",
-            "core_lib::CodecExtra::encode"
-        ));
+            WorkspaceChaIndex::merge_from_caches(&[core_lib, c1], &["core_lib::Codec".into()]);
+        assert!(idx_open.closes(codec, path).is_none());
+        assert!(!idx_open.is_trait_open("core_lib::CodecExtra::encode"));
     }
 
     #[test]
@@ -501,6 +486,7 @@ decode_instruction()
             package: "demo".into(),
             target_kind: TargetKind::Lib,
             is_bin: false,
+            rule_matches: Vec::new(),
             functions: vec![
                 mk_fn("hot_path", true, false),
                 mk_fn("old_alloc", false, true),
@@ -514,6 +500,7 @@ decode_instruction()
             package: "demo".into(),
             target_kind: TargetKind::Lib,
             is_bin: false,
+            rule_matches: Vec::new(),
             functions: vec![
                 mk_fn("hot_path", false, true),
                 mk_fn("old_alloc", true, false),
@@ -571,6 +558,7 @@ decode_instruction()
                 package: "demo".into(),
                 target_kind: TargetKind::Lib,
                 is_bin: false,
+                rule_matches: Vec::new(),
                 functions: vec![FunctionReportEntry {
                     key: "f".into(),
                     legacy_display_name: None,
@@ -683,6 +671,7 @@ decode_instruction()
             ],
             instances: Vec::new(),
             diagnostics: Vec::new(),
+            rule_matches: Vec::new(),
         }]);
         let names = |query: &str, mode: FunctionMatch| -> Vec<&str> {
             ws.find_functions(query, mode)
@@ -840,6 +829,7 @@ decode_instruction()
             functions: vec![function],
             instances: Vec::new(),
             diagnostics: Vec::new(),
+            rule_matches: Vec::new(),
         };
         let after = WorkspaceReport::from_crates(vec![
             mk_crate(

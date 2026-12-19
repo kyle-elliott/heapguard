@@ -24,7 +24,8 @@ and through what?" It does not count allocations at run time.
 4. **Change the repository the user named.** When heapguard itself looks wrong, write a minimal
    reproduction and file an issue on kyle-elliott/heapguard; change heapguard only when asked.
 5. **Missing data is a failure.** `matched no functions`, `the lint wrote no report`, a report
-   without crates, or a crate with zero functions is never a pass.
+   without crates, or a crate with zero functions is never a pass. A rule that `matched no
+   function in any analyzed crate` trusts nothing: fix its path.
 
 ## When to use
 

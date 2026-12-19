@@ -14,8 +14,8 @@ use crate::runtime::{RuntimeEnv, discover_runtime, target_spec_name};
 use anyhow::{Context, Result, bail};
 use cargo_metadata::{Metadata, MetadataCommand};
 use heapguard_report::{
-    CONFIG_PATH_ENV, CrateReport, CrateSummaryCache, DiagnosticFilter, LintRunConfig, TargetKind,
-    WorkspaceChaIndex, WorkspaceReport,
+    CONFIG_PATH_ENV, CrateReport, CrateSummaryCache, DiagnosticFilter, LintRunConfig, RuleFlag,
+    TargetKind, WorkspaceChaIndex, WorkspaceReport, open_trait_matches,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::env;
@@ -171,7 +171,59 @@ pub(crate) fn execute_analysis(
     let crates = CrateReport::load_dir(&report_dir)
         .with_context(|| format!("failed to load reports from `{}`", report_dir.display()))?;
     check_every_package_reported(common, &selected, &crates, target_dir)?;
+    warn_of_unmatched_rules(common, &crates, &cache_dir);
     Ok(WorkspaceReport::from_crates(crates))
+}
+
+/// Warns of each rule of `--assume-alloc-free` and `--custom-allocator` that matched no function in any
+/// crate of the run (`CrateReport::rule_matches`), and under `--closed-world` of each pattern of
+/// `--open-trait` that names no trait method of an unresolved call in the summary caches of the
+/// run. A warning, not a failure: a rule may name a function that the selected targets do not
+/// build.
+fn warn_of_unmatched_rules(common: &CommonArgs, crates: &[CrateReport], cache_dir: &Path) {
+    let mut matches: FxHashMap<(RuleFlag, &str), u64> = FxHashMap::default();
+    for rule in crates.iter().flat_map(|krate| &krate.rule_matches) {
+        *matches.entry((rule.flag, rule.rule.as_str())).or_default() += u64::from(rule.matches);
+    }
+    let rules = [
+        (RuleFlag::AssumeAllocFree, &common.assume_alloc_free),
+        (RuleFlag::Allocator, &common.custom_allocators),
+    ];
+    for (flag, list) in rules {
+        for rule in list
+            .iter()
+            .map(|rule| rule.trim())
+            .filter(|rule| !rule.is_empty())
+        {
+            if matches.get(&(flag, rule)).copied().unwrap_or(0) == 0 {
+                eprintln!(
+                    "heapguard: warning: {} `{rule}` matched no function in any analyzed crate",
+                    flag.option()
+                );
+            }
+        }
+    }
+    if common.closed_world && !common.open_traits.is_empty() {
+        let caches = CrateSummaryCache::load_dir(cache_dir);
+        for pattern in common
+            .open_traits
+            .iter()
+            .map(|pattern| pattern.trim())
+            .filter(|pattern| !pattern.is_empty())
+        {
+            let opens = caches
+                .iter()
+                .flat_map(|cache| &cache.unresolved_virtual_methods)
+                .any(|method| open_trait_matches(pattern, &method.path));
+            if !opens {
+                eprintln!(
+                    "heapguard: warning: {} `{pattern}` matched no trait method of an unresolved \
+                     call in any analyzed crate",
+                    RuleFlag::OpenTrait.option()
+                );
+            }
+        }
+    }
 }
 
 /// Closed-world Pass 2: checks the packages again whose Pass-1 unresolved `dyn` calls the
@@ -199,11 +251,9 @@ fn run_closed_world_rounds(
     let affected_packages: FxHashSet<&str> = caches
         .iter()
         .filter(|c| {
-            c.unresolved_virtual_methods.iter().any(|m| {
-                cha_index
-                    .closes(m.method, &m.cache_key, &m.def_path)
-                    .is_some()
-            })
+            c.unresolved_virtual_methods
+                .iter()
+                .any(|m| cha_index.closes(m.method, &m.path).is_some())
         })
         .map(|c| c.package.as_str())
         .collect();
@@ -244,7 +294,7 @@ fn load_cha_index(
     open_traits: &[String],
 ) -> (Vec<CrateSummaryCache>, WorkspaceChaIndex) {
     let caches = CrateSummaryCache::load_dir(cache_dir);
-    let index = WorkspaceChaIndex::merge_from_caches(&caches, open_traits.to_vec());
+    let index = WorkspaceChaIndex::merge_from_caches(&caches, open_traits);
     (caches, index)
 }
 
@@ -507,6 +557,7 @@ mod tests {
             package: package.to_owned(),
             target_kind: TargetKind::Lib,
             is_bin: false,
+            rule_matches: Vec::new(),
             functions: Vec::new(),
             instances: Vec::new(),
             diagnostics: Vec::new(),

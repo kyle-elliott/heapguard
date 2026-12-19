@@ -635,6 +635,7 @@ mod tests {
                             package: name.into(),
                             target_kind: TargetKind::Lib,
                             is_bin: false,
+                            rule_matches: Vec::new(),
                             functions,
                             instances: Vec::new(),
                             diagnostics: diagnostics.concat(),

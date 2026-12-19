@@ -15,8 +15,8 @@ use crate::indirect::{
     lazy_static_init_fns,
 };
 use crate::rustc_util::{
-    apply_cached_summary, canonical_def_key, identity_instance_env, instantiate_ty,
-    instantiated_fn_sig, is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
+    apply_cached_summary, identity_instance_env, instantiate_ty, instantiated_fn_sig,
+    is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
 };
 use heapguard_analysis::{CallTarget, InstanceId, NameId, NodeId};
 use heapguard_models::{
@@ -536,11 +536,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
 
         let index = self.cha_index?;
-        let trait_method_key = canonical_def_key(self.tcx, callee_def_id);
         let cha_entries = index.closes(
             item_id(self.tcx, callee_def_id),
-            &trait_method_key,
-            &self.item_path(callee_def_id),
+            &self.trait_method_path(callee_def_id),
         )?;
 
         let (live, visible_crates) = match resolve_visible_cha_targets(

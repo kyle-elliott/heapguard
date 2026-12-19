@@ -13,6 +13,7 @@ mod foreign;
 mod formatting;
 mod gates;
 mod output;
+mod rules;
 mod target;
 mod toolchain;
 mod workspace;

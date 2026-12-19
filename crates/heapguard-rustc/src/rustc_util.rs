@@ -154,13 +154,6 @@ pub(crate) fn is_once_cell_adt(tcx: TyCtxt<'_>, adt: DefId) -> bool {
     }
 }
 
-/// Canonical cache key (`<crate><verbose_def_path>`) invariant across `pub use` re-exports.
-pub(crate) fn canonical_def_key(tcx: TyCtxt<'_>, def_id: DefId) -> String {
-    let krate = tcx.crate_name(def_id.krate);
-    let path = tcx.def_path(def_id).to_string_no_crate_verbose();
-    format!("{krate}{path}")
-}
-
 /// Returns true if `kind` is a function/method/closure/coroutine that owns an analyzable MIR body.
 pub(crate) fn is_analyzable_body_kind(kind: DefKind) -> bool {
     matches!(
