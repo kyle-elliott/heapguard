@@ -8,11 +8,12 @@
 //! other rule, and below the exact specs a scoped `BodyDecides` keeps a broader `Pure` off. The
 //! extended effects of all the specs that match join.
 
+use super::foreign::linked_c_function;
 use super::guard::takes_callback;
 use crate::identity::{PathResolver, Resolved};
 use heapguard_models::{
-    ExtendedEffects, Model, ModelSpec, ModelTarget, NamePattern, Platform, PureCondition,
-    TraitImpls, TyPattern, model_specs,
+    CFunction, ExtendedEffects, Model, ModelSpec, ModelTarget, NamePattern, Platform,
+    PureCondition, TraitImpls, TyPattern, model_specs,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
@@ -129,6 +130,9 @@ pub(crate) struct ModelIndex<'a, 'tcx> {
     facts: RefCell<FxHashMap<DefId, CalleeFacts>>,
     /// The signature guard of each item that a purity rule describes ([`takes_callback`]).
     takes_callback: RefCell<FxHashMap<DefId, bool>>,
+    /// Whether a crate declares a foreign function of a symbol, for the entries of the C
+    /// libraries that require one ([`CFunction::requires_declared`]), on first query.
+    declares: RefCell<FxHashMap<(CrateNum, Symbol), bool>>,
 }
 
 impl<'a, 'tcx> ModelIndex<'a, 'tcx> {
@@ -200,6 +204,7 @@ impl<'a, 'tcx> ModelIndex<'a, 'tcx> {
             spec_crates,
             facts: RefCell::default(),
             takes_callback: RefCell::default(),
+            declares: RefCell::default(),
         }
     }
 
@@ -259,6 +264,36 @@ impl<'a, 'tcx> ModelIndex<'a, 'tcx> {
                 )
             })
         })
+    }
+
+    /// The function of a C library that the foreign item `def_id` links to
+    /// ([`linked_c_function`]), when its entry applies: the crate that declares `def_id` also
+    /// declares the symbol that the entry requires, if any (`pyo3-ffi` declares
+    /// `PyErr_GetRaisedException` only for Python 3.12 and later).
+    pub(crate) fn c_library_function(&self, def_id: DefId) -> Option<&'static CFunction> {
+        let function = linked_c_function(self.tcx, def_id)?;
+        function
+            .requires_declared
+            .is_none_or(|symbol| self.declares(def_id.krate, Symbol::intern(symbol)))
+            .then_some(function)
+    }
+
+    /// Whether the crate `krate` declares a foreign function that links to `symbol`, memoized.
+    fn declares(&self, krate: CrateNum, symbol: Symbol) -> bool {
+        if let Some(&declares) = self.declares.borrow().get(&(krate, symbol)) {
+            return declares;
+        }
+        let tcx = self.tcx;
+        let declares = tcx
+            .foreign_modules(krate)
+            .values()
+            .flat_map(|module| module.foreign_items.iter().copied())
+            .any(|item| {
+                tcx.def_kind(item) == DefKind::Fn
+                    && tcx.codegen_fn_attrs(item).symbol_name == Some(symbol)
+            });
+        self.declares.borrow_mut().insert((krate, symbol), declares);
+        declares
     }
 
     /// Whether the signature of `def_id` takes a callback, memoized.

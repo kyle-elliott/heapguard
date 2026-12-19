@@ -52,7 +52,9 @@ binding crate or in any other (`errno`'s `errno_location`, linked to `__errno_lo
   is the heap heapguard reports on.
 - Python's allocator (`PyTuple_New`, `PyLong_FromLong`, `PyList_Append`, `PyTuple_Size`): complete,
   no heap allocation, and the `FOREIGN_ALLOC` extended effect. Assertions pass on it unless
-  `--deny-foreign-alloc`.
+  `--deny-foreign-alloc`. Only for Python 3.12 and later, where `pyo3-ffi` declares
+  `PyErr_GetRaisedException` (not an `abi3` build for an older version): before 3.12 such an
+  allocation may run the garbage collector's finalizers, so the call stays unknown.
 
 Everything else stays unknown: C library functions that may allocate (`sysconf`, `dlsym`,
 `localtime_r`, `getaddrinfo`, `strdup`, `opendir`), every C library function on Windows, macOS and
@@ -123,8 +125,7 @@ checking it.
   CPython 3.9 to 3.14, OpenSSL). GraalPy and PyPy 3.12 and later export Python's names and match
   the CPython entries without a review of their own; LibreSSL does the same for OpenSSL's. Their
   calls keep the `FFI` extended effect. The handler of a signal that
-  `raise` or `kill` sends is outside the analysis, and so is what Python's allocator runs itself
-  (a collection of cycles in CPython 3.11 and earlier), which `FOREIGN_ALLOC` stands for.
+  `raise` or `kill` sends is outside the analysis.
 - **Spawn hooks.** `thread::spawn` runs the hooks that the unstable `thread::add_spawn_hook`
   registers (libtest registers one); its model does not see what they run.
 

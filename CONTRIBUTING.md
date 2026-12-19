@@ -95,12 +95,19 @@ declaration links to them) and an `effect`:
 - `foreign-allocator` with `allocator = "<name>"`: allocates from an allocator that is not the heap
   (Python's).
 
+An entry whose effect holds only from some version of the library on names a symbol that the
+library added in that version: `requires-declared = "<symbol>"` applies the entry only where the
+crate that declares the function also declares that symbol, as a binding crate does when it targets
+that version (`pyo3-ffi` declares `PyErr_GetRaisedException` only under `cfg(Py_3_12)`); elsewhere
+the call stays unknown. Cite where the binding crate declares it.
+
 Its `reviewed` text cites the file and the function of the library's source that show the effect.
 Leave out a function that you have not read, that runs a callback or code of the caller (a
 deallocator of a type, a registered hook), or whose effect differs between the versions that the
 crate supports in a way you cannot bound; say why in a comment of the file when it is a function
-that callers use often. The build stops on an unknown key or effect, an entry without a review or
-a symbol that two entries name for one target. `cargo heapguard doctor` checks the data on its
+that callers use often. The build stops on an unknown key or effect, an entry without a review, a
+symbol or required symbol that is no C identifier, an entry that requires one of its own symbols,
+or a symbol that two entries name for one target. `cargo heapguard doctor` checks the data on its
 toolchain against the specs and against the crates that it loads (`libc`).
 
 ## Tests

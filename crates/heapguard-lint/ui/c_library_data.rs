@@ -2,14 +2,15 @@
 //! declaration links to on any target of the library. A function of zstd that only computes is
 //! complete and allocation-free; one that creates a context may allocate from the heap through
 //! `malloc`; a function of Python's C API that allocates from Python's allocator is complete and
-//! allocates nothing from the heap. A declaration that links a reviewed name to another symbol
-//! stays unknown.
+//! allocates nothing from the heap where its crate declares `PyErr_GetRaisedException` (Python
+//! 3.12 and later). A declaration that links a reviewed name to another symbol stays unknown.
 #![crate_type = "lib"]
 
 unsafe extern "C" {
     fn ZSTD_compressBound(src_size: usize) -> usize;
     fn ZSTD_createCCtx() -> *mut u8;
     fn PyTuple_New(size: isize) -> *mut u8;
+    fn PyErr_GetRaisedException() -> *mut u8;
 }
 
 mod renamed {

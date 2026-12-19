@@ -7,16 +7,23 @@
 # (`Objects/obmalloc.c`), which serve small blocks from arenas of their own and larger ones from
 # the C heap, and which an embedding application may replace (`PyMem_SetAllocator`). An
 # allocation of it is no allocation of the Rust heap: a call that allocates from it is complete
-# and carries the `FOREIGN_ALLOC` effect. That effect includes what the allocator itself runs: in
-# CPython 3.11 and earlier, the allocation of an object that the garbage collector tracks (a
-# tuple, a dict, a capsule from 3.13) may run a collection of cycles at once
-# (`Modules/gcmodule.c` `_PyObject_GC_Alloc` in 3.9, `_PyObject_GC_Link` in 3.10 and 3.11:
-# `gc_collect_generations`), which runs the finalizers of unreachable objects; from 3.12 the
-# allocation only schedules it (`_PyObject_GC_Link` in `Modules/gcmodule.c`, from 3.13 in
-# `Python/gc.c`: `_Py_ScheduleGC`). The functions that raise a built-in exception on a bad
+# and carries the `FOREIGN_ALLOC` effect. The functions that raise a built-in exception on a bad
 # argument (`PyErr_BadInternalCall`, `PyErr_SetString` of `PyExc_IndexError`) allocate it from
 # Python's allocator. They follow the contract of the C API that no exception is set at the call,
 # else setting one releases the pending one.
+#
+# Before 3.12, the allocation of an object that the garbage collector tracks (a tuple, a dict, an
+# exception) may run a collection of cycles at once (`Modules/gcmodule.c` `_PyObject_GC_Alloc` in
+# 3.9, `_PyObject_GC_Link` in 3.10 and 3.11: `gc_collect_generations`), which runs the finalizers
+# of unreachable objects: `__del__`, and the `Drop` of a class of `pyo3`, which may use the Rust
+# heap. From 3.12 the allocation only schedules the collection (`_PyObject_GC_Link` in
+# `Modules/gcmodule.c`, from 3.13 in `Python/gc.c`: `_Py_ScheduleGC`), which the interpreter runs
+# when it next evaluates Python code, not in these functions. Each function that allocates from
+# Python's allocator may allocate such an object, at least on its error path, so its entry
+# applies only when the crate that declares it also declares `PyErr_GetRaisedException`, which
+# CPython added in 3.12 (`Python/errors.c`) and `pyo3-ffi` declares only under `cfg(Py_3_12)`
+# (`src/pyerrors.rs`), set when the extension targets 3.12 or later (not for an `abi3` build for an
+# older version). Against an older Python the call stays unknown.
 #
 # Not here, and so unknown: `Py_DecRef` (the deallocator of the type when the count drops to zero:
 # `Objects/object.c` `_Py_Dealloc` calls `tp_dealloc`, which a class of `pyo3` implements in Rust
@@ -71,8 +78,10 @@ symbols = ["PyEval_SaveThread"]
 [[functions]]
 effect = "foreign-allocator"
 allocator = "Python"
+requires-declared = "PyErr_GetRaisedException"
 reviewed = """
-Allocate a new object from Python's allocator, or return a cached one: `Objects/tupleobject.c` \
+From CPython 3.12, which only schedules a collection at an allocation: allocate a new object \
+from Python's allocator, or return a cached one: `Objects/tupleobject.c` \
 `PyTuple_New` (`tuple_alloc`: a free list or `PyObject_GC_NewVar`), `Objects/dictobject.c` \
 `PyDict_New` (`new_dict`), `Objects/longobject.c` `PyLong_FromLong`, \
 `PyLong_FromUnsignedLongLong`, `PyLong_FromSsize_t` (the small integers, else `_PyLong_New`), \
@@ -93,8 +102,10 @@ symbols = [
 [[functions]]
 effect = "foreign-allocator"
 allocator = "Python"
+requires-declared = "PyErr_GetRaisedException"
 reviewed = """
-Read an object, and allocate only the built-in exception of a bad argument: \
+From CPython 3.12, which only schedules a collection at an allocation: read an object, and \
+allocate only the built-in exception of a bad argument: \
 `Objects/tupleobject.c` `PyTuple_Size`, `PyTuple_GetItem`, `Objects/listobject.c` \
 `PyList_Size`, `PyList_GetItem`, `Objects/dictobject.c` `PyDict_Size`, `Objects/setobject.c` \
 `PySet_Size` (`PyErr_BadInternalCall`: `SystemError`; `IndexError` out of range), \

@@ -631,10 +631,19 @@ summarizes each function bottom-up over the strongly connected components of tha
     `PyLong_FromLong`, `PyBytes_FromStringAndSize`, `PyList_Append`, and the functions that
     allocate only the built-in exception of a bad argument (`PyTuple_Size`, `PyTuple_GetItem`,
     `PyBytes_AsString`). Such a call is complete, allocates nothing from the heap, and carries the
-    `FOREIGN_ALLOC` extended effect, which also stands for what that allocator runs itself: in
-    CPython 3.11 and earlier the allocation of an object that the garbage collector tracks may
-    collect cycles and run the finalizers of unreachable objects. An allocation-free assertion
-    passes on it; with `--deny-foreign-alloc` it fails.
+    `FOREIGN_ALLOC` extended effect. An allocation-free assertion passes on it; with
+    `--deny-foreign-alloc` it fails. These entries hold from CPython 3.12: before, the allocation
+    of an object that the garbage collector tracks (a tuple, a dict, an exception) may collect
+    cycles at once and run the finalizers of unreachable objects, among them the `Drop` of a class
+    of `pyo3`, while from 3.12 it only schedules the collection. So they apply only where the crate
+    that declares the function also declares `PyErr_GetRaisedException`, which `pyo3-ffi` declares
+    only for Python 3.12 and later (`cfg(Py_3_12)`, which an `abi3` build for an older version does
+    not set); elsewhere the call stays unknown.
+
+  An entry may require that the crate that declares the function also declare another symbol
+  (`requires-declared`): one that the library added in the version from which the effect holds,
+  so the binding crate tells the version that it targets, also where the analyzed crate is
+  another one (a `pyo3` function in `--mode deep`).
 
   A function matches by the symbol that its declaration links to, its `#[link_name]` or else its
   name, whichever crate declares it and with any ABI but Rust's: `libc`, or `errno`, which declares

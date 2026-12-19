@@ -194,36 +194,58 @@ pub fn stack_pointer() -> *mut u8 {
 }
 
 /// kyle-elliott/heapguard#92: a function of Python's C API that allocates from Python's allocator
-/// (`PyTuple_New`) is complete and allocates nothing from the heap, so its caller passes
-/// `--assert-alloc-free`, and carries the `FOREIGN_ALLOC` effect, on which `--deny-foreign-alloc`
-/// fails the assertion.
+/// (`PyTuple_New`) is complete and allocates nothing from the heap where the crate that declares
+/// it also declares `PyErr_GetRaisedException`, as `pyo3-ffi` does for Python 3.12 and later: its
+/// caller passes `--assert-alloc-free` and carries the `FOREIGN_ALLOC` effect, on which
+/// `--deny-foreign-alloc` fails the assertion. Declared by a crate without it, for an older Python
+/// whose allocation may run the finalizers of a collection, the call stays unknown.
 #[test]
-fn cli_python_allocator_is_a_foreign_allocation() {
+fn cli_python_allocator_is_a_foreign_allocation_from_python_3_12() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
-    fs::create_dir_all(root.join("src")).unwrap();
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"pyobjects\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[workspace]\nmembers = [\"ffi312\", \"ffi311\", \"app\"]\nresolver = \"2\"\n",
     )
     .unwrap();
-    fs::write(
-        root.join("src/lib.rs"),
-        r#"unsafe extern "C" {
-    fn PyTuple_New(size: isize) -> *mut u8;
-}
-
-pub fn pair() -> *mut u8 {
-    unsafe { PyTuple_New(2) }
-}
-"#,
-    )
-    .unwrap();
+    let gate = "    pub fn PyErr_GetRaisedException() -> *mut u8;\n";
+    for (name, deps, lib) in [
+        (
+            "ffi312",
+            "",
+            format!(
+                "unsafe extern \"C\" {{\n    pub fn PyTuple_New(size: isize) -> *mut u8;\n{gate}}}\n"
+            ),
+        ),
+        (
+            "ffi311",
+            "",
+            "unsafe extern \"C\" {\n    pub fn PyTuple_New(size: isize) -> *mut u8;\n}\n"
+                .to_owned(),
+        ),
+        (
+            "app",
+            "ffi312 = { path = \"../ffi312\" }\nffi311 = { path = \"../ffi311\" }\n",
+            "pub fn pair() -> *mut u8 {\n    unsafe { ffi312::PyTuple_New(2) }\n}\n\n\
+             pub fn pair_before_3_12() -> *mut u8 {\n    unsafe { ffi311::PyTuple_New(2) }\n}\n"
+                .to_owned(),
+        ),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join(name).join("src/lib.rs"), lib).unwrap();
+    }
     let check = |gate: &[&str]| {
         Command::new(cli_bin())
             .args(["check", "--mode", "fast", "--manifest-path"])
             .arg(root.join("Cargo.toml"))
-            .args(["--format", "json", "--assert-alloc-free", "pair"])
+            .args(["--format", "json", "--assert-alloc-free", "app::pair"])
             .args(gate)
             .output()
             .expect("run cargo-heapguard check")
@@ -235,17 +257,31 @@ pub fn pair() -> *mut u8 {
         String::from_utf8_lossy(&out.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON report");
-    let entry = report["crates"][0]["functions"]
-        .as_array()
-        .and_then(|functions| functions.iter().find(|f| f["key"] == "pair"))
-        .unwrap_or_else(|| panic!("no `pair` in {report}"));
+    let entry = |key: &str| {
+        report["crates"]
+            .as_array()
+            .and_then(|crates| crates.iter().find(|krate| krate["crate_name"] == "app"))
+            .and_then(|app| app["functions"].as_array())
+            .and_then(|functions| functions.iter().find(|f| f["key"] == key))
+            .unwrap_or_else(|| panic!("no `{key}` in {report}"))
+    };
+    let pair = entry("pair");
     assert!(
-        entry["allocation_free"] == true
-            && entry["effects"]["incomplete"] == false
-            && entry["extended_effects"]
+        pair["allocation_free"] == true
+            && pair["effects"]["incomplete"] == false
+            && pair["extended_effects"]
                 .as_str()
                 .is_some_and(|effects| effects.contains("FOREIGN_ALLOC")),
-        "`pair` is complete, allocation-free and allocates from Python's allocator: {entry}"
+        "`pair` is complete, allocation-free and allocates from Python's allocator: {pair}"
+    );
+    let older = entry("pair_before_3_12");
+    assert!(
+        older["effects"]["incomplete"] == true
+            && older["unknown_witness"]["condition"] == "FFI boundary"
+            && !older["extended_effects"]
+                .as_str()
+                .is_some_and(|effects| effects.contains("FOREIGN_ALLOC")),
+        "`pair_before_3_12` is unknown at `PyTuple_New`: {older}"
     );
     let denied = check(&["--deny-foreign-alloc"]);
     let stderr = String::from_utf8_lossy(&denied.stderr);
