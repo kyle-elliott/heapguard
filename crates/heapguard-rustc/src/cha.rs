@@ -10,6 +10,7 @@
 //!   patterns. The impls that the crate under analysis sees join its call graph; the cached
 //!   summaries of the index stand for the impls of the other workspace crates.
 
+use crate::identity::CanonicalPrinter;
 use crate::identity::ids::{self, item_id};
 use crate::rustc_util::{
     is_private_in_defining_crate, is_sysroot_crate, polymorphic_instance, resolve_env,
@@ -456,15 +457,17 @@ pub fn discover_inherited_default_methods(
 }
 
 /// Export all local non-stdlib trait-impl method summaries for `CrateSummaryCache.trait_impls`,
-/// by the trait method; `names` renders the names of the graph.
+/// by the trait method; `names` renders the names of the graph and `printer` those of the open
+/// blanket impls.
 #[must_use]
-pub fn collect_local_trait_impl_summaries(
-    tcx: TyCtxt<'_>,
+pub(crate) fn collect_local_trait_impl_summaries<'tcx>(
+    tcx: TyCtxt<'tcx>,
     local_nodes: &FxHashMap<LocalDefId, NodeId>,
     inherited_default_nodes: &[(DefId, DefId, NodeId)],
     graph: &CallGraph,
     result: &AnalysisResult,
     names: &NameRenderer<'_>,
+    printer: &CanonicalPrinter<'tcx>,
 ) -> BTreeMap<ItemId, Vec<TraitImplSummary>> {
     let mut map: BTreeMap<ItemId, Vec<TraitImplSummary>> = BTreeMap::new();
 
@@ -473,7 +476,8 @@ pub fn collect_local_trait_impl_summaries(
             let impl_block = item_id(tcx, impl_def_id);
             // Record open blanket impls so `--closed-world` conservatively stays open.
             if is_open_blanket(tcx, impl_def_id) {
-                let impl_disp = tcx.def_path_str(impl_def_id);
+                let mut impl_disp = String::new();
+                printer.write_impl(impl_def_id, &mut impl_disp);
                 for tm in tcx
                     .associated_items(trait_def_id)
                     .in_definition_order()

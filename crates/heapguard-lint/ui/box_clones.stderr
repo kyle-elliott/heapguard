@@ -35,7 +35,7 @@ LL |     b.clone()
    |
    = note: allocation witness:
            clone_box_path()
-             └─ std::path::<impl std::clone::Clone for std::boxed::Box<std::path::Path>>::clone()
+             └─ <std::boxed::Box<std::path::Path> as std::clone::Clone>::clone()
                   └─ std::boxed::Box::<std::path::Path>::clone_from_ref_in()
                        └─ std::boxed::Box::<std::path::Path>::try_clone_from_ref_in()
                             └─ <std::alloc::Global as std::alloc::Allocator>::allocate()

@@ -563,7 +563,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         } else {
             (source_span.line, source_span.line)
         };
-        let caller_path = self.names.def_path(walk.item.instance.def_id());
+        let caller_path = self.item_path(walk.item.instance.def_id());
         let caller_display = self.name_text(caller.name);
         let site = Site {
             caller_path: &caller_path,
@@ -588,7 +588,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 // closed-world index) by its name alone.
                 let (def_path, cache_key) = match self.name_source(target.name) {
                     Some(NameSource::Instance(instance)) => (
-                        self.names.def_path(instance.def_id()),
+                        self.item_path(instance.def_id()),
                         canonical_def_key(self.tcx, instance.def_id()),
                     ),
                     _ => (target_display.as_ref().to_owned(), String::new()),

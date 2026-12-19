@@ -7,7 +7,7 @@ LL |     Rec(r).to_string()
    = note: allocation witness:
            rec_to_string()
              └─ <Rec as std::string::ToString>::to_string()
-                  └─ <Rec as std::string::SpecToString>::spec_to_string()
+                  └─ <Rec as alloc::string::SpecToString>::spec_to_string()
                        └─ <std::string::String as std::fmt::Write>::write_str()
                             └─ std::string::String::push_str()
                                  └─ Vec::reserve()
@@ -26,7 +26,7 @@ LL |     e.to_string()
    = note: allocation witness:
            io_error_to_string()
              └─ <std::io::Error as std::string::ToString>::to_string()
-                  └─ <std::io::Error as std::string::SpecToString>::spec_to_string()
+                  └─ <std::io::Error as alloc::string::SpecToString>::spec_to_string()
                        └─ <std::string::String as std::fmt::Write>::write_str()
                             └─ std::string::String::push_str()
                                  └─ Vec::reserve()
@@ -43,7 +43,7 @@ LL |     let mut f = fmt::Formatter::new(out, fmt::FormattingOptions::new());
    |
    = note: allocation witness:
            formatter_over_string()
-             └─ std::fmt::Formatter::<'_>::new()
+             └─ std::fmt::Formatter::new()
                   └─ <std::string::String as std::fmt::Write>::write_str()
                        └─ std::string::String::push_str()
                             └─ Vec::reserve()
@@ -74,7 +74,7 @@ LL |         write!(f, "outer {}", Boxed)
    |
    = note: allocation witness:
            <Outer as std::fmt::Display>::fmt()
-             └─ core::fmt::rt::Argument::<'_>::new_display::<Boxed>()
+             └─ core::fmt::rt::Argument::new_display::<Boxed>()
                   └─ <Boxed as std::fmt::Display>::fmt()
                        └─ std::boxed::Box::<u8>::new()
                             └─ alloc::alloc::exchange_malloc()
@@ -89,7 +89,7 @@ LL |     write!(f, "{value}")
    |
    = note: allocation witness:
            format_dyn()
-             └─ core::fmt::rt::Argument::<'_>::new_display::<&dyn std::fmt::Display>()
+             └─ core::fmt::rt::Argument::new_display::<&dyn std::fmt::Display>()
                   └─ <&dyn std::fmt::Display as std::fmt::Display>::fmt()
                        └─ std::fmt::Display::fmt (unresolved dynamic dispatch)
    = note: condition: unresolved dynamic dispatch
@@ -133,7 +133,7 @@ LL |     fmt::Debug::fmt(values, f)
    = note: allocation witness:
            debug_entries()
              └─ <[BoxedDebug] as std::fmt::Debug>::fmt()
-                  └─ std::fmt::DebugList::<'_, '_>::entries::<&BoxedDebug, std::slice::Iter<'_, BoxedDebug>>()
+                  └─ std::fmt::DebugList::entries::<&BoxedDebug, std::slice::Iter<BoxedDebug>>()
                        └─ <&BoxedDebug as std::fmt::Debug>::fmt()
                             └─ <BoxedDebug as std::fmt::Debug>::fmt()
                                  └─ std::boxed::Box::<u8>::new()

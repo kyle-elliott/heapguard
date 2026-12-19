@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::ItemKind;
 use rustc_hir::def_id::CrateNum;
 use rustc_middle::ty::TyCtxt;
-use rustc_span::{FileName, RemapPathScopeComponents, Symbol};
+use rustc_span::{FileName, RemapPathScopeComponents, Symbol, sym};
 use smallvec::SmallVec;
 use std::path::{Component, Path, PathBuf};
 
@@ -16,6 +16,9 @@ pub(crate) struct CrateNames {
     labels: FxHashMap<CrateNum, Box<str>>,
     /// The loaded crates of each name, the local one excluded.
     by_name: FxHashMap<Symbol, SmallVec<[CrateNum; 2]>>,
+    /// The label of the items of `std`, and of those of `core` and `alloc` that print as `std::`,
+    /// whether or not `std` is loaded: `std`, or `::std` beside a root item named `std`.
+    std_label: &'static str,
 }
 
 impl CrateNames {
@@ -49,7 +52,22 @@ impl CrateNames {
                 labels.insert(krate, format!("{lead}{name}@{distinct}").into_boxed_str());
             }
         }
-        Self { labels, by_name }
+        let std_label = if shadowed.contains(&sym::std) {
+            "::std"
+        } else {
+            "std"
+        };
+        Self {
+            labels,
+            by_name,
+            std_label,
+        }
+    }
+
+    /// The label of the items of `std` and of the items of `core` and `alloc` that print as
+    /// `std::`: `std`, or `::std` beside a root item named `std`.
+    pub(crate) fn std_label(&self) -> &'static str {
+        self.std_label
     }
 
     /// The label of `krate`: `name`, `name@dis`, `::name` or `::name@dis`; `None` for the local
@@ -85,7 +103,7 @@ fn root_item_names(tcx: TyCtxt<'_>) -> FxHashSet<Symbol> {
 
 /// The path of the root source file of `krate` as its crate records it: absolute, after the
 /// remapping of its paths (`/rustc/<commit>/library/std/src/lib.rs` for the standard library).
-pub(crate) fn root_file(tcx: TyCtxt<'_>, krate: CrateNum) -> PathBuf {
+fn root_file(tcx: TyCtxt<'_>, krate: CrateNum) -> PathBuf {
     match tcx
         .sess
         .source_map()
@@ -102,10 +120,7 @@ pub(crate) fn root_file(tcx: TyCtxt<'_>, krate: CrateNum) -> PathBuf {
 /// How many components at the end of the path `root` tell it apart from each of `others`, at
 /// least one: one more than it shares with any of them, or all of `root` when that is the end of
 /// another. `None` when one of `others` is `root`.
-pub(crate) fn distinct_end<'a>(
-    root: &Path,
-    mut others: impl Iterator<Item = &'a Path>,
-) -> Option<usize> {
+fn distinct_end<'a>(root: &Path, mut others: impl Iterator<Item = &'a Path>) -> Option<usize> {
     let len = root.components().count();
     others.try_fold(1, |end, other| {
         let common = root

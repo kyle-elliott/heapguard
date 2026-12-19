@@ -115,10 +115,10 @@ impl AddAssign for CrateCounts {
 pub fn render_effect_card(crate_label: &str, func: &FunctionReportEntry) -> String {
     let mut out = String::new();
     if func.is_local {
-        let _ = writeln!(out, "{crate_label}::{}", func.display_name);
+        let _ = writeln!(out, "{crate_label}::{}", func.key);
     } else {
-        // An instance that another crate analyzed: its name already holds its own crate.
-        let _ = writeln!(out, "{} (analyzed in {crate_label})", func.display_name);
+        // An instance that another crate analyzed: its key already holds its own crate.
+        let _ = writeln!(out, "{} (analyzed in {crate_label})", func.key);
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "Effects:");

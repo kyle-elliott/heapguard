@@ -197,7 +197,7 @@ pub fn count_boxed() -> usize {
     for (name, writer) in rows {
         let entry = functions(&report)
             .iter()
-            .find(|f| f["display_name"] == name)
+            .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no `{name}` in {report}\n{stderr}"));
         assert_eq!(
             entry["allocation_free"], false,

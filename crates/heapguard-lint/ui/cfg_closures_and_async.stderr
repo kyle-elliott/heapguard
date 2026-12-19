@@ -76,7 +76,7 @@ LL |     x.map(|v| Box::new(v))
    |
    = note: allocation witness:
            option_map_allocates()
-             └─ std::option::Option::<u64>::map::<std::boxed::Box<u64>, {closure@$DIR/cfg_closures_and_async.rs:36:11: 36:14}>()
+             └─ std::option::Option::<u64>::map::<std::boxed::Box<u64>, {closure@option_map_allocates::{closure#0}}>()
                   └─ option_map_allocates::{closure#0}()
                        └─ std::boxed::Box::<u64>::new()
                             └─ alloc::alloc::exchange_malloc()
@@ -150,7 +150,7 @@ LL |     let _ = option_map_allocates(Some(1));
    = note: allocation witness:
            main()
              └─ option_map_allocates()
-                  └─ std::option::Option::<u64>::map::<std::boxed::Box<u64>, {closure@$DIR/cfg_closures_and_async.rs:36:11: 36:14}>()
+                  └─ std::option::Option::<u64>::map::<std::boxed::Box<u64>, {closure@option_map_allocates::{closure#0}}>()
                        └─ option_map_allocates::{closure#0}()
                             └─ std::boxed::Box::<u64>::new()
                                  └─ alloc::alloc::exchange_malloc()
@@ -244,7 +244,7 @@ LL |     vec![0u8; n].len()
    = note: allocation witness:
            marked_async_alloc::{closure#0}()
              └─ std::vec::from_elem_global::<u8>()
-                  └─ <u8 as std::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                  └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
                        └─ alloc::raw_vec::RawVecInner::with_capacity_in()
                             └─ allocator::allocate()
    = note: condition: capacity exhausted
@@ -270,7 +270,7 @@ LL | async fn marked_async_alloc(n: usize) -> usize {
    = note: allocation witness:
            marked_async_alloc::{closure#0}()
              └─ std::vec::from_elem_global::<u8>()
-                  └─ <u8 as std::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                  └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
                        └─ alloc::raw_vec::RawVecInner::with_capacity_in()
                             └─ allocator::allocate()
    = note: condition: capacity exhausted

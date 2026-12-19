@@ -55,7 +55,7 @@ LL |     x.ok_or_else(|| String::from("missing"))
    |
    = note: allocation witness:
            present()
-             └─ std::option::Option::<u8>::ok_or_else::<std::string::String, {closure@$DIR/cold_paths.rs:21:18: 21:20}>()
+             └─ std::option::Option::<u8>::ok_or_else::<std::string::String, {closure@present::{closure#0}}>()
                   └─ present::{closure#0}()
                        └─ <std::string::String as std::convert::From<&str>>::from()
                             └─ Vec::clone()
@@ -143,7 +143,7 @@ LL |     r.map_err(|e| format!("bad {e}"))
    |
    = note: allocation witness:
            mapped()
-             └─ std::result::Result::<u32, u8>::map_err::<std::string::String, {closure@$DIR/cold_paths.rs:67:15: 67:18}>()
+             └─ std::result::Result::<u32, u8>::map_err::<std::string::String, {closure@mapped::{closure#0}}>()
                   └─ mapped::{closure#0}()
                        └─ std::fmt::format()
                             └─ alloc::fmt::format()

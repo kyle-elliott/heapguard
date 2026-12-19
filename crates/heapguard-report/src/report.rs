@@ -47,10 +47,13 @@ pub struct ExprReportEntry {
     reason = "the fields of the JSON report format, each an independent fact"
 )]
 pub struct FunctionReportEntry {
-    /// The instance key of the function.
+    /// The canonical path of the function, crate-relative for a function of the analyzed crate
+    /// (`scan::count::<u8>`, `<Frame as Decode>::decode`), unique in the report of its crate.
     pub key: String,
-    /// The name of the function in diagnostics.
-    pub display_name: String,
+    /// The name of the function in a report of schema 1, which its diagnostics name it by; never
+    /// written.
+    #[serde(rename = "display_name", default, skip_serializing)]
+    pub legacy_display_name: Option<String>,
     /// The function belongs to the analyzed crate.
     pub is_local: bool,
     /// The heap effects of the function.
@@ -86,11 +89,11 @@ pub struct FunctionReportEntry {
     /// all calls through its type parameters, which each instance resolves; else `unresolved`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<IncompleteReason>,
-    /// The canonical path of the generic function, on its polymorphic body when that is
-    /// incomplete only through its type parameters and on the instances of that body:
+    /// The id of the generic function in the run that wrote the report, on its polymorphic body
+    /// when that is incomplete only through its type parameters and on the instances of that body:
     /// `--assert-alloc-free` checks the body through its instances.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generic_def: Option<String>,
+    pub generic_item: Option<ItemId>,
 }
 
 /// The shortest path from a function to a call whose effects are unknown.
@@ -150,14 +153,12 @@ pub fn holds_through_instances(instances_hold: impl IntoIterator<Item = bool>) -
     }) && analyzed
 }
 
-/// The texts of the report format that the names of a crate analysis do not hold
-/// ([`CrateReport::build`]), which the compiler side prints for the reported functions only.
+/// The part of the keys of the report ([`CrateReport::build`]) that the names of a crate analysis
+/// do not hold, which the compiler side prints for the reported functions only.
 pub trait ReportKeys {
-    /// The key of the function of `node`: its name, and the suffixes that tell its instance apart
-    /// from another of the same name.
-    fn key(&self, node: NodeId) -> String;
-    /// The canonical path of the generic function of `node` (`generic_def`).
-    fn generic_def(&self, node: NodeId) -> String;
+    /// What the key of the function of `node` adds to its name to tell it apart from another node
+    /// of that name, if anything: the functions that the caller of a 1-CFA specialization passes.
+    fn key_suffix(&self, node: NodeId) -> Option<String>;
 }
 
 /// The nodes of a crate analysis that shape its report ([`CrateReport::build`]).
@@ -284,7 +285,7 @@ pub struct CrateReport {
     pub functions: Vec<FunctionReportEntry>,
     /// The instances of generic functions of other crates that the crate analyzed, of those whose
     /// polymorphic body is incomplete only through its type parameters (see
-    /// `FunctionReportEntry::generic_def`).
+    /// `FunctionReportEntry::generic_item`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instances: Vec<FunctionReportEntry>,
     /// The expression-level diagnostics.
@@ -299,7 +300,7 @@ impl CrateReport {
     /// in `nodes.async_bodies` ([`FunctionEffects`]), with a diagnostic for each of
     /// `diagnostic_sites`: those that [`crate::select_diagnostic_sites`] chose for the terminal.
     /// `id` is the crate, and `is_bin` tells a binary crate from a library; `names` renders the
-    /// names of the graph and `keys` the keys of the reported functions.
+    /// names of the graph, which `keys` completes to the keys of the reported functions.
     #[expect(
         clippy::too_many_arguments,
         reason = "the parts of one crate analysis that its report reads"
@@ -419,8 +420,8 @@ struct Entries<'a> {
 }
 
 impl Entries<'_> {
-    /// The report entry of a function or an instance, with the canonical path of its generic
-    /// function when `generic`.
+    /// The report entry of a function or an instance, with the id of its generic function when
+    /// `generic`.
     fn function(
         &self,
         node: &FunctionNode,
@@ -445,9 +446,13 @@ impl Entries<'_> {
                 condition: unknown.condition.short_label().to_owned(),
             }
         });
+        let mut key = names.name(node.name).as_ref().to_owned();
+        if let Some(suffix) = keys.key_suffix(node.id) {
+            key.push_str(&suffix);
+        }
         FunctionReportEntry {
-            key: keys.key(node.id),
-            display_name: names.name(node.name).as_ref().to_owned(),
+            key,
+            legacy_display_name: None,
             is_local: node.is_local,
             effects: function.effects,
             hot_effects: (function.hot_effects != function.effects).then_some(function.hot_effects),
@@ -459,7 +464,7 @@ impl Entries<'_> {
             primary_witness_locations,
             unknown_witness,
             incomplete_reason: function.incomplete_reason,
-            generic_def: generic.then(|| keys.generic_def(node.id)),
+            generic_item: if generic { node.item } else { None },
         }
     }
 }
@@ -503,18 +508,21 @@ fn parse_location(location: &str) -> Option<SourceSpan> {
 /// (`Prefix`), `inspect` (`Substring`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionMatch {
-    /// The whole path of the function: its display name (`parser::Frame::decode`,
+    /// The whole path of the function: its key (`parser::Frame::decode`,
     /// `<Heap as Source>::size`), optionally after its crate name, with or without its generic
-    /// arguments (`Disassembler::decode_at` names `Disassembler::<A, D>::decode_at::<S>`).
+    /// arguments (`Disassembler::decode_at` names `Disassembler::<A, D>::decode_at::<S>`), written
+    /// with any whitespace and lifetimes ([`normalize_path_text`]).
     Exact,
     /// The path and every path below it (`dataflow::worklist` names
     /// `dataflow::worklist::Worklist::insert`, not `dataflow::worklists::run`).
     Prefix,
-    /// Every function whose display name contains the query.
+    /// Every function whose key contains the query.
     Substring,
 }
 
 impl FunctionMatch {
+    /// Whether `query` ([`normalize_path_text`]), or `query_path`, the query without its generic
+    /// arguments, names `func` of the crate `crate_name`.
     fn matches(
         self,
         crate_name: &str,
@@ -523,25 +531,46 @@ impl FunctionMatch {
         query_path: &str,
     ) -> bool {
         if self == Self::Substring {
-            return func.display_name.contains(query) || func.key == query;
+            return func.key.contains(query);
         }
-        let path = strip_generic_args(&func.display_name);
-        let candidates = [
-            format!("{crate_name}::{}", func.display_name),
-            format!("{crate_name}::{path}"),
-            path,
-        ];
-        let mut candidates = candidates
-            .iter()
-            .map(String::as_str)
-            .chain([func.display_name.as_str(), func.key.as_str()]);
+        let key = without_whitespace(&func.key);
+        let path = strip_generic_args(&key);
         let names = |name: &str, q: &str| match self {
             Self::Prefix => name
                 .strip_prefix(q)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with("::")),
             _ => name == q,
         };
-        candidates.any(|name| names(name, query) || names(name, query_path))
+        [query, query_path].into_iter().any(|q| {
+            let local = q
+                .strip_prefix(crate_name)
+                .and_then(|rest| rest.strip_prefix("::"));
+            [key.as_ref(), path.as_str()]
+                .into_iter()
+                .any(|name| names(name, q) || local.is_some_and(|local| names(name, local)))
+        })
+    }
+}
+
+/// `text`, a path that the user writes (a function to check, a rule), as the keys spell it and
+/// without whitespace: without lifetime arguments (`'_`, `'a`) and the brackets that they leave
+/// empty, without the default allocator argument (`, std::alloc::Global`), with the paths of
+/// `core` and `alloc` in `std`.
+#[must_use]
+pub fn normalize_path_text(text: &str) -> String {
+    let text = crate::legacy_keys::without_lifetimes(text);
+    let text = without_whitespace(&text)
+        .replace(",std::alloc::Global", "")
+        .replace(",alloc::alloc::Global", "");
+    crate::legacy_keys::std_spelling(&text).into_owned()
+}
+
+/// `text` without whitespace; borrowed when it has none.
+fn without_whitespace(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(char::is_whitespace) {
+        std::borrow::Cow::Owned(text.chars().filter(|c| !c.is_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(text)
     }
 }
 
@@ -603,11 +632,16 @@ impl WorkspaceReport {
         query: &str,
         mode: FunctionMatch,
     ) -> Vec<(&CrateReport, &FunctionReportEntry)> {
-        let query_path = strip_generic_args(query);
+        let query = if mode == FunctionMatch::Substring {
+            query.to_owned()
+        } else {
+            normalize_path_text(query)
+        };
+        let query_path = strip_generic_args(&query);
         let mut out = Vec::new();
         for c in &self.crates {
             for f in &c.functions {
-                if mode.matches(&c.crate_name, f, query, &query_path) {
+                if mode.matches(&c.crate_name, f, &query, &query_path) {
                     out.push((c, f));
                 }
             }
@@ -639,8 +673,8 @@ impl WorkspaceReport {
         &self,
         body: &FunctionReportEntry,
     ) -> Vec<(&CrateReport, &FunctionReportEntry)> {
-        let (Some(IncompleteReason::TypeParameter), Some(def)) =
-            (body.incomplete_reason, body.generic_def.as_deref())
+        let (Some(IncompleteReason::TypeParameter), Some(item)) =
+            (body.incomplete_reason, body.generic_item)
         else {
             return Vec::new();
         };
@@ -648,7 +682,7 @@ impl WorkspaceReport {
             .iter()
             .flat_map(|c| c.functions.iter().chain(&c.instances).map(move |f| (c, f)))
             .filter(|(_, f)| {
-                f.generic_def.as_deref() == Some(def)
+                f.generic_item == Some(item)
                     && f.incomplete_reason != Some(IncompleteReason::TypeParameter)
             })
             .collect()

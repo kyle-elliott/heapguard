@@ -48,7 +48,7 @@ LL |     let _r = borrowed.to_mut();
    |
    = note: allocation witness:
            cow_borrowed_allocates()
-             └─ std::borrow::Cow::<'_, str>::to_mut()
+             └─ std::borrow::Cow::<str>::to_mut()
                   └─ ToOwned::to_owned()
                        └─ allocator::allocate()
    = note: condition: borrowed variant
@@ -61,7 +61,7 @@ LL |     slice.iter().copied().collect()
    |
    = note: allocation witness:
            iterator_collect_dependent()
-             └─ <std::iter::Copied<std::slice::Iter<'_, u64>> as std::iter::Iterator>::collect::<std::vec::Vec<u64>>()
+             └─ <std::iter::Copied<std::slice::Iter<u64>> as std::iter::Iterator>::collect::<std::vec::Vec<u64>>()
                   └─ FromIterator::from_iter()
                        └─ RawVec::grow_one()
                             └─ allocator::allocate()
@@ -133,7 +133,7 @@ LL |     cow_borrowed_allocates();
    = note: allocation witness:
            main()
              └─ cow_borrowed_allocates()
-                  └─ std::borrow::Cow::<'_, str>::to_mut()
+                  └─ std::borrow::Cow::<str>::to_mut()
                        └─ ToOwned::to_owned()
                             └─ allocator::allocate()
    = note: condition: borrowed variant
@@ -147,7 +147,7 @@ LL |     let _ = iterator_collect_dependent(&[1, 2, 3]);
    = note: allocation witness:
            main()
              └─ iterator_collect_dependent()
-                  └─ <std::iter::Copied<std::slice::Iter<'_, u64>> as std::iter::Iterator>::collect::<std::vec::Vec<u64>>()
+                  └─ <std::iter::Copied<std::slice::Iter<u64>> as std::iter::Iterator>::collect::<std::vec::Vec<u64>>()
                        └─ FromIterator::from_iter()
                             └─ RawVec::grow_one()
                                  └─ allocator::allocate()

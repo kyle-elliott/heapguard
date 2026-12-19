@@ -71,7 +71,7 @@ pub fn caller(flag: bool) -> usize {
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f["display_name"] == "caller" && f["allocation_free"] == false),
+            .any(|f| f["key"] == "caller" && f["allocation_free"] == false),
         "`caller` allocates on its cold path: {krate}"
     );
     assert!(

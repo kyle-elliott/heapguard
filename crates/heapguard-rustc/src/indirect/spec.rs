@@ -5,7 +5,7 @@ use super::{
     CrateIndirectIndex, LocalIndirectFacts, ParamSpec, SpecContext, is_dyn_value_ty,
     operand_const_fns, operand_unsize_ty,
 };
-use crate::extractor::Names;
+use crate::identity::CanonicalPrinter;
 use crate::rustc_util::{instantiate_ty, is_formatter_adt, operand_plain_local};
 use rustc_hash::FxHashSet;
 use rustc_middle::mir::{self, Body, Operand};
@@ -124,12 +124,11 @@ fn maybe_push_param_spec<'tcx>(
     }
 }
 
-/// Format a deterministic suffix for a `SpecContext` so specialized graph nodes have unique keys;
-/// `names` names the closures and crates that a printed path does not tell apart, as in the keys
-/// of instances.
+/// The suffix of the report key of a node that a 1-CFA specialization `spec_ctx` tells apart from
+/// the instance of its name: ` [spec:p0=dyn:Ty;p1=fn:[f,g]]`, by the canonical paths of
+/// `printer`.
 pub(crate) fn format_spec_suffix<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    names: &Names<'tcx>,
+    printer: &CanonicalPrinter<'tcx>,
     spec_ctx: &[(usize, ParamSpec<'tcx>)],
 ) -> String {
     use std::fmt::Write;
@@ -145,18 +144,16 @@ pub(crate) fn format_spec_suffix<'tcx>(
         match spec {
             ParamSpec::UnsizeConcrete(ty) => {
                 let _ = write!(out, "p{idx}=dyn:");
-                let from = out.len();
-                let _ = write!(out, "{ty}");
-                names.append_unprinted_ty(&mut out, from, *ty);
+                printer.write_ty(*ty, &mut out);
             }
             ParamSpec::ConstFns(fns) => {
-                // Every function, in one order: two sets that print alike share one node, and
-                // one set reached in two orders keeps one.
+                // Every function, in one order, so the suffix does not depend on the order in
+                // which the caller passes them.
                 let mut fn_names: Vec<String> = fns
                     .iter()
                     .map(|inst| {
-                        let mut name = tcx.def_path_str_with_args(inst.def_id(), inst.args);
-                        names.append_unprinted(&mut name, inst.def_id(), inst.args);
+                        let mut name = String::new();
+                        printer.write_instance(inst.def_id(), inst.args, &mut name);
                         name
                     })
                     .collect();

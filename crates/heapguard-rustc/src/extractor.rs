@@ -13,14 +13,15 @@ mod drops;
 mod facts;
 mod formatting;
 mod in_place;
-mod names;
 mod resolve;
 
 use crate::assume::AssumeRules;
 use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_methods};
 use crate::cold::mark_cold_only_closures;
 use crate::identity::ids::{self, item_id};
-use crate::identity::{CrateNames, NameSource, NameTable, PathResolver, PrintedNames};
+use crate::identity::{
+    CanonicalPrinter, CrateNames, NameSource, NameTable, PathResolver, PrintedNames,
+};
 use crate::indirect::{CrateIndirectIndex, SpecContext, format_spec_suffix};
 use crate::models::{CustomAllocators, ModelIndex};
 use crate::rustc_util::{
@@ -44,7 +45,6 @@ use heapguard_report::{
     UnresolvedTraitMethod, WorkspaceChaIndex,
 };
 use in_place::InPlaceItems;
-pub(crate) use names::Names;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
@@ -128,13 +128,13 @@ pub struct CrateAnalysis<'tcx> {
     /// report lists them, and `--assert-alloc-free` checks such a body through its instances.
     pub polymorphic_body_instances: Vec<NodeId>,
     /// The printer of the compiler names.
-    printer: Names<'tcx>,
+    printer: CanonicalPrinter<'tcx>,
     /// What each compiler name of the graph prints.
     name_table: NameTable<'tcx>,
     /// The default methods that the local impls inherit: the trait method, the impl and the node.
     inherited_default_nodes: Vec<(DefId, DefId, NodeId)>,
-    /// What the report key of each node that a report may list prints.
-    report_keys: FxHashMap<NodeId, ReportKey<'tcx>>,
+    /// The 1-CFA specialization of each node that a report may list and that is one.
+    report_specs: FxHashMap<NodeId, SpecContext<'tcx>>,
 }
 
 impl fmt::Debug for CrateAnalysis<'_> {
@@ -153,15 +153,6 @@ impl fmt::Debug for CrateAnalysis<'_> {
             )
             .finish_non_exhaustive()
     }
-}
-
-/// What the report key of a node prints ([`ReportKeys`]).
-#[derive(Debug, Clone)]
-struct ReportKey<'tcx> {
-    /// The instance of the node.
-    instance: Instance<'tcx>,
-    /// The 1-CFA specialization of the node, when it is one.
-    spec: Option<SpecContext<'tcx>>,
 }
 
 impl CrateAnalysis<'_> {
@@ -186,6 +177,7 @@ impl CrateAnalysis<'_> {
             &self.graph,
             &self.result,
             names,
+            &self.printer,
         )
     }
 }
@@ -197,25 +189,9 @@ impl CompilerNames for CrateAnalysis<'_> {
 }
 
 impl ReportKeys for CrateAnalysis<'_> {
-    fn key(&self, node: NodeId) -> String {
-        let Some(ReportKey { instance, spec }) = self.report_keys.get(&node) else {
-            return self
-                .renderer()
-                .name(self.graph.node(node).name)
-                .as_ref()
-                .to_owned();
-        };
-        let mut key = self.printer.instance_key(*instance);
-        if let Some(spec) = spec {
-            key.push_str(&format_spec_suffix(self.tcx, &self.printer, spec));
-        }
-        key
-    }
-
-    fn generic_def(&self, node: NodeId) -> String {
-        self.report_keys.get(&node).map_or_else(String::new, |key| {
-            canonical_def_key(self.tcx, key.instance.def_id())
-        })
+    fn key_suffix(&self, node: NodeId) -> Option<String> {
+        let spec = self.report_specs.get(&node)?;
+        Some(format_spec_suffix(&self.printer, spec))
     }
 }
 
@@ -245,7 +221,11 @@ impl<'tcx> CrateAnalysis<'tcx> {
             .map(|&def_id| UnresolvedTraitMethod {
                 method: item_id(tcx, def_id),
                 cache_key: canonical_def_key(tcx, def_id),
-                def_path: extractor.names.def_path(def_id),
+                def_path: {
+                    let mut path = String::new();
+                    extractor.printer.write_item(def_id, &mut path);
+                    path
+                },
             })
             .collect();
         unresolved_virtual_methods.sort();
@@ -262,10 +242,10 @@ impl<'tcx> CrateAnalysis<'tcx> {
             alloc_free_owners: extractor.alloc_free_owners,
             unresolved_virtual_methods,
             polymorphic_body_instances,
-            printer: extractor.names,
+            printer: extractor.printer,
             name_table: extractor.name_table,
             inherited_default_nodes: extractor.inherited_default_nodes,
-            report_keys: extractor.report_keys,
+            report_specs: extractor.report_specs,
         }
     }
 }
@@ -292,7 +272,9 @@ pub(super) struct ModeledCallMeta {
 /// The state of the walk of one crate.
 struct MirExtractor<'cfg, 'tcx> {
     tcx: TyCtxt<'tcx>,
-    names: Names<'tcx>,
+    /// The printer of the compiler names, which the walk asks only for the few names that it
+    /// compares or that a rule of the user matches.
+    printer: CanonicalPrinter<'tcx>,
     /// What each compiler name of the graph prints.
     name_table: NameTable<'tcx>,
     /// The specs of the models, resolved on demand.
@@ -330,9 +312,9 @@ struct MirExtractor<'cfg, 'tcx> {
     fn_bodies: FxHashMap<LocalDefId, LocalDefId>,
     /// The default methods that the local impls inherit: the trait method, the impl and the node.
     inherited_default_nodes: Vec<(DefId, DefId, NodeId)>,
-    /// What the report key of each node that a report may list prints: the local roots and the
-    /// instances of generic functions.
-    report_keys: FxHashMap<NodeId, ReportKey<'tcx>>,
+    /// The 1-CFA specialization of each node that a report may list and that is one: an instance
+    /// of a generic function of another crate.
+    report_specs: FxHashMap<NodeId, SpecContext<'tcx>>,
     /// The trait methods of the `dyn Trait` and type-parameter calls that stay unresolved.
     unresolved_virtual_methods: FxHashSet<DefId>,
     derive_owners: FxHashSet<LocalDefId>,
@@ -358,7 +340,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             tcx,
             models: ModelIndex::new(tcx, resolver),
             custom_allocators: CustomAllocators::new(&config.custom_allocators),
-            names: Names::new(tcx),
+            printer: CanonicalPrinter::new(tcx),
             name_table: NameTable::default(),
             assume: AssumeRules::new(config.assume_alloc_free.iter().map(String::as_str)),
             cached_summaries,
@@ -378,7 +360,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             async_bodies: FxHashMap::default(),
             fn_bodies: FxHashMap::default(),
             inherited_default_nodes: Vec::new(),
-            report_keys: FxHashMap::default(),
+            report_specs: FxHashMap::default(),
             unresolved_virtual_methods: FxHashSet::default(),
             derive_owners: FxHashSet::default(),
             alloc_free_owners: FxHashSet::default(),
@@ -454,6 +436,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             .collect()
     }
 
+    /// The canonical path of `def_id` without arguments, printed now: for the few items that a
+    /// rule of the user matches.
+    fn item_path(&self, def_id: DefId) -> String {
+        let mut path = String::new();
+        self.printer.write_item(def_id, &mut path);
+        path
+    }
+
     /// The name of `source` in the graph.
     fn intern(&mut self, source: NameSource<'tcx>) -> NameId {
         self.name_table.intern(&mut self.graph.names, source)
@@ -475,7 +465,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             NameText::Owned(text) => Rc::clone(text),
             &NameText::Compiler(index) => {
                 let mut out = String::new();
-                PrintedNames::new(&self.name_table, &self.names).write_name(index, &mut out);
+                PrintedNames::new(&self.name_table, &self.printer).write_name(index, &mut out);
                 Rc::from(out)
             }
         }
@@ -684,14 +674,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         if generic {
             self.generic_instances.push(node_id);
         }
-        if is_root || generic {
-            self.report_keys.insert(
-                node_id,
-                ReportKey {
-                    instance,
-                    spec: spec.map(|(_, spec)| spec.clone()),
-                },
-            );
+        if generic && let Some((_, spec)) = spec {
+            self.report_specs.insert(node_id, spec.clone());
         }
         match rule {
             Some(rule) => self.apply_bodyless(node_id, rule),
@@ -716,17 +700,20 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     }
 
     /// Whether the report lists the unspecialized `instance` of a local function: its definition,
-    /// which [`MirExtractor::discover_local_crate`] registers first, or a monomorphic instance.
-    /// Another polymorphic instance (`Crew::<'_, D>::home`, called from a generic `perform::<D>`)
-    /// is the generic body under the environment of a generic caller: its entry would only repeat
-    /// that of the definition, whose instances resolve both (kyle-elliott/heapguard#38). Its node
-    /// stays apart, so its callers keep what that environment tells about its type parameters.
+    /// which [`MirExtractor::discover_local_crate`] registers first (a constructor, which has no
+    /// body to register, at its first call with the arguments of its definition), or a monomorphic
+    /// instance. Another polymorphic instance (`Crew::<'_, D>::home`, called from a generic
+    /// `perform::<D>`) is the generic body under the environment of a generic caller: its entry
+    /// would only repeat that of the definition, whose instances resolve both
+    /// (kyle-elliott/heapguard#38), and its name that of another such instance whose type
+    /// parameters print alike. Its node stays apart, so its callers keep what that environment
+    /// tells about its type parameters.
     fn is_reported(&self, instance: Instance<'tcx>) -> bool {
         !instance.args.has_non_region_param()
-            || instance
-                .def_id()
-                .as_local()
-                .is_none_or(|def_id| !self.local_nodes.contains_key(&def_id))
+            || instance.def_id().as_local().is_none_or(|def_id| {
+                !self.local_nodes.contains_key(&def_id)
+                    && is_definition_up_to_regions(self.tcx, instance.def_id(), instance.args)
+            })
     }
 
     /// The root node of the local definition that `instance` stands for: an instance of a call

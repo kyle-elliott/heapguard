@@ -2,7 +2,8 @@
 //! that a model describes and only as far as the model needs them
 //! ([`SemanticModel::context_needs`]).
 
-use crate::extractor::{Names, safe_layout_of};
+use crate::extractor::safe_layout_of;
+use crate::identity::CanonicalPrinter;
 use crate::rustc_util::{instantiated_fn_sig, is_alloc_or_std_crate, is_core_or_std_crate};
 use heapguard_models::{
     CallTypeContext, CollectTarget, ContextNeeds, InPlaceCollect, SemanticModel,
@@ -15,7 +16,7 @@ use rustc_span::sym;
 /// facts of a `collect` in place when the model reads them.
 pub(crate) fn call_type_context<'tcx>(
     tcx: TyCtxt<'tcx>,
-    names: &Names<'tcx>,
+    printer: &CanonicalPrinter<'tcx>,
     typing_env: TypingEnv<'tcx>,
     instance: Instance<'tcx>,
     model: SemanticModel,
@@ -38,7 +39,7 @@ pub(crate) fn call_type_context<'tcx>(
             TyKind::Adt(adt, adt_args) if tcx.is_diagnostic_item(sym::Vec, adt.did()) => {
                 ctx.collect_target = Some(CollectTarget::Vec);
                 if let Some(elem) = adt_args.types().next() {
-                    populate_elem_layout(tcx, names, typing_env, elem, &mut ctx);
+                    populate_elem_layout(tcx, printer, typing_env, elem, &mut ctx);
                 }
                 return ctx;
             }
@@ -56,7 +57,7 @@ pub(crate) fn call_type_context<'tcx>(
         match borrowed.kind() {
             TyKind::Str => {}
             TyKind::Slice(elem) => {
-                populate_elem_layout(tcx, names, typing_env, *elem, &mut ctx);
+                populate_elem_layout(tcx, printer, typing_env, *elem, &mut ctx);
                 return ctx;
             }
             TyKind::Adt(adt, _)
@@ -70,7 +71,7 @@ pub(crate) fn call_type_context<'tcx>(
     if needs.contains(ContextNeeds::ELEM_LAYOUT)
         && let Some(first) = instance.args.types().next()
     {
-        populate_elem_layout(tcx, names, typing_env, first, &mut ctx);
+        populate_elem_layout(tcx, printer, typing_env, first, &mut ctx);
     }
     ctx
 }
@@ -78,7 +79,7 @@ pub(crate) fn call_type_context<'tcx>(
 /// The size of `elem_ty` into `ctx`, or its name when the size is unknown.
 fn populate_elem_layout<'tcx>(
     tcx: TyCtxt<'tcx>,
-    names: &Names<'tcx>,
+    printer: &CanonicalPrinter<'tcx>,
     typing_env: TypingEnv<'tcx>,
     elem_ty: Ty<'tcx>,
     ctx: &mut CallTypeContext,
@@ -89,7 +90,9 @@ fn populate_elem_layout<'tcx>(
         ctx.elem_size = Some(layout.size.bytes());
     } else {
         // `elem_type_name` is only formatted for symbolic sizes when the byte size is unknown.
-        ctx.elem_type_name = Some(names.ty(elem_ty));
+        let mut name = String::new();
+        printer.write_ty(elem_ty, &mut name);
+        ctx.elem_type_name = Some(name);
     }
 }
 

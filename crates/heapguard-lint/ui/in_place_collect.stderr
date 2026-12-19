@@ -6,7 +6,7 @@ LL |     items.into_iter().map(|[a, b, c]| [a, b ^ c]).collect()
    |
    = note: allocation witness:
            shrinks()
-             └─ <std::iter::Map<std::vec::IntoIter<[u32; 3]>, {closure@$DIR/in_place_collect.rs:31:27: 31:38}> as std::iter::Iterator>::collect::<std::vec::Vec<[u32; 2]>>()
+             └─ <std::iter::Map<std::vec::IntoIter<[u32; 3]>, {closure@shrinks::{closure#0}}> as std::iter::Iterator>::collect::<std::vec::Vec<[u32; 2]>>()
                   └─ from_iter_in_place()
                        └─ Global::shrink()
                             └─ allocator::reallocate()
@@ -21,7 +21,7 @@ LL |     items.into_iter().map(|x| [x as u32, (x >> 32) as u32]).collect()
    |
    = note: allocation witness:
            other_alignment()
-             └─ <std::iter::Map<std::vec::IntoIter<u64>, {closure@$DIR/in_place_collect.rs:36:27: 36:30}> as std::iter::Iterator>::collect::<std::vec::Vec<[u32; 2]>>()
+             └─ <std::iter::Map<std::vec::IntoIter<u64>, {closure@other_alignment::{closure#0}}> as std::iter::Iterator>::collect::<std::vec::Vec<[u32; 2]>>()
                   └─ FromIterator::from_iter()
                        └─ RawVec::grow_one()
                             └─ allocator::allocate()
@@ -50,7 +50,7 @@ LL |     items.into_iter().map(|x| x + 1).collect()
    |
    = note: allocation witness:
            from_deque()
-             └─ <std::iter::Map<std::collections::vec_deque::IntoIter<u32>, {closure@$DIR/in_place_collect.rs:46:27: 46:30}> as std::iter::Iterator>::collect::<std::vec::Vec<u32>>()
+             └─ <std::iter::Map<std::collections::vec_deque::IntoIter<u32>, {closure@from_deque::{closure#0}}> as std::iter::Iterator>::collect::<std::vec::Vec<u32>>()
                   └─ FromIterator::from_iter()
                        └─ RawVec::grow_one()
                             └─ allocator::allocate()
@@ -65,7 +65,7 @@ LL |     let _ = shrinks(Vec::new());
    = note: allocation witness:
            main()
              └─ shrinks()
-                  └─ <std::iter::Map<std::vec::IntoIter<[u32; 3]>, {closure@$DIR/in_place_collect.rs:31:27: 31:38}> as std::iter::Iterator>::collect::<std::vec::Vec<[u32; 2]>>()
+                  └─ <std::iter::Map<std::vec::IntoIter<[u32; 3]>, {closure@shrinks::{closure#0}}> as std::iter::Iterator>::collect::<std::vec::Vec<[u32; 2]>>()
                        └─ from_iter_in_place()
                             └─ Global::shrink()
                                  └─ allocator::reallocate()
@@ -81,7 +81,7 @@ LL |     let _ = other_alignment(Vec::new());
    = note: allocation witness:
            main()
              └─ other_alignment()
-                  └─ <std::iter::Map<std::vec::IntoIter<u64>, {closure@$DIR/in_place_collect.rs:36:27: 36:30}> as std::iter::Iterator>::collect::<std::vec::Vec<[u32; 2]>>()
+                  └─ <std::iter::Map<std::vec::IntoIter<u64>, {closure@other_alignment::{closure#0}}> as std::iter::Iterator>::collect::<std::vec::Vec<[u32; 2]>>()
                        └─ FromIterator::from_iter()
                             └─ RawVec::grow_one()
                                  └─ allocator::allocate()
@@ -111,7 +111,7 @@ LL |     let _ = from_deque(VecDeque::new());
    = note: allocation witness:
            main()
              └─ from_deque()
-                  └─ <std::iter::Map<std::collections::vec_deque::IntoIter<u32>, {closure@$DIR/in_place_collect.rs:46:27: 46:30}> as std::iter::Iterator>::collect::<std::vec::Vec<u32>>()
+                  └─ <std::iter::Map<std::collections::vec_deque::IntoIter<u32>, {closure@from_deque::{closure#0}}> as std::iter::Iterator>::collect::<std::vec::Vec<u32>>()
                        └─ FromIterator::from_iter()
                             └─ RawVec::grow_one()
                                  └─ allocator::allocate()

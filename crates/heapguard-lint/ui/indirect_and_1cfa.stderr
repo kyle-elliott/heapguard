@@ -6,8 +6,8 @@ LL |     TLS_VAL.with(|c| Box::new(c.get()))
    |
    = note: allocation witness:
            tls_read_alloc()
-             └─ std::thread::LocalKey::<std::cell::Cell<u64>>::with::<{closure@$DIR/indirect_and_1cfa.rs:16:18: 16:21}, std::boxed::Box<u64>>()
-                  └─ std::thread::LocalKey::<std::cell::Cell<u64>>::try_with::<{closure@$DIR/indirect_and_1cfa.rs:16:18: 16:21}, std::boxed::Box<u64>>()
+             └─ std::thread::LocalKey::<std::cell::Cell<u64>>::with::<{closure@tls_read_alloc::{closure#0}}, std::boxed::Box<u64>>()
+                  └─ std::thread::LocalKey::<std::cell::Cell<u64>>::try_with::<{closure@tls_read_alloc::{closure#0}}, std::boxed::Box<u64>>()
                        └─ tls_read_alloc::{closure#0}()
                             └─ std::boxed::Box::<u64>::new()
                                  └─ alloc::alloc::exchange_malloc()
@@ -120,8 +120,8 @@ LL |     let _ = tls_read_alloc();
    = note: allocation witness:
            main()
              └─ tls_read_alloc()
-                  └─ std::thread::LocalKey::<std::cell::Cell<u64>>::with::<{closure@$DIR/indirect_and_1cfa.rs:16:18: 16:21}, std::boxed::Box<u64>>()
-                       └─ std::thread::LocalKey::<std::cell::Cell<u64>>::try_with::<{closure@$DIR/indirect_and_1cfa.rs:16:18: 16:21}, std::boxed::Box<u64>>()
+                  └─ std::thread::LocalKey::<std::cell::Cell<u64>>::with::<{closure@tls_read_alloc::{closure#0}}, std::boxed::Box<u64>>()
+                       └─ std::thread::LocalKey::<std::cell::Cell<u64>>::try_with::<{closure@tls_read_alloc::{closure#0}}, std::boxed::Box<u64>>()
                             └─ tls_read_alloc::{closure#0}()
                                  └─ std::boxed::Box::<u64>::new()
                                       └─ alloc::alloc::exchange_malloc()

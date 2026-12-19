@@ -6,9 +6,9 @@ LL |     std::env::split_paths(value).count()
    |
    = note: allocation witness:
            count_paths()
-             └─ <std::env::SplitPaths<'_> as std::iter::Iterator>::count()
-                  └─ <std::env::SplitPaths<'_> as std::iter::Iterator>::fold::<usize, {closure@<std::env::SplitPaths<'_> as std::iter::Iterator>::count::{closure#0}}>()
-                       └─ <std::env::SplitPaths<'_> as std::iter::Iterator>::next()
+             └─ <std::env::SplitPaths as std::iter::Iterator>::count()
+                  └─ <std::env::SplitPaths as std::iter::Iterator>::fold::<usize, {closure@<std::env::SplitPaths as std::iter::Iterator>::count::{closure#0}}>()
+                       └─ <std::env::SplitPaths as std::iter::Iterator>::next()
                             └─ allocator::allocate()
    = note: condition: input-dependent
    = note: `#[warn(heap_transitive_allocation)]` on by default
@@ -34,9 +34,9 @@ LL |     let _ = std::thread::spawn(|| ()).join();
    |
    = note: allocation witness:
            spawn_and_join()
-             └─ std::thread::spawn::<{closure@$DIR/std_leaves_without_mir.rs:53:32: 53:34}, ()>()
-                  └─ std::thread::B$DIRlder::spawn_unchecked::<{closure@$DIR/std_leaves_without_mir.rs:53:32: 53:34}, ()>()
-                       └─ std::thread::lifecycle::spawn_unchecked::<'_, {closure@$DIR/std_leaves_without_mir.rs:53:32: 53:34}, ()>()
+             └─ std::thread::spawn::<{closure@spawn_and_join::{closure#0}}, ()>()
+                  └─ std::thread::B$DIRlder::spawn_unchecked::<{closure@spawn_and_join::{closure#0}}, ()>()
+                       └─ std::thread::lifecycle::spawn_unchecked::<{closure@spawn_and_join::{closure#0}}, ()>()
                             └─ std::thread::Thread::new()
                                  └─ alloc::sync::Arc::new()
                                       └─ allocator::allocate()

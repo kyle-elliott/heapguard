@@ -13,6 +13,31 @@
 - The summary caches and the `--closed-world` index of trait implementations name functions and
   trait methods by their identity during the run (32 hexadecimal digits) instead of their paths.
   The caches of an earlier version are not read.
+- The JSON report has `schema_version` 2. The `key` of a function is its canonical path, the name
+  that witnesses and diagnostics show, unique in the report of its crate:
+  - a crate that shares its name with another loaded crate is labeled by the end of the path of
+    its root file (`hold::<foo@foo1::Thing>`) instead of ending the key in `#` and a hash; a crate
+    named like an item at the root of the analyzed crate starts with `::` (`::dep::make`);
+  - a closure is named by its path, also in generic arguments
+    (`helper::<u8, {closure@each::<u8>::{closure#0}}>`), never by its span;
+  - lifetimes and default generic arguments are left out (`Parser::next`, `Vec<u8>`);
+  - methods are named by their self type (`<Frame as Decode>::decode`, `Vec::<u8>::push`,
+    `<[u64]>::sort`), never by their impl (`<impl ..>`);
+  - the items of `core` and `alloc` are named by their paths in `std` in every crate, `#![no_std]`
+    included, except where `std` names another item (`core::panicking::panic_fmt`);
+  - an item of a dependency is named by its public path in its own crate, never through the
+    re-export of another crate (`other::Thing` for `pub use other::Thing as T;`);
+  - the functions of several `const _` blocks are `_::f`, `_#1::f`, `_#2::f`; in a test target the
+    items that the test harness adds end in `#test`, so the tests and `main` keep their names.
+  `display_name` (now always the key) and `generic_def` are gone; `generic_item` links a
+  polymorphic body to its instances within one run.
+- `diff` pairs the functions of two reports of schema 2 by key. Against a report of HeapGuard 0.1
+  it pairs the functions whose keys both versions spell alike once crate hashes, lifetimes, the
+  default allocator, `<impl ..>` paths and the `core::`/`alloc::` spellings are set aside, one
+  with one, and counts the others as unpaired.
+- `--assert-alloc-free`, `--assert-alloc-free-prefix` and `inspect` match the key; a query and a
+  rule of `--assume-alloc-free` with generic arguments may be written with whitespace and
+  lifetimes.
 - `cargo heapguard doctor` runs a self-check of the lint on a generated crate when the toolchain,
   the lint library and the driver resolve (for `--target` when its standard library is installed):
   it verifies the rules of HeapGuard that depend on the toolchain, first which items of `core` and

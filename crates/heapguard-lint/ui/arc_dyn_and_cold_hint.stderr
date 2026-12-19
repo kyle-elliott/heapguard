@@ -206,10 +206,10 @@ LL |     v.sort();
    |
    = note: allocation witness:
            sort_large()
-             └─ std::slice::<impl [u64]>::sort()
-                  └─ std::slice::stable_sort::<u64, for<'a, 'b> fn(&'a u64, &'b u64) -> bool {<u64 as std::cmp::PartialOrd>::lt}>()
-                       └─ core::slice::sort::stable::driftsort_main::<u64, for<'a, 'b> fn(&'a u64, &'b u64) -> bool {<u64 as std::cmp::PartialOrd>::lt}, std::vec::Vec<u64>>()
-                            └─ std::slice::<impl core::slice::sort::stable::BufGuard<u64> for std::vec::Vec<u64>>::with_capacity()
+             └─ <[u64]>::sort()
+                  └─ alloc::slice::stable_sort::<u64, fn(&u64, &u64) -> bool {<u64 as std::cmp::PartialOrd>::lt}>()
+                       └─ core::slice::sort::stable::driftsort_main::<u64, fn(&u64, &u64) -> bool {<u64 as std::cmp::PartialOrd>::lt}, std::vec::Vec<u64>>()
+                            └─ <std::vec::Vec<u64> as core::slice::sort::stable::BufGuard<u64>>::with_capacity()
                                  └─ alloc::raw_vec::RawVecInner::with_capacity_in()
                                       └─ allocator::allocate()
    = note: condition: capacity exhausted
