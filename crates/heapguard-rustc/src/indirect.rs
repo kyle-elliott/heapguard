@@ -11,6 +11,7 @@
 
 mod index;
 mod local;
+mod reify;
 mod seed;
 mod spec;
 
@@ -18,10 +19,12 @@ pub(crate) use index::CrateIndirectIndex;
 pub(crate) use local::LocalIndirectFacts;
 pub(crate) use spec::{SpecCall, build_call_spec_context, format_spec_suffix};
 
+use reify::{reified_fns, resolve_fn_def_instance};
+
 use crate::rustc_util::{
     call_fn_def_id, instantiate_ty, is_atomic_adt, is_concrete_monomorphic, is_formatter_adt,
     is_lazy_cell_adt, is_once_cell_adt, is_smart_ptr_adt, is_stdlib_crate, operand_plain_local,
-    resolve_env, self_adt_of_method, unsized_self_ty, unwrap_closure_shim,
+    self_adt_of_method, unsized_self_ty, unwrap_closure_shim,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
@@ -469,29 +472,6 @@ fn operand_const_fns<'a, 'tcx>(
         }
         Operand::RuntimeChecks(_) => None,
     }
-}
-
-fn resolve_fn_def_instance<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-    ty: Ty<'tcx>,
-) -> Option<Instance<'tcx>> {
-    match ty.kind() {
-        TyKind::FnDef(def_id, args_binder) => {
-            let args = args_binder.skip_binder();
-            let (env, _) = resolve_env(args, typing_env);
-            if let Ok(Some(inst)) = Instance::try_resolve(tcx, env, *def_id, args)
-                && !matches!(inst.def, ty::InstanceKind::Virtual(_, _))
-            {
-                return Some(inst);
-            }
-        }
-        TyKind::Closure(def_id, args) => {
-            return Some(Instance::new_raw(*def_id, *args));
-        }
-        _ => {}
-    }
-    None
 }
 
 /// Walks all provenance pointers inside `alloc` into `ConstProvenanceFacts`.

@@ -505,3 +505,110 @@ pub fn share(a: &Arc<str>) -> Arc<str> { a.clone() }
     let (cached, deep) = effects.split_at(effects.len() / 2);
     assert_eq!(cached, deep, "cached and deep find the same effects");
 }
+
+/// kyle-elliott/heapguard#91: `--mode deep` reads the function pointers of the private fields of a
+/// dependency from the writes of that crate, as `--mode cached` does in the analysis of the
+/// dependency: the `#[derive(Clone)]` of `Searcher`, which copies its field, and the promoted
+/// table that `table` returns write no other function, so `search` and `run` are complete and
+/// allocation-free in both modes.
+#[test]
+fn cli_deep_mode_reads_the_function_pointer_fields_of_a_dependency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    for (dir, manifest, lib) in [
+        (
+            "ws/a",
+            package("a") + "[dependencies]\nptrs = { path = \"../../ptrs\" }\n",
+            "pub fn search(s: &ptrs::Searcher, h: &[u8]) -> usize { s.find(h) }\n\
+             pub fn run(t: &ptrs::Task) -> usize { t.run() }\n",
+        ),
+        (
+            "ptrs",
+            package("ptrs"),
+            r"#[derive(Clone)]
+pub struct Searcher {
+    call: fn(&[u8]) -> usize,
+}
+
+impl Searcher {
+    pub fn new(fast: bool) -> Searcher {
+        Searcher { call: if fast { scan_fast } else { scan_slow } }
+    }
+
+    pub fn find(&self, haystack: &[u8]) -> usize {
+        (self.call)(haystack)
+    }
+}
+
+fn scan_fast(haystack: &[u8]) -> usize {
+    haystack.len()
+}
+
+fn scan_slow(haystack: &[u8]) -> usize {
+    haystack.iter().filter(|&&b| b == 0).count()
+}
+
+struct Table {
+    run: fn() -> usize,
+}
+
+fn table<T>() -> &'static Table {
+    &Table { run: size::<T> }
+}
+
+fn size<T>() -> usize {
+    size_of::<T>()
+}
+
+pub struct Task {
+    table: &'static Table,
+}
+
+impl Task {
+    pub fn new<T>() -> Task {
+        Task { table: table::<T>() }
+    }
+
+    pub fn run(&self) -> usize {
+        (self.table.run)()
+    }
+}
+",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        fs::write(root.join(dir).join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join(dir).join("src/lib.rs"), lib).unwrap();
+    }
+    let ws = root.join("ws");
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n").unwrap();
+    for mode in ["cached", "deep"] {
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", mode, "--workspace", "--format", "json"])
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .output()
+            .expect("run cargo-heapguard check");
+        assert!(
+            out.status.success(),
+            "`check --mode {mode}` runs:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        for key in ["search", "run"] {
+            let f = report["crates"][0]["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["key"] == key)
+                .unwrap_or_else(|| panic!("{mode}: no `{key}` in {report}"));
+            assert!(
+                f["allocation_free"] == true && f["effects"]["incomplete"] == false,
+                "{mode}: `{key}` is complete and allocation-free: {f}"
+            );
+        }
+    }
+}

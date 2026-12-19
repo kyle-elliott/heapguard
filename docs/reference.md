@@ -55,8 +55,9 @@ only on a cold path and reaches an unknown effect on a hot one is a cold allocat
 
 A call whose effects HeapGuard cannot resolve is a `heap_unknown_effect`, and the function that
 makes it has `effects.incomplete`: a `dyn` call that neither the local code, the privacy of the
-trait, `--closed-world` nor a [trait contract](#trait-contracts) resolves, a function pointer that
-no immutable static table holds, foreign code other than the
+trait, `--closed-world` nor a [trait contract](#trait-contracts) resolves, a function pointer
+whose functions the analysis does not see (the vtable of a `Waker` that a caller passes, a table
+of more than `--max-fn-targets` functions), foreign code other than the
 [functions of C libraries that HeapGuard describes](#the-analysis) (condition `FFI boundary`), a
 function of a dependency without MIR in `--mode fast` (condition
 `opaque external call`; `--mode cached` reads the summary of the dependency), a call past the
@@ -608,8 +609,27 @@ summarizes each function bottom-up over the strongly connected components of tha
   - Proves `let mut s = String::with_capacity(16); s.push_str("hello"); s.push_str(" world");`
     allocation-free while flagging `s.push_str("overflow!")` as `Conditional allocation · capacity
     exhausted (20 > 16)`.
-- **Local devirtualization and constant function pointers**: resolves `let f: fn() = helper; f();`
-  and local `&Concrete as &dyn Trait` coercions before falling back to `heap_unknown_effect`.
+- **Local devirtualization and function pointers whose value the analysis sees**: resolves
+  `let f: fn() = helper; f();` and local `&Concrete as &dyn Trait` coercions before falling back to
+  `heap_unknown_effect`. A function pointer that a local or an argument holds resolves to the
+  functions that it was made of at each call site, as a closure does, also through the generic
+  functions that take it by value or by `&mut` (`let pred: fn(&&u32) -> bool = is_even;
+  v.iter().filter(pred).count()` calls `is_even`; `Filter::next` passes `&mut self.predicate` to
+  `find`). A call that may write another function behind a `&mut` forgets what it held: a function
+  that is not generic in the pointer's type, or a generic one that gets another value of that type
+  parameter (another argument, a bound other than the `Fn*` traits, auto traits, `Sized`, `Copy`
+  and `Clone`, a `'static` bound, which allows a `dyn Any` downcast) or returns a value that may
+  hold one. This trusts that a safe generic function writes a value of its type parameter only from
+  one that it gets, as Rust's type system makes it unless the function casts the pointer to another
+  type in `unsafe` code or a crate enables the unstable `specialization` feature. A field that only
+  its crate can write (a private struct or a private field) holds the functions that the crate
+  writes into it, in its functions, `static`s, `const`s and promoted constants (the
+  `&Vtable { poll: poll::<T, S>, .. }` that a generic function returns as a `&'static Vtable`); a
+  `#[derive(Clone)]` copies them. `--mode deep` reads the fields of a dependency from the writes of
+  that crate, as `--mode cached` does in its analysis. A method of a type parameter made a function
+  pointer (`<T as Job>::execute`) holds the method of each impl of the trait when Rust privacy
+  closes the trait. A generic function that such a pointer reaches under its own declaration gives
+  its conditions as `generic target of an indirect call`.
 - **Formatting**: an argument of `format_args!` (`write!`, `format!`, `println!`, ...), and a
   value that `#[derive(Debug)]` or a debug builder (`debug_struct`, `debug_list`, ...) formats
   as a `&dyn Debug`, runs the formatting trait implementation of its type: `write!(f, "{}", x)`

@@ -6,7 +6,8 @@ use super::{
     FnPtrLattice, LocalIndirectFacts, ParamSpec, SpecContext, StaticCellOp, UnsizeLattice,
     const_static_def_id, extract_const_provenance_facts, is_direct_fn_ptr_ty, is_dyn_value_ty,
     is_null_or_none_constant, join_fn_known, join_unsize_coercion, join_unsize_known_slice,
-    operand_const_fns, operand_static_def_id, place_field_target, resolve_fn_def_instance, spec,
+    operand_const_fns, operand_static_def_id, place_field_target, reified_fns,
+    resolve_fn_def_instance, spec,
 };
 use crate::rustc_util::{
     call_fn_def_id, instantiate_ty, is_analyzable_body_kind, is_analyzable_body_owner,
@@ -21,7 +22,7 @@ use rustc_middle::mir::{
     Operand, Place, Rvalue, StatementKind, Terminator, TerminatorKind,
 };
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
-use rustc_span::{Span, sym};
+use rustc_span::{ExpnKind, MacroKind, Span, sym};
 use std::cell::RefCell;
 
 /// Mutable flow tables populated for `LOCAL_CRATE` at startup and extended lazily for upstream
@@ -54,6 +55,9 @@ pub(crate) struct CrateIndirectIndex<'tcx> {
     returns: RefCell<FxHashMap<(Instance<'tcx>, SpecContext<'tcx>), FnPtrLattice<'tcx>>>,
     /// Whether a value of each type may hold a function pointer.
     fn_holding: RefCell<FxHashMap<(TypingEnv<'tcx>, Ty<'tcx>), bool>>,
+    /// Whether each callee writes no other function behind each of its arguments
+    /// ([`spec::keeps_parametric_argument`]).
+    kept_args: RefCell<FxHashMap<(TypingEnv<'tcx>, Instance<'tcx>, usize), bool>>,
 }
 
 /// The state of [`CrateIndirectIndex::build`] or an on-demand upstream crate scan.
@@ -84,6 +88,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
             max_fn_targets,
             returns: RefCell::default(),
             fn_holding: RefCell::default(),
+            kept_args: RefCell::default(),
         }
     }
 
@@ -108,6 +113,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
             max_fn_targets,
             returns: RefCell::default(),
             fn_holding: RefCell::default(),
+            kept_args: RefCell::default(),
         }
     }
 
@@ -129,6 +135,24 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
         let holds = spec::may_hold_fn_ptr(tcx, typing_env, ty);
         self.fn_holding.borrow_mut().insert((typing_env, ty), holds);
         holds
+    }
+
+    /// Whether `callee` writes no other function behind its argument `arg`
+    /// ([`spec::keeps_parametric_argument`]).
+    pub(super) fn keeps_parametric_argument(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        typing_env: TypingEnv<'tcx>,
+        callee: Instance<'tcx>,
+        arg: usize,
+    ) -> bool {
+        let key = (typing_env, callee, arg);
+        if let Some(&kept) = self.kept_args.borrow().get(&key) {
+            return kept;
+        }
+        let kept = spec::keeps_parametric_argument(tcx, self, typing_env, callee, arg);
+        self.kept_args.borrow_mut().insert(key, kept);
+        kept
     }
 
     /// The functions that `callee` returns under `spec`, which `compute` finds the first time.
@@ -300,6 +324,15 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
     }
 }
 
+/// Whether `def_id` is the `clone` of a `#[derive(Clone)]`, which copies each field of `self`.
+fn is_derived_clone(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    tcx.opt_item_name(def_id) == Some(sym::clone) && {
+        let span = tcx.def_span(def_id);
+        span.from_expansion()
+            && span.ctxt().outer_expn_data().kind == ExpnKind::Macro(MacroKind::Derive, sym::Clone)
+    }
+}
+
 fn has_type_or_const_params(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let gens = tcx.generics_of(def_id);
     gens.own_counts().types > 0
@@ -391,14 +424,6 @@ impl<'tcx> IndexBuilder<'tcx> {
         let tcx = self.tcx;
         let kind = tcx.def_kind(def_id);
         if is_analyzable_body_owner(tcx, def_id) {
-            // `#[derive(Clone)]` only copies existing fields from `&self` into a new `Self`
-            // without introducing any new `fn_ptr` or `dyn` concrete types; scanning it with
-            // an empty index would spuriously self-poison `#[derive(Clone)]` structs!
-            if tcx.opt_item_name(def_id) == Some(sym::clone)
-                && crate::span::is_from_derive_macro(tcx.def_span(def_id))
-            {
-                return;
-            }
             self.scan_mir_body(def_id, tcx.optimized_mir(def_id), false);
             return;
         }
@@ -420,9 +445,15 @@ impl<'tcx> IndexBuilder<'tcx> {
     }
 
     /// Scans one MIR body (`optimized_mir` or `mir_for_ctfe`) for writes into closed statics and
-    /// closed struct fields.
+    /// closed struct fields, the same way for the local crate and for a dependency.
     fn scan_mir_body(&mut self, def_id: DefId, body: &Body<'tcx>, is_const_like: bool) {
         let tcx = self.tcx;
+        // `#[derive(Clone)]` only copies existing fields from `&self` into a new `Self`
+        // without introducing any new `fn_ptr` or `dyn` concrete types; scanning it with
+        // an empty index would spuriously self-poison `#[derive(Clone)]` structs!
+        if !is_const_like && is_derived_clone(tcx, def_id) {
+            return;
+        }
         let (instance, typing_env) = polymorphic_instance(tcx, def_id);
         let scanned = ScannedBody {
             instance,
@@ -458,6 +489,34 @@ impl<'tcx> IndexBuilder<'tcx> {
         for static_did in escapes.escaped {
             self.poison_writable_static(static_did);
         }
+
+        // A promoted constant (`&Vtable { poll: poll::<T>, .. }` that a function returns as a
+        // `&'static Vtable`) writes the fields of the structs that it builds like any other body.
+        if body.source.promoted.is_none() {
+            for promoted in tcx.promoted_mir(def_id) {
+                if self.builds_target_struct(promoted) {
+                    self.scan_mir_body(def_id, promoted, true);
+                }
+            }
+        }
+    }
+
+    /// Whether `body` builds a struct of the crate that the scan indexes.
+    fn builds_target_struct(&self, body: &Body<'tcx>) -> bool {
+        body.basic_blocks.iter().any(|bb_data| {
+            bb_data.statements.iter().any(|stmt| {
+                matches!(
+                    &stmt.kind,
+                    StatementKind::Assign(assign)
+                        if matches!(
+                            &assign.1,
+                            Rvalue::Aggregate(kind, _)
+                                if matches!(**kind, AggregateKind::Adt(adt_did, ..)
+                                    if adt_did.krate == self.target_crate)
+                        )
+                )
+            })
+        })
     }
 
     /// The writes of `place = rvalue` into closed fields.
@@ -514,13 +573,12 @@ impl<'tcx> IndexBuilder<'tcx> {
                 op,
                 _,
             ) => {
-                if let Some(inst) = resolve_fn_def_instance(tcx, scanned.typing_env, source_ty(op))
-                {
+                if let Some(fns) = reified_fns(tcx, scanned.typing_env, source_ty(op)) {
                     Self::join_table_fns(
                         tcx,
                         &mut self.tables.field_fns,
                         field,
-                        &[inst],
+                        fns.as_slice(),
                         self.max_fn_targets,
                     );
                 } else {

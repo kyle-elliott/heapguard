@@ -22,9 +22,11 @@ The claim is about MIR, before LLVM optimizes:
 ## Unknown effects
 
 `heap_unknown_effect` and `effects.incomplete: true` mean heapguard could not see what a call does:
-a `dyn` call, a function pointer that no immutable static table holds (or a table of more than
-`--max-fn-targets` functions), foreign code, a function of a dependency without MIR in
-`--mode fast`, a call past `--max-recursion` (only a polymorphic recursion, `f::<T>` calling
+a `dyn` call, a function pointer whose functions heapguard does not see (the vtable of a `Waker`
+that a caller passes, or a table of more than `--max-fn-targets` functions; a local, an argument,
+a constant table or a field that only its crate writes resolves), foreign code, a function of a
+dependency without MIR in `--mode fast`, a call past `--max-recursion` (only a polymorphic
+recursion, `f::<T>` calling
 `f::<Vec<T>>`, reaches it: the walk follows every other call chain to its end; a local instance
 that only such calls reach has an unknown entry of its own: `polymorphic recursion limit
 reached`), or a condition that no instance decides: `generic target of an indirect call` (below),
@@ -130,6 +132,12 @@ checking it.
   `raise` or `kill` sends is outside the analysis.
 - **Spawn hooks.** `thread::spawn` runs the hooks that the unstable `thread::add_spawn_hook`
   registers (libtest registers one); its model does not see what they run.
+- **Function pointers behind `&mut`.** A function pointer keeps its functions across a call of a
+  safe generic function that gets it behind a `&mut` of its type parameter (`Filter::next` passes
+  `&mut self.predicate` to `find`) and has no other value of that parameter, no bound that makes
+  one and no `'static` bound: Rust's type system lets such a function write only the values that
+  it gets, unless it casts the pointer to another type in `unsafe` code or a crate enables the
+  unstable `specialization` feature.
 
 ## What changes the answer
 

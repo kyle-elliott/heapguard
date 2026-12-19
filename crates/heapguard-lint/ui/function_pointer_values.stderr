@@ -1,0 +1,241 @@
+warning: Heap allocation · 4 bytes
+  --> $DIR/function_pointer_values.rs:18:6
+   |
+LL |     *Box::new(**x) % 2 == 0
+   |      ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           is_boxed_even()
+             └─ std::boxed::Box::<u32>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 4 call edges
+  --> $DIR/function_pointer_values.rs:39:5
+   |
+LL |     v.iter().filter(pred).next()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           first_boxed_even()
+             └─ <std::iter::Filter<std::slice::Iter<u32>, fn(&&u32) -> bool> as std::iter::Iterator>::next()
+                  └─ <std::slice::Iter<u32> as std::iter::Iterator>::find::<&mut fn(&&u32) -> bool>()
+                       └─ <&mut fn(&&u32) -> bool as std::ops::FnMut<(&&u32,)>>::call_mut()
+                            └─ is_boxed_even()
+                                 └─ std::boxed::Box::<u32>::new()
+                                      └─ alloc::alloc::exchange_malloc()
+                                           └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/function_pointer_values.rs:43:5
+   |
+LL |     w.clone()
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           clone_waker()
+             └─ <std::task::Waker as std::clone::Clone>::clone()
+                  └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/function_pointer_values.rs:51:6
+   |
+LL |     *Box::new(x) + 1
+   |      ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           boxed_inc()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: Unknown · unresolved dynamic dispatch
+  --> $DIR/function_pointer_values.rs:96:14
+   |
+LL |     slot.0 = slot.1.make();
+   |              ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           refill::<P>()
+             └─ MakeFrom::make (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/function_pointer_values.rs:108:5
+   |
+LL |     f(1)
+   |     ^^^^
+   |
+   = note: allocation witness:
+           overwritten()
+             └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/function_pointer_values.rs:114:5
+   |
+LL |     f(1)
+   |     ^^^^
+   |
+   = note: allocation witness:
+           remade()
+             └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/function_pointer_values.rs:120:5
+   |
+LL |     (slot.0)(1)
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           refilled()
+             └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/function_pointer_values.rs:126:5
+   |
+LL |     f(1)
+   |     ^^^^
+   |
+   = note: allocation witness:
+           downcasted()
+             └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Heap allocation · sizeof(Cell<T>)
+  --> $DIR/function_pointer_values.rs:162:20
+   |
+LL |           let cell = Box::new(Cell {
+   |  ____________________^
+LL | |             header: Header {
+LL | |                 vtable: vtable::<T>(),
+LL | |             },
+LL | |             value,
+LL | |         });
+   | |__________^
+   |
+   = note: allocation witness:
+           RawTask::new::<T>()
+             └─ std::boxed::Box::<Cell<T>>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: symbolic (sizeof(Cell<T>))
+
+warning: Unknown · generic target of an indirect call
+  --> $DIR/function_pointer_values.rs:181:18
+   |
+LL |         unsafe { (self.ptr.as_ref().vtable.dealloc)(self.ptr) }
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           RawTask::dealloc()
+             └─ dealloc::<T>()
+                  └─ std::mem::drop::<std::boxed::Box<Cell<T>>>()
+                       └─ drop(T) (generic target of an indirect call)
+   = note: condition: generic target of an indirect call
+
+warning: Transitive allocation · 5 call edges
+  --> $DIR/function_pointer_values.rs:226:13
+   |
+LL |     let _ = first_boxed_even(&v);
+   |             ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ first_boxed_even()
+                  └─ <std::iter::Filter<std::slice::Iter<u32>, fn(&&u32) -> bool> as std::iter::Iterator>::next()
+                       └─ <std::slice::Iter<u32> as std::iter::Iterator>::find::<&mut fn(&&u32) -> bool>()
+                            └─ <&mut fn(&&u32) -> bool as std::ops::FnMut<(&&u32,)>>::call_mut()
+                                 └─ is_boxed_even()
+                                      └─ std::boxed::Box::<u32>::new()
+                                           └─ alloc::alloc::exchange_malloc()
+                                                └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/function_pointer_values.rs:228:13
+   |
+LL |     let _ = overwritten();
+   |             ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ overwritten()
+                  └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/function_pointer_values.rs:229:13
+   |
+LL |     let _ = remade();
+   |             ^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ remade()
+                  └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/function_pointer_values.rs:230:13
+   |
+LL |     let _ = refilled();
+   |             ^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ refilled()
+                  └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/function_pointer_values.rs:231:13
+   |
+LL |     let _ = downcasted();
+   |             ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ downcasted()
+                  └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/function_pointer_values.rs:232:16
+   |
+LL |     let task = RawTask::new(String::new());
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ RawTask::new::<std::string::String>()
+                  └─ std::boxed::Box::<Cell<std::string::String>>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 32 bytes
+
+warning: Unknown · generic target of an indirect call
+  --> $DIR/function_pointer_values.rs:234:5
+   |
+LL |     task.dealloc();
+   |     ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ RawTask::dealloc()
+                  └─ dealloc::<T>()
+                       └─ std::mem::drop::<std::boxed::Box<Cell<T>>>()
+                            └─ drop(T) (generic target of an indirect call)
+   = note: condition: generic target of an indirect call
+
+warning: 18 warnings emitted
+
