@@ -45,7 +45,7 @@ struct EnvVar {
 /// them. A number or a path replaces the configured one, except that `HEAPGUARD_REPORT_PATH` and
 /// `HEAPGUARD_CACHE_OUT` only fill a file that the configuration leaves unset; a flag is on for
 /// `1`; a list adds to the configured one.
-const ENV_VARS: [EnvVar; 14] = [
+const ENV_VARS: [EnvVar; 15] = [
     EnvVar {
         name: "HEAPGUARD_MAX_RECURSION",
         apply: |config, value| {
@@ -59,6 +59,14 @@ const ENV_VARS: [EnvVar; 14] = [
         apply: |config, value| {
             if let Some(n) = parse_count(&value) {
                 config.max_fn_targets = n;
+            }
+        },
+    },
+    EnvVar {
+        name: "HEAPGUARD_MAX_CONDITIONS",
+        apply: |config, value| {
+            if let Some(n) = parse_count(&value) {
+                config.max_conditions = n;
             }
         },
     },
@@ -191,7 +199,8 @@ pub struct LintRunConfig {
     pub max_recursion: usize,
     /// The number of functions that one value may point to.
     pub max_fn_targets: usize,
-    /// The most conditions of one generic function: a function with more is unknown.
+    /// The most conditions of one generic function (the calls through its type parameters that
+    /// each instance resolves): a function with more is unknown.
     pub max_conditions: usize,
     /// Count the calls that run only while unwinding.
     pub include_unwind_paths: bool,

@@ -50,13 +50,37 @@ The first frame's location is the call to change. An incomplete function also pr
 its unknown call. The exit code is 1 when any gate fails; the run checks every gate before it
 exits.
 
+## Generic functions
+
+A generic function has conditions: the calls through its type parameters that each instance
+resolves (`<T as std::clone::Clone>::clone`, `drop(T)`). A gate on it passes when it allocates
+nothing apart from its conditions and each monomorphic instance that the run analyzed in the
+workspace is allocation-free, and prints the conditions it rests on:
+
+```text
+heapguard: `codec::first_clone::<T>` is allocation-free if `<T as std::clone::Clone>::clone` is
+```
+
+An instance that allocates fails the gate of the generic function:
+
+```text
+heapguard: FAILED allocation-free assertion for `codec::first_clone::<T>`: it is allocation-free if `<T as std::clone::Clone>::clone` is, and 1 of its 2 analyzed instances may allocate or are unknown:
+codec::first_clone::<std::string::String>
+...
+```
+
+Fix the instance's type (its `Clone`, its `Drop`) or the caller that instantiates it, as the
+instance's witness shows; the conditions of the generic function are not a defect. The pass rests
+on the instances of the workspace: a crate outside it may instantiate the function with a type
+whose methods allocate.
+
 ## Adding a gate (only on request)
 
 1. `cargo heapguard inspect '<path>' --mode deep -p <package>` shows no heap allocation, no
    reallocation and a complete summary on the current code.
-2. Gate a monomorphic function or instance. A generic body that calls trait methods of its type
-   parameters or drops a value of one holds only through the instances that the run analyzed, and
-   only when it allocates nothing apart from those calls.
+2. Gate a monomorphic function or instance where you can. A generic function holds under its
+   conditions and through the instances that the run analyzed (above), and only when it allocates
+   nothing apart from its conditions.
 3. Gate all paths (no `--ignore-cold`) unless the repository's gates already leave cold paths out.
 4. Prove the gate fires: add an allocation to the function, see the gate exit 1 with a witness,
    revert, see it exit 0.
@@ -67,6 +91,6 @@ exits.
 Read from `--config <file>`, else from `heapguard.toml` beside `--manifest-path` or in the current
 directory. Unknown keys are errors. Keys: `mode`, `closed_world`, `open_traits`, `profile`,
 `target`, `features`, `all_features`, `no_default_features`, `include_derives`, `include_unwind`,
-`max_recursion`, `max_fn_targets`, `custom_allocators`, `assume_alloc_free`, `assert_alloc_free`,
-`assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`, `ignore_cold`. Command-line flags add to
-the lists of the file.
+`max_recursion`, `max_fn_targets`, `max_conditions`, `custom_allocators`, `assume_alloc_free`,
+`assert_alloc_free`, `assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`, `ignore_cold`.
+Command-line flags add to the lists of the file.

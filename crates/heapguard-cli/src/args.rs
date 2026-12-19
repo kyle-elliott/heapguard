@@ -3,6 +3,7 @@
 use crate::config::HeapGuardFileConfig;
 use crate::{AnalysisMode, DiffFormat, HotspotsFormat, OutputFormat};
 use clap::{Args, ValueEnum};
+use heapguard_analysis::DEFAULT_MAX_CONDITIONS;
 use heapguard_report::{DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter};
 use std::fmt::Display;
 use std::mem;
@@ -125,6 +126,13 @@ pub(crate) struct CommonArgs {
     ))]
     pub(crate) max_fn_targets: Option<usize>,
 
+    #[arg(long, help = help_with_default(
+        "The most conditions of one generic function, the calls through its type parameters that \
+         each instance resolves: a function with more is unknown",
+        DEFAULT_MAX_CONDITIONS,
+    ))]
+    pub(crate) max_conditions: Option<usize>,
+
     /// Additional custom allocator function path(s) to treat as Layer 1 terminals.
     #[arg(long = "custom-allocator")]
     pub(crate) custom_allocators: Vec<String>,
@@ -174,6 +182,10 @@ impl CommonArgs {
         self.max_fn_targets.unwrap_or(DEFAULT_MAX_FN_TARGETS)
     }
 
+    pub(crate) fn resolved_max_conditions(&self) -> usize {
+        self.max_conditions.unwrap_or(DEFAULT_MAX_CONDITIONS)
+    }
+
     /// The directory of the analyzed profile under a target directory, as Cargo names it:
     /// `debug` for `dev` and `test`, `release` for `release` and `bench`, else the profile name.
     pub(crate) fn profile_dir(&self) -> &str {
@@ -195,6 +207,9 @@ impl CommonArgs {
         }
         if self.max_fn_targets.is_none() {
             self.max_fn_targets = cfg.max_fn_targets;
+        }
+        if self.max_conditions.is_none() {
+            self.max_conditions = cfg.max_conditions;
         }
         if self.profile.is_none() {
             self.profile = cfg.profile;

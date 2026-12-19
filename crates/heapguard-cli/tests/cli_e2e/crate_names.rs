@@ -599,8 +599,8 @@ fn cli_crates_that_share_a_name_keep_their_own_reports() {
         .take_while(|line| !line.starts_with("---"))
         .map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            // The label, then the six counts.
-            fields[..fields.len() - 6].join(" ")
+            // The label, then the seven counts.
+            fields[..fields.len() - 7].join(" ")
         })
         .collect();
     assert_eq!(

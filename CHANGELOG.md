@@ -1,5 +1,68 @@
 # Changelog
 
+## Unreleased
+
+Generic functions have conditional verdicts: the calls through their type parameters are
+conditions that each instance resolves, not unknowns (#89).
+
+Breaking:
+
+- The JSON report and the summary caches have `schema_version` 3. A function entry lists its
+  `conditions`: the calls of a generic function through its type parameters, a trait method of a
+  type that a type parameter decides (`<T as std::clone::Clone>::clone`,
+  `<<I as std::iter::IntoIterator>::IntoIter as std::iter::Iterator>::next`,
+  `<F as std::ops::Fn<(u32,)>>::call`) or the drop of such a type (`drop(T)`), each with its
+  `text`, `trait_method`, `on`, `witness`, `locations` and `cold`.
+- `allocation_free` stays strict: it is false while a function has conditions. The `effects` of
+  such a function are its effects when its conditions allocate nothing; it is allocation-free
+  under its conditions when they neither allocate nor are incomplete.
+- `effects.incomplete` and `heap_unknown_effect` mean real unknowns only: the unknowns
+  `trait method of a type parameter` and `drop of a type parameter` are gone, and so are their
+  diagnostics. A condition makes no diagnostic, so `--deny-alloc` passes a generic function that
+  allocates nothing of its own; a caller that instantiates it with an allocating type reports the
+  allocation at its call.
+- The `incomplete_reason` field (`type_parameter`, `unresolved`) is gone; `generic_item` links a
+  generic function with conditions to its instances.
+- `diff` reads reports of schema 3 and of schema 2 (HeapGuard 0.2), and no longer those of schema 1
+  (HeapGuard 0.1): their pairing by the spelling of 0.1 and by crate name without package is gone.
+  Against a report of schema 2, which records no conditions, `diff` compares no conditions, and
+  neither the completeness nor the allocation freedom of a function that it marks
+  `incomplete_reason: type_parameter`, so an upgrade lists the changes of the other functions only.
+- Gates: an allocation-free assertion (`--assert-alloc-free`, its prefix form, an in-source
+  marker) on a generic function passes when it allocates nothing apart from its conditions and
+  every monomorphic instance of it that the run analyzed in the workspace is allocation-free, and
+  prints them (``heapguard: `demo::first_clone::<T>` is allocation-free if
+  `<T as std::clone::Clone>::clone` is``). It no longer needs an instance, and an instance that
+  allocates fails it with the instance's effect card. `--ignore-cold` leaves cold conditions out.
+
+Changes:
+
+- `--mode cached` instantiates the conditions of the summary of a dependency's generic function
+  with the arguments of each instance, so `dep::first_clone::<u32>` is allocation-free and
+  `dep::first_clone::<String>` allocates, as in `--mode deep`, instead of both being unknown. A
+  condition whose type the summary cannot rebuild (one holding a `dyn` type) is unknown,
+  `condition that the call cannot instantiate`.
+- A generic function that a function pointer or `--closed-world` reaches under its own
+  declaration (`bytes::bytes::owned_drop::<T>` in the vtable of a `bytes::Bytes`) gives its
+  caller the unknown `generic target of an indirect call`.
+- A generic function that another generic function calls is analyzed under the bounds of that
+  caller, so its conditions follow what each caller knows (`<<J as Iterator>::Item as Clone>::clone`
+  under `J: Iterator`, none under `J: Iterator<Item = u32>`) instead of those of the first caller
+  analyzed.
+- The lint's violation of an in-source marker on a generic function names the instance that
+  allocates and notes the conditions of the function.
+- `--max-conditions` (512 by default; `max_conditions` in `heapguard.toml` and `dylint.toml`,
+  `HEAPGUARD_MAX_CONDITIONS`) bounds the conditions of one generic function; a function with more,
+  with a condition whose type has more than 256 nodes, or in a cycle whose conditions do not
+  settle, is unknown with `condition limit reached`. Another value summarizes the dependencies
+  again.
+- The effect card (`inspect`, failed assertions) of a generic function says
+  `Allocation-free if ... is.` after its name and lists each condition with its witness;
+  `summary` has the column `FreeIf`, the functions that are allocation-free under their
+  conditions; `diff` reports `new conditions` (a regression) and `fewer conditions` (an
+  improvement), lists the conditions that a function gained and lost
+  (`conditions_added`, `conditions_removed`), and counts `free_if_before`/`free_if_after`.
+
 ## 0.2.1 (2026-12-19)
 
 `--mode cached` reads summaries of the dependencies; the call depth limit is replaced by a bound on

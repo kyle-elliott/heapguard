@@ -22,7 +22,7 @@
 | `target_kind` | `lib`, `bin`, `example`, `test` (an integration test), `bench`, or `lib_test`, `bin_test`, `example_test`: the unit tests that `--tests` checks. The library, binary, examples, tests and benches of a package can share its name |
 | `is_bin` | The crate has a `main`: a binary, an example, a test, a bench or unit tests |
 | `functions[]` | The local functions (below) |
-| `instances[]` | Instances of other crates' generic functions that this crate analyzed |
+| `instances[]` | The monomorphic instances that this crate analyzed of the generic functions of other workspace crates with conditions, as entries of `functions[]` (their `key` names their crate) |
 | `diagnostics[]` | One entry per allocating, unknown or deallocating expression of each function (below): a macro that expands into several functions gives each an entry at its invocation |
 | `rule_matches[]` | How often each rule of `--assume-alloc-free` and `--custom-allocator` matched in this crate and, with `--mode cached`, in the dependencies whose summaries it read: `{"flag", "rule", "matches"}`, `flag` being `assume_alloc_free` or `allocator`; absent without rules |
 
@@ -36,13 +36,13 @@
 | `effects.incomplete` | Some call has unknown effects; `may` can miss effects |
 | `hot_effects` | `may`, `must` and `incomplete` outside cold paths; only when they differ from `effects` |
 | `extended_effects` | `HEAP_*`, `ATOMIC`, `LOCK`, `BLOCKING`, `PANIC`, `IO`, `FFI` |
-| `allocation_free` | Neither allocates nor reallocates on any path, cold ones included, and nothing unknown. A deallocation does not count |
-| `hot_allocation_free` | The same, leaving out cold paths (what `--ignore-cold` gates check) |
+| `allocation_free` | Neither allocates nor reallocates on any path, cold ones included, nothing unknown, and no `conditions`. A deallocation does not count |
+| `hot_allocation_free` | The same, leaving out cold paths and cold conditions (what `--ignore-cold` gates check) |
 | `asserted_alloc_free` | An in-source marker asserts it; `--assert-alloc-free` does not set it |
 | `primary_witness`, `primary_witness_locations` | Frames from the function to its most important allocation (hot before cold, any allocation before an unknown call), and the `file:line:col` where each frame calls the next (`null` inside models) |
-| `unknown_witness` | When incomplete: `frames`, `locations` and `condition` of the shortest path to an unknown call, hot before cold; a `drop of a type parameter` after every other unknown as hot |
-| `incomplete_reason` | `type_parameter` (a generic body whose instances resolve it) or `unresolved` |
-| `generic_item` | The id of the generic function of an instance or of a polymorphic body in the run that wrote the report, which links them; compare it only within one report |
+| `unknown_witness` | When incomplete: `frames`, `locations` and `condition` of the shortest path to an unknown call, hot before cold |
+| `conditions[]` | A generic function only, absent when empty: the calls through its type parameters that each instance resolves, hot before cold, trait methods before drops, shorter paths first. Each is `{"text", "trait_method", "on", "witness", "locations", "cold"}`: the call as witnesses name it (`<T as std::clone::Clone>::clone`, `drop(T)`), the trait method (absent for a drop), the type that it is on (`T`, `<I as std::iter::IntoIterator>::IntoIter`), the frames and `file:line:col` from the function to the call, and whether only cold paths reach it. The function is allocation-free under its conditions when `effects` neither allocates, reallocates nor is incomplete (`hot_effects` under `--ignore-cold`) |
+| `generic_item` | The id of the generic function, on a generic function with conditions and on its monomorphic instances in `functions[]` and `instances[]`, which links them for the gates; compare it only within one report |
 
 ### `diagnostics[]`
 
@@ -52,7 +52,7 @@
 | `span` | `file`, `line`, `col` of the expression, and `byte_start`, `byte_end`: its offsets in the file as it is on disk, end exclusive |
 | `category` | `heap_allocation`, `heap_reallocation`, `heap_conditional_allocation`, `heap_transitive_allocation`, `heap_unknown_effect`, `heap_deallocation` |
 | `headline` | The first line of the terminal diagnostic |
-| `condition` | `condition: capacity exhausted (16/16)`, `condition: iterator-dependent`, `condition: input-dependent`, `condition: unresolved dynamic dispatch`, `condition: drop of a type parameter`, ... or `null` |
+| `condition` | `condition: capacity exhausted (16/16)`, `condition: iterator-dependent`, `condition: input-dependent`, `condition: unresolved dynamic dispatch`, `condition: generic target of an indirect call`, ... or `null` |
 | `size` | `allocation size: 8 bytes` when known |
 | `call_edges` | Calls between the expression and the allocation |
 | `cold` | Allocates or reallocates (an unknown: reaches its unknown effect; a deallocation: runs) only on the way to a panic or an `Err` return, or in a `#[cold]` function. Every allocation and unknown diagnostic of a `hot_allocation_free` function is cold. A call that allocates only on cold paths and reaches an unknown on a hot one is a cold allocation, and a `heap_unknown_effect` under `--ignore-cold` |
@@ -69,43 +69,57 @@ An array in rank order (most allocation sites first):
 
 `{"crates": [...], "totals": {...}, "regressions": [...], "improvements": [...]}`. Each entry of
 `crates`, and `totals`, holds its `crate_name`, the counts before and after (`funcs_before`,
-`free_before`, `alloc_diags_before`, `direct_cond_before`, `unknown_before` and their `_after`),
-and `unpaired_before`/`unpaired_after`: the functions of that side that pair with no function of
-the other: by `key`, and against a report of HeapGuard 0.1 (`schema_version` 1) also by the
-spelling that both versions share (without crate hashes, lifetimes, the default allocator and
-parentheses around `dyn`, `<impl ..>` paths as methods of their self types, `core::` and `alloc::`
-as `std::`), then by that spelling with each path inside brackets by its last segment (0.1 names
-items through re-exports: `serde::Serialize` for `serde_core::Serialize`), each where that pairs
-one function with one. Their changes are in neither list; a crate that only one report
-holds has all of its functions unpaired. Each entry of `regressions` and `improvements` is `{"crate_name",
-"function", "kind", "sites_before", "sites_after", "primary_witness"}`, where `crate_name` is the
-crate as the tables name it (`shared (a1)`, `p (bin)`) and `function` the `key` of the newer
-report. A function gets the first `kind` of this table that applies, so a regression wins
-over an improvement. `--fail-on-regression` exits 1 when `regressions` is not empty.
+`free_before`, `free_if_before` (allocation-free under conditions), `alloc_diags_before`,
+`direct_cond_before`, `unknown_before` and their `_after`), and
+`unpaired_before`/`unpaired_after`: the functions of that side that pair by `key` with no function
+of the other. Their changes are in neither list; a crate that only one report holds has all of its
+functions unpaired. Each entry of `regressions` and `improvements` is `{"crate_name", "function",
+"kind", "sites_before", "sites_after", "primary_witness", "conditions_added",
+"conditions_removed"}`, where `crate_name` is the crate as the tables name it (`shared (a1)`,
+`p (bin)`), `function` the `key` of the newer report, and the condition lists hold the `text` of
+the conditions that the function gained and lost (absent when empty). A function gets the first
+`kind` of this table that applies, so a regression wins over an improvement.
+`--fail-on-regression` exits 1 when `regressions` is not empty.
 
 | `kind` | In | Terminal label | Change |
 | --- | --- | --- | --- |
-| `became_allocating` | `regressions` | `alloc-free -> allocating` | Was allocation-free, now may allocate |
+| `became_allocating` | `regressions` | `alloc-free -> allocating` | Was allocation-free, also under its conditions, now may allocate |
 | `became_unknown` | `regressions` | `complete -> unknown` | `effects.incomplete` turned true, whatever `effects.may` is |
+| `gained_conditions` | `regressions` | `new conditions` | Has a condition that it did not have |
 | `more_allocation_sites` | `regressions` | `more alloc sites` | More allocation diagnostics |
-| `became_allocation_free` | `improvements` | `now alloc-free` | Was not allocation-free, now is |
+| `became_allocation_free` | `improvements` | `now alloc-free` | Was not allocation-free (also: allocation-free only under conditions), now is |
 | `became_complete` | `improvements` | `unknown -> complete` | `effects.incomplete` turned false, but the function may still allocate |
+| `lost_conditions` | `improvements` | `fewer conditions` | Lost conditions and gained none |
 | `fewer_allocation_sites` | `improvements` | `fewer alloc sites` | Fewer allocation diagnostics |
+
+Both reports have `schema_version` 3, or one has 2 (HeapGuard 0.2): that report records no
+conditions, so none compare, and a function that it marks `"incomplete_reason": "type_parameter"`
+(a generic function whose only unknowns are calls through its type parameters) compares neither in
+completeness nor in allocation freedom. `diff` fails on a report of schema 1 (HeapGuard 0.1):
+write it again.
 
 ## jq recipes
 
 `R=target/hg.json` (a workspace report written with `-o`).
 
 ```bash
-# Counts: functions, allocation-free, incomplete
+# Counts: functions, allocation-free, allocation-free under conditions, incomplete
 jq '[.crates[].functions[]] | {functions: length,
     free: map(select(.allocation_free)) | length,
+    free_if: map(select(.conditions and (.effects.incomplete | not)
+      and (.effects.may | split(" | ") | any(. == "ALLOCATE" or . == "REALLOCATE") | not)))
+      | length,
     incomplete: map(select(.effects.incomplete)) | length}' "$R"
+
+# The conditions of the generic functions, with crate
+jq -r '.crates[] | .crate_name as $c | .functions[] | select(.conditions)
+       | "\($c)\t\(.key)\t\([.conditions[].text] | join(", "))"' "$R"
 
 # One function, by its key
 jq '.crates[].functions[] | select(.key == "scan::count_keywords")' "$R"
 
-# The functions that may allocate outside cold paths, with crate
+# The functions that are not allocation-free outside cold paths (they may allocate, are unknown or
+# have conditions), with crate
 jq -r '.crates[] | .crate_name as $c | .functions[]
        | select(.hot_allocation_free | not) | "\($c)\t\(.key)"' "$R"
 

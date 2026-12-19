@@ -6,13 +6,15 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// kyle-elliott/heapguard#3, #89: `--assert-alloc-free` must not pass a generic function one of
-/// whose instances allocates through its condition, the trait-method call through a type
-/// parameter; its allocating instance must show the impl.
-/// kyle-elliott/heapguard#24: an incomplete function names the call that makes it incomplete, also
-/// when its primary witness is a known allocation.
+/// kyle-elliott/heapguard#89: a generic function holds `--assert-alloc-free` under its condition,
+/// the trait-method call through its type parameter, when each of its instances is
+/// allocation-free, and prints the condition; kyle-elliott/heapguard#3: it fails when one of its
+/// instances allocates through the condition, whose card shows the impl. A condition that only
+/// the way to an `Err` return reaches is cold: `--ignore-cold` leaves it and the cold allocation
+/// of the instance out. kyle-elliott/heapguard#24: an incomplete function names the call that
+/// makes it incomplete, also when its primary witness is a known allocation.
 #[test]
-fn cli_generic_trait_parameter_call_is_not_allocation_free() {
+fn cli_generic_body_holds_under_its_conditions_and_its_instances() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
     fs::create_dir_all(root.join("src")).unwrap();
@@ -44,20 +46,44 @@ pub fn boxed_dyn_size(source: &dyn Source) -> usize { vec![0u8; 4].len() + sourc
 pub fn calls_boxed_dyn_size(source: &dyn Source) -> usize {
     boxed_dyn_size(source)
 }
+
+/// Allocation-free if `<S as Source>::size` is, and so is its only instance.
+pub fn stack_only<S: Source>(source: &S) -> usize { source.size() + 1 }
+
+pub fn stack_only_size() -> usize { stack_only(&Stack) }
+
+/// Calls `size` only on the way to an `Err` return.
+pub fn checked<S: Source>(source: &S, n: usize) -> Result<usize, usize> {
+    if n == 0 {
+        return Err(source.size());
+    }
+    Ok(n)
+}
+
+pub fn checked_heap(n: usize) -> Result<usize, usize> { checked(&Heap, n) }
 ",
     )
     .unwrap();
     let manifest = root.join("Cargo.toml");
-    let check = |query: &str| {
+    let check_with = |args: &[&str]| {
         Command::new(cli_bin())
             .args(["check", "--mode", "deep", "--manifest-path"])
             .arg(&manifest)
-            .args(["--format", "json", "--assert-alloc-free", query])
+            .args(["--format", "json"])
+            .args(args)
             .output()
             .expect("run cargo-heapguard check")
     };
+    let check = |query: &str| check_with(&["--assert-alloc-free", query]);
 
-    let generic = check("generic_size");
+    let generic = check_with(&[
+        "--assert-alloc-free",
+        "generic_size",
+        "--assert-alloc-free",
+        "stack_only",
+        "--assert-alloc-free",
+        "checked",
+    ]);
     assert!(
         !generic.status.success(),
         "generic_size::<Heap> allocates through `S::size`: it must fail --assert-alloc-free"
@@ -65,9 +91,46 @@ pub fn calls_boxed_dyn_size(source: &dyn Source) -> usize {
     let generic_stderr = String::from_utf8_lossy(&generic.stderr);
     assert!(
         generic_stderr.contains(
-            "it is allocation-free if `<S as Source>::size` is, and 1 of its 2 analyzed instances"
+            "FAILED allocation-free assertion for `generic_repro::generic_size::<S>`: it is \
+             allocation-free if `<S as Source>::size` is, and 1 of its 2 analyzed instances"
         ) && generic_stderr.contains("generic_repro::generic_size::<Heap>"),
         "expected the condition of the body and its allocating instance, got:\n{generic_stderr}"
+    );
+    assert!(
+        generic_stderr.contains(
+            "heapguard: `generic_repro::stack_only::<S>` is allocation-free if `<S as Source>::size` \
+             is\n"
+        ) && !generic_stderr.contains("FAILED allocation-free assertion for `generic_repro::stack_only"),
+        "`stack_only::<Stack>` is allocation-free, so `stack_only` holds:\n{generic_stderr}"
+    );
+    assert!(
+        generic_stderr.contains(
+            "FAILED allocation-free assertion for `generic_repro::checked::<S>`: it is \
+             allocation-free if `<S as Source>::size` is, and 1 of its 1 analyzed instances"
+        ),
+        "`checked::<Heap>` allocates on its way to `Err`:\n{generic_stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&generic.stdout).unwrap();
+    let checked = report["crates"][0]["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "checked::<S>")
+        .unwrap_or_else(|| panic!("no `checked::<S>` in {report}"));
+    assert_eq!(
+        (
+            &checked["conditions"][0]["cold"],
+            &checked["hot_allocation_free"]
+        ),
+        (&serde_json::json!(true), &serde_json::json!(true)),
+        "only the way to `Err` reaches the condition: {checked}"
+    );
+    let cold = check_with(&["--ignore-cold", "--assert-alloc-free", "checked"]);
+    let cold_stderr = String::from_utf8_lossy(&cold.stderr);
+    assert!(
+        cold.status.success() && !cold_stderr.contains("allocation-free if"),
+        "on hot paths `checked` and `checked::<Heap>` are allocation-free without a condition:\n\
+         {cold_stderr}"
     );
 
     let heap = check("heap_size");

@@ -3,7 +3,7 @@
 
 use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::{COLD_PATH_NOTE, CategoryBucket, LintCategory, write_witness_tree_lines};
-use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
+use crate::report::{CrateReport, FunctionReportEntry, ReportCondition, WorkspaceReport};
 use heapguard_models::ExtendedEffects;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
@@ -63,26 +63,34 @@ pub(crate) struct CrateCounts {
     pub(crate) funcs: usize,
     /// The allocation-free local functions.
     pub(crate) free: usize,
+    /// The local functions that are allocation-free only under their conditions: generic
+    /// functions whose instances decide.
+    pub(crate) free_if: usize,
     /// The diagnostics.
     pub(crate) diagnostics: DiagnosticCounts,
 }
 
 impl CrateCounts {
-    /// The counts of `report`, judging `free` on hot paths when `ignore_cold` is set.
+    /// The counts of `report`, judging `free` and `free_if` on hot paths when `ignore_cold` is
+    /// set.
     pub(crate) fn of(report: &CrateReport, ignore_cold: bool) -> Self {
         let mut diagnostics = DiagnosticCounts::default();
         for d in &report.diagnostics {
             diagnostics.add(d.diagnostic.category);
         }
-        Self {
+        let mut counts = Self {
             funcs: report.functions.len(),
-            free: report
-                .functions
-                .iter()
-                .filter(|f| f.is_allocation_free(ignore_cold))
-                .count(),
             diagnostics,
+            ..Self::default()
+        };
+        for f in &report.functions {
+            if f.is_allocation_free(ignore_cold) {
+                counts.free += 1;
+            } else if f.is_allocation_free_if_conditions(ignore_cold) {
+                counts.free_if += 1;
+            }
         }
+        counts
     }
 }
 
@@ -90,8 +98,38 @@ impl AddAssign for CrateCounts {
     fn add_assign(&mut self, other: Self) {
         self.funcs += other.funcs;
         self.free += other.free;
+        self.free_if += other.free_if;
         self.diagnostics += other.diagnostics;
     }
+}
+
+/// The most conditions that [`conditions_phrase`] names.
+pub(crate) const MAX_LISTED_CONDITIONS: usize = 4;
+
+/// The conditions `conditions` as the end of the sentence "allocation-free if ..": ``"`A` is"``,
+/// ``"`A` and `B` are"``, or the first `MAX_LISTED_CONDITIONS` and how many more
+/// (``"`A`, `B`, `C`, `D` and 3 more are"``). A passing allocation-free assertion prints it; the
+/// effect card ([`render_effect_card`]) lists every condition.
+#[must_use]
+pub fn conditions_phrase<'a>(
+    conditions: impl Iterator<Item = &'a ReportCondition> + Clone,
+) -> String {
+    let count = conditions.clone().count();
+    let listed = count.min(MAX_LISTED_CONDITIONS);
+    let mut phrase = String::new();
+    for (index, condition) in conditions.take(listed).enumerate() {
+        if index > 0 {
+            phrase.push_str(if index + 1 == count { " and " } else { ", " });
+        }
+        phrase.push('`');
+        phrase.push_str(&condition.text);
+        phrase.push('`');
+    }
+    if count > listed {
+        let _ = write!(phrase, " and {} more", count - listed);
+    }
+    phrase.push_str(if count == 1 { " is" } else { " are" });
+    phrase
 }
 
 /// Render the full per-function effect summary card of `func`, a function of the crate that
@@ -111,6 +149,24 @@ impl AddAssign for CrateCounts {
 ///     I/O:               None
 ///     FFI:               None
 /// ```
+///
+/// A generic function with conditions (the calls through its type parameters that each instance
+/// resolves) says whether it is allocation-free under them after its name, and lists each with
+/// its witness after its effects:
+///
+/// ```text
+/// demo::first_clone::<T>
+///
+/// Allocation-free if `<T as std::clone::Clone>::clone` is.
+///
+/// Effects:
+///     ...
+///
+/// Conditions:
+///     <T as std::clone::Clone>::clone
+///         first_clone::<T>()  at src/lib.rs:2:5
+///           └─ <T as std::clone::Clone>::clone()
+/// ```
 #[must_use]
 pub fn render_effect_card(crate_label: &str, func: &FunctionReportEntry) -> String {
     let mut out = String::new();
@@ -121,6 +177,14 @@ pub fn render_effect_card(crate_label: &str, func: &FunctionReportEntry) -> Stri
         let _ = writeln!(out, "{} (analyzed in {crate_label})", func.key);
     }
     let _ = writeln!(out);
+    if !func.conditions.is_empty() && func.is_allocation_free_if_conditions(false) {
+        let _ = writeln!(
+            out,
+            "Allocation-free if {}.",
+            conditions_phrase(func.conditions.iter())
+        );
+        let _ = writeln!(out);
+    }
     let _ = writeln!(out, "Effects:");
 
     let alloc_status = if func.effects.must_allocate() {
@@ -225,37 +289,60 @@ pub fn render_effect_card(crate_label: &str, func: &FunctionReportEntry) -> Stri
         );
     }
 
+    if !func.conditions.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Conditions:");
+        for condition in &func.conditions {
+            let cold = if condition.cold {
+                " (cold paths only)"
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "    {}{cold}", condition.text);
+            write_witness_tree_lines(
+                &mut out,
+                8,
+                true,
+                condition.witness.iter().enumerate().map(|(idx, frame)| {
+                    let loc = condition.locations.get(idx).and_then(|l| l.as_deref());
+                    (frame.as_str(), None, loc)
+                }),
+            );
+        }
+    }
+
     out
 }
 
 /// Render a concise terminal summary table across all analyzed crates in a workspace.
 ///
-/// When `ignore_cold` is true, the `Free` column counts functions whose hot paths are
-/// allocation-free.
+/// `Free` counts the allocation-free functions, and `FreeIf` the generic functions that are
+/// allocation-free under their conditions. When `ignore_cold` is true, both judge the hot paths
+/// of the functions.
 #[must_use]
 pub fn render_workspace_summary(report: &WorkspaceReport, ignore_cold: bool) -> String {
     let row = |out: &mut String, label: &str, counts: CrateCounts| {
         let d = counts.diagnostics;
         let _ = writeln!(
             out,
-            "{label:<24} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
-            counts.funcs, counts.free, d.direct, d.cond, d.trans, d.unknown
+            "{label:<24} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
+            counts.funcs, counts.free, counts.free_if, d.direct, d.cond, d.trans, d.unknown
         );
     };
     let mut out = String::new();
     let _ = writeln!(out, "HeapGuard Analysis Summary");
     let _ = writeln!(
         out,
-        "=========================================================================="
+        "================================================================================"
     );
     let _ = writeln!(
         out,
-        "{:<24} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
-        "Crate", "Funcs", "Free", "Direct", "Cond", "Trans", "Unknown"
+        "{:<24} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
+        "Crate", "Funcs", "Free", "FreeIf", "Direct", "Cond", "Trans", "Unknown"
     );
     let _ = writeln!(
         out,
-        "--------------------------------------------------------------------------"
+        "--------------------------------------------------------------------------------"
     );
 
     let mut total = CrateCounts::default();
@@ -268,7 +355,7 @@ pub fn render_workspace_summary(report: &WorkspaceReport, ignore_cold: bool) -> 
 
     let _ = writeln!(
         out,
-        "--------------------------------------------------------------------------"
+        "--------------------------------------------------------------------------------"
     );
     row(&mut out, "TOTAL", total);
     out

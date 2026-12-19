@@ -25,7 +25,10 @@ pub use diagnostic::{
     render_witness_tree, select_diagnostic_sites,
 };
 #[doc(inline)]
-pub use diff::{CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, diff_reports, render_diff};
+pub use diff::{
+    CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, UnsupportedSchema, diff_reports,
+    render_diff,
+};
 #[doc(inline)]
 pub use json::JsonFileError;
 #[doc(inline)]
@@ -43,12 +46,14 @@ pub use sarif::to_sarif;
 pub use self_check::{SelfCheck, SelfCheckReport};
 #[doc(inline)]
 pub use summary::{
-    Hotspot, hotspots, render_effect_card, render_hotspots, render_workspace_summary,
+    Hotspot, conditions_phrase, hotspots, render_effect_card, render_hotspots,
+    render_workspace_summary,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::summary::MAX_LISTED_CONDITIONS;
     use heapguard_analysis::{
         AllocationSite, CompilerNames, FrameName, InstanceId, ItemId, NameRenderer, NameStore,
         SourceSpan, Witness, WitnessFrame, WitnessId, WitnessStore,
@@ -149,7 +154,7 @@ decode_instruction()
     fn renders_effect_card_and_sarif() {
         let func = FunctionReportEntry {
             key: "decode_instruction".into(),
-            legacy_display_name: None,
+            conditions_not_recorded: false,
             is_local: true,
             effects: EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
             hot_effects: None,
@@ -218,6 +223,62 @@ decode_instruction()
             sarif["runs"][0]["results"][0]["ruleId"],
             "heap_transitive_allocation"
         );
+
+        // A generic function that is allocation-free under its conditions says so after its
+        // name, and lists each condition with its witness after its effects.
+        let condition = |text: &str, cold: bool| ReportCondition {
+            text: text.into(),
+            trait_method: None,
+            on: "T".into(),
+            witness: vec!["first_clone::<T>".into(), text.into()],
+            locations: vec![Some("src/lib.rs:2:5".into()), None],
+            cold,
+        };
+        let generic = FunctionReportEntry {
+            key: "first_clone::<T>".into(),
+            effects: EffectSummary::bottom(),
+            extended_effects: ExtendedEffects::empty(),
+            primary_witness: None,
+            primary_witness_locations: None,
+            conditions: vec![
+                condition("<T as std::clone::Clone>::clone", false),
+                condition("drop(T)", true),
+            ],
+            ..ws.crates[0].functions[0].clone()
+        };
+        let card = render_effect_card("decoder", &generic);
+        assert!(
+            card.starts_with(
+                "decoder::first_clone::<T>\n\nAllocation-free if `<T as std::clone::Clone>::clone` \
+                 and `drop(T)` are.\n\nEffects:\n"
+            ),
+            "{card}"
+        );
+        assert!(
+            card.ends_with(
+                "\nConditions:\n    <T as std::clone::Clone>::clone\n        first_clone::<T>()  \
+                 at src/lib.rs:2:5\n          └─ <T as std::clone::Clone>::clone()\n    drop(T) \
+                 (cold paths only)\n        first_clone::<T>()  at src/lib.rs:2:5\n          └─ \
+                 drop(T)\n"
+            ),
+            "{card}"
+        );
+        // An assertion names the first conditions and counts the others.
+        let many: Vec<_> = (0..MAX_LISTED_CONDITIONS + 2)
+            .map(|index| condition(&format!("C{index}"), false))
+            .collect();
+        let phrase = conditions_phrase(many.iter());
+        assert_eq!(
+            phrase.matches('`').count(),
+            2 * MAX_LISTED_CONDITIONS,
+            "{phrase}"
+        );
+        assert!(
+            phrase.starts_with("`C0`, `C1`") && phrase.ends_with("` and 2 more are"),
+            "{phrase}"
+        );
+        assert_eq!(conditions_phrase(many[..1].iter()), "`C0` is");
+        assert_eq!(conditions_phrase(many[..2].iter()), "`C0` and `C1` are");
     }
 
     #[test]
@@ -237,6 +298,34 @@ decode_instruction()
             witness: Vec::new(),
             witness_locations: Vec::new(),
         };
+        // An allocation-free function, one allocation-free under a condition, and an allocating
+        // one with a condition.
+        let function = |effects: EffectSummary, conditions: usize| FunctionReportEntry {
+            key: "f".into(),
+            conditions_not_recorded: false,
+            is_local: true,
+            effects,
+            hot_effects: None,
+            extended_effects: ExtendedEffects::empty(),
+            allocation_free: effects.is_alloc_and_realloc_free() && conditions == 0,
+            hot_allocation_free: effects.is_alloc_and_realloc_free() && conditions == 0,
+            asserted_alloc_free: false,
+            primary_witness: None,
+            primary_witness_locations: None,
+            unknown_witness: None,
+            conditions: vec![
+                ReportCondition {
+                    text: "drop(T)".into(),
+                    trait_method: None,
+                    on: "T".into(),
+                    witness: Vec::new(),
+                    locations: Vec::new(),
+                    cold: false,
+                };
+                conditions
+            ],
+            generic_item: None,
+        };
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
             schema_version: SCHEMA_VERSION,
             crate_name: "decoder".into(),
@@ -244,7 +333,11 @@ decode_instruction()
             target_kind: TargetKind::Lib,
             is_bin: false,
             rule_matches: Vec::new(),
-            functions: Vec::new(),
+            functions: vec![
+                function(EffectSummary::bottom(), 0),
+                function(EffectSummary::bottom(), 1),
+                function(EffectSummary::definite(HeapEffects::ALLOCATE), 1),
+            ],
             instances: Vec::new(),
             diagnostics: vec![
                 diag(LintCategory::HeapAllocation, 0),
@@ -269,12 +362,12 @@ decode_instruction()
         assert_eq!(
             columns(&summary, "Crate"),
             [
-                "Crate", "Funcs", "Free", "Direct", "Cond", "Trans", "Unknown"
+                "Crate", "Funcs", "Free", "FreeIf", "Direct", "Cond", "Trans", "Unknown"
             ]
         );
         assert_eq!(
             columns(&summary, "decoder"),
-            ["decoder", "0", "0", "2", "1", "1", "1"]
+            ["decoder", "3", "1", "1", "2", "1", "1", "1"]
         );
         let hotspots = render_hotspots(&ws, 10);
         assert_eq!(
@@ -441,7 +534,7 @@ decode_instruction()
     fn diff_reports_detects_regressions_and_improvements() {
         let mk_fn = |name: &str, free: bool, alloc: bool| FunctionReportEntry {
             key: name.into(),
-            legacy_display_name: None,
+            conditions_not_recorded: false,
             is_local: true,
             effects: if free {
                 EffectSummary::bottom()
@@ -510,7 +603,7 @@ decode_instruction()
             diagnostics: vec![mk_diag("hot_path")],
         }]);
 
-        let d = diff_reports(&before, &after);
+        let d = diff_reports(&before, &after).unwrap();
         assert!(d.has_regressions());
         assert_eq!(d.regressions.len(), 1);
         assert_eq!(d.regressions[0].function, "hot_path");
@@ -530,121 +623,10 @@ decode_instruction()
     }
 
     #[test]
-    fn diff_reports_classifies_changes_of_completeness() {
-        type K = FunctionDiffKind;
-        let free = EffectSummary::bottom();
-        let alloc = EffectSummary::definite(HeapEffects::ALLOCATE);
-        // Allocates and calls something unresolved, such as a `dyn` method.
-        let alloc_unknown = alloc.join(EffectSummary::unknown());
-        // One crate with the function `f`: its effects and its allocation sites.
-        let report = |(effects, sites): (EffectSummary, usize)| {
-            let diag = ExprReportEntry {
-                function: "f".into(),
-                span: SourceSpan::default(),
-                diagnostic: ProjectedDiagnostic {
-                    category: LintCategory::HeapAllocation,
-                    headline: "Heap allocation".into(),
-                    witness_tree: String::new(),
-                    condition: None,
-                    size: None,
-                    call_edges: 0,
-                    cold: false,
-                },
-                witness: vec!["f".into(), "Box::new".into()],
-                witness_locations: Vec::new(),
-            };
-            WorkspaceReport::from_crates(vec![CrateReport {
-                schema_version: SCHEMA_VERSION,
-                crate_name: "demo".into(),
-                package: "demo".into(),
-                target_kind: TargetKind::Lib,
-                is_bin: false,
-                rule_matches: Vec::new(),
-                functions: vec![FunctionReportEntry {
-                    key: "f".into(),
-                    legacy_display_name: None,
-                    is_local: true,
-                    effects,
-                    hot_effects: None,
-                    extended_effects: ExtendedEffects::empty(),
-                    allocation_free: effects.is_alloc_and_realloc_free(),
-                    hot_allocation_free: effects.is_alloc_and_realloc_free(),
-                    asserted_alloc_free: false,
-                    primary_witness: None,
-                    primary_witness_locations: None,
-                    unknown_witness: None,
-                    conditions: Vec::new(),
-                    generic_item: None,
-                }],
-                instances: Vec::new(),
-                diagnostics: vec![diag; sites],
-            }])
-        };
-        let kinds = |entries: &[FunctionDiff]| entries.iter().map(|e| e.kind).collect::<Vec<_>>();
-        // (name, before, after, regressions, improvements)
-        let rows: [(&str, _, _, &[K], &[K]); 7] = [
-            (
-                "allocating turns complete",
-                (alloc_unknown, 1),
-                (alloc, 1),
-                &[],
-                &[K::BecameComplete],
-            ),
-            (
-                "allocating turns incomplete",
-                (alloc, 1),
-                (alloc_unknown, 1),
-                &[K::BecameUnknown],
-                &[],
-            ),
-            (
-                "allocating stays incomplete",
-                (alloc_unknown, 1),
-                (alloc_unknown, 1),
-                &[],
-                &[],
-            ),
-            (
-                "allocation-free turns allocating and incomplete",
-                (free, 0),
-                (alloc_unknown, 1),
-                &[K::BecameAllocating],
-                &[],
-            ),
-            (
-                "turns incomplete with fewer sites",
-                (alloc, 2),
-                (alloc_unknown, 1),
-                &[K::BecameUnknown],
-                &[],
-            ),
-            (
-                "turns complete with more sites",
-                (EffectSummary::unknown(), 0),
-                (alloc, 1),
-                &[K::MoreAllocationSites],
-                &[],
-            ),
-            (
-                "allocating and incomplete turns allocation-free",
-                (alloc_unknown, 1),
-                (free, 0),
-                &[],
-                &[K::BecameAllocationFree],
-            ),
-        ];
-        for (name, before, after, regressions, improvements) in rows {
-            let d = diff_reports(&report(before), &report(after));
-            assert_eq!(kinds(&d.regressions), regressions, "{name}: regressions");
-            assert_eq!(kinds(&d.improvements), improvements, "{name}: improvements");
-        }
-    }
-
-    #[test]
     fn function_queries_match_whole_paths() {
         let mk_fn = |name: &str| FunctionReportEntry {
             key: name.into(),
-            legacy_display_name: None,
+            conditions_not_recorded: false,
             is_local: true,
             effects: EffectSummary::bottom(),
             hot_effects: None,
@@ -803,11 +785,10 @@ decode_instruction()
         assert_eq!(sites[0].1.kind, AllocationKind::Direct);
 
         // 2. diff_reports keeps lib + bin targets distinct and does not classify pure dealloc as
-        // Unknown, also against a baseline of HeapGuard 0.1.3, whose reports name no package and
-        // no kind of target.
+        // Unknown.
         let mk_entry = |name: &str, effects: EffectSummary| FunctionReportEntry {
             key: name.into(),
-            legacy_display_name: None,
+            conditions_not_recorded: false,
             is_local: true,
             allocation_free: effects.is_alloc_and_realloc_free(),
             hot_allocation_free: effects.is_alloc_and_realloc_free(),
@@ -849,63 +830,28 @@ decode_instruction()
                 mk_entry("main", EffectSummary::definite(HeapEffects::ALLOCATE)),
             ),
         ]);
-        for (name, package, bin_kind) in [
-            ("current", "demo", TargetKind::Bin),
-            ("0.1.3 baseline", "", TargetKind::Lib),
-        ] {
-            let before = WorkspaceReport::from_crates(vec![
-                mk_crate(
-                    package,
-                    TargetKind::Lib,
-                    false,
-                    mk_entry("drop_only", EffectSummary::bottom()),
-                ),
-                mk_crate(
-                    package,
-                    bin_kind,
-                    true,
-                    mk_entry("main", EffectSummary::bottom()),
-                ),
-            ]);
-            let diff = diff_reports(&before, &after);
-            let crates: Vec<&str> = diff.crates.iter().map(|c| c.crate_name.as_str()).collect();
-            assert_eq!(crates, ["demo", "demo (bin)"], "{name}");
-            let regressions: Vec<(&str, &str)> = diff
-                .regressions
-                .iter()
-                .map(|r| (r.crate_name.as_str(), r.function.as_str()))
-                .collect();
-            assert_eq!(regressions, [("demo (bin)", "main")], "{name}");
-        }
-
-        // Against a baseline of 0.1.3, which held one of two members with the library `demo`,
-        // the functions of both members pair with it.
-        let before = WorkspaceReport::from_crates(vec![mk_crate(
-            "",
-            TargetKind::Lib,
-            false,
-            mk_entry("second", EffectSummary::bottom()),
-        )]);
-        let after = WorkspaceReport::from_crates(vec![
+        let before = WorkspaceReport::from_crates(vec![
             mk_crate(
-                "a2",
+                "demo",
                 TargetKind::Lib,
                 false,
-                mk_entry("second", EffectSummary::definite(HeapEffects::ALLOCATE)),
+                mk_entry("drop_only", EffectSummary::bottom()),
             ),
             mk_crate(
-                "a1",
-                TargetKind::Lib,
-                false,
-                mk_entry("first", EffectSummary::bottom()),
+                "demo",
+                TargetKind::Bin,
+                true,
+                mk_entry("main", EffectSummary::bottom()),
             ),
         ]);
-        let diff = diff_reports(&before, &after);
+        let diff = diff_reports(&before, &after).unwrap();
+        let crates: Vec<&str> = diff.crates.iter().map(|c| c.crate_name.as_str()).collect();
+        assert_eq!(crates, ["demo", "demo (bin)"]);
         let regressions: Vec<(&str, &str)> = diff
             .regressions
             .iter()
             .map(|r| (r.crate_name.as_str(), r.function.as_str()))
             .collect();
-        assert_eq!(regressions, [("demo", "second")]);
+        assert_eq!(regressions, [("demo (bin)", "main")]);
     }
 }

@@ -15,6 +15,7 @@ path = "src/main.rs"
 anyhow = "1"
 cargo_metadata = "0.23"
 clap = { version = "4", features = ["derive"] }
+heapguard-analysis.workspace = true
 heapguard-report.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true

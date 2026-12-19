@@ -76,11 +76,16 @@ nightly-2026-12-07 <triple>` installs its standard library for HeapGuard's toolc
 | `heap_reallocation` | `warn` | Buffer growth |
 | `heap_conditional_allocation` | `warn` | An allocation under a condition (`Vec::push`, `format!`, `collect`, `HashMap::insert`) |
 | `heap_transitive_allocation` | `warn` | An allocation in a function that this one calls |
-| `heap_unknown_effect` | `warn` | A call HeapGuard cannot see through: `dyn Trait`, a function pointer, foreign code, a trait method or the drop of a type parameter |
+| `heap_unknown_effect` | `warn` | A call HeapGuard cannot see through: `dyn Trait`, a function pointer, foreign code |
 | `heap_deallocation` | `allow` | A deallocation or the drop of a heap value |
 
 - An **unknown** effect is neither allocation-free nor allocating. `--closed-world` resolves the
   `dyn` calls of the traits that your workspace defines through the workspace's implementations.
+- A generic function is **allocation-free if** its conditions are: the calls through its type
+  parameters (`<T as Clone>::clone`, `drop(T)`) that each instance resolves. Each instance has its
+  own verdict (`first_clone::<u32>` allocation-free, `first_clone::<String>` allocating), and a gate
+  on the generic function passes when every instance that the workspace analyzes is
+  allocation-free.
 - A **cold** effect (note `cold path`) runs only on the way to a panic or an `Err` return.
   `--ignore-cold` leaves cold effects out.
 - HeapGuard analyzes the code before LLVM optimizes it: an allocation it reports can be optimized
@@ -163,10 +168,10 @@ Install heapguard and audit the heap allocations of this repository with it.
    gigabytes of memory: run it in the background with a timeout, never two at once.
 3. Query the report with jq: rank the functions that allocate outside cold paths, and read the
    source behind every finding you report.
-4. Report the heapguard version, the counts (functions, allocation-free, incomplete), the hot
-   allocations worth removing with file:line and witness, the unknown effects and why, and
-   anything heapguard got wrong. Do not change code, add gates or add a heapguard.toml unless
-   I ask.
+4. Report the heapguard version, the counts (functions, allocation-free, allocation-free under
+   conditions, incomplete), the hot allocations worth removing with file:line and witness, the
+   unknown effects and why, and anything heapguard got wrong. Do not change code, add gates or
+   add a heapguard.toml unless I ask.
 ```
 
 ## Commands
