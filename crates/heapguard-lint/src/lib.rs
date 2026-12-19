@@ -231,6 +231,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         }
         let extractor_cfg = self.extractor_config();
         let analysis = CrateAnalysis::analyze_crate(tcx, &extractor_cfg);
+        let names = analysis.renderer();
 
         let filter = self.config.filter();
         let is_bin = tcx.entry_fn(()).is_some();
@@ -269,7 +270,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 .map(|&(edge, site)| PendingDiagnostic {
                     owner: analysis.edge_owners[&edge.id],
                     span: analysis.edge_spans[&edge.id],
-                    projected: project_site(site, &analysis.result.witnesses),
+                    projected: project_site(site, &analysis.result.witnesses, &names),
                     emitted: false,
                 })
                 .collect();
@@ -310,19 +311,17 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     ));
                 if !holds {
                     let span = tcx.def_span(owner.to_def_id());
+                    let name = names.name(analysis.graph.node(node_id).name);
                     let projected = if let Some(site) = function.primary_site {
-                        let mut p = project_site(site, &analysis.result.witnesses);
-                        p.headline = format!(
-                            "Allocation-free violation in `{}` · {}",
-                            function.summary.display_name, p.headline
-                        );
+                        let mut p = project_site(site, &analysis.result.witnesses, &names);
+                        p.headline =
+                            format!("Allocation-free violation in `{name}` · {}", p.headline);
                         p
                     } else {
                         ProjectedDiagnostic {
                             category: LintCategory::HeapUnknownEffect,
                             headline: format!(
-                                "Allocation-free violation in `{}` · unresolved or allocating effect",
-                                function.summary.display_name
+                                "Allocation-free violation in `{name}` · unresolved or allocating effect"
                             ),
                             witness_tree: String::new(),
                             condition: None,
@@ -349,6 +348,8 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     polymorphic_body_instances: &analysis.polymorphic_body_instances,
                 },
                 &diagnostic_sites,
+                &names,
+                &analysis,
             );
             self.report = Some((path, report));
         }
@@ -358,9 +359,12 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 stable_crate_id,
                 &analysis.graph,
                 &analysis.result,
+                &names,
             );
-            cache.trait_impls = analysis.local_trait_impls;
-            cache.unresolved_virtual_methods = analysis.unresolved_virtual_methods;
+            cache.trait_impls = analysis.local_trait_impls(&names);
+            cache
+                .unresolved_virtual_methods
+                .clone_from(&analysis.unresolved_virtual_methods);
             self.summary_cache = Some((path, cache));
         }
     }
@@ -482,12 +486,12 @@ fn crate_instances<'a>(
     analysis: &'a CrateAnalysis<'_>,
     body: NodeId,
 ) -> impl Iterator<Item = FunctionEffects<'a>> {
-    let definition = analysis.graph.node(body).cache_key.as_str();
+    let definition = analysis.graph.node(body).item;
     analysis
         .graph
         .nodes()
         .iter()
-        .filter(move |node| node.is_local && node.is_generic && node.cache_key == definition)
+        .filter(move |node| node.is_local && node.is_generic && node.item == definition)
         .filter_map(|node| FunctionEffects::of(&analysis.result, node.id, &analysis.async_bodies))
         .filter(|instance| instance.incomplete_reason != Some(IncompleteReason::TypeParameter))
 }
@@ -702,8 +706,14 @@ warning: 4 warnings emitted
         );
 
         let cache = CrateSummaryCache::load_json(&cache_path).expect("load CrateSummaryCache");
-        assert!(cache.summaries.contains_key("alloc_u64"));
-        assert!(cache.summaries["alloc_u64"].effects.may_allocate());
-        assert!(cache.summaries["free_fn"].effects.is_allocation_free());
+        let cached = |name: &str| {
+            cache
+                .summaries
+                .values()
+                .find(|summary| summary.name == name)
+                .unwrap_or_else(|| panic!("no summary of `{name}` in the cache"))
+        };
+        assert!(cached("alloc_u64").effects.may_allocate());
+        assert!(cached("free_fn").effects.is_allocation_free());
     }
 }

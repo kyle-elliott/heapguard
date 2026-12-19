@@ -19,7 +19,9 @@ mod resolve;
 use crate::assume::AssumeRules;
 use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_methods};
 use crate::cold::mark_cold_only_closures;
-use crate::indirect::{CrateIndirectIndex, SpecContext};
+use crate::identity::ids::{self, item_id};
+use crate::identity::{NameSource, NameTable, PrintedNames};
+use crate::indirect::{CrateIndirectIndex, SpecContext, format_spec_suffix};
 use crate::rustc_util::{
     canonical_def_key, instantiate_ty, is_analyzable_body_owner, is_definition_up_to_regions,
     polymorphic_instance,
@@ -27,23 +29,23 @@ use crate::rustc_util::{
 use callee::Summaries;
 use facts::has_alloc_free_marker;
 use heapguard_analysis::{
-    AnalysisResult, CallGraph, EdgeId, IncompleteReason, LocalEffectFact, NodeId, SolverConfig,
-    WitnessFrame, solve,
+    AnalysisResult, CallGraph, CompilerNames, EdgeId, FrameName, IncompleteReason, InstanceId,
+    ItemId, LocalEffectFact, NameId, NameRenderer, NameText, NodeId, SolverConfig, WitnessFrame,
+    solve,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
     EffectSummary, ModelLookup, ModelRegistry,
 };
 use heapguard_report::{
-    CachedFunctionSummary, CrateSummaryCache, DEFAULT_MAX_FN_TARGETS, TraitImplSummary,
+    CachedFunctionSummary, DEFAULT_MAX_FN_TARGETS, ReportKeys, TraitImplSummary,
     UnresolvedTraitMethod, WorkspaceChaIndex,
 };
 use in_place::InPlaceItems;
-use names::InstanceKey;
 pub(crate) use names::Names;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{CrateNum, DefId, LocalDefId};
+use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{CoroutineKind, CoroutineSource};
 use rustc_middle::ty::{
     Instance, InstanceKind, List, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
@@ -51,6 +53,8 @@ use rustc_middle::ty::{
 use rustc_span::Span;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::rc::Rc;
 
 /// Configuration for the rustc MIR extractor & analyzer.
 #[derive(Debug, Clone)]
@@ -70,7 +74,7 @@ pub struct ExtractorConfig {
     /// trusts not to allocate.
     pub assume_alloc_free: Vec<String>,
     /// The summary caches of other crates.
-    pub external_caches: Vec<CrateSummaryCache>,
+    pub external_caches: Vec<heapguard_report::CrateSummaryCache>,
     /// The workspace index of trait implementations of `--closed-world`.
     pub cha_index: Option<WorkspaceChaIndex>,
 }
@@ -91,8 +95,9 @@ impl Default for ExtractorConfig {
 }
 
 /// Complete crate-level analysis bundle produced by `heapguard-rustc` and consumed by `heapguard-lint`.
-#[derive(Debug)]
+/// Its names render through [`CrateAnalysis::renderer`].
 pub struct CrateAnalysis<'tcx> {
+    tcx: TyCtxt<'tcx>,
     /// The call graph of the local functions and the instances that they reach.
     pub graph: CallGraph,
     /// The solved effects of the graph.
@@ -112,8 +117,6 @@ pub struct CrateAnalysis<'tcx> {
     /// Local functions annotated in-source with `#[doc(alias = "heapguard::alloc_free")]`
     /// or `/// @heapguard:alloc_free`.
     pub alloc_free_owners: FxHashSet<LocalDefId>,
-    /// Exported local trait-impl method summaries for `--closed-world` workspace CHA.
-    pub local_trait_impls: BTreeMap<String, Vec<TraitImplSummary>>,
     /// The trait methods of the `dyn Trait` and type-parameter calls that this crate leaves
     /// unresolved, sorted.
     pub unresolved_virtual_methods: Vec<UnresolvedTraitMethod>,
@@ -121,7 +124,96 @@ pub struct CrateAnalysis<'tcx> {
     /// incomplete only through its type parameters, as their summary caches record it: the
     /// report lists them, and `--assert-alloc-free` checks such a body through its instances.
     pub polymorphic_body_instances: Vec<NodeId>,
-    _marker: std::marker::PhantomData<&'tcx ()>,
+    /// The printer of the compiler names.
+    printer: Names<'tcx>,
+    /// What each compiler name of the graph prints.
+    name_table: NameTable<'tcx>,
+    /// The default methods that the local impls inherit: the trait method, the impl and the node.
+    inherited_default_nodes: Vec<(DefId, DefId, NodeId)>,
+    /// What the report key of each node that a report may list prints.
+    report_keys: FxHashMap<NodeId, ReportKey<'tcx>>,
+}
+
+impl fmt::Debug for CrateAnalysis<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CrateAnalysis")
+            .field("graph", &self.graph)
+            .field("result", &self.result)
+            .field("local_nodes", &self.local_nodes)
+            .field(
+                "unresolved_virtual_methods",
+                &self.unresolved_virtual_methods,
+            )
+            .field(
+                "polymorphic_body_instances",
+                &self.polymorphic_body_instances,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the report key of a node prints ([`ReportKeys`]).
+#[derive(Debug, Clone)]
+struct ReportKey<'tcx> {
+    /// The instance of the node.
+    instance: Instance<'tcx>,
+    /// The 1-CFA specialization of the node, when it is one.
+    spec: Option<SpecContext<'tcx>>,
+}
+
+impl CrateAnalysis<'_> {
+    /// The renderer of the names of the graph and its witnesses, which reports, caches and
+    /// diagnostics read.
+    #[must_use]
+    pub fn renderer(&self) -> NameRenderer<'_> {
+        NameRenderer::new(&self.graph.names, self)
+    }
+
+    /// The local impl methods of traits that `--closed-world` exports, with their summaries, by
+    /// the trait method; `names` renders their names.
+    #[must_use]
+    pub fn local_trait_impls(
+        &self,
+        names: &NameRenderer<'_>,
+    ) -> BTreeMap<ItemId, Vec<TraitImplSummary>> {
+        collect_local_trait_impl_summaries(
+            self.tcx,
+            &self.local_nodes,
+            &self.inherited_default_nodes,
+            &self.graph,
+            &self.result,
+            names,
+        )
+    }
+}
+
+impl CompilerNames for CrateAnalysis<'_> {
+    fn write_name(&self, index: u32, out: &mut String) {
+        PrintedNames::new(&self.name_table, &self.printer).write_name(index, out);
+    }
+}
+
+impl ReportKeys for CrateAnalysis<'_> {
+    fn key(&self, node: NodeId) -> String {
+        let Some(ReportKey { instance, spec }) = self.report_keys.get(&node) else {
+            return self
+                .renderer()
+                .name(self.graph.node(node).name)
+                .as_ref()
+                .to_owned();
+        };
+        let mut key = self.printer.instance_key(*instance);
+        if let Some(spec) = spec {
+            key.push_str(&format_spec_suffix(self.tcx, &self.printer, spec));
+        }
+        key
+    }
+
+    fn generic_def(&self, node: NodeId) -> String {
+        self.report_keys.get(&node).map_or_else(String::new, |key| {
+            canonical_def_key(self.tcx, key.instance.def_id())
+        })
+    }
 }
 
 impl<'tcx> CrateAnalysis<'tcx> {
@@ -141,26 +233,20 @@ impl<'tcx> CrateAnalysis<'tcx> {
             ..SolverConfig::default()
         };
         let result = solve(&extractor.graph, &solver_config);
-        let local_trait_impls = collect_local_trait_impl_summaries(
-            tcx,
-            &extractor.local_nodes,
-            &extractor.inherited_default_nodes,
-            &extractor.graph,
-            &result,
-        );
         let polymorphic_body_instances = extractor.polymorphic_body_instances();
         let mut unresolved_virtual_methods: Vec<UnresolvedTraitMethod> = extractor
             .unresolved_virtual_methods
             .iter()
             .map(|&def_id| UnresolvedTraitMethod {
+                method: item_id(tcx, def_id),
                 cache_key: canonical_def_key(tcx, def_id),
                 def_path: extractor.names.def_path(def_id),
-                trait_crate: tcx.stable_crate_id(def_id.krate).as_u64(),
             })
             .collect();
         unresolved_virtual_methods.sort();
 
         Self {
+            tcx,
             graph: extractor.graph,
             result,
             edge_spans: extractor.edge_spans,
@@ -169,10 +255,12 @@ impl<'tcx> CrateAnalysis<'tcx> {
             async_bodies: extractor.async_bodies,
             derive_owners: extractor.derive_owners,
             alloc_free_owners: extractor.alloc_free_owners,
-            local_trait_impls,
             unresolved_virtual_methods,
             polymorphic_body_instances,
-            _marker: std::marker::PhantomData,
+            printer: extractor.names,
+            name_table: extractor.name_table,
+            inherited_default_nodes: extractor.inherited_default_nodes,
+            report_keys: extractor.report_keys,
         }
     }
 }
@@ -200,35 +288,43 @@ pub(super) struct ModeledCallMeta {
 struct MirExtractor<'cfg, 'tcx> {
     tcx: TyCtxt<'tcx>,
     names: Names<'tcx>,
+    /// What each compiler name of the graph prints.
+    name_table: NameTable<'tcx>,
     models: ModelRegistry,
     assume: AssumeRules,
-    /// The summaries of the caches of other crates, by the stable crate id of each crate: a
-    /// summary stands only for a function of its own crate, not for one at the same path in
-    /// another crate of the same name.
-    cached_summaries: FxHashMap<u64, &'cfg FxHashMap<String, CachedFunctionSummary>>,
-    /// The instances of generic functions with a node that no rule describes, with the crate of
-    /// each function, when there are summaries: those whose polymorphic summary is incomplete
-    /// only through its type parameters are [`MirExtractor::polymorphic_body_instances`].
-    generic_instances: Vec<(NodeId, CrateNum)>,
+    /// The summaries of the caches of other crates, by the node of each function: an instance by
+    /// its own id, a function by its polymorphic body ([`InstanceId::of_item`]). The ids hold the
+    /// crate, so a summary stands only for a function of its own crate, not for one at the same
+    /// path in another crate of the same name.
+    cached_summaries: FxHashMap<InstanceId, &'cfg CachedFunctionSummary>,
+    /// The instances of generic functions with a node that no rule describes, when there are
+    /// summaries: those whose polymorphic summary is incomplete only through its type parameters
+    /// are [`MirExtractor::polymorphic_body_instances`].
+    generic_instances: Vec<NodeId>,
     cha_index: Option<&'cfg WorkspaceChaIndex>,
     max_call_depth: usize,
     include_drops: bool,
     graph: CallGraph,
     /// Fast lookup from an unspecialized `Instance` and the type parameters that its caller knows
-    /// to need no drop ([`drops::caller_drop_free_params`]) to its `NodeId` (avoids formatting
-    /// keys on repeated calls).
+    /// to need no drop ([`drops::caller_drop_free_params`]) to its `NodeId` (avoids hashing ids
+    /// on repeated calls).
     instance_nodes: FxHashMap<(Instance<'tcx>, &'tcx List<Ty<'tcx>>), NodeId>,
     modeled_meta: FxHashMap<NodeId, ModeledCallMeta>,
     visited: FxHashSet<NodeId>,
     worklist: VecDeque<WorkItem<'tcx>>,
-    spec_counts: FxHashMap<String, usize>,
+    /// The 1-CFA specializations of each node, by the node without them.
+    spec_counts: FxHashMap<InstanceId, usize>,
     edge_spans: FxHashMap<EdgeId, Span>,
     edge_owners: FxHashMap<EdgeId, LocalDefId>,
     local_nodes: FxHashMap<LocalDefId, NodeId>,
     async_bodies: FxHashMap<NodeId, NodeId>,
     /// The coroutine body of each local `async fn` or `gen fn` item, by the item.
     fn_bodies: FxHashMap<LocalDefId, LocalDefId>,
-    inherited_default_nodes: Vec<(String, DefId, NodeId)>,
+    /// The default methods that the local impls inherit: the trait method, the impl and the node.
+    inherited_default_nodes: Vec<(DefId, DefId, NodeId)>,
+    /// What the report key of each node that a report may list prints: the local roots and the
+    /// instances of generic functions.
+    report_keys: FxHashMap<NodeId, ReportKey<'tcx>>,
     /// The trait methods of the `dyn Trait` and type-parameter calls that stay unresolved.
     unresolved_virtual_methods: FxHashSet<DefId>,
     derive_owners: FxHashSet<LocalDefId>,
@@ -243,12 +339,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let cached_summaries = config
             .external_caches
             .iter()
-            .map(|cache| (cache.stable_crate_id, &cache.summaries))
+            .flat_map(|cache| &cache.summaries)
+            .map(|(&id, summary)| (id, summary))
             .collect();
         Self {
             tcx,
             models: ModelRegistry::new(config.custom_allocators.clone()),
             names: Names::new(tcx),
+            name_table: NameTable::default(),
             assume: AssumeRules::new(config.assume_alloc_free.iter().map(String::as_str)),
             cached_summaries,
             generic_instances: Vec::new(),
@@ -267,6 +365,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             async_bodies: FxHashMap::default(),
             fn_bodies: FxHashMap::default(),
             inherited_default_nodes: Vec::new(),
+            report_keys: FxHashMap::default(),
             unresolved_virtual_methods: FxHashSet::default(),
             derive_owners: FxHashSet::default(),
             alloc_free_owners: FxHashSet::default(),
@@ -309,12 +408,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
 
         // Also analyze the trait default methods that the local impls inherit, so the
         // `--closed-world` workspace CHA sees them alongside overridden methods.
-        for (trait_method_key, impl_def_id, inst, env) in
-            discover_inherited_default_methods(self.tcx)
-        {
+        for (trait_method, impl_def_id, inst, env) in discover_inherited_default_methods(self.tcx) {
             let node_id = self.register_instance(inst, env, false, None);
             self.inherited_default_nodes
-                .push((trait_method_key, impl_def_id, node_id));
+                .push((trait_method, impl_def_id, node_id));
             if !self.graph.node(node_id).is_model_derived {
                 self.enqueue(node_id, inst, env, 0, SpecContext::new(), 0);
             }
@@ -327,34 +424,48 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     fn polymorphic_body_instances(&self) -> Vec<NodeId> {
         self.generic_instances
             .iter()
-            .filter(|&&(node_id, krate)| {
+            .copied()
+            .filter(|&node_id| {
                 let node = self.graph.node(node_id);
                 !node.is_local
                     && node.has_body
                     && !node.is_model_derived
                     && !node.is_polymorphic
-                    && self
-                        .crate_summaries(krate)
-                        .and_then(|summaries| summaries.get(node.cache_key.as_str()))
+                    && node
+                        .item
+                        .and_then(|item| self.cached_summaries.get(&InstanceId::of_item(item)))
                         .is_some_and(|body| {
                             body.incomplete_reason == Some(IncompleteReason::TypeParameter)
                         })
             })
-            .map(|&(node_id, _)| node_id)
             .collect()
     }
 
-    /// The summaries of the cache of `krate`, when the run loaded one.
-    fn crate_summaries(
-        &self,
-        krate: CrateNum,
-    ) -> Option<&'cfg FxHashMap<String, CachedFunctionSummary>> {
-        if self.cached_summaries.is_empty() {
-            return None;
+    /// The name of `source` in the graph.
+    fn intern(&mut self, source: NameSource<'tcx>) -> NameId {
+        self.name_table.intern(&mut self.graph.names, source)
+    }
+
+    /// What the compiler name `id` prints; none for a static or owned text.
+    fn name_source(&self, id: NameId) -> Option<NameSource<'tcx>> {
+        match *self.graph.names.text(id) {
+            NameText::Compiler(index) => Some(self.name_table.source(index)),
+            NameText::Static(_) | NameText::Owned(_) => None,
         }
-        self.cached_summaries
-            .get(&self.tcx.stable_crate_id(krate).as_u64())
-            .copied()
+    }
+
+    /// The text of the name `id`, rendered now: for the few names that the walk compares or that
+    /// a rule of the user matches.
+    fn name_text(&self, id: NameId) -> Rc<str> {
+        match self.graph.names.text(id) {
+            NameText::Static(text) => Rc::from(*text),
+            NameText::Owned(text) => Rc::clone(text),
+            &NameText::Compiler(index) => {
+                let mut out = String::new();
+                PrintedNames::new(&self.name_table, &self.names).write_name(index, &mut out);
+                Rc::from(out)
+            }
+        }
     }
 
     /// Gives each local node that the walk registered but never entered unknown effects (`call
@@ -416,6 +527,20 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
     }
 
+    /// The frames of the model texts `tail` below the node `node_id`, without those at the start
+    /// that repeat the name of the node: the witness shows that name once.
+    fn model_tail<'a>(
+        &mut self,
+        node_id: NodeId,
+        tail: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<WitnessFrame> {
+        let node_name = self.name_text(self.graph.node(node_id).name);
+        tail.into_iter()
+            .skip_while(|frame| *frame == node_name.as_ref())
+            .map(|frame| WitnessFrame::named(FrameName::Fn(self.graph.names.intern_owned(frame))))
+            .collect()
+    }
+
     /// Applies a Layer 1/2 [`ModelLookup`] result to `node_id` and records [`ModeledCallMeta`]
     /// for semantic collection models. Shared by `register_instance` and `resolve_without_instance`.
     pub(super) fn apply_model_lookup(
@@ -424,17 +549,18 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         lookup: ModelLookup,
         type_ctx: &CallTypeContext,
     ) {
-        let node = self.graph.node_mut(node_id);
-        node.is_model_derived = true;
         match lookup {
             ModelLookup::Terminal(term) => {
+                let witness_tail = self.model_tail(node_id, [term.canonical_name.as_str()]);
+                let node = self.graph.node_mut(node_id);
+                node.is_model_derived = true;
                 node.local_effects = term.effects;
                 node.local_fact = Some(LocalEffectFact {
                     kind: term.allocation_kind(),
                     size: term.size,
                     predicate: term.predicate,
                     head_span: None,
-                    witness_tail: vec![WitnessFrame::named(term.canonical_name)],
+                    witness_tail,
                 });
             }
             ModelLookup::Semantic(sem) => {
@@ -444,6 +570,13 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                         .elem_size
                         .map_or_else(|| sem.size.clone(), AbstractSize::from_bytes)
                 });
+                let witness_tail = if sem.effects.is_allocation_free() {
+                    Vec::new()
+                } else {
+                    self.model_tail(node_id, sem.witness_tail.iter().map(String::as_str))
+                };
+                let node = self.graph.node_mut(node_id);
+                node.is_model_derived = true;
                 node.local_effects = sem.effects;
                 if !sem.effects.is_allocation_free() {
                     node.local_fact = Some(LocalEffectFact {
@@ -451,11 +584,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                         size: sem.size,
                         predicate: sem.predicate,
                         head_span: None,
-                        witness_tail: sem
-                            .witness_tail
-                            .into_iter()
-                            .map(WitnessFrame::named)
-                            .collect(),
+                        witness_tail,
                     });
                 }
                 self.modeled_meta.insert(
@@ -471,7 +600,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     }
 
     /// The node of `instance` under `typing_env`, a local root when `is_local`, or of its 1-CFA
-    /// specialization whose key is `spec_key`. A polymorphic instance whose caller knows more of
+    /// specialization `spec` with its id. A polymorphic instance whose caller knows more of
     /// its type parameters to need no drop than its declaration gets a node for those facts, which
     /// is no local root either. Any other instance that stands for a local definition
     /// ([`MirExtractor::definition_node`]) shares its node; another polymorphic instance of a
@@ -484,16 +613,16 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         instance: Instance<'tcx>,
         typing_env: TypingEnv<'tcx>,
         is_local: bool,
-        spec_key: Option<InstanceKey>,
+        spec: Option<(InstanceId, &SpecContext<'tcx>)>,
     ) -> NodeId {
-        let specialized = spec_key.is_some();
+        let specialized = spec.is_some();
         let drop_free = if specialized {
             List::empty()
         } else {
             drops::caller_drop_free_params(self.tcx, instance, typing_env)
         };
-        let key = if let Some(key) = spec_key {
-            key
+        let id = if let Some((id, _)) = spec {
+            id
         } else if let Some(&existing) = self.instance_nodes.get(&(instance, drop_free)) {
             return existing;
         } else if drop_free.is_empty()
@@ -503,18 +632,16 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 .insert((instance, drop_free), definition);
             return definition;
         } else {
-            let mut key = self.names.instance_key(instance);
-            key.push_drop_free(drop_free);
-            key
+            ids::with_drop_free(self.tcx, ids::instance_id(self.tcx, instance), drop_free)
         };
-        if let Some(existing) = self.graph.get_node_by_key(&key.key) {
+        if let Some(existing) = self.graph.node_of(id) {
             if !specialized {
                 self.instance_nodes.insert((instance, drop_free), existing);
             }
             return existing;
         }
 
-        let callee = self.callee(instance, typing_env, key);
+        let callee = self.callee(instance, typing_env, id);
         let summaries = if is_local {
             Summaries::None
         } else {
@@ -528,20 +655,29 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         // exactly once.
         let is_root =
             is_local && !specialized && drop_free.is_empty() && self.is_reported(instance);
-        let node_id = self.insert_callee_node(callee, is_root);
+        let node_id = self.insert_callee_node(&callee, is_root);
         if !specialized {
             self.instance_nodes.insert((instance, drop_free), node_id);
         }
         if generic {
-            self.generic_instances
-                .push((node_id, instance.def_id().krate));
+            self.generic_instances.push(node_id);
+        }
+        if is_root || generic {
+            self.report_keys.insert(
+                node_id,
+                ReportKey {
+                    instance,
+                    spec: spec.map(|(_, spec)| spec.clone()),
+                },
+            );
         }
         match rule {
             Some(rule) => self.apply_bodyless(node_id, rule),
             // An `extern "C"` function without a rule: unknown, as no body tells its effects.
             None if is_foreign => {
+                let name = self.intern(NameSource::Item(instance.def_id()));
+                let witness = WitnessFrame::named(FrameName::Foreign(name));
                 let node = self.graph.node_mut(node_id);
-                let witness = WitnessFrame::named(format!("{} (FFI)", node.def_path));
                 node.has_body = false;
                 node.local_effects = EffectSummary::unknown();
                 node.local_fact = Some(LocalEffectFact {

@@ -1,5 +1,7 @@
 //! The instance-sensitive call graph: one node per function instance, one edge per call site.
 
+use crate::identity::{InstanceId, ItemId};
+use crate::names::{FrameName, NameId, NameStore};
 use crate::witness::WitnessFrame;
 use cfglib::DenseId;
 use heapguard_models::{
@@ -118,8 +120,9 @@ pub struct CallEdge {
     pub callee: CallTarget,
     /// The location of the call.
     pub span: SourceSpan,
-    /// The name of the callee in witnesses.
-    pub callee_display: String,
+    /// The frame of the callee in witnesses: its name, and for a call without a known callee,
+    /// why.
+    pub callee_name: FrameName,
     /// The call is drop glue.
     pub is_drop: bool,
     /// The call runs only while unwinding.
@@ -180,14 +183,13 @@ pub struct LocalEffectFact {
 pub struct FunctionNode {
     /// The identity of the node.
     pub id: NodeId,
-    /// Unique monomorphized instance key (e.g. `my_crate::duplicate::<alloc::string::String>`).
-    pub key: String,
-    /// Human-readable display name for diagnostics and witnesses.
-    pub display_name: String,
-    /// Uninstantiated def-path for model matching and grouping.
-    pub def_path: String,
-    /// Compiler-canonical crate-qualified `DefPath` (invariant across `pub use` re-exports) for caching.
-    pub cache_key: String,
+    /// The identity of the instance during the run, which the graph holds once.
+    pub instance: InstanceId,
+    /// The name of the function in witnesses and diagnostics.
+    pub name: NameId,
+    /// The function that the node is an instance of, when it is one: its polymorphic body and its
+    /// instances share it.
+    pub item: Option<ItemId>,
     /// The function belongs to the analyzed crate.
     pub is_local: bool,
     /// The walk read the MIR of the function.
@@ -251,7 +253,9 @@ impl FunctionNode {
 /// Demand-driven, instance-sensitive call graph.
 #[derive(Debug, Clone, Default)]
 pub struct CallGraph {
-    key_to_node: FxHashMap<String, NodeId>,
+    /// The names of the nodes and of the frames of their witnesses.
+    pub names: NameStore,
+    key_to_node: FxHashMap<InstanceId, NodeId>,
     nodes: Vec<FunctionNode>,
     edges: Vec<CallEdge>,
     outgoing: Vec<Vec<EdgeId>>,
@@ -265,10 +269,10 @@ impl CallGraph {
         Self::default()
     }
 
-    /// The node of an instance key.
+    /// The node of an instance.
     #[must_use]
-    pub fn get_node_by_key(&self, key: &str) -> Option<NodeId> {
-        self.key_to_node.get(key).copied()
+    pub fn node_of(&self, instance: InstanceId) -> Option<NodeId> {
+        self.key_to_node.get(&instance).copied()
     }
 
     /// One node.
@@ -311,30 +315,29 @@ impl CallGraph {
         &self.outgoing[id.0 as usize]
     }
 
-    /// The node of `key`, which this call adds when the graph does not hold it.
+    /// The node of `instance`, which this call adds with `name` and `item` when the graph does
+    /// not hold it.
     ///
     /// # Panics
     ///
     /// When the graph holds `u32::MAX` nodes.
     pub fn get_or_insert_node(
         &mut self,
-        key: impl Into<String>,
-        display_name: impl Into<String>,
-        def_path: impl Into<String>,
+        instance: InstanceId,
+        name: NameId,
+        item: Option<ItemId>,
         is_local: bool,
     ) -> NodeId {
-        let key = key.into();
-        if let Some(&id) = self.key_to_node.get(&key) {
+        if let Some(&id) = self.key_to_node.get(&instance) {
             return id;
         }
         let id = NodeId::from_index(self.nodes.len());
-        self.key_to_node.insert(key.clone(), id);
+        self.key_to_node.insert(instance, id);
         self.nodes.push(FunctionNode {
             id,
-            key,
-            display_name: display_name.into(),
-            def_path: def_path.into(),
-            cache_key: String::new(),
+            instance,
+            name,
+            item,
             is_local,
             has_body: false,
             is_model_derived: false,
@@ -364,7 +367,7 @@ impl CallGraph {
         from: NodeId,
         callee: CallTarget,
         span: SourceSpan,
-        callee_display: impl Into<String>,
+        callee_name: FrameName,
         is_drop: bool,
         is_unwind_path: bool,
     ) -> EdgeId {
@@ -378,7 +381,7 @@ impl CallGraph {
             caller: from,
             callee,
             span,
-            callee_display: callee_display.into(),
+            callee_name,
             is_drop,
             is_unwind_path,
             always_executed: false,

@@ -25,54 +25,16 @@
 
 mod sysroot;
 
+use crate::identity::NameSource;
 use crate::rustc_util::{
     SharedCrates, SysrootCrate, push_identity_hash, unprinted_identity, unprinted_ty_identity,
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
-use rustc_middle::ty::{GenericArgs, Instance, List, Ty, TyCtxt, TyKind};
+use rustc_middle::ty::{GenericArgs, Instance, Ty, TyCtxt, TyKind};
 use std::hash::{Hash, Hasher};
 use sysroot::sysroot_aliases;
-
-/// The key of an instance in the call graph and its name.
-#[derive(Debug)]
-pub(crate) struct InstanceKey {
-    /// The path of the instance with its generic arguments, then `#` and a hash of the crates
-    /// whose identity the printed path leaves out, when it leaves out any: each instance has a
-    /// key of its own. The path names the closures of its arguments by their paths
-    /// ([`Names::instance_key`]). The key of a polymorphic instance that a caller walks knowing
-    /// more of its type parameters to need no drop goes on with those
-    /// ([`InstanceKey::push_drop_free`]), and that of a 1-CFA specialization with the suffix of
-    /// the specialization.
-    pub(crate) key: String,
-    /// The length of the path at the start of `key`.
-    name_len: usize,
-}
-
-impl InstanceKey {
-    /// The path of the instance with its generic arguments: its name in witnesses.
-    pub(crate) fn name(&self) -> &str {
-        &self.key[..self.name_len]
-    }
-
-    /// Appends the type parameters `drop_free` that the caller knows to need no drop
-    /// ([`caller_drop_free_params`]), when there are any: the walk of the body under those facts
-    /// gets a node of its own.
-    ///
-    /// [`caller_drop_free_params`]: super::drops::caller_drop_free_params
-    pub(crate) fn push_drop_free(&mut self, drop_free: &List<Ty<'_>>) {
-        use std::fmt::Write;
-        let Some((first, rest)) = drop_free.split_first() else {
-            return;
-        };
-        let _ = write!(self.key, " [drop_free:{first}");
-        for ty in rest {
-            let _ = write!(self.key, ";{ty}");
-        }
-        self.key.push(']');
-    }
-}
 
 /// The printer of the names of one crate.
 pub(crate) struct Names<'tcx> {
@@ -157,18 +119,42 @@ impl<'tcx> Names<'tcx> {
         }
     }
 
-    /// The key of an instance in the call graph: its path with its generic arguments, and a hash
-    /// of the crates that the printed path does not tell apart. The path names each closure of
-    /// those arguments by its own path ([`Names::name_by_path`]), so their instances differ by
-    /// name; two crates whose items print alike differ by the hash alone.
-    pub(crate) fn instance_key(&self, instance: Instance<'tcx>) -> InstanceKey {
+    /// The key of an instance in the reports: its name ([`Names::instance_name`]), and a hash of
+    /// the crates that the printed path does not tell apart; two crates whose items print alike
+    /// differ by the hash alone.
+    pub(crate) fn instance_key(&self, instance: Instance<'tcx>) -> String {
         let mut key = self.with_args(instance.def_id(), instance.args);
-        let hash = self.name_unprinted(&mut key, instance.def_id(), instance.args);
-        let name_len = key.len();
-        if let Some(hash) = hash {
+        if let Some(hash) = self.name_unprinted(&mut key, instance.def_id(), instance.args) {
             push_identity_hash(&mut key, hash);
         }
-        InstanceKey { key, name_len }
+        key
+    }
+
+    /// The name of an instance: its path with its generic arguments, which names each closure of
+    /// those arguments by its own path ([`Names::name_by_path`]), so their instances differ by
+    /// name.
+    fn instance_name(&self, instance: Instance<'tcx>) -> String {
+        let mut name = self.with_args(instance.def_id(), instance.args);
+        self.name_unprinted(&mut name, instance.def_id(), instance.args);
+        name
+    }
+
+    /// Appends what `source` prints to `out`: the name of an instance or the path of an item,
+    /// without the global allocator argument, or a drop of a type.
+    pub(crate) fn write_source(&self, source: NameSource<'tcx>, out: &mut String) {
+        use std::fmt::Write;
+        match source {
+            NameSource::Instance(instance) => {
+                out.push_str(&strip_global_alloc_suffix(self.instance_name(instance)));
+            }
+            NameSource::Item(def_id) => out.push_str(&self.def_path(def_id)),
+            NameSource::DropInPlace(ty) => {
+                let _ = write!(out, "drop_in_place<{}>", self.ty(ty));
+            }
+            NameSource::DropOf(ty) => {
+                let _ = write!(out, "drop({})", self.ty(ty));
+            }
+        }
     }
 
     /// Names in `name`, the printed path of `def_id` with `args`, the closures of `args` by their

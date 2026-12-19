@@ -3,7 +3,8 @@
 
 use crate::config::DiagnosticFilter;
 use heapguard_analysis::{
-    AllocationSite, AnalysisResult, CallEdge, CallGraph, Witness, WitnessStore, site_priority,
+    AllocationSite, AnalysisResult, CallEdge, CallGraph, NameRenderer, Witness, WitnessStore,
+    site_priority,
 };
 use heapguard_models::{AbstractPredicate, AbstractSize, AllocationKind};
 use rustc_hash::FxHashMap;
@@ -303,27 +304,34 @@ pub(crate) fn write_witness_tree_lines<'a>(
 ///             └─ RawVec::grow_one()
 ///                  └─ allocator::allocate()
 /// ```
+///
+/// `names` renders the names of the frames.
 #[must_use]
-pub fn render_witness_tree(witness: &Witness) -> String {
+pub fn render_witness_tree(witness: &Witness, names: &NameRenderer<'_>) -> String {
+    let frames: Vec<String> = witness.frames.iter().map(|f| names.frame(f.name)).collect();
     let mut out = String::with_capacity(witness.frames.len() * 32);
     write_witness_tree_lines(
         &mut out,
         0,
         false,
-        witness
-            .frames
+        frames
             .iter()
-            .map(|f| (f.function_name.as_str(), f.note.as_deref(), None)),
+            .zip(&witness.frames)
+            .map(|(name, f)| (name.as_str(), f.note.as_deref(), None)),
     );
     out
 }
 
 /// Project an `AllocationSite` into a user-facing diagnostic headline, lint category,
-/// and formatted call-stack witness.
+/// and formatted call-stack witness, whose names `names` renders.
 #[must_use]
-pub fn project_site(site: &AllocationSite, witnesses: &WitnessStore) -> ProjectedDiagnostic {
+pub fn project_site(
+    site: &AllocationSite,
+    witnesses: &WitnessStore,
+    names: &NameRenderer<'_>,
+) -> ProjectedDiagnostic {
     let witness = witnesses.get(site.witness);
-    let witness_tree = render_witness_tree(witness);
+    let witness_tree = render_witness_tree(witness, names);
 
     let category = LintCategory::from_allocation_kind(site.kind);
     let headline = match site.kind {
@@ -359,7 +367,7 @@ pub fn project_site(site: &AllocationSite, witnesses: &WitnessStore) -> Projecte
             }
             _ => "Heap reallocation".to_owned(),
         },
-        AllocationKind::Deallocation => format!("Heap deallocation · {}", site.target_name),
+        AllocationKind::Deallocation => format!("Heap deallocation · {}", names.name(site.target)),
         AllocationKind::Unknown => format!("Unknown · {}", site.condition.short_label()),
     };
 

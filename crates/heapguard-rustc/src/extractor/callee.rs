@@ -9,11 +9,12 @@
 use super::MirExtractor;
 use super::facts::{build_call_type_context, is_known_pure_stdlib};
 use super::in_place::{InPlaceItems, is_vec_collect};
-use super::names::{InstanceKey, strip_global_alloc_suffix};
 use crate::assume::CalleeNames;
+use crate::identity::NameSource;
+use crate::identity::ids::item_id;
 use crate::rustc_util::{SysrootCrate, apply_cached_summary, canonical_def_key};
 use crate::span::to_source_span;
-use heapguard_analysis::NodeId;
+use heapguard_analysis::{InstanceId, NameId, NodeId};
 use heapguard_models::{
     CallTypeContext, EffectSummary, ExtendedEffects, ModelLookup, TargetLibc,
     classify_extended_effects, has_dependency_models, is_pure_c_library_function,
@@ -34,16 +35,14 @@ pub(super) struct Callee<'tcx> {
     instance: Instance<'tcx>,
     /// The typing environment of `instance`.
     typing_env: TypingEnv<'tcx>,
-    /// The key of the node of the callee, whose path is its name.
-    key: InstanceKey,
-    /// The name of the callee in witnesses: the path of `key` without the global allocator.
-    pub(super) display: String,
+    /// The node of the callee.
+    id: InstanceId,
+    /// The name of the callee in witnesses.
+    pub(super) name: NameId,
     /// The path that the models and `--assume-alloc-free` read ([`Names::def_path`]).
     ///
     /// [`Names::def_path`]: super::names::Names::def_path
     pub(super) def_path: String,
-    /// The key of the function in the summary caches ([`canonical_def_key`]).
-    pub(super) cache_key: String,
     /// The attributes of the function: its link symbol and `#[cold]`.
     attrs: &'tcx CodegenFnAttrs,
     /// The sysroot crate of the function.
@@ -101,12 +100,12 @@ pub(super) enum Summaries {
 }
 
 impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
-    /// The callee `instance` under `typing_env`, whose node has the key `key`.
+    /// The callee `instance` under `typing_env`, whose node is `id`.
     pub(super) fn callee(
-        &self,
+        &mut self,
         instance: Instance<'tcx>,
         typing_env: TypingEnv<'tcx>,
-        key: InstanceKey,
+        id: InstanceId,
     ) -> Callee<'tcx> {
         let def_id = instance.def_id();
         let def_path = self.names.def_path(def_id);
@@ -114,11 +113,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         Callee {
             instance,
             typing_env,
-            display: strip_global_alloc_suffix(key.name().to_owned()),
-            key,
+            id,
+            name: self.intern(NameSource::Instance(instance)),
             extended: classify_extended_effects(&def_path, is_foreign),
             def_path,
-            cache_key: canonical_def_key(self.tcx, def_id),
             attrs: self.tcx.codegen_fn_attrs(def_id),
             sysroot: SysrootCrate::of(self.tcx, def_id.krate),
             is_foreign,
@@ -134,12 +132,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         summaries: Summaries,
     ) -> Option<Bodyless<'cfg>> {
         let link_symbol = callee.link_symbol();
-        if self.assume.trusts_callee(&CalleeNames {
-            def_path: &callee.def_path,
-            cache_key: &callee.cache_key,
-            display: &callee.display,
-            link_symbol,
-        }) {
+        if self.assume.has_callee_rules()
+            && self.assume.trusts_callee(&CalleeNames {
+                def_path: &callee.def_path,
+                cache_key: &canonical_def_key(self.tcx, callee.instance.def_id()),
+                display: &self.name_text(callee.name),
+                link_symbol,
+            })
+        {
             return Some(Bodyless::Free);
         }
         if self.may_have_model(callee) {
@@ -203,8 +203,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         type_ctx
     }
 
-    /// The summary of `summaries` in the cache of the crate of `callee` that stands for it: by
-    /// its cache key, its key or its path, or by its key alone for a generic function with MIR.
+    /// The summary of `summaries` in the cache of the crate of `callee` that stands for it: that
+    /// of its function, else of its instance, or that of its instance alone for a generic
+    /// function with MIR.
     fn cached_summary(
         &self,
         callee: &Callee<'tcx>,
@@ -213,25 +214,27 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let Summaries::Instance { specialized } = summaries else {
             return None;
         };
+        if self.cached_summaries.is_empty() {
+            return None;
+        }
         let def_id = callee.instance.def_id();
-        let cached = self.crate_summaries(def_id.krate)?;
         let mir_available = self.tcx.is_mir_available(def_id);
         if specialized && mir_available {
             return None;
         }
-        let by_instance = cached.get(callee.key.key.as_str());
+        let by_instance = self.cached_summaries.get(&callee.id).copied();
         if mir_available && callee.is_generic() {
             by_instance
         } else {
-            cached
-                .get(callee.cache_key.as_str())
+            self.cached_summaries
+                .get(&InstanceId::of_item(item_id(self.tcx, def_id)))
+                .copied()
                 .or(by_instance)
-                .or_else(|| cached.get(callee.def_path.as_str()))
         }
     }
 
     /// The node of `callee`, a local root when `is_local`, with the facts of its function.
-    pub(super) fn insert_callee_node(&mut self, callee: Callee<'tcx>, is_local: bool) -> NodeId {
+    pub(super) fn insert_callee_node(&mut self, callee: &Callee<'tcx>, is_local: bool) -> NodeId {
         let def_id = callee.instance.def_id();
         let span = to_source_span(self.tcx, self.tcx.def_span(def_id));
         let is_generic = callee.is_generic();
@@ -240,14 +243,11 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         // pays; its panics are cold anyway, as diverging calls.
         let is_cold =
             callee.sysroot.is_none() && callee.attrs.flags.contains(CodegenFnAttrFlags::COLD);
-        let node_id = self.graph.get_or_insert_node(
-            callee.key.key,
-            callee.display,
-            callee.def_path,
-            is_local,
-        );
+        let item = item_id(self.tcx, def_id);
+        let node_id = self
+            .graph
+            .get_or_insert_node(callee.id, callee.name, Some(item), is_local);
         let node = self.graph.node_mut(node_id);
-        node.cache_key = callee.cache_key;
         node.span = span;
         node.is_generic = is_generic;
         node.is_polymorphic = callee.instance.args.has_non_region_param();
@@ -268,7 +268,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 self.apply_model_lookup(node_id, lookup, &type_ctx);
             }
             Bodyless::Cached(summary) => {
-                apply_cached_summary(self.graph.node_mut(node_id), summary);
+                apply_cached_summary(&mut self.graph, node_id, summary);
             }
         }
     }

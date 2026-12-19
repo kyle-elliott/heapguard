@@ -8,6 +8,8 @@
 
 mod domain;
 mod graph;
+mod identity;
+mod names;
 mod solver;
 mod witness;
 
@@ -24,6 +26,10 @@ pub use graph::{
     NodeId, RefinedCallEffect, SourceSpan, WitnessId,
 };
 #[doc(inline)]
+pub use identity::{InstanceId, ItemId};
+#[doc(inline)]
+pub use names::{CompilerNames, FrameName, NameId, NameRenderer, NameStore, NameText};
+#[doc(inline)]
 pub use solver::{
     AllocationSite, AnalysisResult, FunctionSummary, SitePriority, SolverConfig, UnknownSite,
     site_priority, solve,
@@ -39,32 +45,54 @@ mod tests {
         UnresolvedReason,
     };
 
+    /// The names of graphs whose names are all static.
+    struct NoCompilerNames;
+
+    impl CompilerNames for NoCompilerNames {
+        fn write_name(&self, _: u32, _: &mut String) {
+            unreachable!("the tests name every node with a static text");
+        }
+    }
+
+    /// A node named `name`, with an instance of its own.
+    fn add_node(graph: &mut CallGraph, name: &'static str, is_local: bool) -> NodeId {
+        let instance = InstanceId([0, graph.nodes().len() as u64]);
+        let name = graph.names.intern_static(name);
+        graph.get_or_insert_node(instance, name, None, is_local)
+    }
+
+    /// A frame named `name`.
+    fn frame(graph: &mut CallGraph, name: &'static str) -> WitnessFrame {
+        WitnessFrame::named(FrameName::Fn(graph.names.intern_static(name)))
+    }
+
+    /// A call from `from` to `callee` at `span` that witnesses name `name`.
+    fn add_edge(
+        graph: &mut CallGraph,
+        from: NodeId,
+        callee: CallTarget,
+        span: SourceSpan,
+        name: &'static str,
+    ) -> EdgeId {
+        let name = FrameName::Fn(graph.names.intern_static(name));
+        graph.add_edge(from, callee, span, name, false, false)
+    }
+
     #[test]
     fn interprocedural_transitive_witness_and_depth() {
         let mut graph = CallGraph::new();
 
         // decode_instruction -> decode_operands -> Vec<Operand>::push (model)
-        let decode_instr = graph.get_or_insert_node(
-            "crate::decode_instruction",
-            "decode_instruction",
-            "decode_instruction",
-            true,
-        );
-        let decode_ops = graph.get_or_insert_node(
-            "crate::decode_operands",
-            "decode_operands",
-            "decode_operands",
-            true,
-        );
-        let vec_push = graph.get_or_insert_node(
-            "alloc::vec::Vec::<Operand>::push",
-            "Vec<Operand>::push",
-            "alloc::vec::Vec::push",
-            false,
-        );
+        let decode_instr = add_node(&mut graph, "decode_instruction", true);
+        let decode_ops = add_node(&mut graph, "decode_operands", true);
+        let vec_push = add_node(&mut graph, "Vec<Operand>::push", false);
 
         graph.node_mut(decode_instr).has_body = true;
         graph.node_mut(decode_ops).has_body = true;
+        let witness_tail = vec![
+            frame(&mut graph, "RawVec::grow_one"),
+            frame(&mut graph, "allocator::allocate"),
+        ];
         {
             let push_node = graph.node_mut(vec_push);
             push_node.is_model_derived = true;
@@ -75,14 +103,12 @@ mod tests {
                 size: AbstractSize::Symbolic("sizeof(Operand)".into()),
                 predicate: AbstractPredicate::CapacityExhausted,
                 head_span: None,
-                witness_tail: vec![
-                    WitnessFrame::named("RawVec::grow_one"),
-                    WitnessFrame::named("allocator::allocate"),
-                ],
+                witness_tail,
             });
         }
 
-        let e_top = graph.add_edge(
+        let e_top = add_edge(
+            &mut graph,
             decode_instr,
             CallTarget::Direct(decode_ops),
             SourceSpan {
@@ -93,10 +119,9 @@ mod tests {
                 byte_end: 120,
             },
             "decode_operands",
-            false,
-            false,
         );
-        graph.add_edge(
+        add_edge(
+            &mut graph,
             decode_ops,
             CallTarget::Direct(vec_push),
             SourceSpan {
@@ -107,8 +132,6 @@ mod tests {
                 byte_end: 220,
             },
             "Vec<Operand>::push",
-            false,
-            false,
         );
 
         let result = solve(&graph, &SolverConfig::default());
@@ -120,10 +143,11 @@ mod tests {
         assert!(site.effects.may_allocate());
 
         let witness = result.witnesses.get(site.witness);
-        let names: Vec<&str> = witness
+        let renderer = NameRenderer::new(&graph.names, &NoCompilerNames);
+        let names: Vec<String> = witness
             .frames
             .iter()
-            .map(|f| f.function_name.as_str())
+            .map(|f| renderer.frame(f.name))
             .collect();
         assert_eq!(
             names,
@@ -140,17 +164,13 @@ mod tests {
     #[test]
     fn recursive_scc_terminates_and_propagates() {
         let mut graph = CallGraph::new();
-        let a = graph.get_or_insert_node("crate::a", "a", "a", true);
-        let b = graph.get_or_insert_node("crate::b", "b", "b", true);
-        let alloc = graph.get_or_insert_node(
-            "alloc::boxed::Box::<u64>::new",
-            "Box::<u64>::new",
-            "alloc::boxed::Box::new",
-            false,
-        );
+        let a = add_node(&mut graph, "a", true);
+        let b = add_node(&mut graph, "b", true);
+        let alloc = add_node(&mut graph, "Box::<u64>::new", false);
 
         graph.node_mut(a).has_body = true;
         graph.node_mut(b).has_body = true;
+        let allocate = frame(&mut graph, "allocator::allocate");
         {
             let n = graph.node_mut(alloc);
             n.is_model_derived = true;
@@ -160,34 +180,31 @@ mod tests {
                 size: AbstractSize::Exact(8),
                 predicate: AbstractPredicate::Always,
                 head_span: None,
-                witness_tail: vec![WitnessFrame::named("allocator::allocate")],
+                witness_tail: vec![allocate],
             });
         }
 
         // Cycle: a -> b -> a, and b -> Box::new
-        graph.add_edge(
+        add_edge(
+            &mut graph,
             a,
             CallTarget::Direct(b),
             SourceSpan::default(),
             "b",
-            false,
-            false,
         );
-        graph.add_edge(
+        add_edge(
+            &mut graph,
             b,
             CallTarget::Direct(a),
             SourceSpan::default(),
             "a",
-            false,
-            false,
         );
-        graph.add_edge(
+        add_edge(
+            &mut graph,
             b,
             CallTarget::Direct(alloc),
             SourceSpan::default(),
             "Box::<u64>::new",
-            false,
-            false,
         );
 
         let result = solve(&graph, &SolverConfig::default());
@@ -296,16 +313,15 @@ mod tests {
     #[test]
     fn dynamic_dispatch_is_marked_unknown() {
         let mut graph = CallGraph::new();
-        let caller = graph.get_or_insert_node("crate::run", "run", "run", true);
+        let caller = add_node(&mut graph, "run", true);
         graph.node_mut(caller).has_body = true;
 
-        let edge = graph.add_edge(
+        let edge = add_edge(
+            &mut graph,
             caller,
             CallTarget::Unresolved(UnresolvedReason::DynamicDispatch),
             SourceSpan::default(),
             "dyn Processor::process",
-            false,
-            false,
         );
 
         let result = solve(&graph, &SolverConfig::default());
@@ -342,23 +358,17 @@ mod tests {
 
         // 3. Solver reclassifies Indirect Direct+Free join to Conditional and honors node.is_cold.
         let mut graph = CallGraph::new();
-        let caller = graph.get_or_insert_node("crate::caller", "caller", "caller", true);
-        let hot_caller =
-            graph.get_or_insert_node("crate::hot_caller", "hot_caller", "hot_caller", true);
-        let cold_callee =
-            graph.get_or_insert_node("crate::cold_callee", "cold_callee", "cold_callee", true);
-        let free_fn = graph.get_or_insert_node("crate::free_fn", "free_fn", "free_fn", true);
-        let alloc_fn = graph.get_or_insert_node(
-            "alloc::boxed::Box::<u64>::new",
-            "Box::<u64>::new",
-            "alloc::boxed::Box::new",
-            false,
-        );
+        let caller = add_node(&mut graph, "caller", true);
+        let hot_caller = add_node(&mut graph, "hot_caller", true);
+        let cold_callee = add_node(&mut graph, "cold_callee", true);
+        let free_fn = add_node(&mut graph, "free_fn", true);
+        let alloc_fn = add_node(&mut graph, "Box::<u64>::new", false);
         graph.node_mut(caller).has_body = true;
         graph.node_mut(hot_caller).has_body = true;
         graph.node_mut(cold_callee).has_body = true;
         graph.node_mut(cold_callee).is_cold = true;
         graph.node_mut(free_fn).has_body = true;
+        let allocate = frame(&mut graph, "allocator::allocate");
         {
             let n = graph.node_mut(alloc_fn);
             n.is_model_derived = true;
@@ -368,32 +378,29 @@ mod tests {
                 size: AbstractSize::Exact(8),
                 predicate: AbstractPredicate::Always,
                 head_span: None,
-                witness_tail: vec![WitnessFrame::named("allocator::allocate")],
+                witness_tail: vec![allocate],
             });
         }
-        let indirect_edge = graph.add_edge(
+        let indirect_edge = add_edge(
+            &mut graph,
             caller,
             CallTarget::Indirect(vec![free_fn, alloc_fn]),
             SourceSpan::default(),
             "fn_ptr",
-            false,
-            false,
         );
-        graph.add_edge(
+        add_edge(
+            &mut graph,
             cold_callee,
             CallTarget::Direct(alloc_fn),
             SourceSpan::default(),
             "Box::<u64>::new",
-            false,
-            false,
         );
-        let call_to_cold = graph.add_edge(
+        let call_to_cold = add_edge(
+            &mut graph,
             hot_caller,
             CallTarget::Direct(cold_callee),
             SourceSpan::default(),
             "cold_callee",
-            false,
-            false,
         );
 
         let result = solve(&graph, &SolverConfig::default());
@@ -422,11 +429,12 @@ mod tests {
         // 4. A hot pure Deallocation must never beat a cold Unknown as a function's primary_site,
         //    and RecursionDepthLimit maps to a descriptive predicate label.
         let mut g2 = CallGraph::new();
-        let outer = g2.get_or_insert_node("crate::outer", "outer", "outer", true);
-        let inner = g2.get_or_insert_node("crate::inner", "inner", "inner", true);
-        let dealloc = g2.get_or_insert_node("alloc::dealloc", "dealloc", "alloc::dealloc", false);
+        let outer = add_node(&mut g2, "outer", true);
+        let inner = add_node(&mut g2, "inner", true);
+        let dealloc = add_node(&mut g2, "dealloc", false);
         g2.node_mut(outer).has_body = true;
         g2.node_mut(inner).has_body = true;
+        let deallocate = frame(&mut g2, "allocator::deallocate");
         {
             let d = g2.node_mut(dealloc);
             d.is_model_derived = true;
@@ -436,34 +444,31 @@ mod tests {
                 size: AbstractSize::Unknown,
                 predicate: AbstractPredicate::Always,
                 head_span: None,
-                witness_tail: vec![WitnessFrame::named("allocator::deallocate")],
+                witness_tail: vec![deallocate],
             });
         }
         // Hot deallocation + cold unknown inside `inner`.
-        g2.add_edge(
+        add_edge(
+            &mut g2,
             inner,
             CallTarget::Direct(dealloc),
             SourceSpan::default(),
             "dealloc",
-            false,
-            false,
         );
-        let cold_unk = g2.add_edge(
+        let cold_unk = add_edge(
+            &mut g2,
             inner,
             CallTarget::Unresolved(UnresolvedReason::RecursionDepthLimit),
             SourceSpan::default(),
             "deep_call",
-            false,
-            false,
         );
         g2.edge_mut(cold_unk).is_cold = true;
-        let outer_edge = g2.add_edge(
+        let outer_edge = add_edge(
+            &mut g2,
             outer,
             CallTarget::Direct(inner),
             SourceSpan::default(),
             "inner",
-            false,
-            false,
         );
         let res2 = solve(&g2, &SolverConfig::default());
         let outer_site = &res2.edge_sites[&outer_edge];

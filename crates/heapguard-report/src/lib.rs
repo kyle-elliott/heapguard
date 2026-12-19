@@ -30,8 +30,8 @@ pub use json::JsonFileError;
 #[doc(inline)]
 pub use report::{
     CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects,
-    FunctionMatch, FunctionReportEntry, MAX_WORKSPACE_CHA_TARGETS, ReportNodes, TraitImplSummary,
-    UnknownWitness, UnresolvedTraitMethod, WorkspaceChaIndex, WorkspaceReport,
+    FunctionMatch, FunctionReportEntry, MAX_WORKSPACE_CHA_TARGETS, ReportKeys, ReportNodes,
+    TraitImplSummary, UnknownWitness, UnresolvedTraitMethod, WorkspaceChaIndex, WorkspaceReport,
     checks_through_instances, holds_through_instances,
 };
 #[doc(inline)]
@@ -47,28 +47,44 @@ pub use summary::{
 mod tests {
     use super::*;
     use heapguard_analysis::{
-        AllocationSite, SourceSpan, Witness, WitnessFrame, WitnessId, WitnessStore,
+        AllocationSite, CompilerNames, FrameName, InstanceId, ItemId, NameRenderer, NameStore,
+        SourceSpan, Witness, WitnessFrame, WitnessId, WitnessStore,
     };
     use heapguard_models::{
         AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects,
         HeapEffects,
     };
 
+    /// The names of tests whose names are all static.
+    struct NoCompilerNames;
+
+    impl CompilerNames for NoCompilerNames {
+        fn write_name(&self, _: u32, _: &mut String) {
+            unreachable!("the tests name every frame with a static text");
+        }
+    }
+
+    /// A frame named `name`.
+    fn named(names: &mut NameStore, name: &'static str) -> WitnessFrame {
+        WitnessFrame::named(FrameName::Fn(names.intern_static(name)))
+    }
+
     #[test]
     fn renders_witness_tree_matching_spec() {
+        let mut names = NameStore::new();
         let w = Witness {
             id: WitnessId(0),
             call_edges: 2,
             frames: vec![
-                WitnessFrame::named("decode_instruction"),
-                WitnessFrame::named("decode_operands"),
-                WitnessFrame::named("Vec<Operand>::push"),
-                WitnessFrame::named("RawVec::grow_one"),
-                WitnessFrame::named("allocator::allocate"),
+                named(&mut names, "decode_instruction"),
+                named(&mut names, "decode_operands"),
+                named(&mut names, "Vec<Operand>::push"),
+                named(&mut names, "RawVec::grow_one"),
+                named(&mut names, "allocator::allocate"),
             ],
             rest: None,
         };
-        let rendered = render_witness_tree(&w);
+        let rendered = render_witness_tree(&w, &NameRenderer::new(&names, &NoCompilerNames));
         assert_eq!(
             rendered,
             "\
@@ -82,8 +98,10 @@ decode_instruction()
 
     #[test]
     fn projects_all_diagnostic_headlines() {
+        let mut names = NameStore::new();
         let mut store = WitnessStore::new();
-        let wid = store.insert(vec![WitnessFrame::named("Box::<u64>::new")], 0);
+        let frame = named(&mut names, "Box::<u64>::new");
+        let wid = store.insert(vec![frame], 0);
 
         let direct = AllocationSite {
             kind: AllocationKind::Direct,
@@ -92,14 +110,15 @@ decode_instruction()
             condition: AbstractPredicate::Always,
             witness: wid,
             span: SourceSpan::default(),
-            target_name: "Box::<u64>::new".into(),
+            target: names.intern_static("Box::<u64>::new"),
             call_edges: 0,
             is_unwind_path: false,
             detail: None,
             hot_effects: EffectSummary::definite(HeapEffects::ALLOCATE),
             cold: false,
         };
-        let proj = project_site(&direct, &store);
+        let names = NameRenderer::new(&names, &NoCompilerNames);
+        let proj = project_site(&direct, &store, &names);
         assert_eq!(proj.category, LintCategory::HeapAllocation);
         assert_eq!(proj.headline, "Heap allocation · 8 bytes");
 
@@ -108,7 +127,7 @@ decode_instruction()
             call_edges: 3,
             ..direct.clone()
         };
-        let proj_t = project_site(&transitive, &store);
+        let proj_t = project_site(&transitive, &store, &names);
         assert_eq!(proj_t.category, LintCategory::HeapTransitiveAllocation);
         assert_eq!(proj_t.headline, "Transitive allocation · 3 call edges");
 
@@ -118,7 +137,7 @@ decode_instruction()
             condition: AbstractPredicate::UnresolvedDynamicDispatch,
             ..direct
         };
-        let proj_u = project_site(&dyn_unknown, &store);
+        let proj_u = project_site(&dyn_unknown, &store, &names);
         assert_eq!(proj_u.category, LintCategory::HeapUnknownEffect);
         assert_eq!(proj_u.headline, "Unknown · unresolved dynamic dispatch");
     }
@@ -275,6 +294,15 @@ decode_instruction()
         const OTHER_CORE_LIB: u64 = 4;
         const PLAT_B: u64 = 5;
         const CORE_LIB_TWIN: u64 = 6;
+        // The trait methods: those of `core_lib`, of its twin, of the other version of `core_lib`
+        // and of `ext_lib`.
+        let codec = ItemId([CORE_LIB, 1]);
+        let wide = ItemId([CORE_LIB, 2]);
+        let blanket_trait = ItemId([CORE_LIB, 3]);
+        let codec_twin = ItemId([CORE_LIB_TWIN, 1]);
+        let other_codec = ItemId([OTHER_CORE_LIB, 1]);
+        let sink = ItemId([EXT_LIB, 1]);
+        let path = "core_lib::Codec::encode";
         let core_lib = CrateSummaryCache {
             schema_version: 1,
             crate_name: "core_lib".into(),
@@ -288,14 +316,12 @@ decode_instruction()
             ..Default::default()
         };
         let fast_codec = TraitImplSummary {
-            impl_cache_key: "plat_a::FastCodec::encode".into(),
-            impl_display_name: "<FastCodec as Codec>::encode".into(),
-            trait_crate: CORE_LIB,
-            impl_crate: PLAT_A,
+            impl_block: ItemId([PLAT_A, 10]),
+            method: InstanceId([PLAT_A, 11]),
+            name: "<FastCodec as Codec>::encode".into(),
             is_open_blanket: false,
             summary: CachedFunctionSummary {
-                display_name: "<FastCodec as Codec>::encode".into(),
-                def_path: "plat_a::FastCodec::encode".into(),
+                name: "<FastCodec as Codec>::encode".into(),
                 effects: EffectSummary::bottom(),
                 hot_effects: None,
                 extended_effects: ExtendedEffects::empty(),
@@ -306,35 +332,26 @@ decode_instruction()
                 incomplete_reason: None,
             },
         };
+        c1.trait_impls.insert(sink, vec![fast_codec.clone()]);
         c1.trait_impls.insert(
-            "ext_lib::Sink::put".into(),
-            vec![TraitImplSummary {
-                trait_crate: EXT_LIB,
-                ..fast_codec.clone()
-            }],
-        );
-        c1.trait_impls.insert(
-            "core_lib::Wide::run".into(),
-            (0..=MAX_WORKSPACE_CHA_TARGETS)
+            wide,
+            (0..=MAX_WORKSPACE_CHA_TARGETS as u64)
                 .map(|i| TraitImplSummary {
-                    impl_cache_key: format!("plat_a::Wide{i}::run"),
+                    method: InstanceId([PLAT_A, 100 + i]),
                     ..fast_codec.clone()
                 })
                 .collect(),
         );
-        c1.trait_impls
-            .insert("core_lib::Codec::encode".into(), vec![fast_codec]);
+        c1.trait_impls.insert(codec, vec![fast_codec]);
         c1.trait_impls.insert(
-            "core_lib::BlanketTrait::run".into(),
+            blanket_trait,
             vec![TraitImplSummary {
-                impl_cache_key: "plat_a::blanket".into(),
-                impl_display_name: "impl<T> BlanketTrait for T".into(),
-                trait_crate: CORE_LIB,
-                impl_crate: PLAT_A,
+                impl_block: ItemId([PLAT_A, 20]),
+                method: InstanceId([PLAT_A, 20]),
+                name: "impl<T> BlanketTrait for T".into(),
                 is_open_blanket: true,
                 summary: CachedFunctionSummary {
-                    display_name: "blanket".into(),
-                    def_path: "plat_a::blanket".into(),
+                    name: "blanket".into(),
                     effects: EffectSummary::unknown(),
                     hot_effects: None,
                     extended_effects: ExtendedEffects::empty(),
@@ -348,44 +365,22 @@ decode_instruction()
         );
 
         let idx = WorkspaceChaIndex::merge_from_caches(&[core_lib.clone(), c1.clone()], vec![]);
-        assert_eq!(
-            idx.closes(
-                CORE_LIB,
-                "core_lib::Codec::encode",
-                "core_lib::Codec::encode"
-            )
-            .map(Iterator::count),
-            Some(1)
-        );
+        assert_eq!(idx.closes(codec, path, path).map(Iterator::count), Some(1));
         // The trait at the same path of the other `core_lib` is not the workspace's: its impls
         // are unknown.
-        assert!(
-            idx.closes(
-                OTHER_CORE_LIB,
-                "core_lib::Codec::encode",
-                "core_lib::Codec::encode"
-            )
-            .is_none()
-        );
+        assert!(idx.closes(other_codec, path, path).is_none());
         // Non-delegating blanket impl must conservatively decline lookup
+        let blanket_path = "core_lib::BlanketTrait::run";
         assert!(
-            idx.closes(
-                CORE_LIB,
-                "core_lib::BlanketTrait::run",
-                "core_lib::BlanketTrait::run"
-            )
-            .is_none()
+            idx.closes(blanket_trait, blanket_path, blanket_path)
+                .is_none()
         );
         // A trait of a crate outside the workspace stays open: its impls elsewhere are unknown.
-        assert!(
-            idx.closes(EXT_LIB, "ext_lib::Sink::put", "ext_lib::Sink::put")
-                .is_none()
-        );
+        let sink_path = "ext_lib::Sink::put";
+        assert!(idx.closes(sink, sink_path, sink_path).is_none());
         // A trait method with more impls than the bound stays open.
-        assert!(
-            idx.closes(CORE_LIB, "core_lib::Wide::run", "core_lib::Wide::run")
-                .is_none()
-        );
+        let wide_path = "core_lib::Wide::run";
+        assert!(idx.closes(wide, wide_path, wide_path).is_none());
         // Two workspace members with one `[lib] name`: `plat_b` implements `Codec` as `plat_a`
         // does, at the same path, and another `core_lib` implements its own `Codec`, at the same
         // path as that of `core_lib`. A call closes over both impls of its own trait.
@@ -396,10 +391,11 @@ decode_instruction()
             ..Default::default()
         };
         plat_b.trait_impls.insert(
-            "core_lib::Codec::encode".into(),
+            codec,
             vec![TraitImplSummary {
-                impl_crate: PLAT_B,
-                ..c1.trait_impls["core_lib::Codec::encode"][0].clone()
+                impl_block: ItemId([PLAT_B, 10]),
+                method: InstanceId([PLAT_B, 11]),
+                ..c1.trait_impls[&codec][0].clone()
             }],
         );
         let mut core_lib_twin = CrateSummaryCache {
@@ -409,40 +405,28 @@ decode_instruction()
             ..Default::default()
         };
         core_lib_twin.trait_impls.insert(
-            "core_lib::Codec::encode".into(),
+            codec_twin,
             vec![TraitImplSummary {
-                trait_crate: CORE_LIB_TWIN,
-                impl_crate: CORE_LIB_TWIN,
-                ..c1.trait_impls["core_lib::Codec::encode"][0].clone()
+                impl_block: ItemId([CORE_LIB_TWIN, 10]),
+                method: InstanceId([CORE_LIB_TWIN, 11]),
+                ..c1.trait_impls[&codec][0].clone()
             }],
         );
         let idx_twins = WorkspaceChaIndex::merge_from_caches(
             &[core_lib.clone(), c1.clone(), plat_b, core_lib_twin],
             vec![],
         );
-        let impl_crates = |trait_crate| {
+        let impl_crates = |method| {
             idx_twins
-                .closes(
-                    trait_crate,
-                    "core_lib::Codec::encode",
-                    "core_lib::Codec::encode",
-                )
-                .map(|impls| impls.map(|e| e.impl_crate).collect::<Vec<_>>())
+                .closes(method, path, path)
+                .map(|impls| impls.map(|e| e.impl_block.crate_id()).collect::<Vec<_>>())
         };
-        assert_eq!(impl_crates(CORE_LIB), Some(vec![PLAT_A, PLAT_B]));
-        assert_eq!(impl_crates(CORE_LIB_TWIN), Some(vec![CORE_LIB_TWIN]));
+        assert_eq!(impl_crates(codec), Some(vec![PLAT_A, PLAT_B]));
+        assert_eq!(impl_crates(codec_twin), Some(vec![CORE_LIB_TWIN]));
 
         // Without the cache of its defining crate, a workspace trait counts as one of another crate.
         let idx_partial = WorkspaceChaIndex::merge_from_caches(&[c1.clone()], vec![]);
-        assert!(
-            idx_partial
-                .closes(
-                    CORE_LIB,
-                    "core_lib::Codec::encode",
-                    "core_lib::Codec::encode"
-                )
-                .is_none()
-        );
+        assert!(idx_partial.closes(codec, path, path).is_none());
 
         // A pattern of `--open-trait` that names the trait by its re-export matches its path, not
         // its cache key.
@@ -452,26 +436,14 @@ decode_instruction()
         );
         assert!(
             idx_open_path
-                .closes(
-                    CORE_LIB,
-                    "core_lib::Codec::encode",
-                    "core_lib::prelude::Codec::encode"
-                )
+                .closes(codec, path, "core_lib::prelude::Codec::encode")
                 .is_none()
         );
 
         // Explicit `--open-trait` keeps a workspace trait open by segment, not substring.
         let idx_open =
             WorkspaceChaIndex::merge_from_caches(&[core_lib, c1], vec!["core_lib::Codec".into()]);
-        assert!(
-            idx_open
-                .closes(
-                    CORE_LIB,
-                    "core_lib::Codec::encode",
-                    "core_lib::Codec::encode"
-                )
-                .is_none()
-        );
+        assert!(idx_open.closes(codec, path, path).is_none());
         assert!(!idx_open.is_trait_open(
             "core_lib::CodecExtra::encode",
             "core_lib::CodecExtra::encode"
@@ -776,11 +748,17 @@ decode_instruction()
     fn report_dedup_priority_and_diff_targets_and_dealloc() {
         // 1. Span deduplication keeps HeapAllocation over HeapDeallocation regardless of edge order.
         let mut graph = heapguard_analysis::CallGraph::new();
-        let caller = graph.get_or_insert_node("crate::f", "f", "f", true);
-        let dealloc =
-            graph.get_or_insert_node("alloc::dealloc", "dealloc", "alloc::dealloc", false);
-        let alloc = graph.get_or_insert_node("alloc::alloc", "alloc", "alloc::alloc", false);
+        let mut add_node = |name: &'static str, is_local: bool| {
+            let instance = InstanceId([0, graph.nodes().len() as u64]);
+            let name = graph.names.intern_static(name);
+            graph.get_or_insert_node(instance, name, None, is_local)
+        };
+        let caller = add_node("f", true);
+        let dealloc = add_node("dealloc", false);
+        let alloc = add_node("alloc", false);
         graph.node_mut(caller).has_body = true;
+        let dealloc_frame = named(&mut graph.names, "dealloc");
+        let alloc_frame = named(&mut graph.names, "alloc");
         {
             let d = graph.node_mut(dealloc);
             d.is_model_derived = true;
@@ -790,7 +768,7 @@ decode_instruction()
                 size: AbstractSize::Unknown,
                 predicate: AbstractPredicate::Always,
                 head_span: None,
-                witness_tail: vec![WitnessFrame::named("dealloc")],
+                witness_tail: vec![dealloc_frame.clone()],
             });
             let a = graph.node_mut(alloc);
             a.is_model_derived = true;
@@ -800,7 +778,7 @@ decode_instruction()
                 size: AbstractSize::Exact(16),
                 predicate: AbstractPredicate::Always,
                 head_span: None,
-                witness_tail: vec![WitnessFrame::named("alloc")],
+                witness_tail: vec![alloc_frame.clone()],
             });
         }
         let shared_span = SourceSpan {
@@ -815,7 +793,7 @@ decode_instruction()
             caller,
             heapguard_analysis::CallTarget::Direct(dealloc),
             shared_span.clone(),
-            "dealloc",
+            dealloc_frame.name,
             false,
             false,
         );
@@ -823,7 +801,7 @@ decode_instruction()
             caller,
             heapguard_analysis::CallTarget::Direct(alloc),
             shared_span,
-            "alloc",
+            alloc_frame.name,
             false,
             false,
         );
