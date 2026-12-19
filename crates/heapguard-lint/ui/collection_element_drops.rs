@@ -74,7 +74,7 @@ fn clear_map_generic<K, V>(m: &mut HashMap<K, V>) {
 }
 
 /// @heapguard:alloc_free
-/// Allocates itself, and drops `x` when the set has it: its condition is `drop(T)`.
+/// Allocates itself, and drops `x` when the set has it: `drop(T)` is among its conditions.
 pub fn insert_generic<T: Hash + Eq>(s: &mut HashSet<T>, x: T) -> bool {
     s.insert(x)
 }

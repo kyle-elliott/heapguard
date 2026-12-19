@@ -21,18 +21,19 @@ pub enum CollectionModel {
     DequeReserve,
     /// `new` and `default` of `BTreeMap`, `BTreeSet` and `BinaryHeap`: never allocate.
     BTreeNew,
-    /// `BTreeMap::insert` and `BTreeSet::insert`: may allocate a node, and drop the key that they
-    /// get for a key of the tree.
+    /// `BTreeMap::insert` and `BTreeSet::insert`: compare the key with the keys of the tree, may
+    /// allocate a node, and drop the key that they get for a key of the tree.
     BTreeInsert,
     /// `new`, `default` and `with_hasher` of `HashMap` and `HashSet`: never allocate.
     HashMapNew,
     /// `with_capacity` and `with_capacity_and_hasher` of `HashMap` and `HashSet`: allocate
     /// unless the capacity is zero.
     HashMapWithCapacity,
-    /// `HashMap::reserve` and `HashSet::reserve`: grow when the spare capacity is short.
+    /// `HashMap::reserve` and `HashSet::reserve`: grow when the spare capacity is short, and hash
+    /// the keys again into the new table.
     HashMapReserve,
-    /// `HashMap::insert` and `HashSet::insert`: grow when the table is full, and drop the key that
-    /// they get for a key of the table.
+    /// `HashMap::insert` and `HashSet::insert`: hash the key and compare it with the keys of its
+    /// bucket, grow when the table is full, and drop the key that they get for a key of the table.
     HashMapInsert,
     /// `HashMap::clear`: keeps the table and drops the entries.
     HashMapClear,
@@ -121,22 +122,26 @@ impl CollectionModel {
                 AbstractPredicate::CapacityExhausted,
             )
             .via(&["allocator::allocate"])
+            .with_companion(CompanionKind::OrdKey)
             .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             Self::HashMapNew => SemanticModelSummary::free(CollectionOp::HashMapNew),
             Self::HashMapWithCapacity => call.with_capacity(
                 CollectionOp::HashMapWithCapacity,
                 &["hashbrown::RawTable::with_capacity", "allocator::allocate"],
             ),
-            Self::HashMapReserve => call.reserve(
-                CollectionOp::HashMapReserve,
-                &["hashbrown::RawTable::reserve_rehash", "allocator::allocate"],
-            ),
+            Self::HashMapReserve => call
+                .reserve(
+                    CollectionOp::HashMapReserve,
+                    &["hashbrown::RawTable::reserve_rehash", "allocator::allocate"],
+                )
+                .with_companion(CompanionKind::HashKey { eq: false }),
             Self::HashMapInsert => SemanticModelSummary::conditional_grow(
                 CollectionOp::HashMapInsert,
                 call.ctx.op_elem_size(CollectionOp::HashMapInsert),
                 AbstractPredicate::CapacityExhausted,
             )
             .via(&["hashbrown::RawTable::reserve_rehash", "allocator::allocate"])
+            .with_companion(CompanionKind::HashKey { eq: true })
             .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             // The entries `(K, V)` of a `HashMap<K, V, S>`.
             Self::HashMapClear => SemanticModelSummary::free(CollectionOp::VecClear)
@@ -247,15 +252,21 @@ fn rehash_grow(companion: CompanionKind) -> SemanticModelSummary {
 
 /// A `collect` or `from_iter` with `companion`, the steps of its iterator, into a `Vec` when
 /// `into_vec`, otherwise into a `String` or a `HashMap`. It drops the iterator, its argument 0,
-/// after the last step. A `Vec` keeps the items; a `String` keeps their bytes and drops them, a
-/// `HashMap` drops the key and the old value of a key that it has.
+/// after the last step. A `Vec` keeps the items; a `String` keeps their bytes and drops them; a
+/// `HashMap` hashes and compares their keys, and drops the key and the old value of a key that
+/// it has.
 fn collect(call: &Call<'_>, into_vec: bool, companion: CompanionKind) -> SemanticModelSummary {
-    collect_buffer(call, into_vec)
+    let summary = collect_buffer(call, into_vec)
         .with_companion(companion)
         .with_companion(CompanionKind::IterDrop {
             arg_idx: 0,
             items: !into_vec,
-        })
+        });
+    if into_vec {
+        return summary;
+    }
+    // The return type is the table; a `String` has none.
+    summary.with_companion(CompanionKind::HashKey { eq: true })
 }
 
 /// The buffer of a `collect` or `from_iter` into a `Vec` when `into_vec`, otherwise into a

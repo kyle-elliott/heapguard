@@ -16,7 +16,7 @@ use crate::indirect::{
 };
 use crate::rustc_util::{
     apply_cached_summary, fold_cached_conditions, identity_instance_env, instantiate_ty,
-    instantiated_fn_sig, is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
+    instantiated_fn_sig, is_intrinsic, operand_plain_local, resolve_env,
 };
 use heapguard_analysis::{CallTarget, ConditionId, InstanceId, NameId, NodeId};
 use heapguard_models::{
@@ -428,7 +428,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     ) -> Option<Resolved<'tcx>> {
         let mut resolved_insts = Vec::with_capacity(concrete_tys.len());
         for &self_ty in concrete_tys {
-            if !is_concrete_monomorphic(self_ty) {
+            // A type of the type parameters of the caller (the closure that a generic body passes
+            // as `&mut dyn FnMut`) resolves under the caller's typing environment, as the calls of
+            // the body do: its calls through the parameters become conditions.
+            if self_ty.has_infer()
+                || self_ty.has_placeholders()
+                || self_ty.has_escaping_bound_vars()
+                || self_ty.references_error()
+            {
                 return None;
             }
             let new_args = self.tcx.mk_args_from_iter(

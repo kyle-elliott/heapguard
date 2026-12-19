@@ -278,29 +278,131 @@ pub(super) fn modeled_companion_callees<'tcx>(
                 push_drop(tcx, typing_env, elem_ty, out);
             }
         }
-        // `<I as IntoIterator>::IntoIter`, and with `items` `<I as IntoIterator>::Item`: of an
-        // `I: Iterator` (`self` of `collect`), `I` and its `Item`.
         CompanionKind::IterDrop { arg_idx, items } => {
-            let sig = instantiated_fn_sig(tcx, instance);
-            if let Some(&into_iter_ty) = sig.inputs().get(arg_idx)
-                && let Some(into_iter_trait) = tcx.get_diagnostic_item(sym::IntoIterator)
+            iter_drops(tcx, typing_env, instance, arg_idx, items, out);
+        }
+        CompanionKind::HashKey { eq } => hash_key_calls(tcx, instance, eq, out),
+        CompanionKind::OrdKey => {
+            if let Some(key) = instance.args.types().next()
+                && !is_pure_core_type(tcx, key, 0)
+                && let Some(ord) = tcx.get_diagnostic_item(sym::Ord)
+                && let Some(cmp) = assoc_named(tcx, ord, "cmp")
             {
-                let assocs: &[&str] = if items {
-                    &["IntoIter", "Item"]
-                } else {
-                    &["IntoIter"]
-                };
-                for &name in assocs {
-                    if let Some(assoc) = assoc_named(tcx, into_iter_trait, name)
-                        && let Some(dropped) =
-                            normalize_projection_of_params(tcx, typing_env, assoc, into_iter_ty)
-                    {
-                        push_drop(tcx, typing_env, dropped, out);
-                    }
-                }
+                out.push(CompanionCall::item(cmp, tcx.mk_args(&[key.into()]), None));
             }
         }
     }
+}
+
+/// Pushes onto `out` the drop of `<I as IntoIterator>::IntoIter`, and with `items` of
+/// `<I as IntoIterator>::Item`, for the `IntoIterator` input `arg_idx` of `instance`: of an
+/// `I: Iterator` (`self` of `collect`), `I` and its `Item`.
+fn iter_drops<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    instance: Instance<'tcx>,
+    arg_idx: usize,
+    items: bool,
+    out: &mut Vec<CompanionCall<'tcx>>,
+) {
+    let sig = instantiated_fn_sig(tcx, instance);
+    let (Some(&into_iter_ty), Some(into_iter_trait)) = (
+        sig.inputs().get(arg_idx),
+        tcx.get_diagnostic_item(sym::IntoIterator),
+    ) else {
+        return;
+    };
+    let assocs: &[&str] = if items {
+        &["IntoIter", "Item"]
+    } else {
+        &["IntoIter"]
+    };
+    for &name in assocs {
+        if let Some(assoc) = assoc_named(tcx, into_iter_trait, name)
+            && let Some(dropped) =
+                normalize_projection_of_params(tcx, typing_env, assoc, into_iter_ty)
+        {
+            push_drop(tcx, typing_env, dropped, out);
+        }
+    }
+}
+
+/// Pushes onto `out` the hash of the key `K` with the hasher `S` of the table that `instance`
+/// returns (`collect`, `from_iter`) or that its receiver points to (`insert`, `reserve`),
+/// `<S as BuildHasher>::hash_one(&key)`, and with `eq` its comparison `<K as PartialEq>::eq`.
+/// The hash and the comparison of a primitive key with the hasher of the standard library run
+/// only `core` code.
+fn hash_key_calls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    eq: bool,
+    out: &mut Vec<CompanionCall<'tcx>>,
+) {
+    let sig = instantiated_fn_sig(tcx, instance);
+    let receiver = sig
+        .inputs()
+        .first()
+        .and_then(|&receiver| match *receiver.kind() {
+            TyKind::Ref(_, table, _) => Some(table),
+            _ => None,
+        });
+    let Some((table_args, hasher_idx)) =
+        hash_table(tcx, sig.output()).or_else(|| hash_table(tcx, receiver?))
+    else {
+        return;
+    };
+    let (Some(key), Some(hasher)) = (
+        table_args.types().next(),
+        table_args.types().nth(hasher_idx),
+    ) else {
+        return;
+    };
+    let primitive_key = is_pure_core_type(tcx, key, 0);
+    if !(primitive_key && is_std_random_state(tcx, hasher))
+        && let Some(build_hasher) = tcx.get_diagnostic_item(sym::BuildHasher)
+        && let Some(hash_one) = assoc_named(tcx, build_hasher, "hash_one")
+    {
+        let key_ref = Ty::new_ref(tcx, tcx.lifetimes.re_erased, key, ty::Mutability::Not);
+        out.push(CompanionCall::item(
+            hash_one,
+            tcx.mk_args(&[hasher.into(), key_ref.into()]),
+            None,
+        ));
+    }
+    if eq
+        && !primitive_key
+        && let Some(partial_eq) = tcx.lang_items().partial_eq_trait()
+        && let Some(eq_fn) = assoc_named(tcx, partial_eq, "eq")
+    {
+        out.push(CompanionCall::item(
+            eq_fn,
+            tcx.mk_args(&[key.into(), key.into()]),
+            None,
+        ));
+    }
+}
+
+/// The type arguments of `ty` when it is a `HashMap<K, V, S, A>` or a `HashSet<K, S, A>`, with the
+/// index of the hasher `S` among them.
+fn hash_table<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(GenericArgs<'tcx>, usize)> {
+    let TyKind::Adt(table, args) = *ty.kind() else {
+        return None;
+    };
+    let hasher_idx = if tcx.is_diagnostic_item(sym::HashMap, table.did()) {
+        2
+    } else if tcx.is_diagnostic_item(sym::HashSet, table.did()) {
+        1
+    } else {
+        return None;
+    };
+    Some((args, hasher_idx))
+}
+
+/// Whether `ty` is `std::hash::RandomState`, the hasher of the standard library.
+fn is_std_random_state(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    matches!(ty.kind(), TyKind::Adt(adt, _)
+        if tcx.crate_name(adt.did().krate) == sym::std
+            && tcx.item_name(adt.did()).as_str() == "RandomState")
 }
 
 /// Pushes onto `out` the drop of a value of `ty` when `ty` needs one.
