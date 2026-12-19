@@ -147,6 +147,12 @@
   functions in `--mode deep` and from 3,775 to 2,131 in `--mode cached`; most of them now stop at
   a generic target (44 to 1,663 in deep), and the incomplete functions fall from 4,875 to 4,817 in
   deep and stay at 5,182 in cached, for 0.5% more instructions.
+- A call through a function pointer field that only its crate writes is no longer allocation-free
+  when other code may write the field: through a mutable borrow of it
+  (`mem::replace(&mut self.cb, f)`), or, for a field of a type parameter (`f: P`), from a generic
+  function that stores a value of its own. HeapGuard 0.3.0 resolved such calls to the functions
+  of the other writes of the crate alone; they are unknown now unless the value that holds the
+  field is known (#102).
 
 ## 0.3.0 (2026-12-19)
 

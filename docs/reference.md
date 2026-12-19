@@ -617,19 +617,22 @@ summarizes each function bottom-up over the strongly connected components of tha
   v.iter().filter(pred).count()` calls `is_even`; `Filter::next` passes `&mut self.predicate` to
   `find`). A call that may write another function behind a `&mut` forgets what it held: a function
   that is not generic in the pointer's type, or a generic one that gets another value of that type
-  parameter (another argument, a bound other than the `Fn*` traits, auto traits, `Sized`, `Copy`
-  and `Clone`, a `'static` bound, which allows a `dyn Any` downcast) or returns a value that may
-  hold one. This trusts that a safe generic function writes a value of its type parameter only from
-  one that it gets, as Rust's type system makes it unless the function casts the pointer to another
-  type in `unsafe` code or a crate enables the unstable `specialization` feature. A field that only
-  its crate can write (a private struct or a private field) holds the functions that the crate
-  writes into it, in its functions, `static`s, `const`s and promoted constants (the
+  parameter (another argument, a bound other than the `Fn*` traits, auto traits, `Sized`, `Copy` and
+  `Clone`, a `'static` bound, which allows a `dyn Any` downcast) or returns a value that may hold
+  one. This trusts that a safe generic function writes a value of its type parameter only from one
+  that it gets, as Rust's type system makes it unless the function casts the pointer to another type
+  in `unsafe` code or a crate enables the unstable `specialization` feature. A field that only its
+  crate can write (a private struct or a private field) holds the functions that the crate writes
+  into it, in its functions, `static`s, `const`s and promoted constants (the
   `&Vtable { poll: poll::<T, S>, .. }` that a generic function returns as a `&'static Vtable`); a
-  `#[derive(Clone)]` copies them. `--mode deep` reads the fields of a dependency from the writes of
-  that crate, as `--mode cached` does in its analysis. A method of a type parameter made a function
-  pointer (`<T as Job>::execute`) holds the method of each impl of the trait when Rust privacy
-  closes the trait. A generic function that such a pointer reaches under its own declaration gives
-  its conditions as `generic target of an indirect call`.
+  `#[derive(Clone)]` copies them. Such a field is one declared as a function pointer or an
+  `Option` of one, and a mutable borrow of it (`mem::replace(&mut self.cb, f)`) makes it unknown;
+  a field of a type parameter (`f: P`) resolves through the value that holds it. `--mode deep`
+  reads the fields of a dependency from the writes of that crate, as `--mode cached` does in its
+  analysis. A method of a type parameter made a function pointer (`<T as Job>::execute`) holds the
+  method of each impl of the trait when Rust privacy closes the trait. A generic function that such
+  a pointer reaches under its own declaration gives its conditions as
+  `generic target of an indirect call`.
 - **Formatting**: an argument of `format_args!` (`write!`, `format!`, `println!`, ...), and a
   value that `#[derive(Debug)]` or a debug builder (`debug_struct`, `debug_list`, ...) formats
   as a `&dyn Debug`, runs the formatting trait implementation of its type: `write!(f, "{}", x)`

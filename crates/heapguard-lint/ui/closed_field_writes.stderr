@@ -1,0 +1,52 @@
+warning: Heap allocation · 8 bytes
+  --> $DIR/closed_field_writes.rs:12:6
+   |
+LL |     *Box::new(x) + 1
+   |      ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           boxed_inc()
+             └─ std::boxed::Box::<u64>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/closed_field_writes.rs:25:9
+   |
+LL |         (self.cb)(1)
+   |         ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           Holder::call()
+             └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/closed_field_writes.rs:57:13
+   |
+LL |     let _ = holder.call();
+   |             ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ Holder::call()
+                  └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/closed_field_writes.rs:64:13
+   |
+LL |     let _ = generic.call();
+   |             ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ Gen::<fn(u64) -> u64>::call()
+                  └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: 4 warnings emitted
+

@@ -169,20 +169,16 @@ impl<'tcx> IndexBuilder<'tcx> {
     /// field.
     pub(super) fn adt_has_closed_fn_field(&self, ty: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
-        let TyKind::Adt(adt, args) = ty.kind() else {
+        let TyKind::Adt(adt, _) = ty.kind() else {
             return false;
         };
         if !adt.is_struct() || adt.did().krate != self.target_crate {
             return false;
         }
-        adt.non_enum_variant()
-            .fields
-            .iter()
-            .enumerate()
-            .any(|(i, f)| {
-                self.is_closed_adt_field(adt.did(), i)
-                    && is_direct_fn_ptr_ty(tcx, f.ty(tcx, *args).skip_normalization())
-            })
+        (0..adt.non_enum_variant().fields.len()).any(|i| {
+            self.closed_field_ty(adt.did(), i)
+                .is_some_and(|declared| is_direct_fn_ptr_ty(tcx, declared))
+        })
     }
 
     /// Extracts fn-pointer provenance at each closed field offset of a frozen struct allocation.
@@ -191,7 +187,7 @@ impl<'tcx> IndexBuilder<'tcx> {
             return;
         }
         let tcx = self.tcx;
-        let TyKind::Adt(adt, args) = ty.kind() else {
+        let TyKind::Adt(adt, _) = ty.kind() else {
             return;
         };
         let env = TypingEnv::fully_monomorphized();
@@ -200,12 +196,11 @@ impl<'tcx> IndexBuilder<'tcx> {
         };
         let ptr_size = tcx.data_layout.pointer_size();
         let inner = alloc.inner();
-        for (fidx, field) in adt.non_enum_variant().fields.iter().enumerate() {
-            if !self.is_closed_adt_field(adt.did(), fidx) {
-                continue;
-            }
-            let fty = field.ty(tcx, *args).skip_normalization();
-            if !is_direct_fn_ptr_ty(tcx, fty) {
+        for fidx in 0..adt.non_enum_variant().fields.len() {
+            if !self
+                .closed_field_ty(adt.did(), fidx)
+                .is_some_and(|declared| is_direct_fn_ptr_ty(tcx, declared))
+            {
                 continue;
             }
             let start = layout.fields.offset(fidx);
