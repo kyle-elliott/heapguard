@@ -3,7 +3,7 @@
 //! `PANIC` effect. A function of another crate gets the effects of the calls that it makes.
 
 use super::TyPattern::Adt;
-use super::{Model, ModelSpec, ModelTarget, NamePattern, TraitImpls, item};
+use super::{Model, ModelSpec, ModelTarget, NamePattern, TraitImpls, impl_of, item};
 use crate::effects::ExtendedEffects;
 
 /// An atomic memory operation.
@@ -43,6 +43,19 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
             scope: "core::intrinsics",
             name: NamePattern::Prefix("atomic_"),
         },
+        ATOMIC,
+    ),
+    // The models of these functions stand for their atomic operations: the counts of an `Arc`,
+    // the state of a `Once`.
+    impl_of("std::clone::Clone", "clone", Adt("std::sync::Arc"), ATOMIC),
+    item("std::sync::Arc::make_mut", ATOMIC),
+    item("std::sync::Once::call_once", ATOMIC),
+    item("std::sync::Once::call_once_force", ATOMIC),
+    item("std::sync::LazyLock::force", ATOMIC),
+    impl_of(
+        "std::ops::Deref",
+        "deref",
+        Adt("std::sync::LazyLock"),
         ATOMIC,
     ),
     item("std::sync::Mutex::lock", LOCK_BLOCKING),
