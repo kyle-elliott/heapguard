@@ -1,0 +1,145 @@
+warning: Transitive allocation · 2 call edges
+  --> $DIR/allocation_witness_kind.rs:13:5
+   |
+LL |     vec![0u8; n].len()
+   |     ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           slow()
+             └─ std::vec::from_elem_global::<u8>()
+                  └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                       └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/allocation_witness_kind.rs:19:16
+   |
+LL |         return slow(n);
+   |                ^^^^^^^
+   |
+   = note: allocation witness:
+           helper()
+             └─ slow()
+                  └─ std::vec::from_elem_global::<u8>()
+                       └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                            └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                 └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Unknown · FFI boundary
+  --> $DIR/allocation_witness_kind.rs:21:14
+   |
+LL |     unsafe { mystery() }
+   |              ^^^^^^^^^
+   |
+   = note: allocation witness:
+           helper()
+             └─ mystery()
+                  └─ mystery (FFI)
+   = note: condition: FFI boundary
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Transitive allocation · 4 call edges
+  --> $DIR/allocation_witness_kind.rs:26:5
+   |
+LL |     helper(n)
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           top()
+             └─ helper()
+                  └─ slow()
+                       └─ std::vec::from_elem_global::<u8>()
+                            └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                                 └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                      └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Unknown · FFI boundary
+  --> $DIR/allocation_witness_kind.rs:31:14
+   |
+LL |     unsafe { mystery() }
+   |              ^^^^^^^^^
+   |
+   = note: allocation witness:
+           only_unknown()
+             └─ mystery()
+                  └─ mystery (FFI)
+   = note: condition: FFI boundary
+
+warning: Unknown · FFI boundary
+  --> $DIR/allocation_witness_kind.rs:35:5
+   |
+LL |     only_unknown()
+   |     ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           calls_only_unknown()
+             └─ only_unknown()
+                  └─ mystery()
+                       └─ mystery (FFI)
+   = note: condition: FFI boundary
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/allocation_witness_kind.rs:41:16
+   |
+LL |         return slow(n);
+   |                ^^^^^^^
+   |
+   = note: allocation witness:
+           hot_alloc()
+             └─ slow()
+                  └─ std::vec::from_elem_global::<u8>()
+                       └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                            └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                 └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/allocation_witness_kind.rs:43:6
+   |
+LL |     *Box::new(n) + unsafe { mystery() }
+   |      ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           hot_alloc()
+             └─ std::boxed::Box::<usize>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Unknown · FFI boundary
+  --> $DIR/allocation_witness_kind.rs:43:29
+   |
+LL |     *Box::new(n) + unsafe { mystery() }
+   |                             ^^^^^^^^^
+   |
+   = note: allocation witness:
+           hot_alloc()
+             └─ mystery()
+                  └─ mystery (FFI)
+   = note: condition: FFI boundary
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/allocation_witness_kind.rs:47:5
+   |
+LL |     hot_alloc(n)
+   |     ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           calls_hot_alloc()
+             └─ hot_alloc()
+                  └─ std::boxed::Box::<usize>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: 10 warnings emitted
+

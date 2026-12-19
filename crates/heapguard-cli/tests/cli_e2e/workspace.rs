@@ -743,9 +743,10 @@ pub fn spawn_and_join() {
 
 /// kyle-elliott/heapguard#55: a witness names each call once, also across crates. `b` walks its
 /// own instance of the recursive `a::walk` (it knows the closure), whose recursive call reaches
-/// `walk` through the summary of `a`, and that summary's witness starts at the same call. The
-/// witness of `b` then starts there instead of showing the call twice, and `call_edges` counts the
-/// calls of the frames.
+/// the unknown `dyn` call of `walk` through the summary of `a`: the witness has a frame for each
+/// call, and `call_edges` counts the calls of the frames. kyle-elliott/heapguard#84: when the
+/// recursive function also allocates on its `Err` path (`walk_err`), the witness of `b` leads to
+/// that allocation, not through the summary of `a` to its hot unknown call.
 #[test]
 fn cli_cross_crate_witness_names_a_recursive_call_once() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -765,13 +766,24 @@ fn cli_cross_crate_witness_names_a_recursive_call_once() {
     pub children: Vec<Node>,
 }
 
-pub fn walk(node: &Node, visit: &dyn Fn(u32)) -> Result<(), String> {
+pub fn walk(node: &Node, visit: &dyn Fn(u32)) -> Result<(), u32> {
+    visit(node.value);
+    if node.bad {
+        return Err(node.value);
+    }
+    for child in &node.children {
+        walk(child, visit)?;
+    }
+    Ok(())
+}
+
+pub fn walk_err(node: &Node, visit: &dyn Fn(u32)) -> Result<(), String> {
     visit(node.value);
     if node.bad {
         return Err(format!("bad {}", node.value));
     }
     for child in &node.children {
-        walk(child, visit)?;
+        walk_err(child, visit)?;
     }
     Ok(())
 }
@@ -780,7 +792,14 @@ pub fn walk(node: &Node, visit: &dyn Fn(u32)) -> Result<(), String> {
         (
             "b",
             "\n[dependencies]\na = { path = \"../a\" }\n",
-            "pub fn call_walk(node: &a::Node) -> Result<(), String> {\n    a::walk(node, &|_| {})\n}\n",
+            "pub fn call_walk(node: &a::Node) -> Result<(), u32> {
+    a::walk(node, &|_| {})
+}
+
+pub fn call_walk_err(node: &a::Node) -> Result<(), String> {
+    a::walk_err(node, &|_| {})
+}
+",
         ),
     ] {
         fs::create_dir_all(root.join(name).join("src")).unwrap();
@@ -808,35 +827,40 @@ pub fn walk(node: &Node, visit: &dyn Fn(u32)) -> Result<(), String> {
     );
     let report: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
-    let diagnostic = report["crates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|krate| krate["crate_name"] == "b")
-        .flat_map(|krate| krate["diagnostics"].as_array().unwrap())
-        .find(|diagnostic| diagnostic["function"] == "call_walk")
-        .unwrap_or_else(|| panic!("no diagnostic of `call_walk`: {report}"));
+    let diagnostic_of = |function: &str| {
+        report["crates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|krate| krate["crate_name"] == "b")
+            .flat_map(|krate| krate["diagnostics"].as_array().unwrap())
+            .find(|diagnostic| diagnostic["function"] == function)
+            .unwrap_or_else(|| panic!("no diagnostic of `{function}`: {report}"))
+    };
+    let locations = |diagnostic: &serde_json::Value| -> Vec<String> {
+        diagnostic["witness_locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|location| location.as_str().map(str::to_owned))
+            .collect()
+    };
+    let diagnostic = diagnostic_of("call_walk");
     // `call_walk` calls `walk` (line 2), which calls itself (line 13), which calls `visit`
-    // (line 8): three calls.
+    // (line 8): three calls, the last one in the summary of `a`.
     assert_eq!(
         diagnostic["witness"],
         serde_json::json!([
             "call_walk",
             "a::walk",
-            "walk",
+            "a::walk",
             "std::ops::Fn::call (unresolved dynamic dispatch)"
         ]),
         "{diagnostic}"
     );
-    let locations: Vec<&str> = diagnostic["witness_locations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
     assert!(
         matches!(
-            locations.as_slice(),
+            locations(diagnostic).as_slice(),
             [call, recursion, visit]
                 if call.ends_with("lib.rs:2:5")
                     && recursion.ends_with("lib.rs:13:9")
@@ -845,4 +869,30 @@ pub fn walk(node: &Node, visit: &dyn Fn(u32)) -> Result<(), String> {
         "{diagnostic}"
     );
     assert_eq!(diagnostic["call_edges"], 3, "{diagnostic}");
+
+    let diagnostic = diagnostic_of("call_walk_err");
+    // `call_walk_err` calls `walk_err` (line 6), which formats the error (line 21), in a model:
+    // one call.
+    assert_eq!(
+        diagnostic["witness"],
+        serde_json::json!([
+            "call_walk_err",
+            "a::walk_err",
+            "std::fmt::format",
+            "alloc::fmt::format",
+            "String::push_str",
+            "allocator::allocate"
+        ]),
+        "{diagnostic}"
+    );
+    assert!(
+        matches!(
+            locations(diagnostic).as_slice(),
+            [call, format, _]
+                if call.ends_with("b/src/lib.rs:6:5") && format.ends_with("a/src/lib.rs:21:20")
+        ),
+        "{diagnostic}"
+    );
+    assert_eq!(diagnostic["call_edges"], 1, "{diagnostic}");
+    assert_eq!(diagnostic["cold"], true, "{diagnostic}");
 }

@@ -40,8 +40,9 @@ pub struct AllocationSite {
     /// way to a panic or an `Err` return or in a `#[cold]` function, or reaches allocations only
     /// through such paths.
     pub hot_effects: EffectSummary,
-    /// True if the hot paths of the site hold none of the effects that its diagnostic reports:
-    /// no allocation, reallocation or unknown effect when the site has one, else no deallocation.
+    /// True if the hot paths of the site hold none of the effects that its kind reports: no
+    /// allocation or reallocation for an allocation, no unknown effect for an unknown, no
+    /// deallocation for a deallocation.
     pub cold: bool,
 }
 
@@ -146,6 +147,10 @@ pub struct AnalysisResult {
     pub summaries: FxHashMap<NodeId, FunctionSummary>,
     /// The allocation site of each call edge that may allocate.
     pub edge_sites: FxHashMap<EdgeId, AllocationSite>,
+    /// The unknown site of each call edge whose site in `edge_sites` is a cold allocation while
+    /// the call reaches an unknown effect on a hot path: the site of the call where cold sites are
+    /// left out.
+    pub hot_unknown_sites: FxHashMap<EdgeId, AllocationSite>,
     /// The witnesses that the sites name.
     pub witnesses: WitnessStore,
 }
@@ -160,6 +165,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
     let mut witnesses = WitnessStore::new();
     let mut summaries: FxHashMap<NodeId, FunctionSummary> = FxHashMap::default();
     let mut edge_sites: FxHashMap<EdgeId, AllocationSite> = FxHashMap::default();
+    let mut hot_unknown_sites: FxHashMap<EdgeId, AllocationSite> = FxHashMap::default();
 
     // 1. Initialize every node with its local facts (allocator terminals / stdlib models / caches).
     for node in graph.nodes() {
@@ -223,8 +229,13 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     );
 
                     if let Some(site) = edge_eval {
+                        // A call that allocates only on cold paths and reaches an unknown on a
+                        // hot one: the hot unknown is the site of the call without cold sites.
+                        let hot_unknown_behind_cold =
+                            !edge.unknowns_only && site.cold && site.hot_effects.incomplete;
                         // The unknown through the call, when it comes before the best one: any
-                        // unknown for a call that joins only its unknowns, whose site leads to it.
+                        // unknown for a call that joins only its unknowns or has a hot unknown
+                        // behind a cold allocation, whose site leads to it.
                         let unknown = if site.effects.incomplete {
                             unresolved = unresolved
                                 || edge_unknowns_unresolved(edge, node.is_polymorphic, &summaries);
@@ -235,7 +246,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                                 &summaries,
                                 &mut witnesses,
                                 config,
-                                if edge.unknowns_only {
+                                if edge.unknowns_only || hot_unknown_behind_cold {
                                     None
                                 } else {
                                     best_unknown.as_ref()
@@ -244,6 +255,18 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                         } else {
                             None
                         };
+                        let hot_unknown_site =
+                            if hot_unknown_behind_cold && let Some(hot_unknown) = &unknown {
+                                unknowns_of(site.clone(), Some(hot_unknown))
+                            } else {
+                                None
+                            };
+                        if let Some(unknown_site) = hot_unknown_site {
+                            hot_unknown_sites.insert(edge_id, unknown_site);
+                        } else if !hot_unknown_sites.is_empty() {
+                            // A later round of the cycle may make the allocation hot.
+                            hot_unknown_sites.remove(&edge_id);
+                        }
                         let site = if edge.unknowns_only {
                             let Some(site) = unknowns_of(site, unknown.as_ref()) else {
                                 continue;
@@ -311,6 +334,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
     AnalysisResult {
         summaries,
         edge_sites,
+        hot_unknown_sites,
         witnesses,
     }
 }
@@ -375,7 +399,7 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
             node.name,
             &node.span,
             primary_site.as_ref(),
-            node_cold,
+            !node_hot.incomplete,
             witnesses,
         )
     });
@@ -440,7 +464,8 @@ fn edge_unknowns_unresolved(
 }
 
 /// The unknown site of a function's own unknown effects: its primary site when that is unknown,
-/// else the frame of the function (a summary of another crate that also allocates).
+/// else the frame of the function (a summary of another crate that also allocates), cold when
+/// `cold`.
 fn local_unknown_site(
     name: NameId,
     span: &SourceSpan,
@@ -499,8 +524,8 @@ fn unknown_through_edge(
             Some((callee, callee.unknown_site.as_ref()?))
         })
         .min_by_key(|(_, unknown)| unknown.priority())?;
-    // A cold site has no unknown on its hot paths.
-    let cold = site.cold || unknown.cold;
+    // A site without unknown effects on its hot paths has no hot unknown.
+    let cold = !site.hot_effects.incomplete || unknown.cold;
     let call_edges = unknown.call_edges + 1;
     if !UnknownSite::comes_before(
         UnknownSite::priority_of(cold, &unknown.condition, call_edges),
@@ -532,10 +557,10 @@ fn unknown_through_edge(
     })
 }
 
-/// The site of the unknowns of `site`, the site of a call that joins only its unknowns, whose
-/// shortest path to an unknown is `unknown`: none when the call is complete. Its kind ranks
-/// below every allocation, so the allocation of the modeled call at the same site stays the
-/// witness.
+/// The site of the unknowns of `site`, the site of a call that joins only its unknowns or reaches
+/// an unknown on a hot path behind a cold allocation, whose shortest path to an unknown is
+/// `unknown`: none when the call is complete. Its kind ranks below every allocation, so the
+/// allocation of a modeled call at the same site stays the witness.
 fn unknowns_of(site: AllocationSite, unknown: Option<&UnknownSite>) -> Option<AllocationSite> {
     if !site.effects.incomplete {
         return None;
@@ -561,16 +586,20 @@ fn unknowns_of(site: AllocationSite, unknown: Option<&UnknownSite>) -> Option<Al
 }
 
 /// True if a site with `effects`, of which `hot_effects` run outside cold paths, is cold: its
-/// hot paths hold none of the effects that its diagnostic reports. A site that allocates,
-/// reallocates or has an unknown effect is cold when its hot paths do none of these, as the
-/// allocation-free checks of hot paths count them: a deallocation on its hot paths stays a
-/// diagnostic of the call that deallocates. A site that only deallocates is cold when its hot
-/// paths do not deallocate.
+/// hot paths hold none of the effects that its kind reports ([`EffectSummary::classify`]). A site
+/// that allocates or reallocates is cold when its hot paths do neither, as its witness leads to
+/// an allocation: a deallocation on its hot paths stays a diagnostic of the call that
+/// deallocates, and an unknown effect on its hot paths is the site of the call in
+/// [`AnalysisResult::hot_unknown_sites`]. A site that is unknown otherwise is cold when its hot
+/// paths have no unknown effect, and a site that only deallocates when its hot paths do not
+/// deallocate.
 const fn is_cold_site(effects: EffectSummary, hot_effects: EffectSummary) -> bool {
-    if effects.is_alloc_and_realloc_free() {
-        !effects.is_allocation_free() && hot_effects.is_allocation_free()
+    if effects.may.allocates_or_reallocates() {
+        !hot_effects.may.allocates_or_reallocates()
+    } else if effects.incomplete {
+        !hot_effects.incomplete
     } else {
-        hot_effects.is_alloc_and_realloc_free()
+        !effects.may.is_empty() && hot_effects.may.is_empty()
     }
 }
 
@@ -784,16 +813,18 @@ fn evaluate_direct_callee(
 }
 
 /// Sort key returned by [`site_priority`]: lower values represent higher-priority sites.
-pub type SitePriority = (bool, bool, u8, bool, usize);
+pub type SitePriority = (bool, bool, bool, u8, bool, usize);
 
 /// Canonical priority ordering for selecting a representative allocation site at a span or
-/// function summary: lower tuple wins (allocating/unknown sites before pure deallocations, hot
-/// before cold, `AllocationKind::priority_rank`, a drop of a type parameter after every other
-/// unknown, shorter witness chain).
+/// function summary: lower tuple wins (allocations before unknown sites, both before pure
+/// deallocations, then hot before cold, `AllocationKind::priority_rank`, a drop of a type
+/// parameter after every other unknown, shorter witness chain). So the primary site of a function
+/// that may allocate is an allocation, as the sites of its callers classify the function.
 #[must_use]
 pub const fn site_priority(site: &AllocationSite) -> SitePriority {
     (
         matches!(site.kind, AllocationKind::Deallocation),
+        matches!(site.kind, AllocationKind::Unknown),
         site.cold,
         site.kind.priority_rank(),
         site.condition.is_type_parameter_drop(),

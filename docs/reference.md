@@ -32,10 +32,14 @@ sort, which a hot path pays.
 Cold diagnostics carry the note `cold path`, the JSON report marks them `"cold": true` and gives
 each function `hot_allocation_free`. `--ignore-cold` (`ignore_cold = true` in `heapguard.toml`)
 drops them from the report and from `--deny-alloc`, and the allocation-free assertions check
-`hot_allocation_free`. A diagnostic is cold when its hot paths neither allocate, reallocate nor
-reach an unknown effect, the effects that `hot_allocation_free` counts: a call whose callee drops a
-value on its hot path and allocates only on a cold one is cold, and the drop stays a hot
-`heap_deallocation` in the callee. A `heap_deallocation` is cold when it runs only on cold paths.
+`hot_allocation_free`. A diagnostic is cold when its hot paths hold none of the effects that it
+reports: an allocation diagnostic when they neither allocate nor reallocate, a
+`heap_unknown_effect` when they reach no unknown effect, a `heap_deallocation` when they do not
+deallocate. A call whose callee drops a value on its hot path and allocates only on a cold one is
+cold, and the drop stays a hot `heap_deallocation` in the callee. A call whose callee allocates
+only on a cold path and reaches an unknown effect on a hot one is a cold allocation; with
+`--ignore-cold` the call reports that unknown instead, so the report and `--deny-alloc` agree with
+`hot_allocation_free`.
 
 ### Unknown effects
 
@@ -57,9 +61,13 @@ none. An incomplete function also carries
 `unknown_witness` in the JSON report: the frames and locations of the shortest path to a call whose
 effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`): a hot unknown
 before a cold one, and a drop of a type parameter after every other unknown that is as hot, however
-long their paths. Its primary witness shows a known allocation first, so the effect card of a
-failed assertion prints both. When the unknown lies in another crate below a known allocation of
-its summary, the path ends at that crate's function, whose own entry names the call.
+long their paths. Its primary witness shows a known allocation first, a cold one before a hot
+unknown, so the effect card of a failed assertion prints both. When the unknown lies in another
+crate below a known allocation of its summary, the path ends at that crate's function, whose own
+entry names the call. A call whose callee both allocates and has an unknown effect is one
+allocation diagnostic, whose witness leads to the allocation that the callee's primary witness
+shows; the unknown is a `heap_unknown_effect` at the call that makes it and the `unknown_witness`
+of each function that reaches it.
 
 `--no-unknown` leaves `heap_unknown_effect` diagnostics out of the report and `--deny-alloc`; it
 makes no function allocation-free.

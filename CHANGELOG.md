@@ -10,6 +10,13 @@
   writes from one field, each get a diagnostic at the shared span, in the terminal and in the JSON
   report; only one of them had one. Against a report of 0.2.0, `diff` lists the others as functions
   that gained allocation sites (#88).
+- The witness of an allocation diagnostic leads to an allocation: at a call whose callee
+  allocates only on a cold path and reaches an unknown effect (an FFI call, a `dyn` call) on a hot
+  one, it followed the unknown call. Such a call is now a cold allocation whose witness and
+  condition are those of the allocation; the unknown stays the `heap_unknown_effect` of the call
+  that makes it and the `unknown_witness` of its callers, and with `--ignore-cold` the call
+  reports it, as does a failed in-source marker. The `primary_witness` of a function shows an
+  allocation before an unknown call, as documented (#84).
 
 ## 0.2.0 (2026-12-19)
 
