@@ -12,7 +12,7 @@ use std::borrow::Cow;
 /// bytes for the binary search of [`is_pure_stdlib_path`]. A `fmt` is the formatting
 /// implementations of a type that only write to the formatter, whose writer the owner of the
 /// formatter pays for: the standard library ships no MIR for them.
-const PURE_FUNCTIONS: &[&str] = &[
+pub(crate) const PURE_FUNCTIONS: &[&str] = &[
     "&alloc::string::String::into_searcher",
     "&std::fs::File::flush",
     "&std::fs::File::read",
@@ -308,7 +308,7 @@ const _: () = assert!(
 /// path prefix: the clocks, the iteration of path components and their display, the
 /// synchronization primitives and the platform layer (`std::sys::pal`), the I/O errors of the
 /// platform and the C math library.
-const PURE_PREFIXES: [&str; 8] = [
+pub(crate) const PURE_PREFIXES: [&str; 8] = [
     "std::path::Components::",
     "std::path::Display::",
     "std::sys::cmath::",
@@ -346,7 +346,7 @@ pub enum CorePurity {
 /// The suffixes of the functions of `core` that may run allocating code of their type arguments
 /// or of the user: a `collect` or `from_iter` builds a collection, a `clone` and the formatting
 /// traits run implementations of any type, `drop_in_place` runs destructors.
-const CORE_BODY_DECIDES_SUFFIXES: [&str; 6] = [
+pub(crate) const CORE_BODY_DECIDES_SUFFIXES: [&str; 6] = [
     "::collect",
     "::from_iter",
     "::clone",
@@ -358,7 +358,7 @@ const CORE_BODY_DECIDES_SUFFIXES: [&str; 6] = [
 /// The leaf modules of `core`, by path below `core`, whose functions call no trait method of a
 /// generic type, except those of [`runs_type_argument_code`]. Not `pin`: the methods of `Pin`
 /// deref the pointer of their type argument.
-const CORE_LEAF_MODULES: [&str; 8] = [
+pub(crate) const CORE_LEAF_MODULES: [&str; 8] = [
     "any::",
     "arch::",
     "hint::",
@@ -476,7 +476,7 @@ pub(crate) const fn is_sorted(items: &[&str]) -> bool {
 }
 
 /// Whether `a` precedes `b` by bytes.
-const fn precedes(a: &[u8], b: &[u8]) -> bool {
+pub(crate) const fn precedes(a: &[u8], b: &[u8]) -> bool {
     let mut idx = 0;
     while idx < a.len() && idx < b.len() {
         if a[idx] != b[idx] {

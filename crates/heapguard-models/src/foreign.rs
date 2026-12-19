@@ -368,27 +368,27 @@ const _: () = assert!(
 /// instead ([`is_pure_c_library_function`]).
 #[must_use]
 pub fn is_pure_foreign_function(krate: &str, item: &str) -> bool {
-    match krate {
-        "alloc" => item == "__rust_no_alloc_shim_is_unstable_v2",
-        "blake3" => matches!(
-            item,
-            "blake3_compress_in_place_avx512"
-                | "blake3_compress_in_place_sse41"
-                | "blake3_compress_in_place_sse2"
-                | "blake3_compress_xof_avx512"
-                | "blake3_compress_xof_sse41"
-                | "blake3_compress_xof_sse2"
-                | "blake3_hash_many_avx512"
-                | "blake3_hash_many_avx2"
-                | "blake3_hash_many_sse41"
-                | "blake3_hash_many_sse2"
-                | "blake3_hash_many_neon"
-                | "blake3_xof_many_avx512"
-        ),
-        "psm" => matches!(item, "rust_psm_stack_pointer" | "rust_psm_stack_direction"),
-        _ => false,
-    }
+    PURE_FOREIGN_FUNCTIONS.contains(&(krate, item))
 }
+
+/// The foreign functions of [`is_pure_foreign_function`], by their crate and name.
+pub(crate) const PURE_FOREIGN_FUNCTIONS: &[(&str, &str)] = &[
+    ("alloc", "__rust_no_alloc_shim_is_unstable_v2"),
+    ("blake3", "blake3_compress_in_place_avx512"),
+    ("blake3", "blake3_compress_in_place_sse41"),
+    ("blake3", "blake3_compress_in_place_sse2"),
+    ("blake3", "blake3_compress_xof_avx512"),
+    ("blake3", "blake3_compress_xof_sse41"),
+    ("blake3", "blake3_compress_xof_sse2"),
+    ("blake3", "blake3_hash_many_avx512"),
+    ("blake3", "blake3_hash_many_avx2"),
+    ("blake3", "blake3_hash_many_sse41"),
+    ("blake3", "blake3_hash_many_sse2"),
+    ("blake3", "blake3_hash_many_neon"),
+    ("blake3", "blake3_xof_many_avx512"),
+    ("psm", "rust_psm_stack_pointer"),
+    ("psm", "rust_psm_stack_direction"),
+];
 
 /// Whether the function of the C library that a foreign declaration links to by `symbol` uses
 /// no heap of the process, when `libc` is [`TargetLibc::GlibcOrMusl`]: the system calls, the
