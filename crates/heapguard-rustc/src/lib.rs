@@ -31,6 +31,7 @@ mod identity;
 mod indirect;
 mod mir_lower;
 mod models;
+mod rules;
 mod rustc_util;
 mod self_check;
 mod span;

@@ -24,13 +24,13 @@
 | `functions[]` | The local functions (below) |
 | `instances[]` | Instances of other crates' generic functions that this crate analyzed |
 | `diagnostics[]` | One entry per allocating, unknown or deallocating expression (below) |
+| `rule_matches[]` | How often each rule of `--assume-alloc-free` and `--custom-allocator` matched in this crate: `{"flag", "rule", "matches"}`, `flag` being `assume_alloc_free` or `allocator`; absent without rules |
 
 ### `functions[]`
 
 | Field | Meaning |
 | --- | --- |
-| `display_name` | The path without the crate name (`scan::count_keywords`, `<Heap as Source>::size`). Terminal output and `hotspots` print the crate first (`lexer::scan::count_keywords`) |
-| `key` | The instance key; unique within the crate. It depends only on the code, not on the version of HeapGuard or the `-C metadata` of the crates. A closure of a generic function's instance shows the path of that instance (`helper::<u8, {closure@each::<u8>::{closure#0}}>`); a key that names an item of one of two dependencies of one name (`hold::<foo::Thing>`), or of a dependency named like an item at the root of the crate (`wrap::<dep::Thing>` with the `Thing` of the crate `dep` beside a `mod dep`), by a path that starts with that name, ends in `#` and a hash of that dependency; the crate's own items keep their keys |
+| `key` | The canonical path of the function without the crate name (`scan::count_keywords`, `<Heap as Source>::size`, `helper::<u8, {closure@each::<u8>::{closure#0}}>`), as witnesses and diagnostics name it; unique within the crate. It depends only on the code, not on the version of HeapGuard or the `-C metadata` of the crates. Items of other crates are named by their crate and public path (`std::vec::Vec::<u8>::push`), a crate that shares its name with another by the end of the path of its root file (`hold::<foo@foo1::Thing>`), a crate named like an item at the root of the analyzed crate with a leading `::` (`wrap::<::dep::Thing>`); see [Names](../../../docs/reference.md#names). Terminal output and `hotspots` print the crate first (`lexer::scan::count_keywords`) |
 | `effects.may` | Effects of some path: `"ALLOCATE \| REALLOCATE \| DEALLOCATE"` or a subset, `""` for none |
 | `effects.must` | Effects of every path |
 | `effects.incomplete` | Some call has unknown effects; `may` can miss effects |
@@ -42,13 +42,13 @@
 | `primary_witness`, `primary_witness_locations` | Frames from the function to its most important allocation, and the `file:line:col` where each frame calls the next (`null` inside models) |
 | `unknown_witness` | When incomplete: `frames`, `locations` and `condition` of the shortest path to an unknown call, hot before cold; a `drop of a type parameter` after every other unknown as hot |
 | `incomplete_reason` | `type_parameter` (a generic body whose instances resolve it) or `unresolved` |
-| `generic_def` | The generic function of an instance or of a polymorphic body |
+| `generic_item` | The id of the generic function of an instance or of a polymorphic body in the run that wrote the report, which links them; compare it only within one report |
 
 ### `diagnostics[]`
 
 | Field | Meaning |
 | --- | --- |
-| `function` | The `display_name` of the function that holds the expression |
+| `function` | The `key` of the function that holds the expression |
 | `span` | `file`, `line`, `col` of the expression, and `byte_start`, `byte_end`: its offsets in the file as it is on disk, end exclusive |
 | `category` | `heap_allocation`, `heap_reallocation`, `heap_conditional_allocation`, `heap_transitive_allocation`, `heap_unknown_effect`, `heap_deallocation` |
 | `headline` | The first line of the terminal diagnostic |
@@ -63,7 +63,7 @@
 An array in rank order (most allocation sites first):
 `{"crate_name", "package", "target_kind", "is_bin", "function", "sites", "direct", "cond", "trans",
 "max_call_edges"}`.
-`sites` counts allocation diagnostics, cold ones included; `function` is the `display_name`.
+`sites` counts allocation diagnostics, cold ones included; `function` is the `key`.
 
 ## `diff --format json`
 
@@ -71,12 +71,14 @@ An array in rank order (most allocation sites first):
 `crates`, and `totals`, holds its `crate_name`, the counts before and after (`funcs_before`,
 `free_before`, `alloc_diags_before`, `direct_cond_before`, `unknown_before` and their `_after`),
 and `unpaired_before`/`unpaired_after`: the functions of that side that pair with no function of
-the other, by `key` or by `key` with each path that starts with `core::` or `alloc::` read as
-starting with `std::`. Their changes are in neither list; a crate that only one report holds has
-all of its functions unpaired. Each entry of `regressions` and `improvements` is `{"crate_name",
+the other: by `key`, and against a report of HeapGuard 0.1 (`schema_version` 1) also by the
+spelling that both versions share (without crate hashes, lifetimes and the default allocator,
+`<impl ..>` paths as methods of their self types, `core::` and `alloc::` as `std::`) where that
+pairs one function with one. Their changes are in neither list; a crate that only one report
+holds has all of its functions unpaired. Each entry of `regressions` and `improvements` is `{"crate_name",
 "function", "kind", "sites_before", "sites_after", "primary_witness"}`, where `crate_name` is the
-crate as the tables name it (`shared (a1)`, `p (bin)`) and `function` the `display_name` of the
-newer report. A function gets the first `kind` of this table that applies, so a regression wins
+crate as the tables name it (`shared (a1)`, `p (bin)`) and `function` the `key` of the newer
+report. A function gets the first `kind` of this table that applies, so a regression wins
 over an improvement. `--fail-on-regression` exits 1 when `regressions` is not empty.
 
 | `kind` | In | Terminal label | Change |
@@ -98,12 +100,12 @@ jq '[.crates[].functions[]] | {functions: length,
     free: map(select(.allocation_free)) | length,
     incomplete: map(select(.effects.incomplete)) | length}' "$R"
 
-# One function, by its display name
-jq '.crates[].functions[] | select(.display_name == "scan::count_keywords")' "$R"
+# One function, by its key
+jq '.crates[].functions[] | select(.key == "scan::count_keywords")' "$R"
 
 # The functions that may allocate outside cold paths, with crate
 jq -r '.crates[] | .crate_name as $c | .functions[]
-       | select(.hot_allocation_free | not) | "\($c)\t\(.display_name)"' "$R"
+       | select(.hot_allocation_free | not) | "\($c)\t\(.key)"' "$R"
 
 # Hot allocation diagnostics per file, most first
 jq '[.crates[].diagnostics[] | select((.cold | not) and

@@ -8,11 +8,11 @@
 
 use super::MirExtractor;
 use super::in_place::InPlaceItems;
-use crate::assume::CalleeNames;
 use crate::identity::NameSource;
 use crate::identity::ids::item_id;
 use crate::models::call_type_context;
-use crate::rustc_util::{SysrootCrate, apply_cached_summary, canonical_def_key};
+use crate::rules::RuleCallee;
+use crate::rustc_util::{SysrootCrate, apply_cached_summary};
 use crate::span::to_source_span;
 use heapguard_analysis::{InstanceId, NameId, NodeId};
 use heapguard_models::{
@@ -49,12 +49,21 @@ pub(super) struct Callee<'tcx> {
     pub(super) extended: ExtendedEffects,
 }
 
-impl Callee<'_> {
+impl<'tcx> Callee<'tcx> {
     /// The link symbol of the function (`#[no_mangle]`, `#[export_name]`), or of a foreign
     /// function, its `#[link_name]` or else its name: none for one that the compiler mangles
     /// (`#[rustc_std_internal_symbol]`).
     fn link_symbol(&self) -> Option<&str> {
         self.attrs.symbol_name.as_ref().map(Symbol::as_str)
+    }
+
+    /// The callee as the rules of the user name it.
+    fn rule_callee(&self) -> RuleCallee<'tcx> {
+        RuleCallee {
+            def_id: self.instance.def_id(),
+            instance: Some(self.instance),
+            link_symbol: self.attrs.symbol_name,
+        }
     }
 
     /// The instance has type or const arguments.
@@ -129,14 +138,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         callee: &Callee<'tcx>,
         summaries: Summaries,
     ) -> Option<Bodyless<'cfg>> {
-        let link_symbol = callee.link_symbol();
         if self.assume.has_callee_rules()
-            && self.assume.trusts_callee(&CalleeNames {
-                def_path: &self.item_path(callee.instance.def_id()),
-                cache_key: &canonical_def_key(self.tcx, callee.instance.def_id()),
-                display: &self.name_text(callee.name),
-                link_symbol,
-            })
+            && self
+                .assume
+                .trusts_callee(self.tcx, &self.printer, callee.rule_callee())
         {
             return Some(Bodyless::Free);
         }
@@ -169,10 +174,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         {
             return Some(terminal(kind, name, effect));
         }
-        if !self.custom_allocators.is_empty()
-            && let Some(custom) = self
-                .custom_allocators
-                .terminal(&self.item_path(callee.instance.def_id()))
+        if let Some(custom) =
+            self.allocators
+                .terminal(self.tcx, &self.printer, callee.rule_callee())
         {
             return Some(Bodyless::Modeled(
                 ModelLookup::Terminal(custom),

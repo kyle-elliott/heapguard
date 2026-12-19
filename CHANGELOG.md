@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+Breaking: the names of functions and the JSON report change once. A report of HeapGuard 0.1 and
+one of this version pair in `diff` where both spell a key alike; rules of the user may need to be
+written as the new names read.
+
+- The JSON report has `schema_version` 2. The `key` of a function is its canonical path, the name
+  that witnesses and diagnostics show, unique in the report of its crate:
+  - a crate that shares its name with another loaded crate is labeled by the end of the path of
+    its root file (`hold::<foo@foo1::Thing>`) instead of ending the key in `#` and a hash; a crate
+    named like an item at the root of the analyzed crate starts with `::` (`::dep::make`);
+  - a closure is named by its path, also in generic arguments
+    (`helper::<u8, {closure@each::<u8>::{closure#0}}>`), never by its span;
+  - lifetimes and default generic arguments are left out (`Parser::next`, `Iter<u8>`, `Vec<u8>`,
+    `HashMap<K, V>`);
+  - methods are named by their self type (`<Frame as Decode>::decode`, `Vec::<u8>::push`,
+    `<[u64]>::sort`), never by their impl (`<impl ..>`);
+  - the items of `core` and `alloc` are named by their paths in `std` in every crate, `#![no_std]`
+    included, except where `std` names another item (`core::panicking::panic_fmt`);
+  - an item of a dependency is named by its public path in its own crate, never through the
+    re-export of another crate (`other::Thing` for `pub use other::Thing as T;`);
+  - the functions of several `const _` blocks are `_::f`, `_#1::f`, `_#2::f`, and the methods of
+    impls of one trait for one type under specialization `m`, `m#1`; in a test target the items
+    that the test harness adds end in `#test`, so the tests and `main` keep their names.
+  `display_name` (now always the key) and `generic_def` are gone; `generic_item` links a
+  polymorphic body to its instances within one run, and `rule_matches` counts the matches of each
+  rule of the user in the crate.
+- `diff` pairs the functions of two reports of schema 2 by key. Against a report of HeapGuard 0.1
+  it pairs the functions whose keys both versions spell alike once crate hashes, lifetimes, the
+  default allocator, `<impl ..>` paths and the `core::`/`alloc::` spellings are set aside, one
+  with one, and counts the others as unpaired.
+- `--assume-alloc-free`, `--custom-allocator` and `--open-trait` match the canonical paths of the
+  functions and trait methods, as witnesses print them, instead of their printed definition paths:
+  a rule names a function by the end of its canonical path (`Iterator::collect`), also by its
+  definition path when its crate re-exports it, and a method of a trait impl also by the trait
+  method (`std::io::Read::read`) and by its self type (`std::fs::File::read`); an item of the
+  analyzed crate with or without the name of the crate. A rule with generic arguments names the
+  instance with exactly those arguments as the keys spell them. The effect of a function that
+  `--custom-allocator` names comes from the name of the function alone, and its witness frame is
+  its canonical path.
+- `--assert-alloc-free`, `--assert-alloc-free-prefix` and `inspect` match the key; a query and a
+  rule with generic arguments may be written with whitespace and lifetimes.
+
+Other changes:
+
 - Each function instance is told apart by its identity in the compiler, not by its printed path.
   Instances that printed alike shared one summary: the instances of a generic function over the
   closures of the instances of another generic function (`with_mut::<bool, {closure@…}>` called
@@ -13,31 +56,6 @@
 - The summary caches and the `--closed-world` index of trait implementations name functions and
   trait methods by their identity during the run (32 hexadecimal digits) instead of their paths.
   The caches of an earlier version are not read.
-- The JSON report has `schema_version` 2. The `key` of a function is its canonical path, the name
-  that witnesses and diagnostics show, unique in the report of its crate:
-  - a crate that shares its name with another loaded crate is labeled by the end of the path of
-    its root file (`hold::<foo@foo1::Thing>`) instead of ending the key in `#` and a hash; a crate
-    named like an item at the root of the analyzed crate starts with `::` (`::dep::make`);
-  - a closure is named by its path, also in generic arguments
-    (`helper::<u8, {closure@each::<u8>::{closure#0}}>`), never by its span;
-  - lifetimes and default generic arguments are left out (`Parser::next`, `Vec<u8>`);
-  - methods are named by their self type (`<Frame as Decode>::decode`, `Vec::<u8>::push`,
-    `<[u64]>::sort`), never by their impl (`<impl ..>`);
-  - the items of `core` and `alloc` are named by their paths in `std` in every crate, `#![no_std]`
-    included, except where `std` names another item (`core::panicking::panic_fmt`);
-  - an item of a dependency is named by its public path in its own crate, never through the
-    re-export of another crate (`other::Thing` for `pub use other::Thing as T;`);
-  - the functions of several `const _` blocks are `_::f`, `_#1::f`, `_#2::f`; in a test target the
-    items that the test harness adds end in `#test`, so the tests and `main` keep their names.
-  `display_name` (now always the key) and `generic_def` are gone; `generic_item` links a
-  polymorphic body to its instances within one run.
-- `diff` pairs the functions of two reports of schema 2 by key. Against a report of HeapGuard 0.1
-  it pairs the functions whose keys both versions spell alike once crate hashes, lifetimes, the
-  default allocator, `<impl ..>` paths and the `core::`/`alloc::` spellings are set aside, one
-  with one, and counts the others as unpaired.
-- `--assert-alloc-free`, `--assert-alloc-free-prefix` and `inspect` match the key; a query and a
-  rule of `--assume-alloc-free` with generic arguments may be written with whitespace and
-  lifetimes.
 - `cargo heapguard doctor` runs a self-check of the lint on a generated crate when the toolchain,
   the lint library and the driver resolve (for `--target` when its standard library is installed):
   it verifies the rules of HeapGuard that depend on the toolchain, first which items of `core` and
@@ -64,6 +82,10 @@
   gets those of the functions that it calls. The items of the standard library get theirs at any
   spelling (`Mutex::<T>::lock`, `io::stdout`, the `Read` and `Write` impls of `File`), and the
   address types of `std::net`, which `core` defines, no longer get `IO`.
+- A rule of `--assume-alloc-free` or `--custom-allocator` that matches no function in any analyzed
+  crate prints a warning (``heapguard: warning: --assume-alloc-free `nope::f` matched no function
+  in any analyzed crate``), and so does a pattern of `--open-trait` that names no trait method of
+  an unresolved call under `--closed-world`.
 - `cargo heapguard doctor` also checks the models of the standard library on the toolchain: each
   names items that exist (`model specs`), and no rule that a function never allocates describes a
   function that takes a callback (`signature guard`).

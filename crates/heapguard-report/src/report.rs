@@ -19,7 +19,7 @@ mod cache;
 
 pub use cache::{
     CachedFunctionSummary, CrateSummaryCache, MAX_WORKSPACE_CHA_TARGETS, TraitImplSummary,
-    UnresolvedTraitMethod, WorkspaceChaIndex,
+    UnresolvedTraitMethod, WorkspaceChaIndex, open_trait_matches,
 };
 
 /// Structured expression-level diagnostic entry.
@@ -290,6 +290,46 @@ pub struct CrateReport {
     pub instances: Vec<FunctionReportEntry>,
     /// The expression-level diagnostics.
     pub diagnostics: Vec<ExprReportEntry>,
+    /// How often each rule of `--assume-alloc-free` and `--custom-allocator` of the run matched in
+    /// this crate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_matches: Vec<RuleMatches>,
+}
+
+/// The option of a rule of the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleFlag {
+    /// `--assume-alloc-free`.
+    AssumeAllocFree,
+    /// `--custom-allocator`.
+    Allocator,
+    /// `--open-trait`.
+    OpenTrait,
+}
+
+impl RuleFlag {
+    /// The command-line option of the rule.
+    #[must_use]
+    pub const fn option(self) -> &'static str {
+        match self {
+            Self::AssumeAllocFree => "--assume-alloc-free",
+            Self::Allocator => "--custom-allocator",
+            Self::OpenTrait => "--open-trait",
+        }
+    }
+}
+
+/// How often a rule of the user matched in a crate: the callees that a rule of `--assume-alloc-free`
+/// trusts and the call sites that it trusts, or the callees that `--custom-allocator` names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleMatches {
+    /// The option of the rule.
+    pub flag: RuleFlag,
+    /// The rule as the user wrote it.
+    pub rule: String,
+    /// The number of matches.
+    pub matches: u32,
 }
 
 impl CrateReport {
@@ -386,6 +426,7 @@ impl CrateReport {
             functions,
             instances,
             diagnostics,
+            rule_matches: Vec::new(),
         }
     }
 

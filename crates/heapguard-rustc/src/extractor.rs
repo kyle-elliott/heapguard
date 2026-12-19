@@ -23,10 +23,9 @@ use crate::identity::{
     CanonicalPrinter, CrateNames, NameSource, NameTable, PathResolver, PrintedNames,
 };
 use crate::indirect::{CrateIndirectIndex, SpecContext, format_spec_suffix};
-use crate::models::{CustomAllocators, ModelIndex};
+use crate::models::{ModelIndex, UserAllocators};
 use crate::rustc_util::{
-    canonical_def_key, instantiate_ty, is_analyzable_body_owner, is_definition_up_to_regions,
-    polymorphic_instance,
+    instantiate_ty, is_analyzable_body_owner, is_definition_up_to_regions, polymorphic_instance,
 };
 use callee::Summaries;
 use facts::has_alloc_free_marker;
@@ -41,13 +40,13 @@ use heapguard_models::{
     EffectSummary, ModelLookup,
 };
 use heapguard_report::{
-    CachedFunctionSummary, DEFAULT_MAX_FN_TARGETS, ReportKeys, TraitImplSummary,
+    CachedFunctionSummary, DEFAULT_MAX_FN_TARGETS, ReportKeys, RuleMatches, TraitImplSummary,
     UnresolvedTraitMethod, WorkspaceChaIndex,
 };
 use in_place::InPlaceItems;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
 use rustc_hir::{CoroutineKind, CoroutineSource};
 use rustc_middle::ty::{
     Instance, InstanceKind, List, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
@@ -135,6 +134,8 @@ pub struct CrateAnalysis<'tcx> {
     inherited_default_nodes: Vec<(DefId, DefId, NodeId)>,
     /// The 1-CFA specialization of each node that a report may list and that is one.
     report_specs: FxHashMap<NodeId, SpecContext<'tcx>>,
+    /// How often each rule of `--assume-alloc-free` and `--custom-allocator` matched in the crate.
+    pub rule_matches: Vec<RuleMatches>,
 }
 
 impl fmt::Debug for CrateAnalysis<'_> {
@@ -220,15 +221,15 @@ impl<'tcx> CrateAnalysis<'tcx> {
             .iter()
             .map(|&def_id| UnresolvedTraitMethod {
                 method: item_id(tcx, def_id),
-                cache_key: canonical_def_key(tcx, def_id),
-                def_path: {
-                    let mut path = String::new();
-                    extractor.printer.write_item(def_id, &mut path);
-                    path
-                },
+                path: extractor.trait_method_path(def_id),
             })
             .collect();
         unresolved_virtual_methods.sort();
+        let rule_matches = extractor
+            .assume
+            .match_counts()
+            .chain(extractor.allocators.match_counts())
+            .collect();
 
         Self {
             tcx,
@@ -246,6 +247,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
             name_table: extractor.name_table,
             inherited_default_nodes: extractor.inherited_default_nodes,
             report_specs: extractor.report_specs,
+            rule_matches,
         }
     }
 }
@@ -280,7 +282,8 @@ struct MirExtractor<'cfg, 'tcx> {
     /// The specs of the models, resolved on demand.
     models: ModelIndex<'cfg, 'tcx>,
     /// The functions that the user names as allocators.
-    custom_allocators: CustomAllocators,
+    allocators: UserAllocators,
+    /// The functions, instances and call sites that the user trusts not to allocate.
     assume: AssumeRules,
     /// The summaries of the caches of other crates, by the node of each function: an instance by
     /// its own id, a function by its polymorphic body ([`InstanceId::of_item`]). The ids hold the
@@ -339,7 +342,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         Self {
             tcx,
             models: ModelIndex::new(tcx, resolver),
-            custom_allocators: CustomAllocators::new(&config.custom_allocators),
+            allocators: UserAllocators::new(&config.custom_allocators),
             printer: CanonicalPrinter::new(tcx),
             name_table: NameTable::default(),
             assume: AssumeRules::new(config.assume_alloc_free.iter().map(String::as_str)),
@@ -442,6 +445,18 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let mut path = String::new();
         self.printer.write_item(def_id, &mut path);
         path
+    }
+
+    /// The path of the trait method `def_id` that the patterns of `--open-trait` match: its
+    /// canonical path, after the name of the analyzed crate for one of its own traits, as the
+    /// other crates of the workspace name it (`codec_traits::PureCodec::encode`).
+    fn trait_method_path(&self, def_id: DefId) -> String {
+        let path = self.item_path(def_id);
+        if def_id.is_local() {
+            format!("{}::{path}", self.tcx.crate_name(LOCAL_CRATE))
+        } else {
+            path
+        }
     }
 
     /// The name of `source` in the graph.

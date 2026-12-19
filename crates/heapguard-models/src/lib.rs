@@ -24,10 +24,7 @@ pub use stdlib::{
     SemanticModel, SemanticModelSummary, SharedModel, SyncModel, TextModel, VecModel,
 };
 #[doc(inline)]
-pub use terminals::{
-    AllocatorTerminal, AllocatorTerminalKind, custom_allocator_terminal, normalize_def_path,
-    normalize_def_path_cow, path_ends_with,
-};
+pub use terminals::{AllocatorTerminal, AllocatorTerminalKind, custom_allocator_terminal};
 #[doc(inline)]
 pub use types::{AbstractPredicate, AbstractSize, AllocationKind, UnresolvedReason};
 
@@ -59,55 +56,6 @@ mod tests {
         assert!(joined_unknown.incomplete);
     }
 
-    #[test]
-    fn normalize_def_paths() {
-        assert_eq!(
-            normalize_def_path("<alloc::vec::Vec<Operand, alloc::alloc::Global>>::push"),
-            "alloc::vec::Vec::push"
-        );
-        assert_eq!(
-            normalize_def_path("<alloc::sync::Arc<u64> as core::clone::Clone>::clone"),
-            "alloc::sync::Arc::clone"
-        );
-        assert_eq!(
-            normalize_def_path("alloc::boxed::Box::<u64>::new"),
-            "alloc::boxed::Box::new"
-        );
-        assert_eq!(
-            normalize_def_path(
-                "schemars::_private::alloc::wtf8::<impl core::wtf8::Wtf8>::to_string_lossy"
-            ),
-            "alloc::wtf8::to_string_lossy"
-        );
-        assert_eq!(
-            normalize_def_path("std::str::<impl str>::to_lowercase"),
-            "alloc::str::to_lowercase"
-        );
-        // A `std` crate prints an item of `alloc` under the re-export of `std`, a `no_std` crate
-        // under the re-export of `alloc`: both name the defining path.
-        for (std_facade, alloc_facade, defining) in [
-            (
-                "std::ffi::CString::into_bytes",
-                "alloc::ffi::CString::into_bytes",
-                "alloc::ffi::c_str::CString::into_bytes",
-            ),
-            (
-                "std::collections::VecDeque::<T>::new",
-                "alloc::collections::VecDeque::<T>::new",
-                "alloc::collections::vec_deque::VecDeque::new",
-            ),
-            // `std::rc` is the `rc` module of `alloc`, with its private functions.
-            (
-                "std::rc::rc_inner_layout_for_value_layout",
-                "alloc::rc::rc_inner_layout_for_value_layout",
-                "alloc::rc::rc_inner_layout_for_value_layout",
-            ),
-        ] {
-            assert_eq!(normalize_def_path(std_facade), defining);
-            assert_eq!(normalize_def_path(alloc_facade), defining);
-        }
-    }
-
     /// A function that the user names as an allocator takes its effect from its name.
     #[test]
     fn custom_allocators_take_their_effect_from_the_name() {
@@ -118,7 +66,8 @@ mod tests {
             ("my_arena::grow_block", HeapEffects::REALLOCATE),
             ("my_arena::realloc", HeapEffects::REALLOCATE),
         ] {
-            let terminal = custom_allocator_terminal(path.to_owned());
+            let item_name = path.rsplit("::").next().unwrap_or(path);
+            let terminal = custom_allocator_terminal(path.to_owned(), item_name);
             assert_eq!(
                 (
                     terminal.kind,

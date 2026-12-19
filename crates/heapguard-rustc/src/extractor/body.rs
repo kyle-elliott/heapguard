@@ -8,7 +8,7 @@ use super::formatting::{
 };
 use super::resolve::{CallSite, CompanionJoin, Resolved};
 use super::{MirExtractor, WorkItem};
-use crate::assume::{CalleeNames, Site};
+use crate::assume::Site;
 use crate::cold::cold_call_blocks;
 use crate::identity::NameSource;
 use crate::identity::ids;
@@ -17,9 +17,8 @@ use crate::mir_lower::{
     MirBlockCall, compute_must_execute_blocks, local_const_str_len, local_debug_name,
     lower_mir_to_cfg, operand_const_u64,
 };
-use crate::rustc_util::{
-    canonical_def_key, instantiate_ty, is_concrete_monomorphic, operand_plain_local,
-};
+use crate::rules::RuleCallee;
+use crate::rustc_util::{instantiate_ty, is_concrete_monomorphic, operand_plain_local};
 use crate::span::{project_to_user_span, to_source_span};
 use heapguard_analysis::{
     CallTarget, EdgeId, FrameName, LocalEffectFact, NameId, NodeId, RefinedCallEffect, SourceSpan,
@@ -34,7 +33,7 @@ use rustc_hir::def_id::LocalDefId;
 use rustc_middle::mir::{self, BasicBlock, Body, Operand, Rvalue, StatementKind, TerminatorKind};
 use rustc_middle::ty::{InstanceKind, Ty, TyKind};
 use rustc_span::{Span, Spanned};
-use std::rc::Rc;
+use smallvec::SmallVec;
 
 /// The companion calls of a modeled call that join in full when abstract interpretation proves
 /// the buffer operation of the call allocation-free, and otherwise with their unknowns only.
@@ -552,7 +551,6 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if !self.assume.has_site_rules() {
             return None;
         }
-        let caller = self.graph.node(walk.item.node_id);
         let lines = if self.assume.has_line_rules() {
             let hi = project_to_user_span(raw_span).hi();
             let last = self.tcx.sess.source_map().lookup_char_pos(hi).line;
@@ -563,52 +561,42 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         } else {
             (source_span.line, source_span.line)
         };
-        let caller_path = self.item_path(walk.item.instance.def_id());
-        let caller_display = self.name_text(caller.name);
         let site = Site {
-            caller_path: &caller_path,
-            caller_display: &caller_display,
+            caller: walk.item.instance.def_id(),
             file: &source_span.file,
             lines,
         };
-        let display = resolved
-            .name
-            .map_or_else(Rc::default, |name| self.name_text(name));
-        let by_display = CalleeNames {
-            def_path: &display,
-            cache_key: "",
-            display: &display,
-            link_symbol: None,
+        // The callee by the name of its node and by the name of the call, which differ for an
+        // instance that stands for a trait method.
+        let mut callees: SmallVec<[RuleCallee<'tcx>; 2]> = SmallVec::new();
+        let target_name = match &resolved.target {
+            CallTarget::Direct(node) => Some(self.graph.node(*node).name),
+            CallTarget::Indirect(_) | CallTarget::Unresolved(_) => None,
         };
-        let rule = match &resolved.target {
-            CallTarget::Direct(node) => {
-                let target = self.graph.node(*node);
-                let target_display = self.name_text(target.name);
-                // A node of an instance is named by its function; another (an impl of the
-                // closed-world index) by its name alone.
-                let (def_path, cache_key) = match self.name_source(target.name) {
-                    Some(NameSource::Instance(instance)) => (
-                        self.item_path(instance.def_id()),
-                        canonical_def_key(self.tcx, instance.def_id()),
-                    ),
-                    _ => (target_display.as_ref().to_owned(), String::new()),
-                };
-                let names = CalleeNames {
-                    def_path: &def_path,
-                    cache_key: &cache_key,
-                    display: &target_display,
+        for name in target_name.into_iter().chain(resolved.name) {
+            let callee = match self.name_source(name) {
+                Some(NameSource::Instance(instance)) => RuleCallee {
+                    def_id: instance.def_id(),
+                    instance: Some(instance),
                     link_symbol: None,
-                };
-                self.assume.site_rule(&names, &site).or_else(|| {
-                    (target_display != display)
-                        .then(|| self.assume.site_rule(&by_display, &site))
-                        .flatten()
-                })
+                },
+                Some(NameSource::Item(def_id)) => RuleCallee {
+                    def_id,
+                    instance: None,
+                    link_symbol: None,
+                },
+                _ => continue,
+            };
+            if !callees
+                .iter()
+                .any(|known| known.def_id == callee.def_id && known.instance == callee.instance)
+            {
+                callees.push(callee);
             }
-            CallTarget::Indirect(_) | CallTarget::Unresolved(_) => {
-                self.assume.site_rule(&by_display, &site)
-            }
-        };
+        }
+        let rule = self
+            .assume
+            .site_rule(self.tcx, &self.printer, &callees, &site);
         rule.map(str::to_owned)
     }
 

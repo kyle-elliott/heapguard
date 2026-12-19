@@ -1,7 +1,7 @@
 //! The summary cache of a crate, which the cross-crate modes read and write, and the workspace
 //! index of trait implementations of `--closed-world`.
 
-use super::{parse_location, witness_entries};
+use super::{normalize_path_text, parse_location, witness_entries};
 use crate::config::SCHEMA_VERSION;
 use crate::crate_id::CrateId;
 use crate::json;
@@ -48,16 +48,14 @@ pub struct CrateSummaryCache {
     pub unresolved_virtual_methods: Vec<UnresolvedTraitMethod>,
 }
 
-/// A trait method of a call that a crate leaves unresolved, with both names that the patterns of
+/// A trait method of a call that a crate leaves unresolved, with the path that the patterns of
 /// `--open-trait` match ([`WorkspaceChaIndex::closes`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct UnresolvedTraitMethod {
     /// The trait method.
     pub method: ItemId,
-    /// The crate-qualified definition path of the trait method (`<trait_crate>::...::Trait::method`).
-    pub cache_key: String,
-    /// The path of the trait method as the models name it, through its visible re-export.
-    pub def_path: String,
+    /// The canonical path of the trait method (`codec::Codec::encode`, `std::io::Read::read`).
+    pub path: String,
 }
 
 /// A single concrete (or blanket) implementation of a trait method exported for workspace CHA.
@@ -90,7 +88,8 @@ pub struct WorkspaceChaIndex {
     pub workspace_crates: BTreeSet<u64>,
     /// The impls across the workspace of each trait method, by the trait method.
     pub trait_impls: BTreeMap<ItemId, Vec<TraitImplSummary>>,
-    /// The patterns of `--open-trait`, which keep traits open ([`Self::is_trait_open`]).
+    /// The patterns of `--open-trait` as the keys spell them ([`crate::normalize_path_text`]),
+    /// which keep traits open ([`Self::is_trait_open`]).
     #[serde(default)]
     pub open_traits: Vec<String>,
 }
@@ -99,7 +98,7 @@ impl WorkspaceChaIndex {
     /// Merge `trait_impls` from all crate caches in the workspace into a CHA index that lists each
     /// impl method once.
     #[must_use]
-    pub fn merge_from_caches(caches: &[CrateSummaryCache], open_traits: Vec<String>) -> Self {
+    pub fn merge_from_caches(caches: &[CrateSummaryCache], open_traits: &[String]) -> Self {
         let mut merged: BTreeMap<ItemId, BTreeMap<InstanceId, &TraitImplSummary>> = BTreeMap::new();
         let mut workspace_crates = BTreeSet::new();
         for cache in caches {
@@ -119,39 +118,38 @@ impl WorkspaceChaIndex {
             schema_version: SCHEMA_VERSION,
             workspace_crates,
             trait_impls,
-            open_traits,
+            open_traits: open_traits
+                .iter()
+                .map(|pattern| normalize_path_text(pattern))
+                .filter(|pattern| !pattern.is_empty())
+                .collect(),
         }
     }
 
-    /// Returns true if an `--open-trait` pattern keeps the trait open: the trait-method key or the
-    /// path of the trait holds the pattern as whole `::` segments, anywhere in it (not only as a
-    /// prefix). `Codec` and `lib::Codec` both keep `lib::Codec::encode` open, but not
-    /// `lib::CodecExtra::encode`.
+    /// Returns true if an `--open-trait` pattern keeps open the trait of the trait method at the
+    /// canonical path `trait_method_path`: the path holds the pattern as whole `::` segments,
+    /// anywhere in it (not only as a prefix). `Codec` and `lib::Codec` both keep
+    /// `lib::Codec::encode` open, but not `lib::CodecExtra::encode`.
     #[must_use]
-    pub fn is_trait_open(&self, trait_method_cache_key: &str, trait_def_path: &str) -> bool {
-        self.open_traits.iter().any(|pat| {
-            let p = pat.trim();
-            !p.is_empty()
-                && (path_matches_segment(trait_method_cache_key, p)
-                    || path_matches_segment(trait_def_path, p))
-        })
+    pub fn is_trait_open(&self, trait_method_path: &str) -> bool {
+        self.open_traits
+            .iter()
+            .any(|pattern| path_matches_segment(trait_method_path, pattern))
     }
 
-    /// The impls over which `--closed-world` closes a call of the trait method `method`, with the
-    /// cache key `trait_method_cache_key` and the path `trait_def_path`, both for the extractor
-    /// and for the choice of the crates that Pass 2 checks again. `None` if an `--open-trait`
-    /// pattern keeps the trait open, a crate outside the workspace defines it (its impls in other
-    /// crates are unknown), or it has no known impl, an open blanket impl, or more than
-    /// [`MAX_WORKSPACE_CHA_TARGETS`] impls.
+    /// The impls over which `--closed-world` closes a call of the trait method `method` at the
+    /// canonical path `trait_method_path`, both for the extractor and for the choice of the crates
+    /// that Pass 2 checks again. `None` if an `--open-trait` pattern keeps the trait open, a crate
+    /// outside the workspace defines it (its impls in other crates are unknown), or it has no
+    /// known impl, an open blanket impl, or more than [`MAX_WORKSPACE_CHA_TARGETS`] impls.
     #[must_use]
     pub fn closes<'a>(
         &'a self,
         method: ItemId,
-        trait_method_cache_key: &str,
-        trait_def_path: &str,
+        trait_method_path: &str,
     ) -> Option<impl Iterator<Item = &'a TraitImplSummary> + Clone + use<'a>> {
         if !self.workspace_crates.contains(&method.crate_id())
-            || self.is_trait_open(trait_method_cache_key, trait_def_path)
+            || self.is_trait_open(trait_method_path)
         {
             return None;
         }
@@ -203,6 +201,14 @@ impl WorkspaceChaIndex {
             })
             .collect()
     }
+}
+
+/// Whether the pattern `pattern` of `--open-trait` keeps open the trait of the trait method at the
+/// canonical path `trait_method_path` ([`WorkspaceChaIndex::is_trait_open`]).
+#[must_use]
+pub fn open_trait_matches(pattern: &str, trait_method_path: &str) -> bool {
+    let pattern = normalize_path_text(pattern);
+    !pattern.is_empty() && path_matches_segment(trait_method_path, &pattern)
 }
 
 /// Returns true if `needle` matches one or more complete `::`-delimited segments inside `path`.

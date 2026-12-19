@@ -113,22 +113,42 @@ calls of that shorter path.
 | `/// @heapguard:alloc_free` or `#[doc(alias = "heapguard::alloc_free")]` on a function | That function, on every `check` |
 | `--deny-alloc`, `deny_alloc` | Every allocation and unknown diagnostic of the analyzed crates |
 
-`--assert-alloc-free` names one function by its whole path as the report shows it
+`--assert-alloc-free` names one function by its whole path as the report's `key` shows it
 (`parser::Frame::decode`, `<Heap as Source>::size`), optionally after its crate name
 (`my_crate::parser::Frame::decode`), with or without generic arguments (`Disassembler::decode_at`
-names `Disassembler::<A, D>::decode_at::<S>`). `Instruction::operand` does not name
-`Instruction::operands_at_length`, and a path that names no function fails the check. `inspect`
-matches substrings.
+names `Disassembler::<A, D>::decode_at::<S>`), and with any whitespace and lifetimes.
+`Instruction::operand` does not name `Instruction::operands_at_length`, and a path that names no
+function fails the check. `inspect` matches substrings of the key.
 
-Each function has one entry. A method of an impl that is generic over lifetimes only
-(`impl<'a> S<'a>`) is named with the lifetimes of its definition (`S::<'a>::copy`), and its calls
-share that entry. A generic function has the entry of its definition (`Crew::<'a, D>::home`) and
-one for each monomorphic instance; a call from another generic function (`Crew::<'_, D>::home` in
-`perform::<D>`) adds none. The compiler prints a closure of the crate by its span, which is the
-same for each instance of the generic function that holds it; an instance whose arguments hold
-such a closure names it by its path with the arguments of its parent instead, as the compiler
-prints a closure of another crate: `apply::<{closure@parse::<u8>::{closure#0}}>`, also inside the
-arguments of another closure.
+Each function has one entry, whose `key` is unique in the report of its crate. A generic function
+has the entry of its definition (`Crew::<D>::home`) and one for each monomorphic instance; a call
+from another generic function (`Crew::<D>::home` in `perform::<D>`) adds none, and neither does a
+method of an impl that is generic over lifetimes only (`S::copy` of `impl<'a> S<'a>`).
+
+#### Names
+
+Keys, witnesses and diagnostics name functions and types by their canonical paths:
+
+- an item of the analyzed crate by its path in the crate (`scan::count_keywords`); an item of
+  another crate by its crate and its public path there, never through the re-export of a third
+  crate (`other::Thing` for a dependency's `pub use other::Thing as T;`), else by its definition
+  path (`alloc::raw_vec::RawVecInner::grow_amortized`);
+- the items of `core` and `alloc` by their paths in `std` (`std::vec::Vec::<u8>::push`) in every
+  crate, `#![no_std]` included, except where `std` names another item or none
+  (`core::panicking::panic_fmt`, `core::fmt::rt::Argument::new_display`);
+- a crate that shares its name with another loaded crate by the end of the path of its root file
+  (`foo@foo1::Thing`, `hashbrown@hashbrown-0.15.2::HashMap`), and a crate named like an item at
+  the root of the analyzed crate with a leading `::` (`::dep::make` beside a `mod dep`);
+- a method by its self type: `<Frame as Decode>::decode` of a trait impl, `Vec::<u8>::push` and
+  `<[u64]>::sort` of an inherent one, `std::io::Read::read` for a trait method that no impl
+  resolves; a closure by the path of its parent instance
+  (`apply::<{closure@parse::<u8>::{closure#0}}>`), also inside the arguments of another closure;
+- generic arguments without lifetimes and without trailing default arguments (`Vec<u8>`, not
+  `Vec<u8, std::alloc::Global>`);
+- items of one name in one scope by their place (`_::helper`, `_#1::helper` for the functions of
+  two `const _` blocks); in a test target, the items that the test harness adds end in `#test`
+  (`main#test`), so the tests keep their names; the methods of two impls of one trait for one type
+  under specialization end in `#1`, `#2` after that of the most general impl.
 
 `check` evaluates every gate, prints the effect card and the witness of each failure, and exits
 with 1 when one fails.
@@ -151,12 +171,21 @@ cargo heapguard check --assume-alloc-free 'Iterator::collect@decode::processor_d
 cargo heapguard check --assume-alloc-free 'collect@src/decode.rs:212'
 ```
 
-A rule names an item of the standard library by its path in `std`, as witnesses do, also where a
-dependency re-exports it (`std::sync::Condvar::notify_one`, not `wasm_sync::Condvar::notify_one`).
-A rule after `@` trusts only those calls of the callee: the callee keeps its effects everywhere
-else. A rule without `@` also replaces the effects of the function itself, so `inspect` of a
-trusted function shows none; analyze with a configuration without the rule to see them. A path
-names the function in every crate of that name, such as each version of a dependency.
+A rule names a function by its canonical path ([Names](#names)) or by the end of it after `::`,
+with any whitespace and lifetimes: an item of the standard library by its path in `std`, also
+where a dependency re-exports it (`std::sync::Condvar::notify_one`, not
+`wasm_sync::Condvar::notify_one`), an item of the analyzed crate with or without the name of the
+crate (`decode::table`, `my_crate::decode::table`). An item that its crate re-exports matches its
+definition path too (`dep::inner::Foo::make` of `pub use inner::Foo;`), and a method of a trait
+impl matches the trait method (`Read::read`) and its self type (`File::read`). A rule with generic
+arguments names the instance with exactly those arguments. A rule after `@` trusts only those
+calls of the callee: the callee keeps its effects everywhere else. A rule without `@` also replaces
+the effects of the function itself, so `inspect` of a trusted function shows none; analyze with a
+configuration without the rule to see them. A path names the function in every crate of that
+name, such as each version of a dependency. `--custom-allocator` names functions as rules without
+`@` do. A rule of either option that matches no function in any analyzed crate prints a warning
+(``heapguard: warning: --assume-alloc-free `nope::f` matched no function in any analyzed crate``),
+and the JSON report counts the matches of each rule in each crate (`rule_matches`).
 
 ### Closed world
 
@@ -164,9 +193,10 @@ names the function in every crate of that name, such as each version of a depend
 defines through the implementations of that trait in the workspace; the traits of dependencies stay
 open, as crates outside the workspace may implement them, also a trait of another version of a
 workspace member, which has the same path. `--open-trait` (`open_traits`) keeps traits open: its
-path matches whole `::` segments anywhere in the path of a trait method, so `Codec` keeps every
-method of `codec::Codec` and of `plugin::Codec` open but none of `Codecs`, and `Codec::encode`
-keeps only that method open.
+path matches whole `::` segments anywhere in the canonical path of a trait method, after the name
+of its crate, so `Codec` keeps every method of `codec::Codec` and of `plugin::Codec` open but none
+of `Codecs`, and `Codec::encode` keeps only that method open. A pattern that names no trait method
+of an unresolved call prints a warning.
 
 ```bash
 cargo heapguard check --closed-world --workspace
@@ -203,8 +233,9 @@ target_kind, is_bin, function}`.
 
 ### JSON report
 
-`check --format json -o <file>` writes `{"schema_version", "crates": [...]}`, one report per crate
-with its `functions`, its `instances` of other crates' generic functions, and its `diagnostics`.
+`check --format json -o <file>` writes `{"schema_version", "crates": [...]}` (`schema_version` 2
+since HeapGuard 0.2), one report per crate with its `functions`, its `instances` of other crates'
+generic functions, its `diagnostics`, and the matches of the rules of the run (`rule_matches`).
 The fields, with jq recipes, are listed in
 [`skills/heapguard/references/report-json.md`](../skills/heapguard/references/report-json.md).
 
@@ -230,13 +261,12 @@ same package, name and kind; a report of HeapGuard 0.1.3 or earlier names no pac
 it the crates pair by crate name and `is_bin`. It pairs the functions of two paired crates by their
 `key`, which depends only on the code: a function keeps its key under another version of HeapGuard
 and another `-C metadata`. Produce both reports with one version of HeapGuard all the same, or the
-diff mixes changes of the analysis into changes of the code. Since 0.1.3, a crate that loads `std`
-(a `no_std` crate with `extern crate std;`) names the items of `core` and `alloc` by their path in
-`std`: `<Builder as core::default::Default>::default` of an older report is
-`<Builder as std::default::Default>::default`. So the functions that no key pairs then pair by
-their keys with each path that starts with `core::` or `alloc::` read as starting with `std::`,
-where that pairs one key of each report. Only the first segment of a path counts: `my_core::x`
-and `x::core::y`, a module of the crate, stay. The functions that still have no partner, such as a
+diff mixes changes of the analysis into changes of the code. A report of HeapGuard 0.1
+(`schema_version` 1) spells keys otherwise: against it, the functions that no key pairs then pair
+by their keys read without crate hashes (`#0123456789abcdef`), lifetimes and the default
+allocator, with `<impl ..>` paths as methods of their self types and each path that starts with
+`core::` or `alloc::` as starting with `std::`, where that pairs one key of each report; a closure
+that 0.1 names by its span never pairs. The functions that still have no partner, such as a
 renamed, removed or added function or those of a crate that only one report holds, are counted in
 `unpaired_before` and `unpaired_after` of the crate and of the totals, and the table shows them
 under the crate as `unpaired functions` when there are any: their changes are not listed.
@@ -380,23 +410,20 @@ summarizes each function bottom-up over the strongly connected components of tha
   functions, not for those of another crate of the same name. A run rewrites the caches of its
   crates; they hold nothing that a later build of HeapGuard reads.
 - **Crates that share a name**: two versions of one crate (`syn` 1 and 2), or a crate of
-  crates.io and the one of the same name that the standard library uses (`hashbrown`), print their
-  items by the same paths (`foo::make`). So does an item at the root of the analyzed crate named
-  like one of its dependencies (`mod dep` beside the crate `dep`) for the items under it, and a
-  crate that `extern crate other as name;` renames at the root for its items. Each function keeps
-  its own effects, also a method of an impl for a type that prints like another
-  (`<dep::Thing as Size>::size`), and witnesses name it by that path. A `key` in the JSON report
-  that names an item of such a dependency by a path that starts with the shared name
-  (`hold::<foo::Thing>`) ends in `#` and a hash of the end of the path of the crate's root file
-  that tells the crates apart (`foo-1.0.0/src/lib.rs`), so it does not change with the build of
-  HeapGuard, the `-C metadata` of the crate or the directory of the checkout. The items of the
-  analyzed crate keep their keys (`dep::make` of `mod dep`), and so does an item that prints by
-  another path (`std::option::Option` of `core` beside a `mod core`). Two workspace members whose
-  libraries or binaries have one name (`[lib] name = "shared"`), and the library, binaries,
-  examples, tests and benches of a package that share its name, each keep their own report and
-  summary cache. The tables name such a crate with its package or its kind (`shared (a1)`,
-  `p (bin)`, `p (lib test)`), a gate that names a function after the crate name (`shared::first`)
-  checks it in each crate of that name, and `--closed-world` closes a call over the impls of each.
+  crates.io and the one of the same name that the standard library uses (`hashbrown`), name their
+  items by their crate and the end of the path of its root file that tells the crates apart
+  (`foo@foo1::make` for `foo1/src/lib.rs`), so a name does not change with the build of
+  HeapGuard, the `-C metadata` of the crate or the directory of the checkout. A dependency named
+  like an item at the root of the analyzed crate (`mod dep` beside the crate `dep`) names its items
+  with a leading `::` (`::dep::make`, `<::dep::Thing as Size>::size`), and a crate that
+  `extern crate other as name;` renames at the root by its own name. Each function keeps its own
+  effects, and the items of the analyzed crate keep their paths (`dep::make` of `mod dep`). Two
+  workspace members whose libraries or binaries have one name (`[lib] name = "shared"`), and the
+  library, binaries, examples, tests and benches of a package that share its name, each keep their
+  own report and summary cache. The tables name such a crate with its package or its kind
+  (`shared (a1)`, `p (bin)`, `p (lib test)`), a gate that names a function after the crate name
+  (`shared::first`) checks it in each crate of that name, and `--closed-world` closes a call over
+  the impls of each.
 - **Diagnostics at the source**: macro calls like `format!()` and `vec![]` give one diagnostic at
   the macro invocation, and `#[derive(...)]` implementations are left out unless
   `--include-derives` asks for them. Panic and unwind cleanup paths are left out unless

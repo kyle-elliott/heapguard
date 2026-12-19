@@ -336,7 +336,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         }
 
         if let Some(path) = report_path {
-            let report = CrateReport::build(
+            let mut report = CrateReport::build(
                 crate_id,
                 is_bin,
                 &analysis.graph,
@@ -351,6 +351,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 &names,
                 &analysis,
             );
+            report.rule_matches.clone_from(&analysis.rule_matches);
             self.report = Some((path, report));
         }
         if let Some(path) = cache_path {
