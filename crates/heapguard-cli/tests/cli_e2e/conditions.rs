@@ -132,3 +132,93 @@ fn cli_conditions_in_the_card_the_summary_and_the_diff() {
         "a report of HeapGuard 0.1 does not compare:\n{stderr}"
     );
 }
+
+/// kyle-elliott/heapguard#89: a generic function that two generic callers call under different
+/// bounds has the conditions of each caller's bounds: under `J: Iterator<Item = u32>` the clone of
+/// an item resolves, under `J: Iterator` it is a condition of `b::<J>`. So the instance of `b`
+/// that another member analyzes through the summary of `a` clones its `String`s.
+#[test]
+fn cli_generic_callee_keeps_the_conditions_of_each_callers_bounds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    for (dir, manifest, lib) in [
+        (
+            "a",
+            package("a"),
+            "pub fn dup_first<I: Iterator>(mut i: I) -> Option<(I::Item, I::Item)>\n\
+             where\n    I::Item: Clone,\n{\n    let x = i.next()?;\n    Some((x.clone(), x))\n}\n\n\
+             pub fn a<J: Iterator<Item = u32>>(j: J) -> Option<(u32, u32)> {\n    dup_first(j)\n}\n\n\
+             pub fn b<J: Iterator>(j: J) -> Option<(J::Item, J::Item)>\nwhere\n    J::Item: Clone,\n{\n    \
+             dup_first(j)\n}\n",
+        ),
+        (
+            "user",
+            package("user") + "[dependencies]\na = { path = \"../a\" }\n",
+            "pub fn use_b(v: Vec<String>) -> Option<(String, String)> {\n    a::b(v.into_iter())\n}\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        fs::write(root.join(dir).join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join(dir).join("src/lib.rs"), lib).unwrap();
+    }
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"user\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let out = Command::new(cli_bin())
+        .args([
+            "check",
+            "--mode",
+            "cached",
+            "--workspace",
+            "--format",
+            "json",
+        ])
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .output()
+        .expect("run cargo-heapguard check");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "`check` runs:\n{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let entry = |krate: &str, list: &str, key: &str| {
+        report["crates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["crate_name"] == krate)
+            .flat_map(|c| c[list].as_array().cloned().unwrap_or_default())
+            .find(|f| f["key"] == key)
+            .unwrap_or_else(|| panic!("no `{key}` in the {list} of `{krate}`: {report}"))
+    };
+    let texts = |f: &serde_json::Value| -> Vec<String> {
+        f["conditions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| c["text"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let clone = "<<J as std::iter::Iterator>::Item as std::clone::Clone>::clone".to_owned();
+    let b = entry("a", "functions", "b::<J>");
+    assert!(texts(&b).contains(&clone), "{b}");
+    let a = entry("a", "functions", "a::<J>");
+    assert!(!texts(&a).iter().any(|text| text.contains("Clone")), "{a}");
+    let instance = entry(
+        "user",
+        "instances",
+        "a::b::<std::vec::IntoIter<std::string::String>>",
+    );
+    assert_eq!(instance["allocation_free"], false, "{instance}");
+    let use_b = entry("user", "functions", "use_b");
+    assert!(
+        use_b["effects"]["may"]
+            .as_str()
+            .is_some_and(|may| may.split(" | ").any(|effect| effect == "ALLOCATE")),
+        "`use_b` clones a `String`: {use_b}"
+    );
+}

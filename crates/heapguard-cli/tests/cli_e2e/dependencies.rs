@@ -138,3 +138,157 @@ fn cli_cached_mode_summarizes_dependencies_outside_the_workspace() {
         "the one call of `zeros` in `inner` counts once"
     );
 }
+
+/// kyle-elliott/heapguard#89: `--mode cached` instantiates the conditions of the summary of a
+/// generic function of a dependency with the arguments of each instance, as `--mode deep` walks the
+/// instance: an instance over `u32` is allocation-free, one over `String` (a clone), an iterator
+/// that clones (a step) or a type whose `Drop` allocates allocates. A condition whose type holds a
+/// `dyn` type does not instantiate from the summary. `--max-conditions` makes a generic function
+/// with more conditions unknown, and summarizes the dependencies again.
+#[test]
+fn cli_cached_mode_settles_the_conditions_of_dependency_summaries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    for (dir, manifest, lib) in [
+        (
+            "ws/a",
+            package("a") + "[dependencies]\ngdep = { path = \"../../gdep\" }\n",
+            r"use std::fmt::Debug;
+
+pub struct Cloning<'a>(pub std::slice::Iter<'a, String>);
+
+impl Iterator for Cloning<'_> {
+    type Item = String;
+    fn next(&mut self) -> Option<String> {
+        self.0.next().cloned()
+    }
+}
+
+pub struct Noisy;
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        drop(vec![1u8]);
+    }
+}
+
+pub struct Logger;
+
+impl gdep::Sink<Box<dyn Debug>> for Logger {
+    fn put(&self, _: &Box<dyn Debug>) {}
+}
+
+pub fn clone_u32(x: &u32) -> u32 { gdep::first_clone(x) }
+pub fn clone_string(x: &String) -> String { gdep::first_clone(x) }
+pub fn clone_string_via(x: &String) -> String { gdep::first_clone_via(x) }
+pub fn count_array(v: [u32; 4]) -> usize { gdep::count_items(v) }
+pub fn count_cloning(v: &[String]) -> usize { gdep::count_items(Cloning(v.iter())) }
+pub fn drop_u32(x: u32) { gdep::drop_it(x) }
+pub fn drop_noisy(x: Noisy) { gdep::drop_it(x) }
+pub fn put_logger(l: &Logger, d: Box<dyn Debug>) { gdep::put_all(l, d) }
+",
+        ),
+        (
+            "gdep",
+            package("gdep"),
+            r"pub fn first_clone<T: Clone>(x: &T) -> T { x.clone() }
+pub fn first_clone_via<T: Clone>(x: &T) -> T { first_clone(x) }
+pub fn count_items<I: IntoIterator>(i: I) -> usize { i.into_iter().count() }
+pub fn drop_it<T>(x: T) { drop(x) }
+pub trait Sink<D> { fn put(&self, d: &D); }
+pub fn put_all<T: Sink<Box<dyn std::fmt::Debug>>>(s: &T, d: Box<dyn std::fmt::Debug>) { s.put(&d) }
+",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        fs::write(root.join(dir).join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join(dir).join("src/lib.rs"), lib).unwrap();
+    }
+    let ws = root.join("ws");
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n").unwrap();
+    let check = |mode: &str, args: &[&str]| {
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", mode, "--workspace", "--format", "json"])
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .args(args)
+            .output()
+            .expect("run cargo-heapguard check");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "`check --mode {mode}` runs:\n{stderr}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["crates"][0]["functions"].as_array().unwrap().clone()
+    };
+    let entry = |functions: &[serde_json::Value], key: &str| {
+        functions
+            .iter()
+            .find(|f| f["key"] == key)
+            .cloned()
+            .unwrap_or_else(|| panic!("no `{key}` in {functions:?}"))
+    };
+
+    for mode in ["cached", "deep"] {
+        let functions = check(mode, &[]);
+        for (key, allocation_free) in [
+            ("clone_u32", true),
+            ("clone_string", false),
+            ("count_array", true),
+            ("count_cloning", false),
+            ("drop_u32", true),
+            ("drop_noisy", false),
+        ] {
+            let f = entry(&functions, key);
+            assert!(
+                f["allocation_free"] == allocation_free && f["effects"]["incomplete"] == false,
+                "{mode}: `{key}` is complete, allocation-free: {allocation_free}: {f}"
+            );
+        }
+        let clone_string = entry(&functions, "clone_string");
+        assert_eq!(
+            clone_string["primary_witness"].as_array().unwrap()[..3],
+            [
+                "clone_string",
+                "gdep::first_clone::<std::string::String>",
+                "<std::string::String as std::clone::Clone>::clone"
+            ],
+            "{mode}: {clone_string}"
+        );
+        // The summary of `first_clone_via` keeps the frame of its callee on the path.
+        let via = entry(&functions, "clone_string_via");
+        let frames = via["primary_witness"].as_array().unwrap();
+        assert!(
+            frames[2]
+                .as_str()
+                .is_some_and(|frame| frame.starts_with("gdep::first_clone::<"))
+                && frames[3] == "<std::string::String as std::clone::Clone>::clone",
+            "{mode}: {via}"
+        );
+        let put_logger = entry(&functions, "put_logger");
+        if mode == "cached" {
+            assert_eq!(
+                put_logger["unknown_witness"]["condition"],
+                "condition that the call cannot instantiate",
+                "the summary holds no type for `<T as Sink<Box<dyn Debug>>>::put`: {put_logger}"
+            );
+        } else {
+            assert_eq!(
+                put_logger["allocation_free"], true,
+                "deep walks the instance: {put_logger}"
+            );
+        }
+    }
+
+    // `count_items` has two conditions: past the limit it is unknown, so its summary changes.
+    let functions = check("cached", &["--max-conditions", "1"]);
+    let count_array = entry(&functions, "count_array");
+    assert_eq!(
+        count_array["unknown_witness"]["condition"], "condition limit reached",
+        "the dependency is summarized again under the limit: {count_array}"
+    );
+}
