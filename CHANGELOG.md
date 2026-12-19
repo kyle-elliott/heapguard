@@ -115,6 +115,14 @@
   `PANIC`.
 - No allocation verdict of ten crates of the corpus changes, nor any `incomplete` or condition;
   their effects gain these flags.
+- A `match` on a local, and the `?` of it, take the arm of the variant that the local holds, so an
+  error that a local holds until a `match` or `?` returns it is cold: serde_json's
+  `let value = match peek { .. _ => Err(self.peek_invalid_type(..)) }; match value { Ok(value) =>
+  Ok(value), Err(err) => Err(self.fix_position(err)) }` made its error a hot allocation once the
+  `#[cold]` of `peek_invalid_type` no longer counted. A local that a mutable borrow or a raw
+  pointer exposes is not followed, also not into the value that a function returns:
+  `let slot = &mut value; *slot = Ok(..); value` made the `Err` that `value` held before cold
+  (#99).
 
 ## 0.3.0 (2026-12-19)
 

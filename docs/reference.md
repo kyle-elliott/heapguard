@@ -25,7 +25,10 @@ A **cold** effect runs only on the way to a panic, an abort or an `Err` return: 
 Err(format!(..))` (in an `async fn` too), the error a `?` returns, `Poll::Ready(Err(..))` of a
 `Future::poll`, the closures of `ok_or_else`/`map_err` (a local closure that only cold calls reach
 is cold as a whole, its own diagnostics included), the message of a `panic!`, the handling of a
-failed allocation (`handle_alloc_error`, the `Err` of `try_reserve`). This holds in every crate,
+failed allocation (`handle_alloc_error`, the `Err` of `try_reserve`), an error that a local holds
+until a `match` or `?` returns it (`let r = .. Err(make_error()) ..; match r { Ok(v) => Ok(v),
+Err(e) => Err(wrap(e)) }`: a `match` on a local takes only the arm of the variant that it holds,
+unless a mutable borrow or a raw pointer of the local may change it). This holds in every crate,
 the standard library and the dependencies included.
 
 The workspace can mark more paths cold: a call that only a `core::hint::cold_path()` of a
