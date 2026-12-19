@@ -7,6 +7,7 @@ members = [
     "crates/heapguard-lint",
     "crates/heapguard-cli",
     "crates/heapguard-driver",
+    "xtask",
 ]
 resolver = "2"
 

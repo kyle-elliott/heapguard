@@ -18,6 +18,29 @@ run = [
   'cargo clippy --workspace --all-targets -- -D warnings',
 ]
 
+# The corpus regression check (CONTRIBUTING.md): downloads crates and takes long, so it is not part
+# of `ci`. `corpus-run -- --dir <dir> <label> [--heapguard <cargo-heapguard>] ...` analyzes the
+# corpus of `xtask/corpus.toml`; `corpus-compare -- --dir <dir> <before> <after>` compares two runs.
+# They build the task in release mode: a comparison reads about a gigabyte of reports.
+[tasks.corpus-run]
+description = "Analyze the corpus of xtask/corpus.toml with a build of HeapGuard"
+shell = "sh -c"
+env = { RUSTUP_TOOLCHAIN = false }
+run = 'cargo run --quiet --release -p xtask -- corpus-run'
+
+[tasks.corpus-compare]
+description = "Compare two runs of the corpus"
+shell = "sh -c"
+env = { RUSTUP_TOOLCHAIN = false }
+run = 'cargo run --quiet --release -p xtask -- corpus-compare'
+
+# `release-prep <version> [--date YYYY-MM-DD]` (CONTRIBUTING.md).
+[tasks.release-prep]
+description = "Bump the version everywhere and turn ## Unreleased into the release section"
+shell = "sh -c"
+env = { RUSTUP_TOOLCHAIN = false }
+run = 'cargo run --quiet -p xtask -- release-prep'
+
 # Every check before a merge.
 [tasks.ci]
 description = "Every check"

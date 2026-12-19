@@ -77,9 +77,18 @@ An array in rank order (most allocation sites first):
 of the other. Their changes are in neither list; a crate that only one report holds has all of its
 functions unpaired. Each entry of `regressions` and `improvements` is `{"crate_name", "function",
 "kind", "sites_before", "sites_after", "primary_witness", "conditions_added",
-"conditions_removed"}`, where `crate_name` is the crate as the tables name it (`shared (a1)`,
-`p (bin)`), `function` the `key` of the newer report, and the condition lists hold the `text` of
-the conditions that the function gained and lost (absent when empty). A function gets the first
+"conditions_removed", "verdict_before", "verdict_after", "change_witness"}`, where `crate_name` is
+the crate as the tables name it (`shared (a1)`, `p (bin)`), `function` the `key` and
+`primary_witness` the witness of the newer report, and the condition lists hold the `text` of the
+conditions that the function gained and lost (absent when empty). `verdict_before` and
+`verdict_after` say what each report says of the function: `allocation_free`,
+`allocation_free_if_conditions` (allocation-free under its conditions), `allocating`
+(`effects.may` allocates or reallocates, complete or not) or `incomplete` (no allocation, but an
+unknown call). `change_witness` holds the frames of the witness of the change, of the newer report
+for a regression and of the older one for an improvement: its `unknown_witness` for
+`became_unknown` and `became_complete`, the `witness` of the first condition in
+`conditions_added` for `gained_conditions` and in `conditions_removed` for `lost_conditions`, and
+its `primary_witness` for the other kinds. A function gets the first
 `kind` of this table that applies, so a regression wins over an improvement.
 `--fail-on-regression` exits 1 when `regressions` is not empty.
 

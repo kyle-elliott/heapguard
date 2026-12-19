@@ -1,7 +1,9 @@
 //! The tests of the comparison of two workspace reports.
 
 use super::*;
-use crate::{ExprReportEntry, LintCategory, ProjectedDiagnostic, ReportCondition, TargetKind};
+use crate::{
+    ExprReportEntry, LintCategory, ProjectedDiagnostic, ReportCondition, TargetKind, UnknownWitness,
+};
 use heapguard_analysis::SourceSpan;
 use heapguard_models::{EffectSummary, ExtendedEffects, HeapEffects};
 
@@ -345,4 +347,91 @@ fn diff_reports_classifies_changes_of_completeness_and_conditions() {
         ),
         "{rendered}"
     );
+}
+
+#[test]
+fn diff_entries_give_the_verdicts_and_the_witness_of_the_change() {
+    type V = FunctionVerdict;
+    type VerdictRow = (&'static str, Side, Side, (V, V), &'static str);
+    let free = EffectSummary::bottom();
+    let alloc = EffectSummary::definite(HeapEffects::ALLOCATE);
+    let alloc_unknown = alloc.join(EffectSummary::unknown());
+    // The function `f` with its witnesses named after the report, `before` or `after`.
+    let report_of = |side: &str, (effects, sites, conditions): Side| {
+        let mut f = function("f", effects, conditions);
+        f.primary_witness = Some(vec![format!("{side} primary")]);
+        f.unknown_witness = effects.incomplete.then(|| UnknownWitness {
+            frames: vec![format!("{side} unknown")],
+            locations: vec![None],
+            condition: "unresolved dynamic dispatch".into(),
+        });
+        for condition in &mut f.conditions {
+            condition.witness = vec![format!("{side} {}", condition.text)];
+        }
+        report(&[("demo", vec![(f, sites)])])
+    };
+    // (name, before, after, the verdicts before and after, the witness of the change)
+    let rows: [VerdictRow; 6] = [
+        (
+            "becomes allocating",
+            (free, 0, &[]),
+            (alloc, 1, &[]),
+            (V::AllocationFree, V::Allocating),
+            "after primary",
+        ),
+        (
+            "becomes complete",
+            (alloc_unknown, 1, &[]),
+            (alloc, 1, &[]),
+            (V::Allocating, V::Allocating),
+            "before unknown",
+        ),
+        (
+            "becomes incomplete",
+            (free, 0, &[]),
+            (EffectSummary::unknown(), 0, &[]),
+            (V::AllocationFree, V::Incomplete),
+            "after unknown",
+        ),
+        (
+            "gains a condition",
+            (free, 0, &["A"]),
+            (free, 0, &["A", "B"]),
+            (V::AllocationFreeIfConditions, V::AllocationFreeIfConditions),
+            "after B",
+        ),
+        (
+            "loses a condition",
+            (alloc, 1, &["A", "B"]),
+            (alloc, 1, &["B"]),
+            (V::Allocating, V::Allocating),
+            "before A",
+        ),
+        (
+            "loses its only condition",
+            (free, 0, &["A"]),
+            (free, 0, &[]),
+            (V::AllocationFreeIfConditions, V::AllocationFree),
+            "before primary",
+        ),
+    ];
+    for (name, before, after, verdicts, witness) in rows {
+        let d = diff_reports(&report_of("before", before), &report_of("after", after)).unwrap();
+        let changes: Vec<_> = d
+            .regressions
+            .iter()
+            .chain(&d.improvements)
+            .map(|e| {
+                (
+                    (e.verdict_before, e.verdict_after),
+                    e.change_witness.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [(verdicts, Some(vec![witness.to_owned()]))],
+            "{name}"
+        );
+    }
 }

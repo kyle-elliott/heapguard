@@ -132,6 +132,30 @@ impl FunctionDiffKind {
         }
     }
 
+    /// The frames of the witness that shows `change`, of this kind: of its candidate for a
+    /// regression and of its baseline for an improvement; the `unknown_witness` for a change of
+    /// completeness, the witness of the first condition that it gained or lost for a change of
+    /// conditions, and the `primary_witness` otherwise.
+    fn witness(self, change: &FunctionChange<'_>) -> Option<Vec<String>> {
+        let side = if self.is_regression() {
+            change.after
+        } else {
+            change.before
+        };
+        let condition = match self {
+            Self::BecameUnknown | Self::BecameComplete => {
+                return side.unknown_witness.as_ref().map(|w| w.frames.clone());
+            }
+            Self::GainedConditions => change.conditions_added.first(),
+            Self::LostConditions => change.conditions_removed.first(),
+            _ => return side.primary_witness.clone(),
+        };
+        side.conditions
+            .iter()
+            .find(|c| Some(&c.text) == condition)
+            .map(|c| c.witness.clone())
+    }
+
     /// The change makes the function worse: `--fail-on-regression` fails on it.
     const fn is_regression(self) -> bool {
         matches!(
@@ -251,6 +275,52 @@ impl<'a> FunctionChange<'a> {
     }
 }
 
+/// What a report says of a function: allocation-free, allocation-free if its conditions are,
+/// allocating, or incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionVerdict {
+    /// Neither allocates nor reallocates on any path, calls nothing whose effects are unknown and
+    /// has no condition (`allocation_free`).
+    AllocationFree,
+    /// Allocation-free if its conditions neither allocate nor are incomplete: a generic function
+    /// whose instances decide.
+    AllocationFreeIfConditions,
+    /// May allocate or reallocate (`effects.may`), whether or not it also calls something whose
+    /// effects are unknown.
+    Allocating,
+    /// Allocates on no path that the analysis resolves, but calls something whose effects are
+    /// unknown (`effects.incomplete`).
+    Incomplete,
+}
+
+impl FunctionVerdict {
+    /// The verdict of the report entry `f`.
+    #[must_use]
+    pub const fn of(f: &FunctionReportEntry) -> Self {
+        if f.is_allocation_free(false) {
+            Self::AllocationFree
+        } else if f.is_allocation_free_if_conditions(false) {
+            Self::AllocationFreeIfConditions
+        } else if f.effects.may.allocates_or_reallocates() {
+            Self::Allocating
+        } else {
+            Self::Incomplete
+        }
+    }
+
+    /// The words that a table shows.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AllocationFree => "allocation-free",
+            Self::AllocationFreeIfConditions => "free if conditions",
+            Self::Allocating => "allocating",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
 /// Per-function regression or improvement entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionDiff {
@@ -272,6 +342,15 @@ pub struct FunctionDiff {
     /// The conditions that the function had before and does not have after.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions_removed: Vec<String>,
+    /// The verdict of the older report.
+    pub verdict_before: FunctionVerdict,
+    /// The verdict of the newer report.
+    pub verdict_after: FunctionVerdict,
+    /// The frames of the witness that shows the change: of the newer report for a regression and
+    /// of the older one for an improvement; its `unknown_witness` for `became_unknown` and
+    /// `became_complete`, the witness of its first added (removed) condition for
+    /// `gained_conditions` (`lost_conditions`), its `primary_witness` for the other kinds.
+    pub change_witness: Option<Vec<String>>,
 }
 
 /// Complete diff between a baseline and candidate `WorkspaceReport`.
@@ -511,6 +590,9 @@ pub fn diff_reports(
                     sites_before: change.sites_before,
                     sites_after: change.sites_after,
                     primary_witness: af.primary_witness.clone(),
+                    verdict_before: FunctionVerdict::of(bf),
+                    verdict_after: FunctionVerdict::of(af),
+                    change_witness: kind.witness(&change),
                     conditions_added: change.conditions_added,
                     conditions_removed: change.conditions_removed,
                 };
