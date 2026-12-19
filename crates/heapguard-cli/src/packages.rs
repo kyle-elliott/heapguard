@@ -8,13 +8,16 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The subdirectory of HeapGuard's target directory that `--mode fast` and `--mode cached` build
-/// in ([`AnalysisMode::target_subdir`](crate::AnalysisMode::target_subdir)).
+/// The subdirectory of HeapGuard's target directory that `--mode fast` builds in
+/// ([`AnalysisMode::target_subdir`](crate::AnalysisMode::target_subdir)).
 pub(crate) const STD_TARGET_SUBDIR: &str = "std";
+/// The subdirectory of HeapGuard's target directory that `--mode cached` builds in: the driver
+/// compiles every crate there, and each dependency keeps its summaries beside its artifacts.
+pub(crate) const CACHED_TARGET_SUBDIR: &str = "cached";
 /// The subdirectory of HeapGuard's target directory that `--mode deep` builds in.
 pub(crate) const DEEP_TARGET_SUBDIR: &str = "deep";
 /// The subdirectory of each mode, all of which hold fingerprints of the workspace members.
-const TARGET_SUBDIRS: [&str; 2] = [STD_TARGET_SUBDIR, DEEP_TARGET_SUBDIR];
+const TARGET_SUBDIRS: [&str; 3] = [STD_TARGET_SUBDIR, CACHED_TARGET_SUBDIR, DEEP_TARGET_SUBDIR];
 
 #[derive(Debug, Clone)]
 /// One package of an analysis.

@@ -51,18 +51,20 @@ the scope of an `x: T`, an `Option<T>` or a `(T, u8)`, the elements of a `Vec<T>
 that `ptr::drop_in_place` runs on `[T]` in the `Drop` of a buffer; condition
 `drop of a type parameter`), a function pointer that no immutable static table holds, foreign
 code other than the [foreign functions that use no heap](#the-analysis) (condition
-`FFI boundary`), a dependency without MIR (`--mode fast` or `cached`), or a call past the
-recursion limit. The walk follows each call chain to its end, however deep, except a polymorphic
-recursion: a function that recurs with ever larger generic arguments (`f::<T>` calling
-`f::<Vec<T>>`), which `cargo check` accepts and a build rejects. It enters no instance of a
-function that recurs on the chain with larger generic arguments than at each instance before more
-often than `--max-recursion` (32 by default; `max_recursion` in `heapguard.toml`); a recursion
-down a type (`<Wrap<T> as Walk>::walk` calling `T::walk`) never reaches it. A local instance that
-only such calls reach (`f::<Vec<Vec<u8>>>` past the limit) is not walked: its own entry is unknown
-too, with the condition `polymorphic recursion limit reached`. A drop of a type that needs none
-under the bounds of the generic body or of its caller (`T` or `[T]` with `T: Copy`) has no effect,
-and a value that only borrows, guards or weakly points to a `T` (`&T`, `MutexGuard<'_, T>`,
-`Weak<T>`, `PhantomData<T>`) drops none. An incomplete function also carries
+`FFI boundary`), a function of a dependency without MIR in `--mode fast` (condition
+`opaque external call`; `--mode cached` reads the summary of the dependency, in which the calls of
+a generic function through its type parameters stay unknown), or a call past the recursion limit.
+The walk follows each call chain to its end, however deep, except a polymorphic recursion: a
+function that recurs with ever larger generic arguments (`f::<T>` calling `f::<Vec<T>>`), which
+`cargo check` accepts and a build rejects. It enters no instance of a function that recurs on the
+chain with larger generic arguments than at each instance before more often than
+`--max-recursion` (32 by default; `max_recursion` in `heapguard.toml`); a recursion down a type
+(`<Wrap<T> as Walk>::walk` calling `T::walk`) never reaches it. A local instance that only such
+calls reach (`f::<Vec<Vec<u8>>>` past the limit) is not walked: its own entry is unknown too, with
+the condition `polymorphic recursion limit reached`. A drop of a type that needs none under the
+bounds of the generic body or of its caller (`T` or `[T]` with `T: Copy`) has no effect, and a
+value that only borrows, guards or weakly points to a `T` (`&T`, `MutexGuard<'_, T>`, `Weak<T>`,
+`PhantomData<T>`) drops none. An incomplete function also carries
 `unknown_witness` in the JSON report: the frames and locations of the shortest path to a call whose
 effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`): a hot unknown
 before a cold one, and a drop of a type parameter after every other unknown that is as hot, however
@@ -101,7 +103,10 @@ owner) has `"unresolved"`: no instance resolves the call.
 
 Witnesses in the JSON report (`witness_locations`, `primary_witness_locations`) and in the effect
 cards of failed assertions give the source location (`file:line:col`) of each frame: where it calls
-the next one, also in the frames of another workspace crate that a summary cache brings in. Frames
+the next one, also in the frames that the summary of another crate brings in. Those frames name
+the items of that crate as the reading crate names them, by the label of the crate and its public
+path there, else its definition path (`bytes::BytesMut::shallow_clone`, `::a::Buf::grow` beside a
+root item named `a`), while the report of a crate names its own items without the crate. Frames
 name each item of the standard library by its path in `std` (`std::sync::Condvar::notify_one`),
 also where a dependency re-exports it (`pub use std::sync::Condvar;`) and where a `no_std` crate
 reaches `std` only through a dependency; a crate that does not load `std` names them by `core` and
@@ -213,7 +218,8 @@ configuration without the rule to see them. A path names the function in every c
 name, such as each version of a dependency. `--custom-allocator` names functions as rules without
 `@` do. A rule of either option that matches no function in any analyzed crate prints a warning
 (``heapguard: warning: --assume-alloc-free `nope::f` matched no function in any analyzed crate``),
-and the JSON report counts the matches of each rule in each crate (`rule_matches`).
+and the JSON report counts the matches of each rule in each crate (`rule_matches`), with those in
+the analyses of the dependencies whose summaries the crate read.
 
 ### Closed world
 
@@ -440,9 +446,17 @@ summarizes each function bottom-up over the strongly connected components of tha
 - **Cross-crate summary caching**: per-crate summaries, keyed by the identity of each function in
   the compiler during the run (the hash of its definition path, and of its arguments for an
   instance; the same across `pub use` re-exports), let `--mode cached` resolve calls into other
-  workspace crates without `-Zalways-encode-mir`. The summary of a crate stands only for its own
-  functions, not for those of another crate of the same name. A run rewrites the caches of its
-  crates; they hold nothing that a later build of HeapGuard reads.
+  crates without `-Zalways-encode-mir`: into the workspace crates, whose caches each run rewrites,
+  and into the dependencies, each of which writes its summaries beside its build artifacts when
+  Cargo builds it, so later runs read them while Cargo keeps that build. The summary of a crate
+  stands only for its own functions, not for those of another crate of the same name. A generic
+  function has the summary of its body, whose calls through its type parameters are unknown, and the
+  summaries of the instances that its own crate analyzed. Summaries hold nothing that a later build
+  of HeapGuard reads: Cargo builds a dependency again for a new build of HeapGuard, another
+  toolchain, and other options that change a summary (`--max-recursion`, `--max-fn-targets`,
+  `--include-unwind`, `--custom-allocator`, `--assume-alloc-free`). A rule of the user
+  that matches in the analysis of a dependency counts once in `rule_matches` of each workspace
+  crate that reads its summaries, directly or through those of another dependency.
 - **Crates that share a name**: two versions of one crate (`syn` 1 and 2) name their items by
   their crate and the end of the path of its root file that tells the crates apart
   (`foo@foo1::make` for `foo1/src/lib.rs`), so a name does not change with the build of
@@ -481,13 +495,17 @@ unstable `thread::add_spawn_hook` run (libtest registers one).
 | Mode | Sees |
 | --- | --- |
 | `fast` | The MIR of each crate, the MIR that its dependencies happen to export, and the models of the standard library, in one pass |
-| `cached` (default) | The workspace crates in dependency order, each with the summaries of the workspace crates it calls |
-| `deep` | As `cached`, after a rebuild with `-Zalways-encode-mir`, so the MIR of every dependency |
+| `cached` (default) | Every crate in dependency order, each with the summaries of the crates it calls: each dependency when Cargo builds it, the workspace crates in each run |
+| `deep` | The workspace crates in dependency order, each with the summaries of the workspace crates it calls, after a rebuild with `-Zalways-encode-mir`, so the MIR of every dependency |
 
 Each mode checks the selected packages in one `cargo check`, with the features that Cargo unifies
 across them, so the analysis sees the code that `cargo check` of those packages builds. Cargo
-checks a crate after the workspace crates that it depends on, so `cached` and `deep` find their
-summaries; `--closed-world` checks the affected packages again in its rounds.
+checks a crate after the crates that it depends on, so `cached` and `deep` find their summaries;
+`--closed-world` checks the affected packages again in its rounds. In `cached` mode the driver
+compiles the dependencies too: each writes the summaries of its functions and emits no
+diagnostics. The first run analyzes every dependency once (build scripts, procedural macros and a
+standard library that `-Zbuild-std` compiles excepted); later runs analyze the workspace crates
+and the dependencies that Cargo builds again.
 
 `--target <TRIPLE>` (or `target` in `heapguard.toml`) passes the target to each `cargo check`: the
 analysis sees the `cfg` code of that target (`cfg(target_os = "windows")`,
@@ -510,7 +528,8 @@ they export.
 | `run_config.json` | The options of the last run, which the lint reads |
 | `workspace_cha.json` | The index of trait implementations of `--closed-world` |
 | `<TRIPLE>/` | The `reports/`, `cache/`, `run_config.json` and `workspace_cha.json` of the last run with `--target <TRIPLE>` |
-| `std/`, `deep/` | The build directories of the modes; Cargo builds for a `--target` (or a `build.target` of its configuration) in `<TRIPLE>/` of each |
+| `std/`, `cached/`, `deep/` | The build directories of `fast`, `cached` and `deep`; Cargo builds for a `--target` (or a `build.target` of its configuration) in `<TRIPLE>/` of each |
+| `cached/**/lib<crate>-<hash>.heapguard.json` | The summaries of each dependency, beside the metadata of its build (`lib<crate>-<hash>.rmeta`), which a rebuild replaces |
 
 `<package>` is the package of the crate, `<crate>` its crate name, and `<kind>` the kind of its
 target: `lib`, `bin`, `example`, `test` (an integration test), `bench`, or `lib_test`, `bin_test`,
@@ -528,8 +547,8 @@ The lint links to the `rustc_driver` of the nightly pinned in
 [`rust-toolchain.toml`](../rust-toolchain.toml) and loads into no other. `cargo heapguard` runs the
 toolchain of the lint library installed beside it (`heapguard_lint@<toolchain>`; override with
 `HEAPGUARD_TOOLCHAIN`) with that toolchain's own `cargo` and `rustc`, whatever a version manager
-such as mise sets in `RUSTUP_TOOLCHAIN`, and without a configured `rustc-wrapper` (sccache would
-replay cached outputs instead of running the lint).
+such as mise sets in `RUSTUP_TOOLCHAIN`, and without a configured `rustc-wrapper` or
+`rustc-workspace-wrapper` (sccache would replay cached outputs instead of running the lint).
 
 So a crate that builds with stable Rust can fail to build under `cargo heapguard`, in two ways that
 the error explains after cargo's own errors, which it shows unchanged:

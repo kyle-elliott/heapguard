@@ -1,13 +1,97 @@
 //! The names of functions, types and model frames in witnesses, interned per crate analysis: the
 //! analysis compares and stores ids, and the builders of reports, caches and diagnostics render
 //! the text of a name once, through a [`NameRenderer`].
+//!
+//! A summary of a crate names each crate by a mark ([`write_crate_mark`]) where a path shows the
+//! label of the crate: the crate that reads the summary replaces each mark by its own label of
+//! that crate ([`write_resolved_marks`]), so a frame of the summary reads as the reader's own
+//! paths do (`bytes::BytesMut::shallow_clone`, `::dep::make`, `foo@foo1::Thing`).
 
 use heapguard_models::UnresolvedReason;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::rc::Rc;
+
+/// The character that opens and closes the mark of a crate: no path holds it.
+const MARK: char = '\u{1}';
+/// The mark of the label of `std`, which a crate spells `std` or `::std` (beside a root item
+/// named `std`).
+const STD_MARK: &str = "std";
+/// The number of hexadecimal digits of the stable crate id in the mark of a crate.
+const CRATE_ID_DIGITS: usize = 16;
+
+/// A crate that a mark names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrateMark<'a> {
+    /// `std`, and the items of `core` and `alloc` that print as `std::`.
+    Std,
+    /// The crate with the stable crate id `id` and the name `name`.
+    Crate {
+        /// The stable crate id of the crate.
+        id: u64,
+        /// The name of the crate.
+        name: &'a str,
+    },
+}
+
+/// Appends the mark of `crate_mark` where a path shows the label of its crate.
+pub fn write_crate_mark(crate_mark: CrateMark<'_>, out: &mut String) {
+    out.push(MARK);
+    match crate_mark {
+        CrateMark::Std => out.push_str(STD_MARK),
+        CrateMark::Crate { id, name } => {
+            let _ = write!(out, "{id:0CRATE_ID_DIGITS$x}{name}");
+        }
+    }
+    out.push(MARK);
+}
+
+/// Appends `text` with each mark of a crate replaced by what `write_label` appends for it; a
+/// crate without a label (`write_label` returns false: the crate that reads the text, whose paths
+/// start without one) goes with the `::` after its mark.
+pub fn write_resolved_marks(
+    text: &str,
+    out: &mut String,
+    mut write_label: impl FnMut(CrateMark<'_>, &mut String) -> bool,
+) {
+    let mut rest = text;
+    while let Some(start) = rest.find(MARK) {
+        out.push_str(&rest[..start]);
+        let marked = &rest[start + MARK.len_utf8()..];
+        let Some(end) = marked.find(MARK) else {
+            out.push_str(&rest[start..]);
+            return;
+        };
+        let mark = &marked[..end];
+        rest = &marked[end + MARK.len_utf8()..];
+        let crate_mark = if mark == STD_MARK {
+            Some(CrateMark::Std)
+        } else {
+            mark.get(..CRATE_ID_DIGITS)
+                .and_then(|id| u64::from_str_radix(id, 16).ok())
+                .map(|id| CrateMark::Crate {
+                    id,
+                    name: &mark[CRATE_ID_DIGITS..],
+                })
+        };
+        match crate_mark {
+            Some(crate_mark) if !write_label(crate_mark, out) => {
+                rest = rest.strip_prefix("::").unwrap_or(rest);
+            }
+            Some(_) => {}
+            None => out.push_str(mark),
+        }
+    }
+    out.push_str(rest);
+}
+
+/// True if `text` holds the mark of a crate.
+#[must_use]
+pub fn has_crate_marks(text: &str) -> bool {
+    text.contains(MARK)
+}
 
 /// The name of a function, a type or a model frame in witnesses, interned per crate analysis.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -108,6 +192,14 @@ impl NameStore {
 pub trait CompilerNames {
     /// Appends the text of the entry `index` to `out`.
     fn write_name(&self, index: u32, out: &mut String);
+
+    /// The owned name `text` (the frame of a summary of another crate) with the marks of its
+    /// crates replaced by their labels ([`write_resolved_marks`]); `None` keeps the text, marks
+    /// included, as a summary that this crate writes passes them on.
+    fn resolve_marks(&self, text: &str) -> Option<String> {
+        let _ = text;
+        None
+    }
 }
 
 /// Renders the names of one crate analysis, each at most once.
@@ -146,7 +238,10 @@ impl<'a> NameRenderer<'a> {
         }
         let text: Rc<str> = match self.store.text(id) {
             NameText::Static(text) => Rc::from(*text),
-            NameText::Owned(text) => Rc::clone(text),
+            NameText::Owned(text) => self
+                .compiler
+                .resolve_marks(text)
+                .map_or_else(|| Rc::clone(text), Rc::from),
             &NameText::Compiler(index) => {
                 let mut out = String::new();
                 self.compiler.write_name(index, &mut out);

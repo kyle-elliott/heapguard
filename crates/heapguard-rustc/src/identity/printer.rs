@@ -14,14 +14,20 @@
 //! the test function `t` and the `main` of a binary keep their names. The methods of impls of one
 //! trait for one type under specialization, whose headers print alike, end in `#N` too: the most
 //! general impl has no mark, the others `#1`, `#2` by their depth in the specialization graph.
+//!
+//! For a summary that other crates read ([`CanonicalPrinter::exporting`]), every path prints as
+//! another crate sees it: an item of the analyzed crate by its public path in it, else its
+//! definition path, after the label of the crate; and each label as the mark of its crate
+//! ([`write_crate_mark`]), which the reading crate replaces by its own label of that crate.
 
 use super::std_spelling::StdSpelling;
 use super::{CrateNames, PublicPaths};
+use heapguard_analysis::{CrateMark, write_crate_mark};
 use heapguard_report::spell_type_text;
 use rustc_abi::ExternAbi;
 use rustc_hash::FxHashMap;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::DefId;
+use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_hir::definitions::{DefPathData, DisambiguatedDefPathData};
 use rustc_middle::ty::{self, GenericArg, GenericArgKind, GenericArgs, Ty, TyCtxt, TyKind};
 use rustc_span::hygiene::{AstPass, ExpnKind, MacroKind};
@@ -42,6 +48,10 @@ pub(crate) struct CanonicalPrinter<'tcx> {
     spelling: StdSpelling,
     /// The path of each item printed so far, without arguments.
     items: RefCell<FxHashMap<DefId, Rc<str>>>,
+    /// The path of each item printed so far for other crates ([`Self::exporting`]).
+    exported_items: RefCell<FxHashMap<DefId, Rc<str>>>,
+    /// The printer prints for a summary that other crates read now ([`Self::exporting`]).
+    exporting: Cell<bool>,
     /// In a test target, the disambiguators of the items of the test harness, by their parent and
     /// their segment without its disambiguator; found on first need.
     harness: OnceCell<HarnessItems>,
@@ -85,16 +95,38 @@ impl<'tcx> CanonicalPrinter<'tcx> {
             paths: PublicPaths::new(tcx),
             spelling: StdSpelling::new(tcx),
             items: RefCell::default(),
+            exported_items: RefCell::default(),
+            exporting: Cell::new(false),
             harness: OnceCell::new(),
             specialization_marks: RefCell::default(),
             by_definition: Cell::new(false),
         }
     }
 
+    /// The labels of the crates that the printer knows.
+    pub(crate) fn crates(&self) -> &CrateNames {
+        &self.crates
+    }
+
+    /// Runs `print` with the paths printed as another crate sees them, for a summary that other
+    /// crates read: the items of the analyzed crate by their public path in it, else their
+    /// definition path, and every crate label as the mark of its crate.
+    pub(crate) fn exporting<R>(&self, print: impl FnOnce() -> R) -> R {
+        let was = self.exporting.replace(true);
+        let printed = print();
+        self.exporting.set(was);
+        printed
+    }
+
     /// Appends the path of `def_id` without arguments (`std::ops::FnMut::call_mut`).
     pub(crate) fn write_item(&self, def_id: DefId, out: &mut String) {
         let memo = !self.by_definition.get();
-        if memo && let Some(path) = self.items.borrow().get(&def_id) {
+        let items = if self.exporting.get() {
+            &self.exported_items
+        } else {
+            &self.items
+        };
+        if memo && let Some(path) = items.borrow().get(&def_id) {
             out.push_str(path);
             return;
         }
@@ -105,7 +137,33 @@ impl<'tcx> CanonicalPrinter<'tcx> {
         }
         if memo {
             let path: Rc<str> = Rc::from(&out[from..]);
-            self.items.borrow_mut().insert(def_id, path);
+            items.borrow_mut().insert(def_id, path);
+        }
+    }
+
+    /// Appends the label of `krate`, nothing for the local crate; its mark when exporting.
+    fn write_label(&self, krate: CrateNum, out: &mut String) {
+        if self.exporting.get() {
+            let name = self.tcx.crate_name(krate);
+            let id = self.tcx.stable_crate_id(krate).as_u64();
+            write_crate_mark(
+                CrateMark::Crate {
+                    id,
+                    name: name.as_str(),
+                },
+                out,
+            );
+        } else if let Some(label) = self.crates.label(krate) {
+            out.push_str(label);
+        }
+    }
+
+    /// Appends the label of `std`; its mark when exporting.
+    fn write_std_label(&self, out: &mut String) {
+        if self.exporting.get() {
+            write_crate_mark(CrateMark::Std, out);
+        } else {
+            out.push_str(self.crates.std_label());
         }
     }
 
@@ -342,16 +400,15 @@ impl<'tcx> CanonicalPrinter<'tcx> {
         }
         let in_module = tcx.def_kind(parent) == DefKind::Mod;
         if in_module
-            && !def_id.is_local()
+            && (!def_id.is_local() || self.exporting.get())
             && !self.by_definition.get()
             && let Some((segments, hidden)) = self.paths.path(def_id)
         {
-            let label = if !hidden && self.spelling.spells_std(def_id.krate, &segments) {
-                self.crates.std_label()
+            if !hidden && self.spelling.spells_std(def_id.krate, &segments) {
+                self.write_std_label(out);
             } else {
-                self.crates.label(def_id.krate).unwrap_or_default()
-            };
-            out.push_str(label);
+                self.write_label(def_id.krate, out);
+            }
             for segment in segments {
                 out.push_str("::");
                 out.push_str(segment.as_str());
@@ -398,11 +455,9 @@ impl<'tcx> CanonicalPrinter<'tcx> {
         }
     }
 
-    /// Appends the label of the crate of `root`, nothing for the local crate.
+    /// Appends the label of the crate of `root`, nothing for the local crate unless exporting.
     fn write_crate(&self, root: DefId, out: &mut String) {
-        if let Some(label) = self.crates.label(root.krate) {
-            out.push_str(label);
-        }
+        self.write_label(root.krate, out);
     }
 
     /// Appends the name of `def_id` in its parent, and `#N` for the `N`th item of that name there

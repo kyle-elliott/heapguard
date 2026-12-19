@@ -23,10 +23,11 @@ destructor depends on a type parameter of a generic body (`drop(x)` or the end o
 `x: T`, an `Option<T>`, the elements of a `Vec<T>`, `ptr::drop_in_place::<[T]>`; condition
 `drop of a type parameter`; none when the bounds make `T: Copy`), a function pointer that no
 immutable static table holds (or a table of more than `--max-fn-targets` functions), foreign code,
-a dependency without MIR (use `--mode deep`), or a call past `--max-recursion` (only a polymorphic
-recursion, `f::<T>` calling `f::<Vec<T>>`, reaches it: the walk follows every other call chain to
-its end; a local instance that only such calls reach has an unknown entry of its own:
-`polymorphic recursion limit reached`). An unknown effect is neither allocation-free nor
+a function of a dependency without MIR in `--mode fast` or, in `--mode cached`, a generic function
+of a dependency through its type parameters (use `--mode deep`), or a call past `--max-recursion`
+(only a polymorphic recursion, `f::<T>` calling `f::<Vec<T>>`, reaches it: the walk follows every
+other call chain to its end; a local instance that only such calls reach has an unknown entry of
+its own: `polymorphic recursion limit reached`). An unknown effect is neither allocation-free nor
 allocating. Gates fail on it. `--no-unknown` hides unknown diagnostics from the report and from
 `--deny-alloc`; it removes no unknown from a function.
 
@@ -95,7 +96,8 @@ trusts the drop of every owner without checking it.
   profile (also `opt-level` of dependencies in `[profile.*.package."*"]`) changes which calls the
   MIR holds.
 - The features of the run: test-only features in the dependency graph bring test-support code in.
-- The mode: `fast` and `cached` see less of the dependencies than `deep`.
+- The mode: `fast` sees only the MIR that the dependencies export, `cached` their summaries (a
+  generic function stays unknown through its type parameters), `deep` all of their MIR.
 - The version of heapguard: `cargo heapguard --version` names the commit. A `diff` of reports of
   two versions mixes changes of the analysis into changes of the code; produce both with one
   version.

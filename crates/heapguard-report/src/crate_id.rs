@@ -4,6 +4,18 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The end of the name of the summary cache of a crate, after its stable crate id
+/// ([`CrateId::cache_file_name`]).
+const CACHE_FILE_SUFFIX: &str = ".cache.json";
+
+/// The stable crate id in the name of a summary cache of [`CrateId::cache_file_name`].
+pub(crate) fn cache_file_crate_id(file_name: &str) -> Option<u64> {
+    let (_, id) = file_name
+        .strip_suffix(CACHE_FILE_SUFFIX)?
+        .rsplit_once('.')?;
+    u64::from_str_radix(id, 16).ok()
+}
+
 /// The kind of the target of a package that a crate compiles, as Cargo names targets, with the
 /// unit tests of a library, a binary or an example: `cargo check --tests` compiles their test
 /// harness beside them. Crates of two kinds may share a name: the library and the binary of
@@ -105,7 +117,7 @@ impl CrateId<'_> {
     /// code that runs, and each crate reads the cache of the compilation that it links to.
     pub(crate) fn cache_file_name(self, stable_crate_id: u64) -> String {
         format!(
-            "{}.{}.{}.{stable_crate_id:016x}.cache.json",
+            "{}.{}.{}.{stable_crate_id:016x}{CACHE_FILE_SUFFIX}",
             self.package,
             self.crate_name,
             self.target_kind.name()

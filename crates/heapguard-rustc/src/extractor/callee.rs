@@ -226,21 +226,19 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let Summaries::Instance { specialized } = summaries else {
             return None;
         };
-        if self.cached_summaries.is_empty() {
-            return None;
-        }
         let def_id = callee.instance.def_id();
+        let item = item_id(self.tcx, def_id);
+        let crate_summaries = &self.summaries.of_crate(item.crate_id())?.summaries;
         let mir_available = self.tcx.is_mir_available(def_id);
         if specialized && mir_available {
             return None;
         }
-        let by_instance = self.cached_summaries.get(&callee.id).copied();
+        let by_instance = crate_summaries.get(&callee.id);
         if mir_available && callee.is_generic() {
             by_instance
         } else {
-            self.cached_summaries
-                .get(&InstanceId::of_item(item_id(self.tcx, def_id)))
-                .copied()
+            crate_summaries
+                .get(&InstanceId::of_item(item))
                 .or(by_instance)
         }
     }

@@ -4,9 +4,10 @@
 //! (`hashbrown@std`), and from an item at the root of the analyzed crate by a leading `::`
 //! (`::dep`).
 
+use heapguard_analysis::CrateMark;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::ItemKind;
-use rustc_hir::def_id::CrateNum;
+use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{FileName, RemapPathScopeComponents, Symbol, sym};
 use smallvec::SmallVec;
@@ -23,6 +24,9 @@ pub(crate) struct CrateNames {
     labels: FxHashMap<CrateNum, Box<str>>,
     /// The loaded crates of each name, the local one excluded.
     by_name: FxHashMap<Symbol, SmallVec<[CrateNum; 2]>>,
+    /// Each crate, the local one included, by its stable crate id, which the marks of the
+    /// summaries of other crates name it by.
+    by_stable_id: FxHashMap<u64, CrateNum>,
     /// The label of the items of `std`, and of those of `core` and `alloc` that print as `std::`,
     /// whether or not `std` is loaded: `std`, or `::std` beside a root item named `std`.
     std_label: &'static str,
@@ -32,11 +36,14 @@ impl CrateNames {
     /// The labels of the crates that `tcx` loads.
     pub(crate) fn new(tcx: TyCtxt<'_>) -> Self {
         let mut by_name: FxHashMap<Symbol, SmallVec<[CrateNum; 2]>> = FxHashMap::default();
+        let mut by_stable_id = FxHashMap::default();
+        by_stable_id.insert(tcx.stable_crate_id(LOCAL_CRATE).as_u64(), LOCAL_CRATE);
         for &krate in tcx.crates(()) {
             by_name
                 .entry(tcx.crate_name(krate))
                 .or_default()
                 .push(krate);
+            by_stable_id.insert(tcx.stable_crate_id(krate).as_u64(), krate);
         }
         let shadowed = root_item_names(tcx);
         let mut labels = FxHashMap::default();
@@ -62,8 +69,26 @@ impl CrateNames {
         Self {
             labels,
             by_name,
+            by_stable_id,
             std_label,
         }
+    }
+
+    /// Appends the label of the crate of `crate_mark` in a frame of the summary of another crate:
+    /// the label of that crate here, its name for a crate that this crate does not load; false
+    /// for the local crate, whose paths start without one.
+    pub(crate) fn write_mark_label(&self, crate_mark: CrateMark<'_>, out: &mut String) -> bool {
+        match crate_mark {
+            CrateMark::Std => out.push_str(self.std_label),
+            CrateMark::Crate { id, name } => match self.by_stable_id.get(&id) {
+                Some(&krate) => match self.label(krate) {
+                    Some(label) => out.push_str(label),
+                    None => return false,
+                },
+                None => out.push_str(name),
+            },
+        }
+        true
     }
 
     /// The label of the items of `std` and of the items of `core` and `alloc` that print as

@@ -12,6 +12,15 @@ use std::process::Command;
 /// The extension of a target specification file, which `--target` takes in place of a triple.
 const TARGET_SPEC_EXTENSION: &str = "json";
 
+/// The crates that cargo compiles with the lint in the Dylint driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LintedCrates {
+    /// The workspace members (`RUSTC_WORKSPACE_WRAPPER`).
+    Members,
+    /// Every crate, the dependencies included (`RUSTC_WRAPPER`), which write their summaries.
+    All,
+}
+
 /// The toolchain and the Dylint parts of an analysis.
 pub(crate) struct RuntimeEnv {
     /// The full name of the nightly toolchain.
@@ -26,11 +35,11 @@ pub(crate) struct RuntimeEnv {
 
 impl RuntimeEnv {
     /// The `cargo` of the toolchain, with the environment that runs the lint library in the Dylint
-    /// driver for each crate that it compiles. The toolchain's own cargo and rustc: a
+    /// driver for the `linted` crates that it compiles. The toolchain's own cargo and rustc: a
     /// version-manager shim (mise, proxies with a pinned `RUSTUP_TOOLCHAIN`) would otherwise
     /// compile with another toolchain the lint cannot load into. The legacy `HEAPGUARD_*`
     /// variables are cleared, so ambient ones cannot leak into the run.
-    pub(crate) fn cargo_with_lint(&self) -> Result<Command> {
+    pub(crate) fn cargo_with_lint(&self, linted: LintedCrates) -> Result<Command> {
         let mut cmd = Command::new(self.toolchain_bin.join("cargo"));
         // The driver links to the toolchain's `rustc_driver` library: Windows finds it on `PATH`
         // (the toolchain's `bin`), Linux and macOS on the dynamic library path (the toolchain's
@@ -51,13 +60,19 @@ impl RuntimeEnv {
             cmd.env(var, prepend(var, toolchain.join("lib"))?);
         }
         let dylint_libs = serde_json::to_string(&[self.lint_lib_path.to_string_lossy().as_ref()])?;
-        // An empty `RUSTC_WRAPPER` overrides a configured `build.rustc-wrapper`: a caching wrapper
-        // (sccache) would replay cached outputs without running the lint and writing its reports.
+        // The driver replaces a configured `build.rustc-wrapper` and
+        // `build.rustc-workspace-wrapper`, and an empty variable overrides the other: a caching
+        // wrapper (sccache) would replay cached outputs without running the lint and writing its
+        // reports and summaries.
+        let (wrapper, workspace_wrapper) = match linted {
+            LintedCrates::Members => (Path::new(""), self.driver_path.as_path()),
+            LintedCrates::All => (self.driver_path.as_path(), Path::new("")),
+        };
         cmd.env("RUSTC", self.toolchain_bin.join("rustc"))
-            .env("RUSTC_WRAPPER", "")
+            .env("RUSTC_WRAPPER", wrapper)
+            .env("RUSTC_WORKSPACE_WRAPPER", workspace_wrapper)
             .env("RUSTUP_TOOLCHAIN", &self.toolchain)
-            .env("DYLINT_LIBS", dylint_libs)
-            .env("RUSTC_WORKSPACE_WRAPPER", &self.driver_path);
+            .env("DYLINT_LIBS", dylint_libs);
         for var in LEGACY_ENV_VARS {
             cmd.env_remove(var);
         }

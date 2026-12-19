@@ -17,21 +17,24 @@ extern crate rustc_session;
 extern crate rustc_span;
 
 mod crate_id;
+mod dependency;
 
 use crate_id::{local_package, local_target_kind};
-use heapguard_analysis::{IncompleteReason, NodeId};
+use dependency::DependencyPass;
+use heapguard_analysis::{IncompleteReason, NameRenderer, NodeId};
 use heapguard_report::{
     CrateId, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
-    ProjectedDiagnostic, ReportNodes, SELF_CHECK_ENV, WorkspaceChaIndex, checks_through_instances,
-    holds_through_instances, project_site, project_unknown_site, select_diagnostic_sites,
+    ProjectedDiagnostic, ReportNodes, SELF_CHECK_ENV, SUMMARY_OPTIONS_ENV, WorkspaceChaIndex,
+    checks_through_instances, holds_through_instances, project_site, project_unknown_site,
+    select_diagnostic_sites,
 };
-use heapguard_rustc::{CrateAnalysis, ExtractorConfig, project_to_user_span};
+use heapguard_rustc::{CrateAnalysis, ExtractorConfig, SummarySources, project_to_user_span};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{Expr, HirId, def_id::LocalDefId};
 use rustc_lint::{LateContext, LateLintPass, Lint, LintStore};
 use rustc_session::Session;
-use rustc_span::{BytePos, Span};
+use rustc_span::{BytePos, Span, Symbol};
 use std::path::PathBuf;
 
 dylint_linting::declare_lint! {
@@ -109,9 +112,28 @@ dylint_linting::impl_lint_pass!(HeapGuardPass => [
     reason = "Dylint's driver of the same toolchain calls it with the Rust ABI"
 )]
 pub fn register_lints(sess: &Session, lint_store: &mut LintStore) {
-    dylint_linting::init_config(sess);
     lint_store.register_lints(&HeapGuardPass::lint_vec());
-    lint_store.register_late_lint_pass(Box::new(|_| Box::new(HeapGuardPass::new())));
+    // Cargo checks a crate again when a variable of its dep-info changes: a dependency that
+    // Cargo holds fresh keeps summaries made with the options of the run.
+    let summary_options = std::env::var(SUMMARY_OPTIONS_ENV).ok();
+    sess.env_depinfo.lock().insert((
+        Symbol::intern(SUMMARY_OPTIONS_ENV),
+        summary_options.as_deref().map(Symbol::intern),
+    ));
+    let mut config = LintRunConfig::of_run().unwrap_or_else(|| {
+        dylint_linting::init_config(sess);
+        dylint_linting::config_or_default(env!("CARGO_PKG_NAME"))
+    });
+    config.overlay_env();
+    if config.is_dependency() {
+        lint_store.register_late_lint_pass(Box::new(move |_| {
+            Box::new(DependencyPass::new(config.clone()))
+        }));
+    } else {
+        lint_store.register_late_lint_pass(Box::new(move |_| {
+            Box::new(HeapGuardPass::new(config.clone()))
+        }));
+    }
 }
 
 /// The user span of an expression and the local function whose body holds it: `check_expr` emits
@@ -166,10 +188,9 @@ struct HeapGuardPass {
 }
 
 impl HeapGuardPass {
-    /// The pass with the configuration of `dylint.toml` and `HEAPGUARD_CONFIG_PATH` / `HEAPGUARD_*`.
-    fn new() -> Self {
-        let mut config: LintRunConfig = dylint_linting::config_or_default(env!("CARGO_PKG_NAME"));
-        config.overlay_env();
+    /// The pass of a workspace member under the configuration of the run (`dylint.toml`,
+    /// `HEAPGUARD_CONFIG_PATH` and the legacy `HEAPGUARD_*` variables).
+    fn new(config: LintRunConfig) -> Self {
         Self {
             config,
             pending: Vec::new(),
@@ -180,38 +201,30 @@ impl HeapGuardPass {
             self_check: std::env::var_os(SELF_CHECK_ENV).map(PathBuf::from),
         }
     }
-
-    fn extractor_config(&self) -> ExtractorConfig {
-        let mut external_caches = Vec::new();
-        for path in &self.config.summary_cache_paths {
-            if let Ok(cache) = CrateSummaryCache::load_json(path) {
-                external_caches.push(cache);
-            }
-        }
-        if let Some(cache_dir) = &self.config.cache_dir {
-            external_caches.extend(CrateSummaryCache::load_dir(cache_dir));
-        }
-        let cha_index = self
-            .config
-            .cha_index_path
-            .as_ref()
-            .and_then(|p| WorkspaceChaIndex::load_json(p).ok());
-        ExtractorConfig {
-            max_recursion: self.config.max_recursion,
-            max_fn_targets: self.config.max_fn_targets,
-            include_unwind_paths: self.config.include_unwind_paths,
-            include_drops: self.config.include_drops,
-            custom_allocators: self.config.custom_allocators.clone(),
-            assume_alloc_free: self.config.assume_alloc_free.clone(),
-            external_caches,
-            cha_index,
-        }
-    }
 }
 
-impl Default for HeapGuardPass {
-    fn default() -> Self {
-        Self::new()
+/// The configuration of the analysis of the crate under compilation, a workspace member or a
+/// `dependency` ([`ExtractorConfig::dependency`]), from the configuration of the run.
+fn extractor_config(config: &LintRunConfig, dependency: bool) -> ExtractorConfig {
+    let cha_index = config
+        .cha_index_path
+        .as_ref()
+        .filter(|_| !dependency)
+        .and_then(|p| WorkspaceChaIndex::load_json(p).ok());
+    ExtractorConfig {
+        max_recursion: config.max_recursion,
+        max_fn_targets: config.max_fn_targets,
+        include_unwind_paths: config.include_unwind_paths,
+        include_drops: config.include_drops,
+        custom_allocators: config.custom_allocators.clone(),
+        assume_alloc_free: config.assume_alloc_free.clone(),
+        summaries: SummarySources {
+            cache_dir: config.cache_dir.clone(),
+            files: config.summary_cache_paths.clone(),
+            dependencies: !config.workspace_members.is_empty(),
+        },
+        dependency,
+        cha_index,
     }
 }
 
@@ -233,7 +246,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         if crate_name == "build_script_build" {
             return;
         }
-        let extractor_cfg = self.extractor_config();
+        let extractor_cfg = extractor_config(&self.config, false);
         let analysis = CrateAnalysis::analyze_crate(tcx, &extractor_cfg);
         let names = analysis.renderer();
 
@@ -373,14 +386,17 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
             self.report = Some((path, report));
         }
         if let Some(path) = cache_path {
+            // Other crates read the cache: its names print as they see them.
+            let exported = analysis.exported_names();
+            let exported = NameRenderer::new(&analysis.graph.names, &exported);
             let mut cache = CrateSummaryCache::from_analysis(
                 crate_id,
                 stable_crate_id,
                 &analysis.graph,
                 &analysis.result,
-                &names,
+                &exported,
             );
-            cache.trait_impls = analysis.local_trait_impls(&names);
+            cache.trait_impls = analysis.local_trait_impls(&exported);
             cache
                 .unresolved_virtual_methods
                 .clone_from(&analysis.unresolved_virtual_methods);
@@ -729,14 +745,45 @@ warning: 4 warnings emitted
         );
 
         let cache = CrateSummaryCache::load_json(&cache_path).expect("load CrateSummaryCache");
-        let cached = |name: &str| {
+        // The cache names the items of its crate as another crate does: after the mark of the
+        // crate, which a reader replaces by its label (here, the name).
+        let as_read = |frame: &str| {
+            let mut out = String::new();
+            heapguard_analysis::write_resolved_marks(frame, &mut out, |crate_mark, out| {
+                if let heapguard_analysis::CrateMark::Crate { name, .. } = crate_mark {
+                    out.push_str(name);
+                }
+                true
+            });
+            out
+        };
+        let alloc_u64 = cache
+            .summaries
+            .values()
+            .find(|summary| {
+                summary
+                    .witness_frames
+                    .first()
+                    .is_some_and(|f| as_read(f) == "sample::alloc_u64")
+            })
+            .expect("a summary whose witness starts at `sample::alloc_u64`");
+        assert!(alloc_u64.effects.may_allocate());
+        // `free_fn` alone has no heap effect: the summaries agree with the report.
+        let without_effects: Vec<&str> = report
+            .functions
+            .iter()
+            .filter(|f| f.effects.is_allocation_free())
+            .map(|f| f.key.as_str())
+            .collect();
+        assert_eq!(without_effects, ["free_fn"]);
+        assert_eq!(
             cache
                 .summaries
                 .values()
-                .find(|summary| summary.name == name)
-                .unwrap_or_else(|| panic!("no summary of `{name}` in the cache"))
-        };
-        assert!(cached("alloc_u64").effects.may_allocate());
-        assert!(cached("free_fn").effects.is_allocation_free());
+                .filter(|summary| summary.effects.is_allocation_free())
+                .count(),
+            1,
+            "the summary of `free_fn` is the one without heap effects"
+        );
     }
 }

@@ -1,9 +1,9 @@
 //! The summary cache of a crate, which the cross-crate modes read and write, and the workspace
 //! index of trait implementations of `--closed-world`.
 
-use super::{normalize_path_text, parse_location, witness_entries};
+use super::{RuleMatches, normalize_path_text, parse_location, witness_entries};
 use crate::config::SCHEMA_VERSION;
-use crate::crate_id::CrateId;
+use crate::crate_id::{CrateId, cache_file_crate_id};
 use crate::json;
 use heapguard_analysis::{
     AnalysisResult, CallGraph, FrameName, IncompleteReason, InstanceId, ItemId, NameRenderer,
@@ -13,7 +13,8 @@ use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// The most impls of one trait method over which [`WorkspaceChaIndex::closes`] closes a call:
 /// each impl joins the call graph of the crate under analysis as a target of every call of the
@@ -46,6 +47,12 @@ pub struct CrateSummaryCache {
     /// closes one of them ([`WorkspaceChaIndex::closes`]).
     #[serde(default)]
     pub unresolved_virtual_methods: Vec<UnresolvedTraitMethod>,
+    /// The matches of the rules of the user in the analyses that the summaries of a dependency
+    /// rest on, by the stable crate id of each analyzed crate: the dependency and the dependencies
+    /// whose summaries it read. A crate that reads summaries counts each analyzed crate once (the
+    /// report of a workspace member counts its own matches).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rule_matches: BTreeMap<u64, Vec<RuleMatches>>,
 }
 
 /// A trait method of a call that a crate leaves unresolved, with the path that the patterns of
@@ -230,8 +237,6 @@ fn path_matches_segment(path: &str, needle: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// The summary of one function of another crate, as a cache holds it.
 pub struct CachedFunctionSummary {
-    /// The name of the function in diagnostics.
-    pub name: String,
     /// The heap effects of the function.
     pub effects: EffectSummary,
     /// `effects` outside cold paths (`None` in caches that predate it: all hot).
@@ -288,11 +293,10 @@ impl CachedUnknown {
 }
 
 impl CachedFunctionSummary {
-    /// The cached summary of the function `name` with the summary `sum`, whose witnesses are in
+    /// The cached summary of a function with the summary `sum`, whose witnesses are in
     /// `witnesses` and `names` renders.
     #[must_use]
     pub fn from_node_summary(
-        name: String,
         sum: &heapguard_analysis::FunctionSummary,
         witnesses: &heapguard_analysis::WitnessStore,
         names: &NameRenderer<'_>,
@@ -325,7 +329,6 @@ impl CachedFunctionSummary {
                 }
             });
         Self {
-            name,
             effects: sum.effects,
             hot_effects: Some(sum.hot_effects),
             extended_effects: sum.extended_effects,
@@ -390,12 +393,7 @@ impl CrateSummaryCache {
                 continue;
             }
             if let Some(sum) = result.summaries.get(&node.id) {
-                let entry = CachedFunctionSummary::from_node_summary(
-                    names.name(node.name).as_ref().to_owned(),
-                    sum,
-                    &result.witnesses,
-                    names,
-                );
+                let entry = CachedFunctionSummary::from_node_summary(sum, &result.witnesses, names);
                 summaries.insert(node.instance, entry);
             }
         }
@@ -407,6 +405,7 @@ impl CrateSummaryCache {
             summaries,
             trait_impls: BTreeMap::new(),
             unresolved_virtual_methods: Vec::new(),
+            rule_matches: BTreeMap::new(),
         }
     }
 
@@ -414,6 +413,23 @@ impl CrateSummaryCache {
     #[must_use]
     pub fn load_dir(dir: &Path) -> Vec<Self> {
         json::load_dir_best_effort(dir)
+    }
+
+    /// The summary cache of each compilation of a crate in `dir`, by the stable crate id in its
+    /// file name (`<package>.<crate>.<kind>.<stable crate id>.cache.json`), without reading the
+    /// files.
+    #[must_use]
+    pub fn files_by_crate(dir: &Path) -> FxHashMap<u64, PathBuf> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return FxHashMap::default();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let crate_id = entry.file_name().to_str().and_then(cache_file_crate_id)?;
+                Some((crate_id, entry.path()))
+            })
+            .collect()
     }
 }
 

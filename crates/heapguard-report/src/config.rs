@@ -25,6 +25,13 @@ pub const CONFIG_PATH_ENV: &str = "HEAPGUARD_CONFIG_PATH";
 /// Environment variable that turns the lint pass into the self-check of `cargo heapguard doctor`:
 /// the file that receives its [`SelfCheckReport`](crate::SelfCheckReport) in place of an analysis.
 pub const SELF_CHECK_ENV: &str = "HEAPGUARD_SELF_CHECK";
+/// Environment variable that holds the options that the summaries of the dependencies depend on
+/// ([`LintRunConfig::summary_options`]). The lint records its value in the dep-info of each
+/// crate, so Cargo checks a dependency again, and the lint summarizes it again, when they change.
+pub const SUMMARY_OPTIONS_ENV: &str = "HEAPGUARD_SUMMARY_OPTIONS";
+/// The variable in which Cargo gives each compilation the directory of the manifest of its
+/// package.
+const MANIFEST_DIR_ENV: &str = "CARGO_MANIFEST_DIR";
 
 /// A legacy `HEAPGUARD_*` variable of a direct Dylint run, and how [`LintRunConfig::overlay_env`]
 /// applies its value.
@@ -215,6 +222,11 @@ pub struct LintRunConfig {
     /// root file of its crate. Cargo compiles an example as it compiles a binary, and a bench as
     /// an integration test, so only the targets of the manifest tell them apart.
     pub target_kinds: FxHashMap<PathBuf, TargetKind>,
+    /// The manifest directories of the workspace members when the run summarizes the
+    /// dependencies (`--mode cached`): the driver compiles every crate, and a crate of another
+    /// package is a dependency that writes its summaries beside its build artifacts and nothing
+    /// else ([`Self::is_dependency`]). Empty when the lint runs on the workspace members only.
+    pub workspace_members: Vec<PathBuf>,
 }
 
 impl Default for LintRunConfig {
@@ -237,6 +249,7 @@ impl Default for LintRunConfig {
             summary_cache_paths: Vec::new(),
             cha_index_path: None,
             target_kinds: FxHashMap::default(),
+            workspace_members: Vec::new(),
         }
     }
 }
@@ -265,6 +278,31 @@ impl LintRunConfig {
         )
     }
 
+    /// True if the crate under compilation is a dependency of the workspace: the run summarizes
+    /// the dependencies, and Cargo compiles the crate for a package that is no member.
+    #[must_use]
+    pub fn is_dependency(&self) -> bool {
+        !self.workspace_members.is_empty()
+            && std::env::var_os(MANIFEST_DIR_ENV)
+                .is_some_and(|dir| !self.workspace_members.iter().any(|member| *member == dir))
+    }
+
+    /// The options that a summary depends on besides the code, as the text of
+    /// [`SUMMARY_OPTIONS_ENV`]: the recursion and target limits, the unwind and drop paths, and the
+    /// rules of the user.
+    #[must_use]
+    pub fn summary_options(&self) -> String {
+        serde_json::json!({
+            "max_recursion": self.max_recursion,
+            "max_fn_targets": self.max_fn_targets,
+            "include_unwind_paths": self.include_unwind_paths,
+            "include_drops": self.include_drops,
+            "custom_allocators": self.custom_allocators,
+            "assume_alloc_free": self.assume_alloc_free,
+        })
+        .to_string()
+    }
+
     /// The diagnostic filter corresponding to `ignore_cold` and `no_unknown`.
     #[must_use]
     pub const fn filter(&self) -> DiagnosticFilter {
@@ -274,13 +312,15 @@ impl LintRunConfig {
         }
     }
 
-    /// Overlays `HEAPGUARD_CONFIG_PATH` (if set) and the [`LEGACY_ENV_VARS`] onto `self`.
+    /// The configuration that `cargo heapguard` wrote for the run (`HEAPGUARD_CONFIG_PATH`), if
+    /// any: it replaces that of `dylint.toml`, which a crate outside the workspace cannot find.
+    #[must_use]
+    pub fn of_run() -> Option<Self> {
+        Self::load_json(Path::new(&std::env::var_os(CONFIG_PATH_ENV)?)).ok()
+    }
+
+    /// Overlays the [`LEGACY_ENV_VARS`] onto `self`.
     pub fn overlay_env(&mut self) {
-        if let Some(cfg_path) = std::env::var_os(CONFIG_PATH_ENV)
-            && let Ok(loaded) = Self::load_json(Path::new(&cfg_path))
-        {
-            *self = loaded;
-        }
         for var in &ENV_VARS {
             if let Some(value) = std::env::var_os(var.name) {
                 (var.apply)(self, value);

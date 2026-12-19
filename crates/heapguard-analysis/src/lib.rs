@@ -28,7 +28,10 @@ pub use graph::{
 #[doc(inline)]
 pub use identity::{InstanceId, ItemId};
 #[doc(inline)]
-pub use names::{CompilerNames, FrameName, NameId, NameRenderer, NameStore, NameText};
+pub use names::{
+    CompilerNames, CrateMark, FrameName, NameId, NameRenderer, NameStore, NameText,
+    has_crate_marks, write_crate_mark, write_resolved_marks,
+};
 #[doc(inline)]
 pub use solver::{
     AllocationSite, AnalysisResult, FunctionSummary, SitePriority, SolverConfig, UnknownSite,

@@ -29,6 +29,7 @@ use crate::models::{ModelIndex, UserAllocators};
 use crate::rustc_util::{
     instantiate_ty, is_analyzable_body_owner, is_definition_up_to_regions, polymorphic_instance,
 };
+use crate::summaries::{CrateSummaries, SummarySources};
 use callee::Summaries;
 use chain::CallChain;
 use facts::has_alloc_free_marker;
@@ -36,15 +37,15 @@ pub(crate) use facts::safe_layout_of;
 use heapguard_analysis::{
     AnalysisResult, CallGraph, CompilerNames, EdgeId, FrameName, IncompleteReason, InstanceId,
     ItemId, LocalEffectFact, NameId, NameRenderer, NameText, NodeId, SolverConfig, WitnessFrame,
-    solve,
+    has_crate_marks, solve, write_resolved_marks,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
     EffectSummary, ModelLookup,
 };
 use heapguard_report::{
-    CachedFunctionSummary, DEFAULT_MAX_FN_TARGETS, ReportKeys, RuleMatches, TraitImplSummary,
-    UnresolvedTraitMethod, WorkspaceChaIndex,
+    DEFAULT_MAX_FN_TARGETS, ReportKeys, RuleMatches, TraitImplSummary, UnresolvedTraitMethod,
+    WorkspaceChaIndex,
 };
 use in_place::InPlaceItems;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -79,8 +80,11 @@ pub struct ExtractorConfig {
     /// The rules of `--assume-alloc-free`: functions, instances and call sites that the user
     /// trusts not to allocate.
     pub assume_alloc_free: Vec<String>,
-    /// The summary caches of other crates.
-    pub external_caches: Vec<heapguard_report::CrateSummaryCache>,
+    /// Where the summaries of other crates are.
+    pub summaries: SummarySources,
+    /// The crate is a dependency of the workspace, analyzed for its summaries alone: the walk
+    /// leaves out the inherited default methods that only the index of `--closed-world` reads.
+    pub dependency: bool,
     /// The workspace index of trait implementations of `--closed-world`.
     pub cha_index: Option<WorkspaceChaIndex>,
 }
@@ -94,7 +98,8 @@ impl Default for ExtractorConfig {
             include_drops: true,
             custom_allocators: Vec::new(),
             assume_alloc_free: Vec::new(),
-            external_caches: Vec::new(),
+            summaries: SummarySources::default(),
+            dependency: false,
             cha_index: None,
         }
     }
@@ -138,7 +143,12 @@ pub struct CrateAnalysis<'tcx> {
     inherited_default_nodes: Vec<(DefId, DefId, NodeId)>,
     /// The 1-CFA specialization of each node that a report may list and that is one.
     report_specs: FxHashMap<NodeId, SpecContext<'tcx>>,
-    /// How often each rule of `--assume-alloc-free` and `--custom-allocator` matched in the crate.
+    /// The matches of the rules of `--assume-alloc-free` and `--custom-allocator` in the analysis
+    /// of the crate and in those that the summaries it read rest on, by the stable crate id of each
+    /// analyzed crate: what the summaries of the crate as a dependency carry.
+    pub rule_matches_by_crate: BTreeMap<u64, Vec<RuleMatches>>,
+    /// How often each rule of `--assume-alloc-free` and `--custom-allocator` matched in the crate
+    /// and in the analyses that the summaries it read rest on, each analyzed crate once.
     pub rule_matches: Vec<RuleMatches>,
 }
 
@@ -191,6 +201,38 @@ impl CompilerNames for CrateAnalysis<'_> {
     fn write_name(&self, index: u32, out: &mut String) {
         PrintedNames::new(&self.name_table, &self.printer).write_name(index, out);
     }
+
+    fn resolve_marks(&self, text: &str) -> Option<String> {
+        has_crate_marks(text).then(|| {
+            let mut out = String::with_capacity(text.len());
+            write_resolved_marks(text, &mut out, |crate_mark, out| {
+                self.printer.crates().write_mark_label(crate_mark, out)
+            });
+            out
+        })
+    }
+}
+
+/// The names of a crate analysis as the summaries that other crates read show them
+/// ([`CrateAnalysis::exported_names`]): every path as another crate sees it, crate labels as the
+/// marks of their crates, and the frames of other crates' summaries as they came.
+pub struct ExportedNames<'a, 'tcx> {
+    analysis: &'a CrateAnalysis<'tcx>,
+}
+
+impl fmt::Debug for ExportedNames<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportedNames").finish_non_exhaustive()
+    }
+}
+
+impl CompilerNames for ExportedNames<'_, '_> {
+    fn write_name(&self, index: u32, out: &mut String) {
+        let analysis = self.analysis;
+        analysis.printer.exporting(|| {
+            PrintedNames::new(&analysis.name_table, &analysis.printer).write_name(index, out);
+        });
+    }
 }
 
 impl ReportKeys for CrateAnalysis<'_> {
@@ -201,14 +243,23 @@ impl ReportKeys for CrateAnalysis<'_> {
 }
 
 impl<'tcx> CrateAnalysis<'tcx> {
+    /// The names of the analysis as the summaries that other crates read show them: render a
+    /// summary cache through a [`NameRenderer`] of these, the report and the diagnostics through
+    /// [`Self::renderer`].
+    #[must_use]
+    pub fn exported_names(&self) -> ExportedNames<'_, 'tcx> {
+        ExportedNames { analysis: self }
+    }
+
     /// Run full demand-driven MIR extraction, abstract interpretation, and interprocedural
     /// SCC fixed-point solving across the entire local crate.
     #[must_use]
     pub fn analyze_crate(tcx: TyCtxt<'tcx>, config: &ExtractorConfig) -> Self {
         let crates = CrateNames::new(tcx);
         let resolver = PathResolver::new(tcx, &crates);
-        let mut extractor = MirExtractor::new(tcx, config, &resolver);
-        extractor.discover_local_crate();
+        let summaries = CrateSummaries::new(tcx, &config.summaries);
+        let mut extractor = MirExtractor::new(tcx, config, &resolver, &summaries);
+        extractor.discover_local_crate(config.dependency);
         extractor.run_worklist();
         extractor.mark_unwalked_local_nodes();
         mark_cold_only_closures(tcx, &mut extractor.graph, &extractor.local_nodes);
@@ -228,11 +279,27 @@ impl<'tcx> CrateAnalysis<'tcx> {
             })
             .collect();
         unresolved_virtual_methods.sort();
-        let rule_matches = extractor
+        let own_matches: Vec<RuleMatches> = extractor
             .assume
             .match_counts()
             .chain(extractor.allocators.match_counts())
             .collect();
+        let mut rule_matches = own_matches.clone();
+        let mut rule_matches_by_crate: BTreeMap<u64, Vec<RuleMatches>> = BTreeMap::new();
+        for (crate_id, dependency) in summaries.dependency_rule_matches() {
+            for matched in dependency {
+                if let Some(own) = rule_matches
+                    .iter_mut()
+                    .find(|own| own.flag == matched.flag && own.rule == matched.rule)
+                {
+                    own.matches += matched.matches;
+                }
+            }
+            rule_matches_by_crate.insert(crate_id, dependency.to_vec());
+        }
+        if !own_matches.is_empty() {
+            rule_matches_by_crate.insert(tcx.stable_crate_id(LOCAL_CRATE).as_u64(), own_matches);
+        }
 
         Self {
             tcx,
@@ -251,6 +318,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
             inherited_default_nodes: extractor.inherited_default_nodes,
             report_specs: extractor.report_specs,
             rule_matches,
+            rule_matches_by_crate,
         }
     }
 }
@@ -289,11 +357,11 @@ struct MirExtractor<'cfg, 'tcx> {
     allocators: UserAllocators,
     /// The functions, instances and call sites that the user trusts not to allocate.
     assume: AssumeRules,
-    /// The summaries of the caches of other crates, by the node of each function: an instance by
-    /// its own id, a function by its polymorphic body ([`InstanceId::of_item`]). The ids hold the
-    /// crate, so a summary stands only for a function of its own crate, not for one at the same
-    /// path in another crate of the same name.
-    cached_summaries: FxHashMap<InstanceId, &'cfg CachedFunctionSummary>,
+    /// The summaries of other crates, by the crate and the node of each function: an instance by
+    /// its own id, a function by its polymorphic body ([`InstanceId::of_item`]). A summary
+    /// stands only for a function of its own crate, not for one at the same path in another
+    /// crate of the same name.
+    summaries: &'cfg CrateSummaries<'tcx>,
     /// The instances of generic functions with a node that no rule describes, when there are
     /// summaries: those whose polymorphic summary is incomplete only through its type parameters
     /// are [`MirExtractor::polymorphic_body_instances`].
@@ -336,13 +404,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         tcx: TyCtxt<'tcx>,
         config: &'cfg ExtractorConfig,
         resolver: &'cfg PathResolver<'cfg, 'tcx>,
+        summaries: &'cfg CrateSummaries<'tcx>,
     ) -> Self {
-        let cached_summaries = config
-            .external_caches
-            .iter()
-            .flat_map(|cache| &cache.summaries)
-            .map(|(&id, summary)| (id, summary))
-            .collect();
         Self {
             tcx,
             models: ModelIndex::new(tcx, resolver),
@@ -350,7 +413,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             printer: CanonicalPrinter::new(tcx),
             name_table: NameTable::default(),
             assume: AssumeRules::new(config.assume_alloc_free.iter().map(String::as_str)),
-            cached_summaries,
+            summaries,
             generic_instances: Vec::new(),
             cha_index: config.cha_index.as_ref(),
             max_recursion: config.max_recursion,
@@ -376,7 +439,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
     }
 
-    fn discover_local_crate(&mut self) {
+    /// Registers the local functions and walks them, with the inherited default methods of the
+    /// local impls unless the crate is a `dependency`.
+    fn discover_local_crate(&mut self, dependency: bool) {
         for local_def_id in self.tcx.hir_body_owners() {
             let def_id = local_def_id.to_def_id();
             if !is_analyzable_body_owner(self.tcx, def_id) {
@@ -415,6 +480,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             }
         }
 
+        if dependency {
+            return;
+        }
         // Also analyze the trait default methods that the local impls inherit, so the
         // `--closed-world` workspace CHA sees them alongside overridden methods.
         for (trait_method, impl_def_id, inst, env) in discover_inherited_default_methods(self.tcx) {
@@ -449,7 +517,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                     && !node.is_polymorphic
                     && node
                         .item
-                        .and_then(|item| self.cached_summaries.get(&InstanceId::of_item(item)))
+                        .and_then(|item| {
+                            self.summaries
+                                .workspace_summary(item.crate_id(), InstanceId::of_item(item))
+                        })
                         .is_some_and(|body| {
                             body.incomplete_reason == Some(IncompleteReason::TypeParameter)
                         })
@@ -692,7 +763,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         };
         let rule = self.bodyless(&callee, summaries);
         let is_foreign = callee.is_foreign;
-        let generic = rule.is_none() && callee.is_generic() && !self.cached_summaries.is_empty();
+        let generic =
+            rule.is_none() && callee.is_generic() && self.summaries.has_workspace_summaries();
         // Never mark 1-CFA specialized clones, the nodes of a caller's facts or the instances of a
         // generic caller as local roots so `CrateReport.functions` counts each local function
         // exactly once.
