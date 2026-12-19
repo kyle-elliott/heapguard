@@ -85,6 +85,9 @@ pub(super) struct Resolved<'tcx> {
     /// without its type arguments (a function pointer, class hierarchy analysis): its conditions
     /// are unknowns of the call ([`heapguard_analysis::CallEdge::generic_target`]).
     pub(super) generic_target: bool,
+    /// The call is a `drop_in_place::<T>` of a type of the type parameters
+    /// ([`heapguard_analysis::CallEdge::drop_glue`]).
+    pub(super) drop_glue: bool,
 }
 
 impl Resolved<'_> {
@@ -99,6 +102,7 @@ impl Resolved<'_> {
             extended,
             companions: Vec::new(),
             generic_target: false,
+            drop_glue: false,
         }
     }
 
@@ -333,7 +337,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     && self.tcx.is_lang_item(callee_def_id, LangItem::DropGlue)
                     && let Some(dropped) = callee_args.types().next() =>
             {
-                self.condition_of_drop(dropped)
+                Resolved {
+                    drop_glue: true,
+                    ..self.condition_of_drop(dropped)
+                }
             }
             // `<fn(..) as FnOnce>::call_once(f, args)`: a call through the pointer `f`.
             // Clear `args` and `op` because `site.args` holds `[f, args_tuple]`, not the

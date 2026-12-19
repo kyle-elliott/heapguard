@@ -28,6 +28,9 @@ pub struct ConditionSite {
     /// Every normal execution of the function reaches the condition, so the `must` effects of
     /// its settlement are the function's.
     pub must: bool,
+    /// A path reaches the condition, a drop, through a `drop_in_place` of its type
+    /// ([`CallEdge::drop_glue`](crate::CallEdge::drop_glue)).
+    pub drop_glue: bool,
 }
 
 impl ConditionSite {
@@ -92,6 +95,7 @@ pub(super) fn offer_conditions(
             call_edges: 1,
             cold,
             must: edge.always_executed,
+            drop_glue: edge.drop_glue,
         }),
         CallTarget::Unresolved(_) => {}
         CallTarget::Direct(_) | CallTarget::Indirect(_) => {
@@ -107,6 +111,7 @@ pub(super) fn offer_conditions(
                     call_edges: site.call_edges.saturating_add(1),
                     cold: cold || site.cold,
                     must: edge.always_executed && site.must,
+                    drop_glue: site.drop_glue,
                 }));
             }
         }
@@ -120,6 +125,7 @@ pub(super) fn merge_condition_sites(sites: &mut Vec<ConditionSite>) {
     sites.dedup_by(|later, kept| {
         if later.condition == kept.condition {
             kept.must |= later.must;
+            kept.drop_glue |= later.drop_glue;
             true
         } else {
             false

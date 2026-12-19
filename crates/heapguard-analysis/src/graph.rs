@@ -155,6 +155,11 @@ pub struct CallEdge {
     /// unknowns of the call.
     #[serde(default)]
     pub generic_target: bool,
+    /// True if the call is a `drop_in_place::<T>` of a type of the type parameters: an instance
+    /// settles the condition that it reaches by the drop glue of its type in full, as the walk of
+    /// an instance does, not by the destructors that the `Drop` of a value of that type runs.
+    #[serde(default)]
+    pub drop_glue: bool,
     /// The frames of a summary of another crate between the caller and the callee: the path in
     /// the caller, a function of that crate, to the call that settles one of its conditions.
     #[serde(default)]
@@ -412,6 +417,7 @@ impl CallGraph {
             is_cold: false,
             unknowns_only: false,
             generic_target: false,
+            drop_glue: false,
             summary_frames: None,
         });
         self.outgoing[from.0 as usize].push(id);

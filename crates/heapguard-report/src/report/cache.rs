@@ -312,6 +312,10 @@ pub struct CachedConditionSite {
     /// Every normal execution of the function reaches the condition.
     #[serde(default, skip_serializing_if = "is_false")]
     pub must: bool,
+    /// A path reaches the condition, a drop, through a `drop_in_place` of its type: an instance
+    /// settles it by the drop glue of its type in full.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub drop_glue: bool,
 }
 
 /// The first frames of the path of a summary to a condition, at most
@@ -495,6 +499,7 @@ impl CachedFunctionSummary {
                     call_edges: site.call_edges as usize,
                     cold: site.cold,
                     must: site.must,
+                    drop_glue: site.drop_glue,
                 }
             })
             .collect();
