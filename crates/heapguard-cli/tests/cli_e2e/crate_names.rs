@@ -1,5 +1,6 @@
-//! Crates that share a name, such as two versions of a dependency: each keeps its own effects, and
-//! the summary of a workspace member stands only for its own crate.
+//! Crates that share a name, such as two versions of a dependency: each keeps its own effects, the
+//! summary of a workspace member stands only for its own crate, and the keys that tell their
+//! functions apart depend only on the code.
 
 use super::cli_bin;
 use std::fs;
@@ -112,6 +113,99 @@ fn cli_two_versions_of_a_crate_keep_their_own_effects() {
             order[0]
         );
     }
+}
+
+/// The keys of the functions of the crate `app` in the JSON report of `check --mode deep` of the
+/// workspace of `manifest`, sorted, with `rustflags` as `RUSTFLAGS`.
+fn app_keys(manifest: &Path, rustflags: &str) -> Vec<String> {
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "deep", "--workspace", "--format", "json"])
+        .arg("--manifest-path")
+        .arg(manifest)
+        .env("RUSTFLAGS", rustflags)
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "`check` runs with `RUSTFLAGS={rustflags}`:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON report");
+    let mut keys: Vec<String> = report["crates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|krate| krate["crate_name"] == "app")
+        .flat_map(|krate| krate["functions"].as_array().unwrap())
+        .map(|f| f["key"].as_str().unwrap().to_owned())
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// kyle-elliott/heapguard#71: the keys of a report depend only on the code, not on the
+/// `-C metadata` of the crates, which changes with the build of HeapGuard: the keys of the
+/// instances of `hold` over the `Thing` of two versions of `foo`, which print alike and differ by
+/// the hash of their crates, and those of the instances of `helper` over the closure of two
+/// instances of `each`.
+#[test]
+fn cli_keys_stay_under_another_crate_metadata() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    for (dir, version) in [("foo1", "1.0.0"), ("foo2", "2.0.0")] {
+        write_lib(
+            &root.join(dir),
+            "foo",
+            version,
+            "",
+            "pub struct Thing(pub u8);\n",
+        );
+    }
+    for (wrapper, foo) in [("w1", "foo1"), ("w2", "foo2")] {
+        write_lib(
+            &root.join(wrapper),
+            wrapper,
+            "0.1.0",
+            &format!("[dependencies]\nfoo = {{ path = \"../{foo}\" }}"),
+            "pub fn thing() -> foo::Thing {\n    foo::Thing(1)\n}\n",
+        );
+    }
+    write_lib(
+        &root.join("app"),
+        "app",
+        "0.1.0",
+        "[dependencies]\nw1 = { path = \"../w1\" }\nw2 = { path = \"../w2\" }\n\n[workspace]",
+        "fn hold<T>(t: T) -> usize {\n    drop(t);\n    0\n}\n\n\
+         pub fn hold_v1() -> usize {\n    hold(w1::thing())\n}\n\n\
+         pub fn hold_v2() -> usize {\n    hold(w2::thing())\n}\n\n\
+         pub fn helper<T, F: Fn(&T) -> T>(f: F, v: &[T]) -> Vec<T> {\n    \
+         v.iter().map(f).collect()\n}\n\n\
+         pub fn each<T: Clone>(v: &[T]) -> Vec<T> {\n    helper(|x: &T| x.clone(), v)\n}\n\n\
+         pub fn bytes(v: &[u8]) -> Vec<u8> {\n    each(v)\n}\n\n\
+         pub fn words(v: &[u16]) -> Vec<u16> {\n    each(v)\n}\n",
+    );
+    let manifest = root.join("app/Cargo.toml");
+    let keys = app_keys(&manifest, "-C metadata=x");
+    let things = keys
+        .iter()
+        .filter(|key| key.starts_with("hold::<foo::Thing>#"))
+        .count();
+    assert_eq!(
+        things, 2,
+        "an instance of `hold` for each `Thing`: {keys:#?}"
+    );
+    for each in ["u8", "u16"] {
+        let helper = format!("helper::<{each}, {{closure@each::<{each}>::{{closure#0}}}}>");
+        assert!(
+            keys.iter().any(|key| key.starts_with(&helper)),
+            "an instance `{helper}`: {keys:#?}"
+        );
+    }
+    assert_eq!(
+        app_keys(&manifest, "-C metadata=y"),
+        keys,
+        "another `-C metadata` keeps the keys"
+    );
 }
 
 /// kyle-elliott/heapguard#66: the summary of the workspace member `foo` stands for its own `make`,

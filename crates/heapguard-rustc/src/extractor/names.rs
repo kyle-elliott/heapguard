@@ -19,23 +19,27 @@
 //!
 //! The compiler prints the items of two crates of one name (two versions of a crate) by the same
 //! paths; [`Names::instance_key`] adds the identity of their crates to the key, not to the name
-//! (kyle-elliott/heapguard#66).
+//! (kyle-elliott/heapguard#66). A key holds nothing that a build of HeapGuard or the `-C metadata`
+//! of a crate changes (kyle-elliott/heapguard#71).
 
 mod sysroot;
 
-use crate::rustc_util::{SharedCrates, SysrootCrate, push_identity_hash, unprinted_identity};
-use rustc_hash::FxHashMap;
+use crate::rustc_util::{
+    SharedCrates, SysrootCrate, push_identity_hash, unprinted_identity, unprinted_ty_identity,
+};
+use rustc_hash::{FxHashMap, FxHasher};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
 use rustc_middle::ty::{GenericArgs, Instance, List, Ty, TyCtxt, TyKind};
+use std::hash::{Hash, Hasher};
 use sysroot::sysroot_aliases;
 
 /// The key of an instance in the call graph and its name.
 #[derive(Debug)]
 pub(crate) struct InstanceKey {
-    /// The path of the instance with its generic arguments, then `#` and a hash of the
-    /// arguments and crates whose identity the printed path leaves out, when it leaves out any:
-    /// each instance has a key of its own. The path names such arguments by their paths
+    /// The path of the instance with its generic arguments, then `#` and a hash of the crates
+    /// whose identity the printed path leaves out, when it leaves out any: each instance has a
+    /// key of its own. The path names the closures of its arguments by their paths
     /// ([`Names::instance_key`]). The key of a polymorphic instance that a caller walks knowing
     /// more of its type parameters to need no drop goes on with those
     /// ([`InstanceKey::push_drop_free`]), and that of a 1-CFA specialization with the suffix of
@@ -137,11 +141,6 @@ impl<'tcx> Names<'tcx> {
         }
     }
 
-    /// The crates whose items print like those of another crate of the same name.
-    pub(crate) fn shared_crates(&self) -> &SharedCrates {
-        &self.shared
-    }
-
     /// The path of `def_id`, which the models read: an item of a sysroot crate by its path in
     /// those crates, whatever re-exports the crate sees.
     pub(crate) fn def_path(&self, def_id: DefId) -> String {
@@ -158,9 +157,9 @@ impl<'tcx> Names<'tcx> {
     }
 
     /// The key of an instance in the call graph: its path with its generic arguments, and a hash
-    /// of the arguments and crates that the printed path does not tell apart. The path names each
-    /// closure of those arguments by its own path ([`Names::name_by_path`]), so their instances
-    /// differ by name too; two crates of one name differ by the hash alone.
+    /// of the crates that the printed path does not tell apart. The path names each closure of
+    /// those arguments by its own path ([`Names::name_by_path`]), so their instances differ by
+    /// name; two crates whose items print alike differ by the hash alone.
     pub(crate) fn instance_key(&self, instance: Instance<'tcx>) -> InstanceKey {
         let mut key = self.with_args(instance.def_id(), instance.args);
         let hash = self.name_unprinted(&mut key, instance.def_id(), instance.args);
@@ -171,9 +170,36 @@ impl<'tcx> Names<'tcx> {
         InstanceKey { key, name_len }
     }
 
+    /// Names in `name`, the printed path of `def_id` with `args`, the closures of `args` by their
+    /// paths and appends `#` and the hash of the crates that it does not tell apart, as
+    /// [`Names::instance_key`] does.
+    pub(crate) fn append_unprinted(
+        &self,
+        name: &mut String,
+        def_id: DefId,
+        args: GenericArgs<'tcx>,
+    ) {
+        if let Some(hash) = self.name_unprinted(name, def_id, args) {
+            push_identity_hash(name, hash);
+        }
+    }
+
+    /// Names in `name`, which prints `ty` from `from` to its end, the closures of `ty` by their
+    /// paths and appends `#` and the hash of the crates that it does not tell apart, as
+    /// [`Names::instance_key`] does.
+    pub(crate) fn append_unprinted_ty(&self, name: &mut String, from: usize, ty: Ty<'tcx>) {
+        let mut unprinted = Vec::new();
+        let mut hasher =
+            unprinted_ty_identity(self.tcx, &self.shared, &name[from..], ty, &mut unprinted);
+        self.name_by_path(name, from, &unprinted, &mut hasher);
+        if let Some(hasher) = hasher {
+            push_identity_hash(name, hasher.finish());
+        }
+    }
+
     /// Names by their paths ([`Names::name_by_path`]) the closure-like types of `args` that
-    /// `name`, the printed path of `def_id` with `args`, does not tell apart, and returns their
-    /// hash ([`unprinted_identity`]), if any.
+    /// `name`, the printed path of `def_id` with `args`, does not tell apart, and returns the
+    /// hash of what the name leaves out ([`unprinted_identity`]), if anything.
     fn name_unprinted(
         &self,
         name: &mut String,
@@ -181,27 +207,26 @@ impl<'tcx> Names<'tcx> {
         args: GenericArgs<'tcx>,
     ) -> Option<u64> {
         let mut unprinted = Vec::new();
-        let hash = unprinted_identity(
-            self.tcx,
-            &self.shared,
-            name,
-            def_id,
-            args,
-            Some(&mut unprinted),
-        );
-        self.name_by_path(name, &unprinted);
-        hash
+        let mut hasher =
+            unprinted_identity(self.tcx, &self.shared, name, def_id, args, &mut unprinted);
+        self.name_by_path(name, 0, &unprinted, &mut hasher);
+        hasher.as_ref().map(FxHasher::finish)
     }
 
-    /// Names each closure-like type of `types` in `name`, which prints it by its span
-    /// (`{closure@src/lib.rs:6:11: 6:18}`), by its path with the arguments of its parent instead
-    /// (`{closure@parse::<u8>::{closure#0}}`), as the compiler prints a closure of another crate:
-    /// the span is the same for every instance of the parent. The path names the closures of
-    /// those arguments the same way, down to any depth. `types` come in the order of `name`; one
-    /// that `name` does not print by its span (the body of an `async fn`, printed with its
-    /// arguments) stays.
-    fn name_by_path(&self, name: &mut String, types: &[Ty<'tcx>]) {
-        let mut from = 0;
+    /// Names each closure-like type of `types` in `name` after `from`, which prints it by its
+    /// span (`{closure@src/lib.rs:6:11: 6:18}`), by its path with the arguments of its parent
+    /// instead (`{closure@parse::<u8>::{closure#0}}`), as the compiler prints a closure of another
+    /// crate: the span is the same for every instance of the parent. The path names the closures
+    /// of those arguments the same way, down to any depth, and `hasher` receives the hash of the
+    /// crates that it leaves out. `types` come in the order of `name`; for one that `name` does
+    /// not print by its span, `hasher` receives its path.
+    fn name_by_path(
+        &self,
+        name: &mut String,
+        mut from: usize,
+        types: &[Ty<'tcx>],
+        hasher: &mut Option<FxHasher>,
+    ) {
         for ty in types {
             let (TyKind::Closure(def_id, args)
             | TyKind::Coroutine(def_id, args)
@@ -210,20 +235,24 @@ impl<'tcx> Names<'tcx> {
             else {
                 continue;
             };
+            let mut path = self.with_args(def_id, args);
+            let unprinted = self.name_unprinted(&mut path, def_id, args);
             let span = self
                 .tcx
                 .sess
                 .source_map()
                 .span_to_diagnostic_string(self.tcx.def_span(def_id));
             let printed = format!("@{span}}}");
-            let Some(at) = name[from..].find(&printed) else {
-                continue;
-            };
-            let start = from + at + 1;
-            let mut path = self.with_args(def_id, args);
-            self.name_unprinted(&mut path, def_id, args);
-            name.replace_range(start..start + span.len(), &path);
-            from = start + path.len();
+            if let Some(at) = name[from..].find(&printed) {
+                let start = from + at + 1;
+                name.replace_range(start..start + span.len(), &path);
+                from = start + path.len();
+            } else {
+                path.hash(hasher.get_or_insert_default());
+            }
+            if let Some(unprinted) = unprinted {
+                hasher.get_or_insert_default().write_u64(unprinted);
+            }
         }
     }
 

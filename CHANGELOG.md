@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- The `key` of a function in the JSON report no longer changes with the build of HeapGuard or the
+  `-C metadata` of a crate, so `diff` pairs the functions of reports of two HeapGuard versions:
+  the instance of a generic function over a closure of a generic function's instance
+  (`helper::<u8, {closure@each::<u8>::{closure#0}}>`) drops the hash that ended its key, and the
+  hash of a function of one of two crates that share a name comes from the end of the path of
+  its crate's root file (`foo-1.0.0/src/lib.rs`) instead of the id that `-C metadata` gives the
+  crate. So does the instance of an `async fn` body. Against a report of 0.1.3 or earlier, these
+  keys differ once (#71).
+
 ## 0.1.3 (2026-12-19)
 
 A soundness fix for two crates that share a name, the models of standard-library items that a

@@ -27,7 +27,7 @@
 | Field | Meaning |
 | --- | --- |
 | `display_name` | The path without the crate name (`scan::count_keywords`, `<Heap as Source>::size`). Terminal output and `hotspots` print the crate first (`lexer::scan::count_keywords`) |
-| `key` | The instance key; unique within the crate |
+| `key` | The instance key; unique within the crate. It depends only on the code, not on the version of HeapGuard or the `-C metadata` of the crates. A closure of a generic function's instance shows the path of that instance (`helper::<u8, {closure@each::<u8>::{closure#0}}>`); a key that names an item of one of two crates of one name (`hold::<foo::Thing>`) ends in `#` and a hash of that crate |
 | `effects.may` | Effects of some path: `"ALLOCATE \| REALLOCATE \| DEALLOCATE"` or a subset, `""` for none |
 | `effects.must` | Effects of every path |
 | `effects.incomplete` | Some call has unknown effects; `may` can miss effects |
