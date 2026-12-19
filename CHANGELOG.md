@@ -34,6 +34,10 @@
   as does the hot unknown that `--ignore-cold` reports at a call whose allocation is cold, instead
   of stopping at the function of the other crate with the condition
   `unknown in the summary of another crate` (#86).
+- A crate in which a generic function passes a projection of a parameter of its caller
+  (`<impl Override as Override>::Behavior`) to another generic function, beside a blanket impl
+  such as `impl<B: Behavior> Override for B`, compiles under `cargo heapguard` instead of failing
+  with `error[E0275]: overflow evaluating the requirement` (#94).
 
 ## 0.2.0 (2026-12-19)
 
