@@ -170,6 +170,18 @@ pub(crate) fn is_analyzable_body_owner(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     tcx.is_mir_available(def_id) && is_analyzable_body_kind(tcx.def_kind(def_id))
 }
 
+/// Whether the constant `value` may be evaluated under the typing environment of the body that
+/// uses it: it holds no inference variables, placeholders, escaping bound variables or type
+/// errors. It may hold the generic parameters of that body: a promoted constant of a generic
+/// function (`&KEY` in `fn f<F>()`) has them as its arguments, and evaluates when its value does
+/// not depend on them; the compiler answers `TooGeneric` when it does.
+pub(crate) fn is_evaluable_const<'tcx, T: TypeVisitable<TyCtxt<'tcx>>>(value: T) -> bool {
+    !value.has_infer()
+        && !value.has_placeholders()
+        && !value.has_escaping_bound_vars()
+        && !value.references_error()
+}
+
 /// Returns true if `value` contains no generic parameters, inference variables, placeholders,
 /// escaping bound variables, or type errors — so it is safe to evaluate or query under
 /// `TypingEnv::fully_monomorphized()`.

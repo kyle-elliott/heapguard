@@ -620,7 +620,10 @@ summarizes each function bottom-up over the strongly connected components of tha
   function without them), also through the generic
   functions that take it by value or by `&mut` (`let pred: fn(&&u32) -> bool = is_even;
   v.iter().filter(pred).count()` calls `is_even`; `Filter::next` passes `&mut self.predicate` to
-  `find`). A call that may write another function behind a `&mut` forgets what it held: a function
+  `find`). A constant that a generic function promotes holds the functions of its value under the
+  function's own declaration too, when that value does not depend on the type parameters: the
+  `&KEY` of `KEY.with(f)` in `fn with_data<F>(f: F)` reaches the accessor that `thread_local!`
+  puts in the key. A call that may write another function behind a `&mut` forgets what it held: a function
   that is not generic in the pointer's type, or a generic one that gets another value of that type
   parameter (another argument, a bound other than the `Fn*` traits, auto traits, `Sized`, `Copy` and
   `Clone`, a `'static` bound, which allows a `dyn Any` downcast) or returns a value that may hold
@@ -766,7 +769,9 @@ summarizes each function bottom-up over the strongly connected components of tha
   caller that passes a `Filter` of a function pointer settles `next` with that pointer. A value
   that a condition gets behind a borrow stays unknown for every condition of the function when
   the instance that settles it may write another function behind it, unless it is the receiver
-  of a standard accessor (`Iterator::next`) or a safe generic function keeps it. The
+  of a standard accessor (`Iterator::next`) or a safe generic function keeps it. A shared
+  `'static` reference to memory that holds a function pointer (`key: &'static LocalKey<T>`) is
+  settled with the functions of the static or constant that the caller passes. The
   summaries of a crate hold each condition once, and the witness of a condition to its first two
   frames. Summaries hold nothing that a later build of HeapGuard reads: Cargo
   builds a dependency again for a new build of HeapGuard, another toolchain, and other options

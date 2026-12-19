@@ -189,6 +189,17 @@
   (`serde_derive` 106 to 12, `syn` 308 to 8, `prost-derive` 55 to 0, `clap_derive` 28 to 0), each
   of them now stopping where `--mode deep` stops, for 1.0% more instructions (4.8% in `rayon`);
   `--mode deep` is unchanged.
+- A generic function that reads a `thread_local!` key (`KEY.with(f)`, `KEY.try_with(f)`) calls
+  the accessor of the key under its own declaration: the reference to the key is a constant that
+  the compiler promotes with the type parameters of the function, which HeapGuard 0.3.0 did not
+  evaluate, so the function and the summary that `--mode cached` reads stopped at
+  `unresolved function pointer` while the instances resolved. `--mode cached` also settles a key
+  that the caller passes to a dependency's function (`key: &'static LocalKey<T>`) with the
+  accessor of the caller's key, as `--mode deep` does. On 31 crates of the 500 most downloaded,
+  the incomplete functions fall from 6,504 to 6,041 in `--mode cached` (`tokio` 1,911 to 1,526,
+  as in `--mode deep`; `parking_lot` 52 to 1) and from 6,111 to 6,034 in `--mode deep`, and
+  `unresolved function pointer` from 2,538 to 839 and from 1,130 to 832, for 0.2% and 0.4% more
+  instructions.
 
 ## 0.3.0 (2026-12-19)
 

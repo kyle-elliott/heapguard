@@ -31,9 +31,9 @@ use reify::{reified_fns, resolve_fn_def_instance};
 use statics::{OperandStatics, Refers, StaticRefs, operand_statics};
 
 use crate::rustc_util::{
-    call_fn_def_id, instantiate_ty, is_atomic_adt, is_concrete_monomorphic, is_formatter_adt,
-    is_lazy_cell_adt, is_once_cell_adt, is_smart_ptr_adt, is_stdlib_crate, operand_plain_local,
-    self_adt_of_method, unsized_self_ty, unwrap_closure_shim,
+    call_fn_def_id, instantiate_ty, is_atomic_adt, is_concrete_monomorphic, is_evaluable_const,
+    is_formatter_adt, is_lazy_cell_adt, is_once_cell_adt, is_smart_ptr_adt, is_stdlib_crate,
+    operand_plain_local, self_adt_of_method, unsized_self_ty, unwrap_closure_shim,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
@@ -197,7 +197,7 @@ pub fn extract_const_provenance_facts<'tcx>(
         )
         .unwrap_or(raw_const);
 
-    if !is_concrete_monomorphic(instantiated) {
+    if !is_evaluable_const(instantiated) {
         facts.complete = false;
         return facts;
     }
@@ -950,7 +950,7 @@ fn extract_static_def_id<'tcx>(
             if matches!(tcx.def_kind(uv.def), DefKind::Static { .. }) {
                 return Some(uv.def);
             }
-            if !is_concrete_monomorphic(uv.args) {
+            if !is_evaluable_const(uv.args) {
                 return None;
             }
             tcx.const_eval_resolve(typing_env, uv, span).ok()?
