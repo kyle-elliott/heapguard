@@ -87,7 +87,9 @@ pub struct ExtractorConfig {
     /// Where the summaries of other crates are.
     pub summaries: SummarySources,
     /// The crate is a dependency of the workspace, analyzed for its summaries alone: the walk
-    /// leaves out the inherited default methods that only the index of `--closed-world` reads.
+    /// leaves out the inherited default methods that only the index of `--closed-world` reads,
+    /// and the models and rules that name its items describe them, as they do for the crates
+    /// that call them.
     pub dependency: bool,
     /// The workspace index of trait implementations of `--closed-world`.
     pub cha_index: Option<WorkspaceChaIndex>,
@@ -258,7 +260,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
     #[must_use]
     pub fn analyze_crate(tcx: TyCtxt<'tcx>, config: &ExtractorConfig) -> Self {
         let crates = CrateNames::new(tcx);
-        let resolver = PathResolver::new(tcx, &crates);
+        let resolver = PathResolver::new(tcx, &crates, config.dependency);
         let summaries = CrateSummaries::new(tcx, &config.summaries);
         let mut extractor = MirExtractor::new(tcx, config, &resolver, &summaries);
         extractor.discover_local_crate(config.dependency);

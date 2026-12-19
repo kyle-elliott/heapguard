@@ -115,6 +115,10 @@ Changes:
   and the deref of a `LazyLock` have the `ATOMIC` effect: their models stood for the atomic
   operations of their bodies without it, which `--mode deep` saw only where an optimized
   dependency inlined them.
+- The summaries of a dependency apply the models and the rules that name its own functions, as
+  the crates that call it do: `hashbrown`'s `HashTable::shrink_to_fit` reallocates through the
+  model of its resize in `--mode cached` as in `--mode deep`, and a function of `parking_lot`
+  blocks through the functions that it calls.
 
 ## 0.2.1 (2026-12-19)
 

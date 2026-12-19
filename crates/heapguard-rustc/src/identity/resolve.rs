@@ -6,7 +6,7 @@
 use super::CrateNames;
 use rustc_hash::FxHashMap;
 use rustc_hir::def::{DefKind, Res};
-use rustc_hir::def_id::{CrateNum, DefId};
+use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE};
 use rustc_middle::ty::fast_reject::SimplifiedType;
 use rustc_middle::ty::{FloatTy, IntTy, TyCtxt, UintTy};
 use rustc_span::{Symbol, sym};
@@ -36,18 +36,28 @@ pub(crate) enum Resolved {
 pub(crate) struct PathResolver<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     crates: &'a CrateNames,
+    /// Whether a path also names the items of the local crate: a dependency, whose summaries
+    /// stand for the calls of the crates that see its items through the paths of the models and
+    /// of the rules of the user.
+    local: bool,
     /// The resolution of each path resolved so far.
     memo: RefCell<FxHashMap<&'static str, Resolved>>,
 }
 
 impl<'a, 'tcx> PathResolver<'a, 'tcx> {
-    /// No path resolved yet.
-    pub(crate) fn new(tcx: TyCtxt<'tcx>, crates: &'a CrateNames) -> Self {
+    /// No path resolved yet; the paths name the items of the local crate when `local`.
+    pub(crate) fn new(tcx: TyCtxt<'tcx>, crates: &'a CrateNames, local: bool) -> Self {
         Self {
             tcx,
             crates,
+            local,
             memo: RefCell::default(),
         }
+    }
+
+    /// Whether the paths name the items of the local crate.
+    pub(crate) fn names_local_crate(&self) -> bool {
+        self.local
     }
 
     /// `path` in canonical spelling or as a definition path, without generic arguments: from each
@@ -67,12 +77,17 @@ impl<'a, 'tcx> PathResolver<'a, 'tcx> {
         resolved
     }
 
-    /// The crates that a first segment names: those of its name, and for `std` when no crate of
-    /// that name is loaded (a `no_std` crate), `core` and `alloc`.
+    /// The crates that a first segment names: those of its name, the local crate among them when
+    /// the paths name its items, and for `std` when no crate of that name is loaded (a `no_std`
+    /// crate), `core` and `alloc`.
     pub(crate) fn crates_named(&self, first: &str) -> SmallVec<[CrateNum; 2]> {
-        let named = self.crates.named(Symbol::intern(first));
+        let name = Symbol::intern(first);
+        let mut named: SmallVec<[CrateNum; 2]> = self.crates.named(name).iter().copied().collect();
+        if self.local && self.tcx.crate_name(LOCAL_CRATE) == name {
+            named.push(LOCAL_CRATE);
+        }
         if !named.is_empty() || first != sym::std.as_str() {
-            return named.iter().copied().collect();
+            return named;
         }
         [sym::core, sym::alloc]
             .into_iter()
@@ -139,9 +154,13 @@ impl<'a, 'tcx> PathResolver<'a, 'tcx> {
         match tcx.def_kind(scope) {
             DefKind::Mod => {
                 let before = out.len();
+                let children = match scope.as_local() {
+                    Some(local) => tcx.module_children_local(local),
+                    None => tcx.module_children(scope),
+                };
                 push_items(
                     out,
-                    tcx.module_children(scope)
+                    children
                         .iter()
                         .filter(|child| child.ident.name == name)
                         .filter_map(|child| match child.res {
