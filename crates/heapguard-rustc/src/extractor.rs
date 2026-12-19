@@ -551,7 +551,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     ) {
         match lookup {
             ModelLookup::Terminal(term) => {
-                let witness_tail = self.model_tail(node_id, [term.canonical_name.as_str()]);
+                let witness_tail = self.model_tail(node_id, [term.canonical_name.as_ref()]);
                 let node = self.graph.node_mut(node_id);
                 node.is_model_derived = true;
                 node.local_effects = term.effects;
@@ -573,7 +573,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 let witness_tail = if sem.effects.is_allocation_free() {
                     Vec::new()
                 } else {
-                    self.model_tail(node_id, sem.witness_tail.iter().map(String::as_str))
+                    self.model_tail(node_id, sem.witness_tail.iter().copied())
                 };
                 let node = self.graph.node_mut(node_id);
                 node.is_model_derived = true;

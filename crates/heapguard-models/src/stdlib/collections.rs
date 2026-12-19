@@ -1,11 +1,66 @@
 //! The models of the other collections, `collect` and `to_vec`.
 
 use super::{
-    CollectionOp, CompanionKind, CompanionTiming, ElemCloneSource, InPlaceCollect, Query,
-    SemanticModelSummary,
+    Call, CollectTarget, CollectionOp, CompanionKind, CompanionTiming, ContextNeeds,
+    ElemCloneSource, InPlaceCollect, SemanticModelSummary,
 };
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::{AbstractPredicate, AbstractSize};
+
+/// The models of `VecDeque`, the B-trees, the hash tables of the standard library and of
+/// `hashbrown`, `collect` and `to_vec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CollectionModel {
+    /// `VecDeque::new` and `default`: never allocate.
+    DequeNew,
+    /// `VecDeque::with_capacity(n)`: allocates unless `n` or the element is zero.
+    DequeWithCapacity,
+    /// `VecDeque::push_back` and `push_front`: grow when the capacity is exhausted.
+    DequePush,
+    /// `VecDeque::reserve` and `reserve_exact`: grow when the spare capacity is short.
+    DequeReserve,
+    /// `new` and `default` of `BTreeMap`, `BTreeSet` and `BinaryHeap`: never allocate.
+    BTreeNew,
+    /// `BTreeMap::insert` and `BTreeSet::insert`: may allocate a node.
+    BTreeInsert,
+    /// `new`, `default` and `with_hasher` of `HashMap` and `HashSet`: never allocate.
+    HashMapNew,
+    /// `with_capacity` and `with_capacity_and_hasher` of `HashMap` and `HashSet`: allocate
+    /// unless the capacity is zero.
+    HashMapWithCapacity,
+    /// `HashMap::reserve` and `HashSet::reserve`: grow when the spare capacity is short.
+    HashMapReserve,
+    /// `HashMap::insert` and `HashSet::insert`: grow when the table is full.
+    HashMapInsert,
+    /// The probe loops of every lookup and insertion of hashbrown's table, `(&self, hash, eq:
+    /// &mut dyn FnMut(usize) -> bool)`: they read the control bytes and call `eq` for each
+    /// candidate bucket. A model calls `eq` at the call site, where the closure that compares the
+    /// keys is known; a walk of the body would need a specialization for each closure.
+    HashTableProbe,
+    /// The errors of a failed growth of hashbrown's table: `Fallibility::capacity_overflow`
+    /// returns `TryReserveError::CapacityOverflow` or panics with a fixed message, `alloc_err`
+    /// returns `TryReserveError::AllocError` or calls `handle_alloc_error`. The copy of the
+    /// standard library ships without their MIR.
+    HashTableError,
+    /// `reserve_rehash_inner(&mut self, alloc, additional, hasher, fallibility, layout, drop)`:
+    /// moves the elements into a new table and frees the old one; like the probes, a model calls
+    /// the hasher at the call site, where its closure is known.
+    HashTableReserveRehash,
+    /// `resize_inner(&mut self, alloc, capacity, hasher, fallibility, layout)`: moves the
+    /// elements into a new table (larger, or smaller from `shrink_to`).
+    HashTableResize,
+    /// `rehash_in_place(&mut self, hasher, size_of, drop)`: moves the elements within the table.
+    HashTableRehashInPlace,
+    /// `Iterator::collect`: allocates for an allocating target, whose `FromIterator` the walk
+    /// reads otherwise.
+    IterCollect,
+    /// `<Vec<T> as FromIterator<T>>::from_iter`.
+    VecFromIter,
+    /// `FromIterator::from_iter` of `String` and `HashMap`.
+    FromIter,
+    /// `<[T]>::to_vec` and `to_owned`: allocate a copy and clone the elements.
+    SliceToVec,
+}
 
 /// What a `collect` in place does with the buffer of its source.
 enum BufferReuse {
@@ -37,334 +92,195 @@ impl InPlaceCollect {
     }
 }
 
-impl Query<'_> {
-    /// `VecDeque`, `BTreeMap`, `BTreeSet` and `BinaryHeap` construction and insertion.
-    pub(super) fn collections(&self) -> Option<SemanticModelSummary> {
-        if matches!(
-            self.norm,
-            "alloc::collections::vec_deque::VecDeque::new"
-                | "alloc::collections::vec_deque::VecDeque::default"
-                | "alloc::collections::btree::map::BTreeMap::new"
-                | "alloc::collections::btree::map::BTreeMap::default"
-                | "alloc::collections::btree::set::BTreeSet::new"
-                | "alloc::collections::btree::set::BTreeSet::default"
-                | "alloc::collections::binary_heap::BinaryHeap::new"
-                | "alloc::collections::binary_heap::BinaryHeap::default"
-        ) {
-            let op = if self.norm.contains("VecDeque") {
-                CollectionOp::VecDequeNew
-            } else {
-                CollectionOp::BTreeNew
-            };
-            return Some(Self::free(op));
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::collections::vec_deque::VecDeque::with_capacity"
-                | "alloc::collections::vec_deque::VecDeque::with_capacity_in"
-        ) {
-            return Some(self.with_capacity(
+impl CollectionModel {
+    /// The summary of the call of [`Call`]; `None` for a `collect` into a target without a
+    /// model.
+    pub(super) fn evaluate(self, call: &Call<'_>) -> Option<SemanticModelSummary> {
+        Some(match self {
+            Self::DequeNew => SemanticModelSummary::free(CollectionOp::VecDequeNew),
+            Self::DequeWithCapacity => call.with_capacity(
                 CollectionOp::VecDequeWithCapacity,
                 &["RawVec::with_capacity_in", "allocator::allocate"],
-            ));
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::collections::vec_deque::VecDeque::push_back"
-                | "alloc::collections::vec_deque::VecDeque::push_front"
-        ) {
-            if self.zst {
-                return Some(Self::free(CollectionOp::VecDequePush));
-            }
-            return Some(
-                Self::conditional_grow(
-                    CollectionOp::VecDequePush,
-                    self.elem_size(),
-                    AbstractPredicate::CapacityExhausted,
-                )
-                .via(&["VecDeque::grow", "allocator::allocate"]),
-            );
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::collections::vec_deque::VecDeque::reserve"
-                | "alloc::collections::vec_deque::VecDeque::reserve_exact"
-        ) {
-            return Some(self.reserve(
+            ),
+            Self::DequePush => call.grow(
+                CollectionOp::VecDequePush,
+                &["VecDeque::grow", "allocator::allocate"],
+            ),
+            Self::DequeReserve => call.reserve(
                 CollectionOp::VecReserve,
                 &["VecDeque::grow", "allocator::allocate"],
-            ));
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::collections::vec_deque::VecDeque::clear"
-                | "alloc::collections::vec_deque::VecDeque::truncate"
-        ) {
-            return Some(self.shorten());
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::collections::vec_deque::VecDeque::pop_front"
-                | "alloc::collections::vec_deque::VecDeque::pop_back"
-        ) {
-            return Some(Self::free(CollectionOp::VecPop));
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::collections::vec_deque::VecDeque::shrink_to_fit"
-                | "alloc::collections::vec_deque::VecDeque::shrink_to"
-        ) {
-            return Some(self.shrink(CollectionOp::VecShrink));
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::collections::btree::map::BTreeMap::insert"
-                | "alloc::collections::btree::set::BTreeSet::insert"
-        ) {
-            return Some(
-                Self::conditional_grow(
-                    CollectionOp::BTreeInsert,
-                    AbstractSize::Unknown,
-                    AbstractPredicate::CapacityExhausted,
-                )
-                .via(&["allocator::allocate"]),
-            );
-        }
-
-        None
-    }
-
-    /// `HashMap<K, V>` and `HashSet<T>` construction and growth, the probes of hashbrown's table
-    /// for a key, and the errors of its growth.
-    pub(super) fn hash_maps(&self) -> Option<SemanticModelSummary> {
-        if matches!(
-            self.norm,
-            "std::collections::hash::map::HashMap::new"
-                | "std::collections::hash::map::HashMap::default"
-                | "std::collections::hash::map::HashMap::with_hasher"
-                | "std::collections::hash::set::HashSet::new"
-                | "std::collections::hash::set::HashSet::default"
-                | "std::collections::hash::set::HashSet::with_hasher"
-        ) {
-            return Some(Self::free(CollectionOp::HashMapNew));
-        }
-
-        if matches!(
-            self.norm,
-            "std::collections::hash::map::HashMap::with_capacity"
-                | "std::collections::hash::map::HashMap::with_capacity_and_hasher"
-                | "std::collections::hash::set::HashSet::with_capacity"
-                | "std::collections::hash::set::HashSet::with_capacity_and_hasher"
-        ) {
-            return Some(self.with_capacity(
-                CollectionOp::HashMapWithCapacity,
-                &["hashbrown::RawTable::with_capacity", "allocator::allocate"],
-            ));
-        }
-
-        if matches!(
-            self.norm,
-            "std::collections::hash::map::HashMap::reserve"
-                | "std::collections::hash::set::HashSet::reserve"
-        ) {
-            return Some(self.reserve(
-                CollectionOp::HashMapReserve,
-                &["hashbrown::RawTable::reserve_rehash", "allocator::allocate"],
-            ));
-        }
-
-        if matches!(
-            self.norm,
-            "std::collections::hash::map::HashMap::insert"
-                | "std::collections::hash::set::HashSet::insert"
-        ) {
-            return Some(
-                Self::conditional_grow(
-                    CollectionOp::HashMapInsert,
-                    self.op_elem_size(CollectionOp::HashMapInsert),
-                    AbstractPredicate::CapacityExhausted,
-                )
-                .via(&["hashbrown::RawTable::reserve_rehash", "allocator::allocate"]),
-            );
-        }
-
-        if matches!(
-            self.norm,
-            "std::collections::hash::map::HashMap::clear"
-                | "std::collections::hash::set::HashSet::clear"
-        ) {
-            return Some(self.shorten());
-        }
-
-        // The probe loops of every lookup and insertion: `(&self, hash, eq: &mut dyn FnMut(usize)
-        // -> bool)`. They read the control bytes and call `eq` for each candidate bucket. A model
-        // calls `eq` at the call site, where the closure that compares the keys is known; a walk
-        // of the body would need a specialization for each closure.
-        if matches!(
-            self.norm,
-            "hashbrown::raw::RawTableInner::find_inner"
-                | "hashbrown::raw::RawTableInner::find_or_find_insert_index_inner"
-                | "hashbrown::raw::RawTableInner::find_or_find_insert_slot_inner"
-        ) {
-            return Some(Self::free(CollectionOp::HashTableProbe).with_companion(
-                CompanionKind::FnMutArg {
-                    arg_idx: 2,
-                    timing: CompanionTiming::IfModelFree,
-                },
-            ));
-        }
-
-        // The errors of a failed growth: `Fallibility::capacity_overflow` returns
-        // `TryReserveError::CapacityOverflow` or panics with a fixed message, `alloc_err` returns
-        // `TryReserveError::AllocError` or calls `handle_alloc_error`. The copy of the standard
-        // library ships without their MIR.
-        if matches!(
-            self.norm,
-            "hashbrown::raw::Fallibility::capacity_overflow"
-                | "hashbrown::raw::Fallibility::alloc_err"
-        ) {
-            return Some(Self::free(CollectionOp::ZeroAllocMove));
-        }
-
-        // The rehash: `reserve_rehash_inner(&mut self, alloc, additional, hasher, fallibility,
-        // layout, drop)` and `resize_inner(&mut self, alloc, capacity, hasher, fallibility,
-        // layout)` move the elements into a new table (larger, or smaller from `shrink_to`) and
-        // free the old one, `rehash_in_place(&mut self, hasher, size_of, drop)` within the table.
-        // Like the probes, a model calls the hasher at the call site, where its closure is known.
-        let rehash = |hasher_arg, drop_arg| CompanionKind::HashTableRehash {
-            hasher_arg,
-            drop_arg,
-        };
-        let grow = |companion| {
-            Self::conditional_grow(
-                CollectionOp::HashTableRehash,
+            ),
+            Self::BTreeNew => SemanticModelSummary::free(CollectionOp::BTreeNew),
+            Self::BTreeInsert => SemanticModelSummary::conditional_grow(
+                CollectionOp::BTreeInsert,
                 AbstractSize::Unknown,
                 AbstractPredicate::CapacityExhausted,
             )
-            .via(&[
-                "hashbrown::raw::RawTableInner::prepare_resize",
-                "allocator::allocate",
-            ])
-            .with_companion(companion)
-        };
-        match self.norm {
-            "hashbrown::raw::RawTableInner::reserve_rehash_inner" => Some(grow(rehash(3, Some(6)))),
-            "hashbrown::raw::RawTableInner::resize_inner" => Some(grow(rehash(3, None))),
-            "hashbrown::raw::RawTableInner::rehash_in_place" => {
-                Some(Self::free(CollectionOp::HashTableRehash).with_companion(rehash(1, Some(3))))
+            .via(&["allocator::allocate"]),
+            Self::HashMapNew => SemanticModelSummary::free(CollectionOp::HashMapNew),
+            Self::HashMapWithCapacity => call.with_capacity(
+                CollectionOp::HashMapWithCapacity,
+                &["hashbrown::RawTable::with_capacity", "allocator::allocate"],
+            ),
+            Self::HashMapReserve => call.reserve(
+                CollectionOp::HashMapReserve,
+                &["hashbrown::RawTable::reserve_rehash", "allocator::allocate"],
+            ),
+            Self::HashMapInsert => SemanticModelSummary::conditional_grow(
+                CollectionOp::HashMapInsert,
+                call.op_elem_size(CollectionOp::HashMapInsert),
+                AbstractPredicate::CapacityExhausted,
+            )
+            .via(&["hashbrown::RawTable::reserve_rehash", "allocator::allocate"]),
+            Self::HashTableProbe => SemanticModelSummary::free(CollectionOp::HashTableProbe)
+                .with_companion(CompanionKind::FnMutArg {
+                    arg_idx: 2,
+                    timing: CompanionTiming::IfModelFree,
+                }),
+            Self::HashTableError => SemanticModelSummary::free(CollectionOp::ZeroAllocMove),
+            Self::HashTableReserveRehash => rehash_grow(rehash(3, Some(6))),
+            Self::HashTableResize => rehash_grow(rehash(3, None)),
+            Self::HashTableRehashInPlace => {
+                SemanticModelSummary::free(CollectionOp::HashTableRehash)
+                    .with_companion(rehash(1, Some(3)))
             }
-            _ => None,
-        }
-    }
-
-    /// `Iterator::collect` and `FromIterator`.
-    pub(super) fn collect(&self) -> Option<SemanticModelSummary> {
-        if matches!(
-            self.norm,
-            "core::iter::traits::iterator::Iterator::collect"
-                | "alloc::vec::Vec::from_iter"
-                | "alloc::string::String::from_iter"
-                | "std::collections::hash::map::HashMap::from_iter"
-        ) {
-            let is_iter_collect = self.norm == "core::iter::traits::iterator::Iterator::collect";
-            if is_iter_collect && self.ctx.collect_target == Some(super::CollectTarget::Unmodeled) {
-                return None;
-            }
-            let companion = if is_iter_collect {
-                CompanionKind::IteratorNext
-            } else {
-                CompanionKind::IntoIterNext { arg_idx: 0 }
-            };
-            let is_vec = self.norm.contains("Vec")
-                || (is_iter_collect && self.ctx.collect_target == Some(super::CollectTarget::Vec));
-            if self.zst && is_vec {
-                return Some(Self::free(CollectionOp::IterCollect).with_companion(companion));
-            }
-            if let Some(in_place) = &self.ctx.in_place_collect {
-                // The reuse of the source buffer is an optimization of the current standard
-                // library, which it does not promise.
-                match in_place.reuse() {
-                    Some(BufferReuse::Whole) => {
-                        return Some(
-                            Self::free(CollectionOp::IterCollect).with_companion(companion),
-                        );
-                    }
-                    // A destination item that merges several source items can leave no whole
-                    // element in the buffer: the shrink to zero bytes frees it.
-                    Some(BufferReuse::Shrink) => {
-                        let shrink = if in_place.merge_by > Some(1) {
-                            HeapEffects::REALLOCATE | HeapEffects::DEALLOCATE
-                        } else {
-                            HeapEffects::REALLOCATE
-                        };
-                        return Some(
-                            Self::model(
-                                CollectionOp::IterCollect,
-                                EffectSummary::conditional(shrink),
-                                AbstractSize::Unknown,
-                                AbstractPredicate::Custom("capacity shrink".to_owned()),
-                            )
-                            .via(&[
-                                "from_iter_in_place",
-                                "Global::shrink",
-                                "allocator::reallocate",
-                            ])
-                            .with_companion(companion),
-                        );
-                    }
-                    None => {}
+            Self::IterCollect => {
+                let target = call.ctx.collect_target;
+                if target == Some(CollectTarget::Unmodeled) {
+                    return None;
                 }
-            }
-            return Some(
-                Self::model(
-                    CollectionOp::IterCollect,
-                    EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-                    AbstractSize::Unknown,
-                    AbstractPredicate::IteratorDependent,
+                collect(
+                    call,
+                    target == Some(CollectTarget::Vec),
+                    CompanionKind::IteratorNext,
                 )
-                .via(&[
-                    "FromIterator::from_iter",
-                    "RawVec::grow_one",
-                    "allocator::allocate",
-                ])
-                .with_companion(companion),
-            );
-        }
-
-        None
-    }
-
-    /// `<[T]>::to_vec` and `to_owned`.
-    pub(super) fn slice_to_vec(&self) -> Option<SemanticModelSummary> {
-        if matches!(
-            self.norm,
-            "alloc::slice::to_vec" | "alloc::slice::to_owned" | "slice::to_vec"
-        ) {
-            let companion = CompanionKind::ElemClone {
-                source: ElemCloneSource::FirstTypeArg,
-                timing: CompanionTiming::IfModelFree,
-            };
-            if self.zst {
-                return Some(Self::free(CollectionOp::SliceToVec).with_companion(companion));
             }
-            return Some(
-                Self::conditional_alloc(
+            Self::VecFromIter => collect(call, true, CompanionKind::IntoIterNext { arg_idx: 0 }),
+            Self::FromIter => collect(call, false, CompanionKind::IntoIterNext { arg_idx: 0 }),
+            Self::SliceToVec => {
+                let companion = CompanionKind::ElemClone {
+                    source: ElemCloneSource::FirstTypeArg,
+                    timing: CompanionTiming::IfModelFree,
+                };
+                if call.zst {
+                    return Some(
+                        SemanticModelSummary::free(CollectionOp::SliceToVec)
+                            .with_companion(companion),
+                    );
+                }
+                SemanticModelSummary::conditional_alloc(
                     CollectionOp::SliceToVec,
-                    self.elem_size(),
+                    call.elem_size(),
                     AbstractPredicate::NonEmptyInput,
                 )
                 .via(&["RawVec::with_capacity_in", "allocator::allocate"])
-                .with_companion(companion),
-            );
-        }
-
-        None
+                .with_companion(companion)
+            }
+        })
     }
+
+    /// The facts of the call that [`CollectionModel::evaluate`] and the walk read.
+    pub(super) const fn context_needs(self) -> ContextNeeds {
+        match self {
+            // Functions of `hashbrown`, outside the sysroot, whose walk builds no facts; and the
+            // operations of a hash table, which fix the size of an element
+            // ([`CollectionOp::fixed_elem_size`]).
+            Self::HashTableProbe
+            | Self::HashTableError
+            | Self::HashTableReserveRehash
+            | Self::HashTableResize
+            | Self::HashTableRehashInPlace
+            | Self::HashMapNew
+            | Self::HashMapWithCapacity
+            | Self::HashMapReserve
+            | Self::HashMapInsert => ContextNeeds::empty(),
+            Self::IterCollect => ContextNeeds::ELEM_LAYOUT
+                .union(ContextNeeds::COLLECT_TARGET)
+                .union(ContextNeeds::IN_PLACE),
+            Self::VecFromIter | Self::FromIter => {
+                ContextNeeds::ELEM_LAYOUT.union(ContextNeeds::IN_PLACE)
+            }
+            Self::DequeNew
+            | Self::DequeWithCapacity
+            | Self::DequePush
+            | Self::DequeReserve
+            | Self::BTreeNew
+            | Self::BTreeInsert
+            | Self::SliceToVec => ContextNeeds::ELEM_LAYOUT,
+        }
+    }
+}
+
+/// The companion of a rehash: the hasher of signature parameter `hasher_arg` and the drop
+/// function of `drop_arg`.
+const fn rehash(hasher_arg: usize, drop_arg: Option<usize>) -> CompanionKind {
+    CompanionKind::HashTableRehash {
+        hasher_arg,
+        drop_arg,
+    }
+}
+
+/// A rehash into a new table, with `companion`.
+fn rehash_grow(companion: CompanionKind) -> SemanticModelSummary {
+    SemanticModelSummary::conditional_grow(
+        CollectionOp::HashTableRehash,
+        AbstractSize::Unknown,
+        AbstractPredicate::CapacityExhausted,
+    )
+    .via(&[
+        "hashbrown::raw::RawTableInner::prepare_resize",
+        "allocator::allocate",
+    ])
+    .with_companion(companion)
+}
+
+/// A `collect` or `from_iter` with `companion`, into a `Vec` when `into_vec`.
+fn collect(call: &Call<'_>, into_vec: bool, companion: CompanionKind) -> SemanticModelSummary {
+    if call.zst && into_vec {
+        return SemanticModelSummary::free(CollectionOp::IterCollect).with_companion(companion);
+    }
+    if let Some(in_place) = &call.ctx.in_place_collect {
+        // The reuse of the source buffer is an optimization of the current standard library,
+        // which it does not promise.
+        match in_place.reuse() {
+            Some(BufferReuse::Whole) => {
+                return SemanticModelSummary::free(CollectionOp::IterCollect)
+                    .with_companion(companion);
+            }
+            // A destination item that merges several source items can leave no whole element
+            // in the buffer: the shrink to zero bytes frees it.
+            Some(BufferReuse::Shrink) => {
+                let shrink = if in_place.merge_by > Some(1) {
+                    HeapEffects::REALLOCATE | HeapEffects::DEALLOCATE
+                } else {
+                    HeapEffects::REALLOCATE
+                };
+                return SemanticModelSummary::new(
+                    CollectionOp::IterCollect,
+                    EffectSummary::conditional(shrink),
+                    AbstractSize::Unknown,
+                    AbstractPredicate::Custom("capacity shrink".to_owned()),
+                )
+                .via(&[
+                    "from_iter_in_place",
+                    "Global::shrink",
+                    "allocator::reallocate",
+                ])
+                .with_companion(companion);
+            }
+            None => {}
+        }
+    }
+    SemanticModelSummary::new(
+        CollectionOp::IterCollect,
+        EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
+        AbstractSize::Unknown,
+        AbstractPredicate::IteratorDependent,
+    )
+    .via(&[
+        "FromIterator::from_iter",
+        "RawVec::grow_one",
+        "allocator::allocate",
+    ])
+    .with_companion(companion)
 }

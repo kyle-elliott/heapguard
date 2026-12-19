@@ -1,9 +1,11 @@
 //! Compiler-independent allocation effect domain, Layer 1 allocator terminals,
-//! and Layer 2 standard library semantic models for HeapGuard.
+//! and Layer 2 standard library semantic models for HeapGuard, with the specs
+//! ([`model_specs`]) that name the functions each model describes.
 
 mod effects;
 mod foreign;
 mod pure;
+mod spec;
 mod stdlib;
 mod terminals;
 mod types;
@@ -17,10 +19,15 @@ pub use foreign::{TargetLibc, is_pure_c_library_function, is_pure_foreign_functi
 #[doc(inline)]
 pub use pure::{CorePurity, core_purity, is_pure_stdlib_path};
 #[doc(inline)]
+pub use spec::{
+    Model, ModelSpec, ModelTarget, NamePattern, Platform, PureCondition, TyPattern, model_specs,
+};
+#[doc(inline)]
 pub use stdlib::{
-    CallTypeContext, CollectTarget, CollectionOp, CompanionKind, CompanionTiming, CountArg,
-    CountRole, ElemCloneSource, ElementLayout, InPlaceCollect, ModelLookup, ModelRegistry,
-    SemanticModelSummary, has_dependency_models,
+    CallTypeContext, CollectTarget, CollectionModel, CollectionOp, CompanionKind, CompanionTiming,
+    ContextNeeds, CountArg, CountRole, ElemCloneSource, ElementLayout, InPlaceCollect, ModelLookup,
+    ModelRegistry, SemanticModel, SemanticModelSummary, SharedModel, SyncModel, TextModel,
+    VecModel, has_dependency_models,
 };
 #[doc(inline)]
 pub use terminals::{

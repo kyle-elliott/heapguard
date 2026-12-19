@@ -2,6 +2,7 @@
 //! normalization of the paths that name them.
 
 use crate::effects::{EffectSummary, HeapEffects};
+use crate::pure::precedes;
 use crate::types::{AbstractPredicate, AbstractSize, AllocationKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -30,12 +31,13 @@ pub enum AllocatorTerminalKind {
 }
 
 /// Result of matching a function path or symbol against Layer 1 allocator terminals.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllocatorTerminal {
     /// The kind of entry point.
     pub kind: AllocatorTerminalKind,
-    /// The name that witnesses show for it.
-    pub canonical_name: String,
+    /// The name that witnesses show for it: the name of a model, or the path of a function that
+    /// the user named as an allocator.
+    pub canonical_name: Cow<'static, str>,
     /// The heap effects of the call.
     pub effects: EffectSummary,
     /// When the call allocates.
@@ -47,9 +49,9 @@ pub struct AllocatorTerminal {
 impl AllocatorTerminal {
     /// Construct an unconditional Layer 1 allocator terminal with unknown byte size.
     #[must_use]
-    fn definite(
+    pub fn definite(
         kind: AllocatorTerminalKind,
-        canonical_name: impl Into<String>,
+        canonical_name: impl Into<Cow<'static, str>>,
         effect: HeapEffects,
     ) -> Self {
         Self {
@@ -399,167 +401,531 @@ fn build_custom_terminal(norm: String) -> AllocatorTerminal {
     AllocatorTerminal::definite(AllocatorTerminalKind::CustomAllocator, norm, effect)
 }
 
-fn allocator_trait_kind(norm: &str) -> AllocatorTerminalKind {
-    if norm.contains("GlobalAlloc") || norm.contains("System") {
-        AllocatorTerminalKind::GlobalAlloc
-    } else {
-        AllocatorTerminalKind::AllocatorTrait
+/// An allocator terminal of a table: the path or symbol that names it, its kind, the name that
+/// witnesses show and its effect.
+type TerminalRow = (
+    &'static str,
+    AllocatorTerminalKind,
+    &'static str,
+    HeapEffects,
+);
+
+/// The allocator terminals by their normalized path, sorted by bytes for the binary search of
+/// [`match_allocator_terminal_normalized`]: the primitives of `alloc::alloc` and of the platform
+/// layer of `std`, the methods of the `Allocator` and `GlobalAlloc` traits and of their
+/// implementations by `Global` and `System` (a crate outside the sysroot needs its entry in
+/// `MODELED_DEPENDENCIES`; the `_impl` helpers of `Global` run their `_runtime` variant through
+/// `const_eval_select`), and the C allocator, which the `libc` of the standard library prints in
+/// its `unix` module.
+pub(crate) const TERMINAL_PATHS: &[TerminalRow] = &[
+    (
+        "alloc::alloc::Global::alloc_impl",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::alloc_impl_runtime",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::allocate",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::allocate_zeroed",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::deallocate",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::deallocate",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::deallocate_impl",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::deallocate",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::deallocate_impl_runtime",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::deallocate",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::grow",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::grow_impl",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::grow_impl_runtime",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::grow_zeroed",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::shrink",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::shrink_impl",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "alloc::alloc::Global::shrink_impl_runtime",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "alloc::alloc::alloc",
+        AllocatorTerminalKind::Alloc,
+        "alloc::alloc::alloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "alloc::alloc::alloc_zeroed",
+        AllocatorTerminalKind::AllocZeroed,
+        "alloc::alloc::alloc_zeroed",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "alloc::alloc::box_free",
+        AllocatorTerminalKind::Dealloc,
+        "alloc::alloc::box_free",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "alloc::alloc::dealloc",
+        AllocatorTerminalKind::Dealloc,
+        "alloc::alloc::dealloc",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "alloc::alloc::exchange_malloc",
+        AllocatorTerminalKind::ExchangeMalloc,
+        "alloc::alloc::exchange_malloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "alloc::alloc::realloc",
+        AllocatorTerminalKind::Realloc,
+        "alloc::alloc::realloc",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Allocator::allocate",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Allocator::allocate_zeroed",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Allocator::deallocate",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::deallocate",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Allocator::grow",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Allocator::grow_zeroed",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Allocator::shrink",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Global::allocate",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Global::allocate_zeroed",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Global::deallocate",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::deallocate",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Global::grow",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Global::grow_zeroed",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "allocator_api2::alloc::Global::shrink",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "core::alloc::Allocator::allocate",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "core::alloc::Allocator::allocate_zeroed",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "core::alloc::Allocator::deallocate",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::deallocate",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "core::alloc::Allocator::grow",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "core::alloc::Allocator::grow_zeroed",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "core::alloc::Allocator::shrink",
+        AllocatorTerminalKind::AllocatorTrait,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "core::alloc::GlobalAlloc::alloc",
+        AllocatorTerminalKind::GlobalAlloc,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "core::alloc::GlobalAlloc::alloc_zeroed",
+        AllocatorTerminalKind::GlobalAlloc,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "core::alloc::GlobalAlloc::dealloc",
+        AllocatorTerminalKind::GlobalAlloc,
+        "allocator::deallocate",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "core::alloc::GlobalAlloc::realloc",
+        AllocatorTerminalKind::GlobalAlloc,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "libc::aligned_alloc",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::aligned_alloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "libc::calloc",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::calloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "libc::free",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::free",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "libc::malloc",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::malloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "libc::posix_memalign",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::posix_memalign",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "libc::realloc",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::realloc",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "libc::unix::aligned_alloc",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::unix::aligned_alloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "libc::unix::calloc",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::unix::calloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "libc::unix::free",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::free",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "libc::unix::malloc",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::unix::malloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "libc::unix::posix_memalign",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::unix::posix_memalign",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "libc::unix::realloc",
+        AllocatorTerminalKind::ForeignAlloc,
+        "libc::realloc",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "std::alloc::System::alloc",
+        AllocatorTerminalKind::GlobalAlloc,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "std::alloc::System::alloc_zeroed",
+        AllocatorTerminalKind::GlobalAlloc,
+        "allocator::allocate",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "std::alloc::System::dealloc",
+        AllocatorTerminalKind::GlobalAlloc,
+        "allocator::deallocate",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "std::alloc::System::realloc",
+        AllocatorTerminalKind::GlobalAlloc,
+        "allocator::reallocate",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "std::alloc::alloc",
+        AllocatorTerminalKind::Alloc,
+        "alloc::alloc::alloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "std::alloc::alloc_zeroed",
+        AllocatorTerminalKind::AllocZeroed,
+        "alloc::alloc::alloc_zeroed",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "std::alloc::dealloc",
+        AllocatorTerminalKind::Dealloc,
+        "alloc::alloc::dealloc",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "std::alloc::realloc",
+        AllocatorTerminalKind::Realloc,
+        "alloc::alloc::realloc",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "std::sys::alloc::unix::alloc",
+        AllocatorTerminalKind::Alloc,
+        "alloc::alloc::alloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "std::sys::alloc::unix::alloc_zeroed",
+        AllocatorTerminalKind::AllocZeroed,
+        "alloc::alloc::alloc_zeroed",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "std::sys::alloc::unix::dealloc",
+        AllocatorTerminalKind::Dealloc,
+        "alloc::alloc::dealloc",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "std::sys::alloc::unix::realloc",
+        AllocatorTerminalKind::Realloc,
+        "alloc::alloc::realloc",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "std::sys::alloc::windows::alloc",
+        AllocatorTerminalKind::Alloc,
+        "alloc::alloc::alloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "std::sys::alloc::windows::alloc_zeroed",
+        AllocatorTerminalKind::AllocZeroed,
+        "alloc::alloc::alloc_zeroed",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "std::sys::alloc::windows::dealloc",
+        AllocatorTerminalKind::Dealloc,
+        "alloc::alloc::dealloc",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "std::sys::alloc::windows::realloc",
+        AllocatorTerminalKind::Realloc,
+        "alloc::alloc::realloc",
+        HeapEffects::REALLOCATE,
+    ),
+];
+
+/// The link-level Rust allocator shims, by the symbol or the last segment of the path: the
+/// compiler-known ABI symbols and the default implementations behind them.
+pub(crate) const LINK_SYMBOLS: &[TerminalRow] = &[
+    (
+        "__rdl_alloc",
+        AllocatorTerminalKind::Alloc,
+        "__rust_alloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "__rdl_alloc_zeroed",
+        AllocatorTerminalKind::AllocZeroed,
+        "__rust_alloc_zeroed",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "__rdl_dealloc",
+        AllocatorTerminalKind::Dealloc,
+        "__rust_dealloc",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "__rdl_realloc",
+        AllocatorTerminalKind::Realloc,
+        "__rust_realloc",
+        HeapEffects::REALLOCATE,
+    ),
+    (
+        "__rust_alloc",
+        AllocatorTerminalKind::Alloc,
+        "__rust_alloc",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "__rust_alloc_zeroed",
+        AllocatorTerminalKind::AllocZeroed,
+        "__rust_alloc_zeroed",
+        HeapEffects::ALLOCATE,
+    ),
+    (
+        "__rust_dealloc",
+        AllocatorTerminalKind::Dealloc,
+        "__rust_dealloc",
+        HeapEffects::DEALLOCATE,
+    ),
+    (
+        "__rust_realloc",
+        AllocatorTerminalKind::Realloc,
+        "__rust_realloc",
+        HeapEffects::REALLOCATE,
+    ),
+];
+
+const _: () = assert!(
+    is_sorted_by_key(TERMINAL_PATHS) && is_sorted_by_key(LINK_SYMBOLS),
+    "the tables of allocator terminals must stay sorted by bytes, without duplicates"
+);
+
+/// Whether the keys of `table` ascend strictly by bytes.
+const fn is_sorted_by_key(table: &[TerminalRow]) -> bool {
+    let mut idx = 1;
+    while idx < table.len() {
+        if !precedes(table[idx - 1].0.as_bytes(), table[idx].0.as_bytes()) {
+            return false;
+        }
+        idx += 1;
     }
+    true
+}
+
+/// The terminal of the row of `table` whose key is `key`.
+fn lookup(table: &[TerminalRow], key: &str) -> Option<AllocatorTerminal> {
+    let idx = table
+        .binary_search_by(|row| row.0.as_bytes().cmp(key.as_bytes()))
+        .ok()?;
+    let (_, kind, name, effect) = table[idx];
+    Some(AllocatorTerminal::definite(kind, name, effect))
 }
 
 /// Match a pre-normalized def-path against built-in Layer 1 allocator terminals without
 /// re-normalizing.
 fn match_allocator_terminal_normalized(norm: &str) -> Option<AllocatorTerminal> {
-    // 3. Standard `alloc::alloc` & `core::alloc` primitives
-    match norm {
-        "alloc::alloc::alloc"
-        | "std::alloc::alloc"
-        | "std::sys::alloc::windows::alloc"
-        | "std::sys::alloc::unix::alloc" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::Alloc,
-            "alloc::alloc::alloc",
-            HeapEffects::ALLOCATE,
-        )),
-        "alloc::alloc::alloc_zeroed"
-        | "std::alloc::alloc_zeroed"
-        | "std::sys::alloc::windows::alloc_zeroed"
-        | "std::sys::alloc::unix::alloc_zeroed" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::AllocZeroed,
-            "alloc::alloc::alloc_zeroed",
-            HeapEffects::ALLOCATE,
-        )),
-        "alloc::alloc::box_free" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::Dealloc,
-            "alloc::alloc::box_free",
-            HeapEffects::DEALLOCATE,
-        )),
-        "alloc::alloc::exchange_malloc" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::ExchangeMalloc,
-            "alloc::alloc::exchange_malloc",
-            HeapEffects::ALLOCATE,
-        )),
-        "alloc::alloc::realloc"
-        | "std::alloc::realloc"
-        | "std::sys::alloc::windows::realloc"
-        | "std::sys::alloc::unix::realloc" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::Realloc,
-            "alloc::alloc::realloc",
-            HeapEffects::REALLOCATE,
-        )),
-        "alloc::alloc::dealloc"
-        | "std::alloc::dealloc"
-        | "std::sys::alloc::windows::dealloc"
-        | "std::sys::alloc::unix::dealloc" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::Dealloc,
-            "alloc::alloc::dealloc",
-            HeapEffects::DEALLOCATE,
-        )),
-        // Allocator / GlobalAlloc trait & Global impl methods (core, alloc, std, and allocator_api2).
-        // A crate outside the sysroot needs its entry in `MODELED_DEPENDENCIES`. The `_impl`
-        // helpers of `Global` run their `_runtime` variant through `const_eval_select`.
-        "core::alloc::Allocator::allocate"
-        | "core::alloc::Allocator::allocate_zeroed"
-        | "alloc::alloc::Global::allocate"
-        | "alloc::alloc::Global::allocate_zeroed"
-        | "alloc::alloc::Global::alloc_impl"
-        | "alloc::alloc::Global::alloc_impl_runtime"
-        | "allocator_api2::alloc::Allocator::allocate"
-        | "allocator_api2::alloc::Allocator::allocate_zeroed"
-        | "allocator_api2::alloc::Global::allocate"
-        | "allocator_api2::alloc::Global::allocate_zeroed"
-        | "core::alloc::GlobalAlloc::alloc"
-        | "core::alloc::GlobalAlloc::alloc_zeroed"
-        | "std::alloc::System::alloc"
-        | "std::alloc::System::alloc_zeroed" => Some(AllocatorTerminal::definite(
-            allocator_trait_kind(norm),
-            "allocator::allocate",
-            HeapEffects::ALLOCATE,
-        )),
-        "core::alloc::Allocator::grow"
-        | "core::alloc::Allocator::grow_zeroed"
-        | "core::alloc::Allocator::shrink"
-        | "alloc::alloc::Global::grow"
-        | "alloc::alloc::Global::grow_zeroed"
-        | "alloc::alloc::Global::grow_impl"
-        | "alloc::alloc::Global::grow_impl_runtime"
-        | "alloc::alloc::Global::shrink"
-        | "alloc::alloc::Global::shrink_impl"
-        | "alloc::alloc::Global::shrink_impl_runtime"
-        | "allocator_api2::alloc::Allocator::grow"
-        | "allocator_api2::alloc::Allocator::grow_zeroed"
-        | "allocator_api2::alloc::Allocator::shrink"
-        | "allocator_api2::alloc::Global::grow"
-        | "allocator_api2::alloc::Global::grow_zeroed"
-        | "allocator_api2::alloc::Global::shrink"
-        | "core::alloc::GlobalAlloc::realloc"
-        | "std::alloc::System::realloc" => Some(AllocatorTerminal::definite(
-            allocator_trait_kind(norm),
-            "allocator::reallocate",
-            HeapEffects::REALLOCATE,
-        )),
-        "core::alloc::Allocator::deallocate"
-        | "alloc::alloc::Global::deallocate"
-        | "alloc::alloc::Global::deallocate_impl"
-        | "alloc::alloc::Global::deallocate_impl_runtime"
-        | "allocator_api2::alloc::Allocator::deallocate"
-        | "allocator_api2::alloc::Global::deallocate"
-        | "core::alloc::GlobalAlloc::dealloc"
-        | "std::alloc::System::dealloc" => Some(AllocatorTerminal::definite(
-            allocator_trait_kind(norm),
-            "allocator::deallocate",
-            HeapEffects::DEALLOCATE,
-        )),
-        // Foreign C allocator APIs
-        // The `libc` of the standard library prints its `unix` module.
-        "libc::malloc"
-        | "libc::calloc"
-        | "libc::aligned_alloc"
-        | "libc::posix_memalign"
-        | "libc::unix::malloc"
-        | "libc::unix::calloc"
-        | "libc::unix::aligned_alloc"
-        | "libc::unix::posix_memalign" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::ForeignAlloc,
-            norm,
-            HeapEffects::ALLOCATE,
-        )),
-        "libc::realloc" | "libc::unix::realloc" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::ForeignAlloc,
-            "libc::realloc",
-            HeapEffects::REALLOCATE,
-        )),
-        "libc::free" | "libc::unix::free" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::ForeignAlloc,
-            "libc::free",
-            HeapEffects::DEALLOCATE,
-        )),
-        _ => None,
-    }
+    lookup(TERMINAL_PATHS, norm)
 }
 
+/// The link-level allocator shim of `sym`, a link symbol or a path whose last segment names it.
 pub(crate) fn match_link_symbol(sym: &str) -> Option<AllocatorTerminal> {
-    let base = sym.rsplit("::").next().unwrap_or(sym);
-    match base {
-        "__rust_alloc" | "__rdl_alloc" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::Alloc,
-            "__rust_alloc",
-            HeapEffects::ALLOCATE,
-        )),
-        "__rust_alloc_zeroed" | "__rdl_alloc_zeroed" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::AllocZeroed,
-            "__rust_alloc_zeroed",
-            HeapEffects::ALLOCATE,
-        )),
-        "__rust_realloc" | "__rdl_realloc" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::Realloc,
-            "__rust_realloc",
-            HeapEffects::REALLOCATE,
-        )),
-        "__rust_dealloc" | "__rdl_dealloc" => Some(AllocatorTerminal::definite(
-            AllocatorTerminalKind::Dealloc,
-            "__rust_dealloc",
-            HeapEffects::DEALLOCATE,
-        )),
-        _ => None,
-    }
+    lookup(LINK_SYMBOLS, sym.rsplit("::").next().unwrap_or(sym))
 }

@@ -1,18 +1,32 @@
 //! Layer 2: the semantic models of the standard library collections and allocating calls.
 //!
-//! [`ModelRegistry`] answers a path with an allocator terminal (Layer 1) or a model of this
-//! layer. The models live in one submodule for each family of types.
+//! A [`SemanticModel`] is one behavior of a call, which [`SemanticModel::evaluate`] gives under
+//! the facts of the call ([`CallTypeContext`]). The models live in one submodule for each family
+//! of types. [`ModelRegistry`] answers a printed path with an allocator terminal (Layer 1) or a
+//! model of this layer, by the rules of 0.1.4 ([`legacy`]).
 
 mod collections;
-mod headers;
+pub(crate) mod legacy;
 mod shared;
 mod sync;
 mod text;
 mod vec;
 
+#[doc(inline)]
+pub use collections::CollectionModel;
+#[doc(inline)]
+pub use shared::SharedModel;
+#[doc(inline)]
+pub use sync::SyncModel;
+#[doc(inline)]
+pub use text::TextModel;
+#[doc(inline)]
+pub use vec::VecModel;
+
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::terminals::{AllocatorTerminal, match_terminal_or_normalize, normalize_def_path};
 use crate::types::{AbstractPredicate, AbstractSize, AllocationKind};
+use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
 /// The crates outside the sysroot (`core`, `alloc`, `std`, `proc_macro`) whose functions a model
@@ -21,7 +35,8 @@ use serde::{Deserialize, Serialize};
 /// and `tonic` (their header maps, `header_maps`), `allocator_api2` (its `Allocator` trait and
 /// `Global`, in the terminals) and `libc` (the C allocator, in the terminals). A model or a
 /// terminal of another crate needs its crate here, or the walk never looks it up.
-const MODELED_DEPENDENCIES: [&str; 5] = ["hashbrown", "http", "tonic", "allocator_api2", "libc"];
+pub(crate) const MODELED_DEPENDENCIES: [&str; 5] =
+    ["hashbrown", "http", "tonic", "allocator_api2", "libc"];
 
 /// Whether functions of the crate `krate`, other than the sysroot crates, may have a model or an
 /// allocator terminal of [`ModelRegistry::lookup`].
@@ -518,7 +533,7 @@ pub struct ElementLayout {
 }
 
 /// Semantic summary produced by Layer 2 stdlib models.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticModelSummary {
     /// The modeled operation.
     pub op: CollectionOp,
@@ -530,9 +545,8 @@ pub struct SemanticModelSummary {
     pub predicate: AbstractPredicate,
     /// Synthetic internal witness frames appended to explain the underlying allocator path
     /// (e.g., `RawVec::grow_one` -> `allocator::allocate`).
-    pub witness_tail: Vec<String>,
+    pub witness_tail: &'static [&'static str],
     /// Companion user callback / iterator / `Clone` call invoked by this modeled operation.
-    #[serde(default)]
     pub companion: CompanionKind,
 }
 
@@ -573,51 +587,108 @@ impl ModelRegistry {
     ) -> Option<ModelLookup> {
         match match_terminal_or_normalize(def_path, link_symbol, &self.custom_allocators, true) {
             Ok(terminal) => Some(ModelLookup::Terminal(terminal)),
-            Err(norm) => model_of(def_path, &norm, ctx).map(ModelLookup::Semantic),
+            Err(norm) => legacy::semantic_model(def_path, &norm, ctx)
+                .and_then(|model| model.evaluate(ctx))
+                .map(ModelLookup::Semantic),
         }
     }
 }
 
-/// The Layer 2 model of `def_path`, whose normalized form is `norm`.
-fn model_of(def_path: &str, norm: &str, ctx: &CallTypeContext) -> Option<SemanticModelSummary> {
-    let query = Query {
-        def_path,
-        norm,
-        ctx,
-        zst: ctx.elem_size == Some(0),
-    };
-    query
-        .vec()
-        .or_else(|| query.vec_from_input())
-        .or_else(|| query.raw_vec())
-        .or_else(|| query.boxed())
-        .or_else(|| query.string())
-        .or_else(|| query.shared())
-        .or_else(|| query.once())
-        .or_else(|| query.threads())
-        .or_else(|| query.collections())
-        .or_else(|| query.text())
-        .or_else(|| query.proc_macro())
-        .or_else(|| query.cow())
-        .or_else(|| query.hash_maps())
-        .or_else(|| query.header_maps())
-        .or_else(|| query.collect())
-        .or_else(|| query.slice_to_vec())
+/// A Layer 2 model: one behavior of a call of the standard library (or of a modeled dependency),
+/// which [`SemanticModel::evaluate`] gives under the facts of the call. The specs
+/// ([`model_specs`](crate::model_specs)) name the functions that each model describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SemanticModel {
+    /// `Vec<T>`, its `RawVec` and `Box<T>`, and the buffer operations that other collections
+    /// share with `Vec`.
+    Vec(VecModel),
+    /// `VecDeque`, the B-trees, the hash tables, `collect` and `to_vec`.
+    Collection(CollectionModel),
+    /// `String`, `str`, formatting, the allocating I/O, path, environment and process calls,
+    /// and the compiler bridge of `proc_macro`.
+    Text(TextModel),
+    /// `Arc`, `Rc` and `Cow`.
+    Shared(SharedModel),
+    /// `Once`, `LazyLock` and the creation of threads.
+    Sync(SyncModel),
+    /// `http::HeaderMap::with_capacity(n)` and `tonic::metadata::MetadataMap::with_capacity(n)`:
+    /// allocate the index and entry tables unless `n` is zero, refined at the call like
+    /// `HashMap::with_capacity`.
+    HeaderMapWithCapacity,
 }
 
-/// One lookup of a Layer 2 model: the path in both forms and the facts of the call.
-struct Query<'a> {
-    /// The path as the compiler printed it.
-    def_path: &'a str,
-    /// The path of [`normalize_def_path`].
-    norm: &'a str,
+bitflags! {
+    /// The facts of a call that [`SemanticModel::evaluate`] reads from its [`CallTypeContext`],
+    /// so the compiler side computes only those ([`SemanticModel::context_needs`]).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct ContextNeeds: u8 {
+        /// The layout of the element type: [`CallTypeContext::elem_size`] and
+        /// [`CallTypeContext::elem_type_name`] (also read for the element size of the modeled
+        /// call that abstract interpretation refines).
+        const ELEM_LAYOUT = 1;
+        /// The target family of a `collect`: [`CallTypeContext::collect_target`].
+        const COLLECT_TARGET = 1 << 1;
+        /// The facts of a `collect` in place: [`CallTypeContext::in_place_collect`].
+        const IN_PLACE = 1 << 2;
+        /// The move of a buffer into a `String`: [`CallTypeContext::zero_alloc_buffer_move`].
+        const BUFFER_MOVE = 1 << 3;
+        /// The borrowed type of a `Cow`: [`CallTypeContext::cow_borrowed_is_unmodeled`].
+        const COW_BORROWED = 1 << 4;
+    }
+}
+
+impl SemanticModel {
+    /// The summary of the call under `ctx`; `None` sends the call to the next rule (a summary,
+    /// purity or the body): a `Cow` of a borrowed type without a model, or a `collect` into a
+    /// target without one.
+    #[must_use]
+    pub fn evaluate(self, ctx: &CallTypeContext) -> Option<SemanticModelSummary> {
+        let call = Call::new(ctx);
+        match self {
+            Self::Vec(model) => Some(model.evaluate(&call)),
+            Self::Collection(model) => model.evaluate(&call),
+            Self::Text(model) => Some(model.evaluate(&call)),
+            Self::Shared(model) => model.evaluate(&call),
+            Self::Sync(model) => Some(model.evaluate()),
+            Self::HeaderMapWithCapacity => Some(call.with_capacity(
+                CollectionOp::HashMapWithCapacity,
+                &["http::HeaderMap::try_with_capacity", "allocator::allocate"],
+            )),
+        }
+    }
+
+    /// The facts of the call that [`SemanticModel::evaluate`] and the walk read for this model.
+    #[must_use]
+    pub const fn context_needs(self) -> ContextNeeds {
+        match self {
+            Self::Vec(model) => model.context_needs(),
+            Self::Collection(model) => model.context_needs(),
+            Self::Text(model) => model.context_needs(),
+            Self::Shared(model) => model.context_needs(),
+            Self::Sync(_) => ContextNeeds::ELEM_LAYOUT,
+            // A crate outside the sysroot: the walk builds no facts for it.
+            Self::HeaderMapWithCapacity => ContextNeeds::empty(),
+        }
+    }
+}
+
+/// The facts of one call that a model reads.
+pub(crate) struct Call<'a> {
     /// The facts of the call.
     ctx: &'a CallTypeContext,
     /// The element type is zero-sized.
     zst: bool,
 }
 
-impl Query<'_> {
+impl<'a> Call<'a> {
+    /// The facts of a call under `ctx`.
+    const fn new(ctx: &'a CallTypeContext) -> Self {
+        Self {
+            ctx,
+            zst: matches!(ctx.elem_size, Some(0)),
+        }
+    }
+
     /// The size of one element type: zero, its bytes, or `sizeof(T)` by name.
     fn elem_size(&self) -> AbstractSize {
         match (self.ctx.elem_size, &self.ctx.elem_type_name) {
@@ -633,108 +704,52 @@ impl Query<'_> {
         op.fixed_elem_size().unwrap_or_else(|| self.elem_size())
     }
 
-    /// A model without internal witness frames or a companion.
-    fn model(
-        op: CollectionOp,
-        effects: EffectSummary,
-        size: AbstractSize,
-        predicate: AbstractPredicate,
-    ) -> SemanticModelSummary {
-        SemanticModelSummary {
-            op,
-            effects,
-            size,
-            predicate,
-            witness_tail: Vec::new(),
-            companion: CompanionKind::None,
-        }
-    }
-
-    /// Provably allocation-free model (`EffectSummary::bottom()`).
-    fn free(op: CollectionOp) -> SemanticModelSummary {
-        Self::model(
-            op,
-            EffectSummary::bottom(),
-            AbstractSize::Zero,
-            AbstractPredicate::Never,
-        )
-    }
-
-    /// Definite single heap allocation.
-    fn definite_alloc(op: CollectionOp, size: AbstractSize) -> SemanticModelSummary {
-        Self::model(
-            op,
-            EffectSummary::definite(HeapEffects::ALLOCATE),
-            size,
-            AbstractPredicate::Always,
-        )
-    }
-
-    /// Conditional allocation (`ALLOCATE` only, at most once).
-    fn conditional_alloc(
-        op: CollectionOp,
-        size: AbstractSize,
-        predicate: AbstractPredicate,
-    ) -> SemanticModelSummary {
-        Self::model(
-            op,
-            EffectSummary::conditional(HeapEffects::ALLOCATE),
-            size,
-            predicate,
-        )
-    }
-
-    /// Conditional growth (`ALLOCATE | REALLOCATE`, at most once).
-    fn conditional_grow(
-        op: CollectionOp,
-        size: AbstractSize,
-        predicate: AbstractPredicate,
-    ) -> SemanticModelSummary {
-        Self::model(
-            op,
-            EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
-            size,
-            predicate,
-        )
-    }
-
     /// Unified `with_capacity` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`:
     /// free for zero-sized elements. The walk refines a constant capacity at the call.
-    fn with_capacity(&self, op: CollectionOp, via: &[&str]) -> SemanticModelSummary {
+    fn with_capacity(
+        &self,
+        op: CollectionOp,
+        via: &'static [&'static str],
+    ) -> SemanticModelSummary {
         let elem_size = self.op_elem_size(op);
         if elem_size == AbstractSize::Zero {
-            return Self::free(op);
+            return SemanticModelSummary::free(op);
         }
-        Self::conditional_alloc(op, elem_size, AbstractPredicate::NonZeroCapacity).via(via)
+        SemanticModelSummary::conditional_alloc(op, elem_size, AbstractPredicate::NonZeroCapacity)
+            .via(via)
     }
 
     /// Unified `reserve` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`: free
     /// for zero-sized elements.
-    fn reserve(&self, op: CollectionOp, via: &[&str]) -> SemanticModelSummary {
+    fn reserve(&self, op: CollectionOp, via: &'static [&'static str]) -> SemanticModelSummary {
         let elem_size = self.op_elem_size(op);
         if elem_size == AbstractSize::Zero {
-            return Self::free(op);
+            return SemanticModelSummary::free(op);
         }
-        Self::conditional_grow(op, elem_size, AbstractPredicate::CapacityExhausted).via(via)
+        SemanticModelSummary::conditional_grow(op, elem_size, AbstractPredicate::CapacityExhausted)
+            .via(via)
     }
 
-    /// `clear` and `truncate` of a buffer (`Vec`, `String`, `VecDeque`, a hash table), which
-    /// shorten it and keep it: the one selection of their operations.
-    fn shorten(&self) -> SemanticModelSummary {
-        let op = if self.norm.ends_with("::truncate") {
-            CollectionOp::VecTruncate
-        } else {
-            CollectionOp::VecClear
-        };
-        Self::free(op)
+    /// The growth of a buffer by one or more elements of the element type, which grows when the
+    /// capacity is exhausted, through `via`: free for zero-sized elements.
+    fn grow(&self, op: CollectionOp, via: &'static [&'static str]) -> SemanticModelSummary {
+        if self.zst {
+            return SemanticModelSummary::free(op);
+        }
+        SemanticModelSummary::conditional_grow(
+            op,
+            self.elem_size(),
+            AbstractPredicate::CapacityExhausted,
+        )
+        .via(via)
     }
 
     /// Unified `shrink_to_fit` / `shrink_to` model for `Vec` and `VecDeque`.
     fn shrink(&self, op: CollectionOp) -> SemanticModelSummary {
         if self.zst {
-            return Self::free(op);
+            return SemanticModelSummary::free(op);
         }
-        Self::model(
+        SemanticModelSummary::new(
             op,
             EffectSummary::conditional(HeapEffects::REALLOCATE | HeapEffects::DEALLOCATE),
             AbstractSize::Unknown,
@@ -751,9 +766,74 @@ impl SemanticModelSummary {
         self.effects.classify(false)
     }
 
+    /// A model without internal witness frames or a companion.
+    const fn new(
+        op: CollectionOp,
+        effects: EffectSummary,
+        size: AbstractSize,
+        predicate: AbstractPredicate,
+    ) -> Self {
+        Self {
+            op,
+            effects,
+            size,
+            predicate,
+            witness_tail: &[],
+            companion: CompanionKind::None,
+        }
+    }
+
+    /// Provably allocation-free model (`EffectSummary::bottom()`).
+    const fn free(op: CollectionOp) -> Self {
+        Self::new(
+            op,
+            EffectSummary::bottom(),
+            AbstractSize::Zero,
+            AbstractPredicate::Never,
+        )
+    }
+
+    /// Definite single heap allocation.
+    const fn definite_alloc(op: CollectionOp, size: AbstractSize) -> Self {
+        Self::new(
+            op,
+            EffectSummary::definite(HeapEffects::ALLOCATE),
+            size,
+            AbstractPredicate::Always,
+        )
+    }
+
+    /// Conditional allocation (`ALLOCATE` only, at most once).
+    const fn conditional_alloc(
+        op: CollectionOp,
+        size: AbstractSize,
+        predicate: AbstractPredicate,
+    ) -> Self {
+        Self::new(
+            op,
+            EffectSummary::conditional(HeapEffects::ALLOCATE),
+            size,
+            predicate,
+        )
+    }
+
+    /// Conditional growth (`ALLOCATE | REALLOCATE`, at most once).
+    const fn conditional_grow(
+        op: CollectionOp,
+        size: AbstractSize,
+        predicate: AbstractPredicate,
+    ) -> Self {
+        Self::new(
+            op,
+            EffectSummary::conditional(HeapEffects::ALLOCATE.union(HeapEffects::REALLOCATE)),
+            size,
+            predicate,
+        )
+    }
+
     /// The internal frames that explain the allocator path, such as `RawVec::grow_one`.
-    fn via(mut self, frames: &[&str]) -> Self {
-        self.witness_tail = frames.iter().map(|frame| (*frame).to_owned()).collect();
+    fn via(mut self, frames: &'static [&'static str]) -> Self {
+        self.witness_tail = frames;
         self
     }
 

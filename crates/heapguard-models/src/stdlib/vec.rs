@@ -1,262 +1,191 @@
-//! The models of `Vec<T>`, its `RawVec` and `Box<T>`.
+//! The models of `Vec<T>`, its `RawVec` and `Box<T>`, and the buffer operations that the other
+//! collections share with `Vec`.
 
 use super::{
-    CollectionOp, CompanionKind, CompanionTiming, ElemCloneSource, Query, SemanticModelSummary,
+    Call, CollectionOp, CompanionKind, CompanionTiming, ContextNeeds, ElemCloneSource,
+    SemanticModelSummary,
 };
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::AbstractPredicate;
 
-impl Query<'_> {
-    /// `Vec<T>` constructors, `push`, `reserve` and the operations that keep the buffer.
-    pub(super) fn vec(&self) -> Option<SemanticModelSummary> {
-        if matches!(
-            self.norm,
-            "alloc::vec::Vec::new" | "alloc::vec::Vec::new_in" | "alloc::vec::Vec::default"
-        ) {
-            return Some(Self::free(CollectionOp::VecNew));
-        }
+/// The models of `Vec<T>`, `RawVec` and `Box<T>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VecModel {
+    /// `Vec::new`, `new_in` and `default`: never allocate.
+    New,
+    /// `Vec::with_capacity(n)`: allocates unless `n` or the element is zero.
+    WithCapacity,
+    /// `Vec::push_within_capacity`: never allocates.
+    PushWithinCapacity,
+    /// `Vec::push`, `push_mut` and `insert`: grow when the capacity is exhausted.
+    Push,
+    /// `Vec::reserve` and `reserve_exact`: grow when the spare capacity is short.
+    Reserve,
+    /// The `clear` of a `Vec`, `String`, `VecDeque` or hash table: keeps the buffer.
+    Clear,
+    /// The `truncate` of a `Vec`, `String` or `VecDeque`: keeps the buffer.
+    Truncate,
+    /// `Vec::pop`, `swap_remove`, `remove` and the pops of a `VecDeque`: never allocate.
+    Pop,
+    /// `Vec::extend_from_slice`: grows by the slice and clones its elements.
+    ExtendFromSlice,
+    /// `Vec::extend`: grows by an iterator, whose `next` it calls.
+    Extend,
+    /// `Vec::append`: grows by the other vector.
+    Append,
+    /// `Vec::resize`: grows to the new length with clones of the value.
+    Resize,
+    /// `Vec::resize_with`: grows to the new length with the values of the closure.
+    ResizeWith,
+    /// `shrink_to_fit` and `shrink_to` of a `Vec` or `VecDeque`: may reallocate to a smaller
+    /// buffer.
+    Shrink,
+    /// `<Vec<T> as Clone>::clone`: allocates a buffer of the same length and clones the elements.
+    Clone,
+    /// `<[T]>::into_vec`: moves the buffer of the box into the vector.
+    BoxedSliceIntoVec,
+    /// `vec![elem; n]` (`alloc::vec::from_elem`): allocates `n` elements.
+    FromElem,
+    /// The growth of a `RawVec<T>`, when the walk enters it.
+    RawVecGrow,
+    /// The growth of a `RawVecInner<A>`, which optimized MIR calls once it inlines `RawVec<T, A>`:
+    /// its one type argument is the allocator, so the size of an element is unknown.
+    RawVecInnerGrow,
+    /// `Box::new` and the other constructors of a box: allocate unless the payload is zero-sized.
+    BoxNew,
+    /// `<Box<T> as Clone>::clone`: allocates and clones the payload.
+    BoxClone,
+}
 
-        if matches!(
-            self.norm,
-            "alloc::vec::Vec::with_capacity" | "alloc::vec::Vec::with_capacity_in"
-        ) {
-            return Some(self.with_capacity(
+impl VecModel {
+    /// The summary of the call of [`Call`].
+    pub(super) fn evaluate(self, call: &Call<'_>) -> SemanticModelSummary {
+        match self {
+            Self::New => SemanticModelSummary::free(CollectionOp::VecNew),
+            Self::WithCapacity => call.with_capacity(
                 CollectionOp::VecWithCapacity,
                 &["RawVec::with_capacity_in", "allocator::allocate"],
-            ));
-        }
-
-        if self.norm == "alloc::vec::Vec::push_within_capacity" {
-            return Some(Self::free(CollectionOp::VecPushWithinCapacity));
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::vec::Vec::push" | "alloc::vec::Vec::push_mut" | "alloc::vec::Vec::insert"
-        ) {
-            if self.zst {
-                return Some(Self::free(CollectionOp::VecPush));
+            ),
+            Self::PushWithinCapacity => {
+                SemanticModelSummary::free(CollectionOp::VecPushWithinCapacity)
             }
-            return Some(
-                Self::conditional_grow(
-                    CollectionOp::VecPush,
-                    self.elem_size(),
-                    AbstractPredicate::CapacityExhausted,
-                )
-                .via(&["RawVec::grow_one", "allocator::allocate"]),
-            );
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::vec::Vec::reserve" | "alloc::vec::Vec::reserve_exact"
-        ) {
-            return Some(self.reserve(
+            Self::Push => call.grow(
+                CollectionOp::VecPush,
+                &["RawVec::grow_one", "allocator::allocate"],
+            ),
+            Self::Reserve => call.reserve(
                 CollectionOp::VecReserve,
                 &["RawVec::reserve", "allocator::allocate"],
-            ));
-        }
-
-        if self.norm == "alloc::vec::Vec::clear" || self.norm == "alloc::vec::Vec::truncate" {
-            return Some(self.shorten());
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::vec::Vec::pop" | "alloc::vec::Vec::swap_remove" | "alloc::vec::Vec::remove"
-        ) {
-            return Some(Self::free(CollectionOp::VecPop));
-        }
-
-        None
-    }
-
-    /// `Vec<T>` operations that grow by their input: `extend`, `resize`, `clone`, `vec![x; n]`,
-    /// and shrinking.
-    pub(super) fn vec_from_input(&self) -> Option<SemanticModelSummary> {
-        if matches!(
-            self.norm,
-            "alloc::vec::Vec::extend_from_slice"
-                | "alloc::vec::Vec::extend"
-                | "alloc::vec::Vec::append"
-        ) {
-            let (op, companion) = match self.norm {
-                "alloc::vec::Vec::extend_from_slice" => (
+            ),
+            Self::Clear => SemanticModelSummary::free(CollectionOp::VecClear),
+            Self::Truncate => SemanticModelSummary::free(CollectionOp::VecTruncate),
+            Self::Pop => SemanticModelSummary::free(CollectionOp::VecPop),
+            Self::ExtendFromSlice => call
+                .grow(
                     CollectionOp::VecExtendFromSlice,
-                    CompanionKind::ElemClone {
-                        source: ElemCloneSource::InputSliceElem(1),
-                        timing: CompanionTiming::IfProvenFree,
-                    },
-                ),
-                "alloc::vec::Vec::extend" => (
+                    &["RawVec::reserve", "allocator::allocate"],
+                )
+                .with_companion(CompanionKind::ElemClone {
+                    source: ElemCloneSource::InputSliceElem(1),
+                    timing: CompanionTiming::IfProvenFree,
+                }),
+            Self::Extend => call
+                .grow(
                     CollectionOp::VecExtend,
-                    CompanionKind::IntoIterNext { arg_idx: 1 },
-                ),
-                _ => (CollectionOp::VecExtend, CompanionKind::None),
-            };
-            if self.zst {
-                return Some(Self::free(op).with_companion(companion));
-            }
-            return Some(
-                Self::conditional_grow(op, self.elem_size(), AbstractPredicate::CapacityExhausted)
-                    .via(&["RawVec::reserve", "allocator::allocate"])
-                    .with_companion(companion),
-            );
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::vec::Vec::resize" | "alloc::vec::Vec::resize_with"
-        ) {
-            let companion = if self.norm == "alloc::vec::Vec::resize" {
-                CompanionKind::ElemClone {
+                    &["RawVec::reserve", "allocator::allocate"],
+                )
+                .with_companion(CompanionKind::IntoIterNext { arg_idx: 1 }),
+            Self::Append => call.grow(
+                CollectionOp::VecExtend,
+                &["RawVec::reserve", "allocator::allocate"],
+            ),
+            Self::Resize => call
+                .grow(
+                    CollectionOp::VecResize,
+                    &["RawVec::reserve", "allocator::allocate"],
+                )
+                .with_companion(CompanionKind::ElemClone {
                     source: ElemCloneSource::InputParam(2),
                     timing: CompanionTiming::IfProvenFree,
-                }
-            } else {
-                CompanionKind::FnMutArg {
+                }),
+            Self::ResizeWith => call
+                .grow(
+                    CollectionOp::VecResize,
+                    &["RawVec::reserve", "allocator::allocate"],
+                )
+                .with_companion(CompanionKind::FnMutArg {
                     arg_idx: 2,
                     timing: CompanionTiming::IfProvenFree,
-                }
-            };
-            if self.zst {
-                return Some(Self::free(CollectionOp::VecResize).with_companion(companion));
-            }
-            return Some(
-                Self::conditional_grow(
-                    CollectionOp::VecResize,
-                    self.elem_size(),
-                    AbstractPredicate::CapacityExhausted,
-                )
-                .via(&["RawVec::reserve", "allocator::allocate"])
-                .with_companion(companion),
-            );
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::vec::Vec::shrink_to_fit" | "alloc::vec::Vec::shrink_to"
-        ) {
-            return Some(self.shrink(CollectionOp::VecShrink));
-        }
-
-        if self.norm == "alloc::vec::Vec::clone" {
-            let companion = CompanionKind::ElemClone {
-                source: ElemCloneSource::FirstTypeArg,
-                timing: CompanionTiming::IfModelFree,
-            };
-            if self.zst {
-                return Some(Self::free(CollectionOp::VecClone).with_companion(companion));
-            }
-            return Some(
-                Self::conditional_alloc(
+                }),
+            Self::Shrink => call.shrink(CollectionOp::VecShrink),
+            Self::Clone => clone_of_first_type_arg(
+                call,
+                SemanticModelSummary::conditional_alloc(
                     CollectionOp::VecClone,
-                    self.elem_size(),
+                    call.elem_size(),
                     AbstractPredicate::NonEmptyInput,
                 )
-                .via(&["RawVec::with_capacity_in", "allocator::allocate"])
-                .with_companion(companion),
-            );
-        }
-
-        if matches!(
-            self.norm,
-            "alloc::slice::into_vec" | "alloc::slice::hack::into_vec"
-        ) {
+                .via(&["RawVec::with_capacity_in", "allocator::allocate"]),
+            ),
             // `Box<[T]>::into_vec` transfers ownership of the existing heap buffer without
             // allocating.
-            return Some(Self::free(CollectionOp::ZeroAllocMove));
-        }
-
-        if self.norm == "alloc::vec::from_elem" {
-            let companion = CompanionKind::ElemClone {
-                source: ElemCloneSource::InputParam(0),
-                timing: CompanionTiming::IfModelFree,
-            };
-            if self.zst {
-                return Some(Self::free(CollectionOp::VecFromElem).with_companion(companion));
-            }
-            // The walk refines a constant count at the call.
-            return Some(
-                Self::model(
+            Self::BoxedSliceIntoVec => SemanticModelSummary::free(CollectionOp::ZeroAllocMove),
+            Self::FromElem => {
+                let companion = CompanionKind::ElemClone {
+                    source: ElemCloneSource::InputParam(0),
+                    timing: CompanionTiming::IfModelFree,
+                };
+                if call.zst {
+                    return SemanticModelSummary::free(CollectionOp::VecFromElem)
+                        .with_companion(companion);
+                }
+                // The walk refines a constant count at the call.
+                SemanticModelSummary::new(
                     CollectionOp::VecFromElem,
                     EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    self.elem_size(),
+                    call.elem_size(),
                     AbstractPredicate::InputDependent,
                 )
                 .via(&["allocator::allocate"])
-                .with_companion(companion),
-            );
+                .with_companion(companion)
+            }
+            Self::RawVecGrow | Self::RawVecInnerGrow => {
+                call.grow(CollectionOp::RawVecGrow, &["allocator::allocate"])
+            }
+            Self::BoxNew => {
+                if call.zst {
+                    return SemanticModelSummary::free(CollectionOp::BoxNew);
+                }
+                SemanticModelSummary::definite_alloc(CollectionOp::BoxNew, call.elem_size())
+                    .via(&["alloc::alloc::exchange_malloc", "allocator::allocate"])
+            }
+            Self::BoxClone => clone_of_first_type_arg(
+                call,
+                SemanticModelSummary::definite_alloc(CollectionOp::BoxNew, call.elem_size())
+                    .via(&["alloc::boxed::Box::new", "allocator::allocate"]),
+            ),
         }
-
-        None
     }
 
-    /// `RawVec` internals, when the walk enters them.
-    pub(super) fn raw_vec(&self) -> Option<SemanticModelSummary> {
-        if self.norm.starts_with("alloc::raw_vec::RawVec")
-            && (self.norm.ends_with("::grow_one")
-                || self.norm.ends_with("::grow_amortized")
-                || self.norm.ends_with("::grow_exact")
-                || self.norm.ends_with("::reserve")
-                || self.norm.ends_with("::reserve_exact")
-                || self.norm.ends_with("::reserve_for_push")
-                || self.norm.ends_with("::with_capacity_in")
-                || self.norm.ends_with("::allocate_in"))
-        {
-            if self.zst {
-                return Some(Self::free(CollectionOp::RawVecGrow));
-            }
-            return Some(
-                Self::conditional_grow(
-                    CollectionOp::RawVecGrow,
-                    self.elem_size(),
-                    AbstractPredicate::CapacityExhausted,
-                )
-                .via(&["allocator::allocate"]),
-            );
+    /// The facts of the call that [`VecModel::evaluate`] and the walk read.
+    pub(super) const fn context_needs(self) -> ContextNeeds {
+        match self {
+            // The argument of `RawVecInner<A>` is the allocator, not the element.
+            Self::RawVecInnerGrow => ContextNeeds::empty(),
+            _ => ContextNeeds::ELEM_LAYOUT,
         }
-
-        None
     }
+}
 
-    /// `Box<T>` construction and cloning.
-    pub(super) fn boxed(&self) -> Option<SemanticModelSummary> {
-        if matches!(
-            self.norm,
-            "alloc::boxed::Box::new"
-                | "alloc::boxed::Box::new_in"
-                | "alloc::boxed::Box::new_uninit"
-                | "alloc::boxed::Box::new_uninit_in"
-                | "alloc::boxed::Box::new_zeroed"
-                | "alloc::boxed::Box::new_zeroed_in"
-                | "alloc::boxed::Box::try_new"
-                | "alloc::boxed::Box::try_new_uninit_in"
-        ) {
-            if self.zst {
-                return Some(Self::free(CollectionOp::BoxNew));
-            }
-            return Some(
-                Self::definite_alloc(CollectionOp::BoxNew, self.elem_size())
-                    .via(&["alloc::alloc::exchange_malloc", "allocator::allocate"]),
-            );
-        }
-
-        if self.norm == "alloc::boxed::Box::clone" {
-            let companion = CompanionKind::ElemClone {
-                source: ElemCloneSource::FirstTypeArg,
-                timing: CompanionTiming::IfModelFree,
-            };
-            if self.zst {
-                return Some(Self::free(CollectionOp::BoxNew).with_companion(companion));
-            }
-            return Some(
-                Self::definite_alloc(CollectionOp::BoxNew, self.elem_size())
-                    .via(&["alloc::boxed::Box::new", "allocator::allocate"])
-                    .with_companion(companion),
-            );
-        }
-
-        None
+/// `model`, the clone of a buffer of the first type argument, with the clone of each element as
+/// its companion: free for zero-sized elements.
+fn clone_of_first_type_arg(call: &Call<'_>, model: SemanticModelSummary) -> SemanticModelSummary {
+    let companion = CompanionKind::ElemClone {
+        source: ElemCloneSource::FirstTypeArg,
+        timing: CompanionTiming::IfModelFree,
+    };
+    if call.zst {
+        return SemanticModelSummary::free(model.op).with_companion(companion);
     }
+    model.with_companion(companion)
 }
