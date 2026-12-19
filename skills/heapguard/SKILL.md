@@ -45,7 +45,7 @@ and through what?" It does not count allocations at run time.
 
 ```bash
 cargo heapguard doctor        # exit 0: toolchain, lint library and driver resolve, self-check passes
-cargo heapguard --version     # 0.2.1 (<commit> <date>): note it in your report
+cargo heapguard --version     # 0.3.0 (<commit> <date>): note it in your report
 ```
 
 If `doctor` fails, install from a clone of kyle-elliott/heapguard with `sh install.sh` (Linux, macOS) or

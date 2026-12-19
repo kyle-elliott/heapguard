@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-19)
 
 Generic functions have conditional verdicts: the calls through their type parameters are
-conditions that each instance resolves, not unknowns (#89).
+conditions that each instance resolves, not unknowns (#89). The models of collections run the
+drops, iterator drops and key comparisons of the code they stand for (#96, #97, #98), and cached
+and deep mode report the same effects.
 
 Breaking:
 
