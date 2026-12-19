@@ -153,6 +153,10 @@
   function that stores a value of its own. HeapGuard 0.3.0 resolved such calls to the functions
   of the other writes of the crate alone; they are unknown now unless the value that holds the
   field is known (#102).
+- A reference that may point to one of several `static LazyLock`s (`if c { &A } else { &B }`)
+  runs the initializer of each of them; HeapGuard 0.3.0 ran only the initializer of the last
+  `static` that the function assigned, and a reference that may also point to another `LazyLock`
+  is unknown (#101).
 
 ## 0.3.0 (2026-12-19)
 

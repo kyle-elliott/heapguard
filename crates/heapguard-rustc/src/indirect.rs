@@ -14,12 +14,14 @@ mod local;
 mod reify;
 mod seed;
 mod spec;
+mod statics;
 
 pub(crate) use index::CrateIndirectIndex;
 pub(crate) use local::LocalIndirectFacts;
 pub(crate) use spec::{SpecCall, build_call_spec_context, format_spec_suffix};
 
 use reify::{reified_fns, resolve_fn_def_instance};
+use statics::{OperandStatics, Refers, StaticRefs, operand_statics};
 
 use crate::rustc_util::{
     call_fn_def_id, instantiate_ty, is_atomic_adt, is_concrete_monomorphic, is_formatter_adt,
@@ -492,11 +494,12 @@ fn walk_const_allocation<'tcx>(
     facts
 }
 
-/// The initializers of the `static LazyLock<T, fn() -> T>` that `op` points to: the functions of
-/// the memory of its initial value. Only `LazyLock::new` writes the initializer, so the initial
-/// value of a `static` that the program cannot assign (not `mut`, thread-local or foreign) holds
-/// the only one, though the cell has interior mutability. None when `op` points to no such
-/// `static` or when the walk of its memory is incomplete.
+/// The initializers of the `static LazyLock<T, fn() -> T>`s that `op` points to (each that a
+/// local may point to): the functions of the memory of their initial values. Only `LazyLock::new`
+/// writes the initializer, so the initial value of a `static` that the program cannot assign (not
+/// `mut`, thread-local or foreign) holds the only one, though the cell has interior mutability.
+/// None when `op` may point to other memory, to another `static`, or when the walk of the memory
+/// of one is incomplete.
 pub(crate) fn lazy_static_init_fns<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller_instance: Instance<'tcx>,
@@ -505,35 +508,41 @@ pub(crate) fn lazy_static_init_fns<'tcx>(
     facts: &LocalIndirectFacts<'tcx>,
     span: Span,
 ) -> Option<Vec<Instance<'tcx>>> {
-    let sdid = operand_static_def_id(
+    let statics = operand_statics(
         tcx,
-        caller_instance,
-        typing_env,
+        (caller_instance, typing_env),
         op,
         &facts.static_refs,
         span,
+        Refers::Only,
     )?;
-    let DefKind::Static {
-        mutability: ty::Mutability::Not,
-        nested: false,
-        ..
-    } = tcx.def_kind(sdid)
-    else {
-        return None;
-    };
-    // The local refers to the cell itself only when the `static` is the cell: through a field
-    // or a pointer of another `static`, it may reach a cell that this memory does not hold.
-    let is_lazy_static = matches!(
-        tcx.type_of(sdid).instantiate_identity().skip_normalization().kind(),
-        TyKind::Adt(adt, _) if is_lazy_cell_adt(tcx, adt.did())
-    );
-    if !is_lazy_static || tcx.is_foreign_item(sdid) || tcx.is_thread_local_static(sdid) {
-        return None;
+    let mut init_fns = FnPtrLattice::Known(Vec::new());
+    for &sdid in statics.as_slice() {
+        let DefKind::Static {
+            mutability: ty::Mutability::Not,
+            nested: false,
+            ..
+        } = tcx.def_kind(sdid)
+        else {
+            return None;
+        };
+        // The local refers to the cell itself only when the `static` is the cell: through a field
+        // or a pointer of another `static`, it may reach a cell that this memory does not hold.
+        let is_lazy_static = matches!(
+            tcx.type_of(sdid).instantiate_identity().skip_normalization().kind(),
+            TyKind::Adt(adt, _) if is_lazy_cell_adt(tcx, adt.did())
+        );
+        if !is_lazy_static || tcx.is_foreign_item(sdid) || tcx.is_thread_local_static(sdid) {
+            return None;
+        }
+        let alloc = tcx.eval_static_initializer(sdid).ok()?;
+        let walked = walk_const_allocation(tcx, alloc, facts.max_fn_targets);
+        init_fns.join_known(walked.known_fns()?, facts.max_fn_targets);
     }
-    let alloc = tcx.eval_static_initializer(sdid).ok()?;
-    walk_const_allocation(tcx, alloc, facts.max_fn_targets)
-        .known_fns()
-        .map(<[_]>::to_vec)
+    match init_fns {
+        FnPtrLattice::Known(fns) if !fns.is_empty() => Some(fns),
+        _ => None,
+    }
 }
 
 /// An operation of a cell (`AtomicPtr`, `OnceLock`, `OnceCell`, `LazyLock`, `LazyCell`) on the
@@ -944,19 +953,4 @@ fn extract_static_def_id<'tcx>(
         mir::Const::Ty(_, _) => return None,
     };
     value_static_def_id(tcx, val)
-}
-
-fn operand_static_def_id<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    instance: Instance<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-    op: &Operand<'tcx>,
-    static_refs: &FxHashMap<mir::Local, DefId>,
-    span: Span,
-) -> Option<DefId> {
-    match op {
-        Operand::Copy(p) | Operand::Move(p) => static_refs.get(&p.local).copied(),
-        Operand::Constant(c) => extract_static_def_id(tcx, instance, typing_env, c.const_, span),
-        Operand::RuntimeChecks(_) => None,
-    }
 }

@@ -8,10 +8,11 @@
 
 use super::{
     CrateIndirectIndex, FnPtrLattice, ForwardingFlags, MAX_RETURN_DEPTH, MAX_UNSIZE_TARGETS,
-    ParamSpec, SpecCall, UnsizeLattice, build_call_spec_context, classify_forwarding_call,
-    extract_const_provenance_facts, extract_static_def_id, is_const_table_accessor, join_fn_known,
-    join_fn_lattice, join_map_from_key, join_unsize_coercion, join_unsize_known,
-    join_unsize_known_slice, operand_static_def_id, place_field_target, reified_fns,
+    ParamSpec, Refers, SpecCall, StaticRefs, UnsizeLattice, build_call_spec_context,
+    classify_forwarding_call, extract_const_provenance_facts, extract_static_def_id,
+    is_const_table_accessor, join_fn_known, join_fn_lattice, join_map_from_key,
+    join_unsize_coercion, join_unsize_known, join_unsize_known_slice, operand_statics,
+    place_field_target, reified_fns,
 };
 use crate::rustc_util::{
     instantiate_ty, is_formatter_adt, is_plain_or_deref_place, operand_plain_local, resolve_env,
@@ -34,8 +35,8 @@ pub(crate) struct LocalIndirectFacts<'tcx> {
     pub(crate) fn_targets: FxHashMap<mir::Local, FnPtrLattice<'tcx>>,
     /// The concrete types behind the `dyn` value of each local.
     pub(crate) unsize_types: FxHashMap<mir::Local, UnsizeLattice<'tcx>>,
-    /// The static that each local refers to.
-    pub(crate) static_refs: FxHashMap<mir::Local, DefId>,
+    /// The statics that each local may refer to.
+    pub(crate) static_refs: FxHashMap<mir::Local, StaticRefs>,
     /// The operands of each tuple local, for closure calls.
     pub(crate) tuple_args: FxHashMap<mir::Local, Vec<Operand<'tcx>>>,
     /// The number of functions that one local may point to.
@@ -465,6 +466,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                     && self.operand_fns(op, span).known().is_none()
                 {
                     self.forget(local);
+                    StaticRefs::refer_other(&mut self.facts.static_refs, local);
                 } else {
                     self.pointer_cast(local, op, span);
                 }
@@ -475,15 +477,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 target_ty,
             ) => self.unsize_cast(local, op, *target_ty, span),
             Rvalue::Use(Operand::Constant(c), _) => {
-                if let Some(sdid) = extract_static_def_id(
-                    self.tcx,
-                    self.caller_instance,
-                    self.typing_env,
-                    c.const_,
-                    span,
-                ) {
-                    self.facts.static_refs.insert(local, sdid);
-                }
+                self.refer_const(local, c.const_, span);
                 match self.fns_of_const(local, c.const_, span) {
                     Some(vtable_ty) => {
                         join_unsize_known(&mut self.facts.unsize_types, local, vtable_ty);
@@ -508,6 +502,30 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             }
             Rvalue::Aggregate(kind, fields) => self.aggregate(local, kind, &fields.raw, span),
             _ => self.forget(local),
+        }
+        if !matches!(
+            rvalue,
+            Rvalue::Use(..)
+                | Rvalue::CopyForDeref(_)
+                | Rvalue::Ref(..)
+                | Rvalue::RawPtr(..)
+                | Rvalue::Cast(
+                    mir::CastKind::FnPtrToPtr
+                        | mir::CastKind::PtrToPtr
+                        | mir::CastKind::Transmute
+                        | mir::CastKind::PointerExposeProvenance,
+                    ..
+                )
+        ) {
+            StaticRefs::refer_other(&mut self.facts.static_refs, local);
+        }
+    }
+
+    /// `local` may refer to the static that the constant `c` points to, or to other memory.
+    fn refer_const(&mut self, local: mir::Local, c: mir::Const<'tcx>, span: Span) {
+        match extract_static_def_id(self.tcx, self.caller_instance, self.typing_env, c, span) {
+            Some(sdid) => StaticRefs::refer_static(&mut self.facts.static_refs, local, sdid),
+            None => StaticRefs::refer_other(&mut self.facts.static_refs, local),
         }
     }
 
@@ -583,9 +601,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         match op {
             Operand::Copy(src) | Operand::Move(src) => {
                 self.fns_of_local(local, src.local);
-                if let Some(&sdid) = self.facts.static_refs.get(&src.local) {
-                    self.facts.static_refs.insert(local, sdid);
-                }
+                StaticRefs::refer_local(&mut self.facts.static_refs, local, src.local);
                 if is_plain_or_deref_place(src) {
                     join_map_from_key(
                         &mut self.facts.unsize_types,
@@ -597,6 +613,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 }
             }
             Operand::Constant(c) => {
+                self.refer_const(local, c.const_, span);
                 self.fns_of_const(local, c.const_, span);
                 self.facts
                     .unsize_types
@@ -631,9 +648,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
     /// `local = src`, `&src` or `&raw src`: the facts of `src`, or of the closed struct field
     /// that `src` reads.
     fn copy(&mut self, local: mir::Local, src: &Place<'tcx>) {
-        if let Some(&sdid) = self.facts.static_refs.get(&src.local) {
-            self.facts.static_refs.insert(local, sdid);
-        }
+        StaticRefs::refer_local(&mut self.facts.static_refs, local, src.local);
 
         let max_fns = self.facts.max_fn_targets;
         let mut resolved_fn_from_field = false;
@@ -746,6 +761,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             return;
         }
         let dest = destination.local;
+        StaticRefs::refer_other(&mut self.facts.static_refs, dest);
         let (propagated_fn, propagated_unsize) = self.forward_call(func, args, dest, call_span);
         if !propagated_fn {
             match self.returned_fns(func, args, dest, call_span) {
@@ -849,20 +865,25 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         let mut propagated_fn = false;
         let mut propagated_unsize = false;
 
-        // 1. The reads of a cell (`StaticCellOp`) that a closed `static` is.
+        // 1. The reads of a cell (`StaticCellOp`) that a closed `static` is, or one of several.
         if static_cell_load
-            && let Some(sdid) = operand_static_def_id(
+            && let Some(statics) = operand_statics(
                 self.tcx,
-                self.caller_instance,
-                self.typing_env,
+                (self.caller_instance, self.typing_env),
                 receiver,
                 &self.facts.static_refs,
                 call_span,
+                Refers::Only,
             )
-            && let Some(sfns) = self.crate_index.get_static_fns(self.tcx, sdid)
         {
-            join_fn_known(&mut self.facts.fn_targets, dest, &sfns, max_fns);
             propagated_fn = true;
+            for &sdid in statics.as_slice() {
+                let Some(sfns) = self.crate_index.get_static_fns(self.tcx, sdid) else {
+                    propagated_fn = false;
+                    break;
+                };
+                join_fn_known(&mut self.facts.fn_targets, dest, &sfns, max_fns);
+            }
         }
         // 2. Slice/array/Option iterators, accessors & `transmute`
         if !propagated_fn && const_table_fn {
