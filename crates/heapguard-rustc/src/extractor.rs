@@ -18,6 +18,7 @@ mod facts;
 mod formatting;
 mod in_place;
 mod resolve;
+mod runtime_checks;
 mod shims;
 mod site_panics;
 
@@ -48,13 +49,14 @@ use heapguard_analysis::{
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
-    EffectSummary, MAX_COMPANIONS, ModelLookup,
+    EffectSummary, ExtendedEffects, MAX_COMPANIONS, ModelLookup,
 };
 use heapguard_report::{
     CachedCondition, CachedFunctionSummary, ContractViolation, DEFAULT_MAX_FN_TARGETS, ReportKeys,
     RuleMatches, TraitImplSummary, UnresolvedTraitMethod, WorkspaceChaIndex,
 };
 use in_place::InPlaceItems;
+use runtime_checks::body_check_may_fail;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
@@ -439,6 +441,8 @@ struct MirExtractor<'cfg, 'tcx> {
     indirect_index: CrateIndirectIndex<'tcx>,
     /// The items of the in-place collect of the standard library, found at the first `collect`.
     in_place_items: OnceCell<Option<InPlaceItems>>,
+    /// Whether the body of a pure function has a runtime check that may fail, by its item.
+    pure_checks: FxHashMap<DefId, bool>,
 }
 
 impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
@@ -482,6 +486,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             alloc_free_owners: FxHashSet::default(),
             indirect_index: CrateIndirectIndex::build(tcx, config.max_fn_targets),
             in_place_items: OnceCell::new(),
+            pure_checks: FxHashMap::default(),
         }
     }
 
@@ -830,6 +835,18 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
         if walked_generic && let Some((_, spec)) = spec {
             self.report_specs.insert(node_id, spec.clone());
+        }
+        // A pure function that the walk does not enter panics on the runtime checks of its body.
+        if matches!(rule, Some(Bodyless::Free)) && !is_foreign {
+            let tcx = self.tcx;
+            let def_id = instance.def_id();
+            if *self
+                .pure_checks
+                .entry(def_id)
+                .or_insert_with(|| body_check_may_fail(tcx, def_id))
+            {
+                self.graph.node_mut(node_id).local_extended |= ExtendedEffects::PANIC;
+            }
         }
         match rule {
             Some(rule) => self.apply_bodyless(node_id, rule),

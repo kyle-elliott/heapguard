@@ -7,6 +7,7 @@ use super::formatting::{
     deferred_formatting_calls, fmt_write_writer_calls, writes_formatter_writer,
 };
 use super::resolve::{CallSite, CompanionJoin, Resolved};
+use super::runtime_checks::check_may_fail;
 use super::site_panics::call_site_panics;
 use super::{MirExtractor, WorkItem};
 use crate::assume::Site;
@@ -166,6 +167,15 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     {
                         self.walk_drop(&mut walk, bb, inst_ty, term.source_info.span);
                     }
+                }
+                // A runtime check of the compiler panics when it fails.
+                TerminatorKind::Assert {
+                    cond,
+                    expected,
+                    msg,
+                    ..
+                } if check_may_fail(self.tcx, item.typing_env, body, cond, *expected, msg) => {
+                    self.graph.node_mut(item.node_id).local_extended |= ExtendedEffects::PANIC;
                 }
                 _ => {}
             }

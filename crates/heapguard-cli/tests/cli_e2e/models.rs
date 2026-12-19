@@ -104,6 +104,80 @@ pub fn insert(m: &mut HashMap<u32, u32>) {
     );
 }
 
+/// The runtime checks of the compiler panic when they fail: a bounds check, an overflow under the
+/// `dev` profile, which checks overflow (also in the arithmetic of the standard library that a
+/// generic function instantiates), a division by zero. A check whose condition folds cannot fail
+/// (`a / 2`, `a[2]` of a `[u8; 4]`), and wrapping arithmetic checks nothing. The resume checks of
+/// an `async` body, which only a broken executor triggers, do not count; its bounds check does.
+#[test]
+fn cli_runtime_checks_panic_when_they_may_fail() {
+    let (report, _) = check_package(
+        "runtimechecks",
+        r"pub fn index(v: &[u8], i: usize) -> u8 {
+    v[i]
+}
+
+pub fn add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn divide(a: u32, b: u32) -> u32 {
+    a / b
+}
+
+pub fn halve(a: u32) -> u32 {
+    a / 2
+}
+
+pub fn third(a: [u8; 4]) -> u8 {
+    a[2]
+}
+
+pub fn wrapping(a: u32, b: u32) -> u32 {
+    a.wrapping_add(b)
+}
+
+fn sum<T: std::ops::Add<Output = T>>(a: T, b: T) -> T {
+    a + b
+}
+
+pub fn generic_add(a: u32, b: u32) -> u32 {
+    sum(a, b)
+}
+
+pub fn swap(v: &mut [u8], a: usize, b: usize) {
+    v.swap(a, b);
+}
+
+pub async fn one() -> u32 {
+    1
+}
+
+pub async fn async_index(v: &[u8], i: usize) -> u8 {
+    v[i]
+}
+",
+        &[],
+    );
+    assert_flags(
+        &report,
+        &[
+            ("index", "ext", "PANIC", true),
+            ("add", "ext", "PANIC", true),
+            ("divide", "ext", "PANIC", true),
+            ("halve", "ext", "PANIC", false),
+            ("third", "ext", "PANIC", false),
+            ("wrapping", "ext", "PANIC", false),
+            ("generic_add", "ext", "PANIC", true),
+            ("swap", "ext", "PANIC", true),
+            ("one", "ext", "PANIC", false),
+            ("one::{closure#0}", "ext", "PANIC", false),
+            ("async_index", "ext", "PANIC", true),
+            ("async_index::{closure#0}", "ext", "PANIC", true),
+        ],
+    );
+}
+
 /// The pure functions of `core` panic on the arguments that they check (`chunks(0)`, a borrowed
 /// `RefCell`), and the call decides the panics that its arguments tell: an atomic ordering that
 /// is not a constant one that the operation takes, the index of a slice by a range but not by
@@ -178,7 +252,7 @@ pub fn var() -> bool {
             ("slice", "ext", "PANIC", true),
             ("whole", "ext", "PANIC", false),
             ("vec_range", "ext", "PANIC", true),
-            ("vec_element", "ext", "PANIC", false),
+            ("vec_element", "ext", "PANIC", true),
             ("string_range", "ext", "PANIC", true),
             ("default_map", "ext", "IO", true),
             ("given_hasher", "ext", "IO", false),
