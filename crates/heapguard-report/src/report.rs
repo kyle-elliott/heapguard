@@ -2,9 +2,9 @@
 //! index of trait implementations.
 
 use crate::config::SCHEMA_VERSION;
+use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::{ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
-use crate::summary::crate_label;
 use heapguard_analysis::{
     AllocationSite, AnalysisResult, CallEdge, CallGraph, FunctionNode, FunctionSummary,
     IncompleteReason, NodeId, SourceSpan, UnknownSite, Witness, site_priority,
@@ -259,6 +259,13 @@ pub struct CrateReport {
     pub schema_version: u32,
     /// The crate.
     pub crate_name: String,
+    /// The package of the crate; empty in the reports of HeapGuard 0.1.3 and earlier.
+    #[serde(default)]
+    pub package: String,
+    /// The kind of the target of the crate; `lib` in the reports of HeapGuard 0.1.3 and earlier,
+    /// where `is_bin` tells a binary.
+    #[serde(default)]
+    pub target_kind: TargetKind,
     /// True if this report was produced for a binary target rather than a library target.
     #[serde(default)]
     pub is_bin: bool,
@@ -280,9 +287,9 @@ impl CrateReport {
     /// `nodes.asserted_alloc_free`, giving each `async fn` item the effects of its coroutine body
     /// in `nodes.async_bodies` ([`FunctionEffects`]), with a diagnostic for each of
     /// `diagnostic_sites`: those that [`crate::select_diagnostic_sites`] chose for the terminal.
-    /// `is_bin` tells a binary crate from a library.
+    /// `id` is the crate, and `is_bin` tells a binary crate from a library.
     pub fn build(
-        crate_name: impl Into<String>,
+        id: CrateId<'_>,
         is_bin: bool,
         graph: &CallGraph,
         result: &AnalysisResult,
@@ -353,7 +360,9 @@ impl CrateReport {
 
         Self {
             schema_version: SCHEMA_VERSION,
-            crate_name: crate_name.into(),
+            crate_name: id.crate_name.to_owned(),
+            package: id.package.to_owned(),
+            target_kind: id.target_kind,
             is_bin,
             functions,
             instances,
@@ -361,18 +370,25 @@ impl CrateReport {
         }
     }
 
-    /// Reads every `*.json` crate report in `dir`, sorted deterministically by `(crate_name, is_bin)`.
+    /// The identity of the crate.
+    #[must_use]
+    pub fn id(&self) -> CrateId<'_> {
+        CrateId {
+            crate_name: &self.crate_name,
+            package: &self.package,
+            target_kind: self.target_kind,
+        }
+    }
+
+    /// Reads every `*.json` crate report in `dir`, sorted deterministically by crate name, package
+    /// and kind of target.
     ///
     /// # Errors
     ///
     /// When the directory or any JSON report inside it cannot be read or parsed.
     pub fn load_dir(dir: &Path) -> Result<Vec<Self>, JsonFileError> {
         let mut crates: Vec<Self> = json::load_dir(dir)?;
-        crates.sort_by(|a, b| {
-            a.crate_name
-                .cmp(&b.crate_name)
-                .then(a.is_bin.cmp(&b.is_bin))
-        });
+        crates.sort_by(|a, b| a.id().cmp(&b.id()));
         Ok(crates)
     }
 }
@@ -563,20 +579,18 @@ impl WorkspaceReport {
         out
     }
 
-    /// The name of the crate `krate` in the tables and effect cards: `name (bin)` for a binary
-    /// crate when the report also holds a library crate of the same name, else `name`.
+    /// The name of the crate `krate` in the tables and effect cards: its crate name, with its
+    /// package when another crate of the report with that name and kind belongs to another package
+    /// (`shared (a1)`), and with its kind when it is no library and another crate of the report
+    /// with that name is of another kind (`p (bin)`).
     #[must_use]
     pub fn crate_label(&self, krate: &CrateReport) -> String {
-        self.crate_name_label(&krate.crate_name, krate.is_bin)
+        self.label_of(krate.id())
     }
 
-    /// The label of [`Self::crate_label`] for the crate named `crate_name`.
-    pub(crate) fn crate_name_label(&self, crate_name: &str, is_bin: bool) -> String {
-        crate_label(crate_name, is_bin, || {
-            self.crates
-                .iter()
-                .any(|c| c.crate_name == crate_name && !c.is_bin)
-        })
+    /// The label of [`Self::crate_label`] for the crate `id`.
+    pub(crate) fn label_of(&self, id: CrateId<'_>) -> String {
+        id.label(self.crates.iter().map(CrateReport::id))
     }
 
     /// The instances that the workspace analyzed of `body`, a polymorphic body that is incomplete

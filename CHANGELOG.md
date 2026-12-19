@@ -23,6 +23,22 @@
   `<dep::Thing as Size>::size` for its impl). The keys of the analyzed crate's own items stay
   (`dep::make` of `mod dep`), and so do those that name the items of `core` by their paths in
   `std` beside a `mod core` (#73).
+- Two workspace members whose libraries or binaries have one name (`[lib] name = "shared"`, a
+  `[[bin]]` of one name) wrote the same report and summary cache: the one that finished last hid
+  the other, whose functions went unreported and ungated while the run passed, and a crate that
+  depended on it lost its summary. So did an example and a binary, or an integration test and a
+  bench, of one name, and the unit tests of a library and a binary (`--tests`). Each crate now
+  writes `reports/<package>.<crate>.<kind>.report.json`, and each compilation of it
+  `cache/<package>.<crate>.<kind>.<stable crate id>.cache.json`, instead of
+  `<crate>[.bin].report.json` and `<crate>[.bin].cache.json`; a run deletes `reports/`, and
+  `cache/` when it reads caches, before the analysis, so it never reads a file of the old names.
+  A member that a procedural macro or a build script uses, which Cargo compiles twice, no longer
+  loses the cache that the crates calling it read, which left their calls unknown in
+  `--mode cached` from run to run. Crate reports, the rows of `hotspots --format json` and the
+  entries of `inspect --json` have the new fields `package` and `target_kind`; the tables name
+  such crates by package or kind (`shared (a1)`, `p (lib test)`); `--closed-world` closes a call
+  over the impls of both members, where it kept one; and `diff` pairs crates by package, name and
+  kind, or by name and `is_bin` against a report of 0.1.3 or earlier (#72).
 
 ## 0.1.3 (2026-12-19)
 

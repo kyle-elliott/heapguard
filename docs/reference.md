@@ -198,7 +198,8 @@ Primary allocation witness:
                 └─ allocator::allocate()
 ```
 
-`inspect --json` prints the report entries of the matching functions.
+`inspect --json` prints the report entries of the matching functions, each as `{crate, package,
+target_kind, is_bin, function}`.
 
 ### JSON report
 
@@ -213,8 +214,8 @@ The fields, with jq recipes, are listed in
 `Trans` columns of the summary and the most call edges to an allocation (`Depth`). A function with
 more diagnostics ranks first; a tie goes to the one with more allocations in itself
 (`direct + cond`), then by crate and function name. `--format json` writes the rows as an array of
-`{crate_name, is_bin, function, sites, direct, cond, trans, max_call_edges}`, where `sites` is
-`direct + cond + trans`.
+`{crate_name, package, target_kind, is_bin, function, sites, direct, cond, trans, max_call_edges}`,
+where `sites` is `direct + cond + trans`.
 
 ### Diff
 
@@ -224,10 +225,12 @@ became allocation-free, lost their unknown effects (became complete) or lost sit
 (`improvements`). A function appears once, with the first kind of
 [`diff --format json`](../skills/heapguard/references/report-json.md#diff---format-json) that
 applies: a regression wins over an improvement. `--format json` writes them;
-`--fail-on-regression` exits with 1 when there is a regression. It pairs the functions of the two
-reports by their `key`, which depends only on the code: a function keeps its key under another
-version of HeapGuard and another `-C metadata`. Produce both reports with one version of HeapGuard
-all the same, or the diff mixes changes of the analysis into changes of the code.
+`--fail-on-regression` exits with 1 when there is a regression. A crate pairs with the crate of the
+same package, name and kind; a report of HeapGuard 0.1.3 or earlier names no package, and against
+it the crates pair by crate name and `is_bin`. It pairs the functions of two paired crates by their
+`key`, which depends only on the code: a function keeps its key under another version of HeapGuard
+and another `-C metadata`. Produce both reports with one version of HeapGuard all the same, or the
+diff mixes changes of the analysis into changes of the code.
 
 ### SARIF
 
@@ -358,7 +361,12 @@ summarizes each function bottom-up over the strongly connected components of tha
   that tells the crates apart (`foo-1.0.0/src/lib.rs`), so it does not change with the build of
   HeapGuard, the `-C metadata` of the crate or the directory of the checkout. The items of the
   analyzed crate keep their keys (`dep::make` of `mod dep`), and so does an item that prints by
-  another path (`std::option::Option` of `core` beside a `mod core`).
+  another path (`std::option::Option` of `core` beside a `mod core`). Two workspace members whose
+  libraries or binaries have one name (`[lib] name = "shared"`), and the library, binaries,
+  examples, tests and benches of a package that share its name, each keep their own report and
+  summary cache. The tables name such a crate with its package or its kind (`shared (a1)`,
+  `p (bin)`, `p (lib test)`), a gate that names a function after the crate name (`shared::first`)
+  checks it in each crate of that name, and `--closed-world` closes a call over the impls of each.
 - **Diagnostics at the source**: macro calls like `format!()` and `vec![]` give one diagnostic at
   the macro invocation, and `#[derive(...)]` implementations are left out unless
   `--include-derives` asks for them. Panic and unwind cleanup paths are left out unless
@@ -404,12 +412,19 @@ they export.
 
 | Path | Content |
 | --- | --- |
-| `reports/<crate>.report.json` | The report of each crate of the last run; each run deletes the directory first |
-| `cache/` | The summary caches of the crates |
+| `reports/<package>.<crate>.<kind>.report.json` | The report of each crate of the last run; each run deletes the directory first |
+| `cache/<package>.<crate>.<kind>.<id>.cache.json` | The summary cache of each compilation of a crate |
 | `run_config.json` | The options of the last run, which the lint reads |
 | `workspace_cha.json` | The index of trait implementations of `--closed-world` |
 | `<TRIPLE>/` | The `reports/`, `cache/`, `run_config.json` and `workspace_cha.json` of the last run with `--target <TRIPLE>` |
 | `std/`, `deep/` | The build directories of the modes; Cargo builds for a `--target` (or a `build.target` of its configuration) in `<TRIPLE>/` of each |
+
+`<package>` is the package of the crate, `<crate>` its crate name, and `<kind>` the kind of its
+target: `lib`, `bin`, `example`, `test` (an integration test), `bench`, or `lib_test`, `bin_test`,
+`example_test` for the unit tests that `--tests` checks, so no two targets of a run share a file.
+`<id>` is the stable crate id of the compilation in hexadecimal: Cargo compiles a member twice
+when a procedural macro or a build script uses it as well as the code that runs, and each crate
+reads the cache of the compilation that it links to.
 
 Two runs in one target directory at a time overwrite each other's reports. A run fails when a
 selected package wrote no report, so a gate never passes without data.

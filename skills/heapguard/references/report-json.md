@@ -5,7 +5,7 @@
 | File | Content |
 | --- | --- |
 | `-o <file>` of `check --format json` | The workspace report: `{"schema_version", "crates": [<crate report>, ...]}` |
-| `target/heapguard/reports/<crate>.report.json` | One crate report per analyzed crate of the last run; each run deletes the directory first |
+| `target/heapguard/reports/<package>.<crate>.<kind>.report.json` | One crate report per analyzed crate of the last run (`<kind>` is its `target_kind`); each run deletes the directory first |
 | `target/heapguard/run_config.json` | The options of the last run |
 | `-o <file>` of `hotspots --format json` | The ranked rows of the hotspots table |
 | `-o <file>` of `diff --format json` | The comparison of two workspace reports |
@@ -17,7 +17,10 @@
 
 | Field | Meaning |
 | --- | --- |
-| `crate_name`, `is_bin` | The crate; a binary and a library can share a name, so key on both |
+| `crate_name` | The name of the crate, as Rust code names it (`-` as `_`) |
+| `package` | The package of the crate. Two workspace members can give their libraries or binaries one name (`[lib] name`), so key on `package`, `crate_name` and `target_kind` together |
+| `target_kind` | `lib`, `bin`, `example`, `test` (an integration test), `bench`, or `lib_test`, `bin_test`, `example_test`: the unit tests that `--tests` checks. The library, binary, examples, tests and benches of a package can share its name |
+| `is_bin` | The crate has a `main`: a binary, an example, a test, a bench or unit tests |
 | `functions[]` | The local functions (below) |
 | `instances[]` | Instances of other crates' generic functions that this crate analyzed |
 | `diagnostics[]` | One entry per allocating, unknown or deallocating expression (below) |
@@ -58,14 +61,16 @@
 ## `hotspots --format json`
 
 An array in rank order (most allocation sites first):
-`{"crate_name", "is_bin", "function", "sites", "direct", "cond", "trans", "max_call_edges"}`.
+`{"crate_name", "package", "target_kind", "is_bin", "function", "sites", "direct", "cond", "trans",
+"max_call_edges"}`.
 `sites` counts allocation diagnostics, cold ones included; `function` is the `display_name`.
 
 ## `diff --format json`
 
 `{"crates": [...], "totals": {...}, "regressions": [...], "improvements": [...]}`. Each entry of
 `regressions` and `improvements` is `{"crate_name", "function", "kind", "sites_before",
-"sites_after", "primary_witness"}`. A function gets the first `kind` of this table that applies, so
+"sites_after", "primary_witness"}`, where `crate_name` is the crate as the tables name it
+(`shared (a1)`, `p (bin)`). A function gets the first `kind` of this table that applies, so
 a regression wins over an improvement. `--fail-on-regression` exits 1 when `regressions` is not
 empty.
 
@@ -109,8 +114,8 @@ jq '[.crates[].functions[] | .unknown_witness.condition // empty]
     | group_by(.) | map({condition: .[0], n: length}) | sort_by(-.n)' "$R"
 
 # One JSONL slice per crate for subagents (hot findings only)
-jq -c '.crates[] | .crate_name as $c | .diagnostics[] | select(.cold | not) | {crate: $c} + .' "$R" \
-  > target/hg-findings.jsonl
+jq -c '.crates[] | "\(.package).\(.crate_name).\(.target_kind)" as $c | .diagnostics[]
+       | select(.cold | not) | {crate: $c} + .' "$R" > target/hg-findings.jsonl
 jq -r '.crate' target/hg-findings.jsonl | sort -u | while read -r c; do
   jq -c --arg c "$c" 'select(.crate == $c)' target/hg-findings.jsonl > "target/hg-slice-$c.jsonl"
 done

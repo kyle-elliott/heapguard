@@ -7,16 +7,17 @@ use crate::cargo_output::{
     ToolchainFailures, forward_and_scan, keep_terminal_output, print_errors,
 };
 use crate::packages::{
-    SelectedPkg, invalidate_package_fingerprints, select_packages, workspace_members,
+    SelectedPkg, example_and_bench_kinds, invalidate_package_fingerprints, select_packages,
+    workspace_members,
 };
 use crate::runtime::{RuntimeEnv, discover_runtime, target_spec_name};
 use anyhow::{Context, Result, bail};
 use cargo_metadata::{Metadata, MetadataCommand};
 use heapguard_report::{
     CONFIG_PATH_ENV, CrateReport, CrateSummaryCache, DiagnosticFilter, LEGACY_ENV_VARS,
-    LintRunConfig, WorkspaceChaIndex, WorkspaceReport,
+    LintRunConfig, TargetKind, WorkspaceChaIndex, WorkspaceReport,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufReader};
@@ -107,6 +108,7 @@ pub(crate) fn execute_analysis(
         &workspace_members(&metadata),
     );
 
+    let target_kinds = example_and_bench_kinds(&metadata);
     let session = CheckSession {
         rt: &rt,
         metadata: &metadata,
@@ -117,6 +119,7 @@ pub(crate) fn execute_analysis(
         target_dir,
         run_dir,
         report_dir: &report_dir,
+        target_kinds: &target_kinds,
     };
     // Every selected package in one `cargo check`, so that Cargo unifies the features of the
     // workspace as a plain check of the selection does. The summary caches of `cached` and `deep`
@@ -193,7 +196,7 @@ fn run_closed_world_rounds(
     if cha_index.trait_impls.is_empty() {
         return Ok(None);
     }
-    let affected_crates: FxHashSet<&str> = caches
+    let affected_packages: FxHashSet<&str> = caches
         .iter()
         .filter(|c| {
             c.unresolved_virtual_methods.iter().any(|m| {
@@ -202,11 +205,11 @@ fn run_closed_world_rounds(
                     .is_some()
             })
         })
-        .map(|c| c.crate_name.as_str())
+        .map(|c| c.package.as_str())
         .collect();
     let affected_pkgs: Vec<SelectedPkg> = selected
         .iter()
-        .filter(|p| affected_crates.iter().any(|c| p.produces_crate(c)))
+        .filter(|p| affected_packages.contains(p.name.as_str()))
         .cloned()
         .collect();
     if affected_pkgs.is_empty() {
@@ -245,10 +248,10 @@ fn load_cha_index(
     (caches, index)
 }
 
-/// Fails when a selected package wrote no report: cargo did not run the lint on it (a fresh
-/// fingerprint that the invalidation missed), and a gate must not pass on missing data. Only a
-/// selection that checks the library and binary targets is checked; `--tests` and `--examples`
-/// alone name other crates.
+/// Fails when a selected package wrote no report of its own (that of a crate of the same name in
+/// another member does not count): cargo did not run the lint on it (a fresh fingerprint that the
+/// invalidation missed), and a gate must not pass on missing data. Only a selection that checks
+/// the library and binary targets is checked; `--tests` and `--examples` alone name other crates.
 fn check_every_package_reported(
     common: &CommonArgs,
     selected: &[SelectedPkg],
@@ -259,13 +262,7 @@ fn check_every_package_reported(
     if !checks_lib_and_bins {
         return Ok(());
     }
-    let missing: Vec<&str> = selected
-        .iter()
-        .filter(|pkg| {
-            !pkg.crate_names.is_empty() && !crates.iter().any(|c| pkg.produces_crate(&c.crate_name))
-        })
-        .map(|pkg| pkg.name.as_str())
-        .collect();
+    let missing = unreported_packages(selected, crates);
     if !missing.is_empty() {
         bail!(
             "the lint wrote no report for {}: cargo did not run it on these packages; remove `{}` \
@@ -275,6 +272,15 @@ fn check_every_package_reported(
         );
     }
     Ok(())
+}
+
+/// The packages of `selected` with a library or a binary of which `crates` holds no report.
+fn unreported_packages<'a>(selected: &'a [SelectedPkg], crates: &[CrateReport]) -> Vec<&'a str> {
+    selected
+        .iter()
+        .filter(|pkg| pkg.has_lib_or_bin && !crates.iter().any(|c| c.package == pkg.name))
+        .map(|pkg| pkg.name.as_str())
+        .collect()
 }
 
 /// The parts of the `cargo check` runs of one analysis that every pass shares.
@@ -295,6 +301,8 @@ pub(crate) struct CheckSession<'a> {
     /// `target_dir`, or its subdirectory of the `--target`.
     run_dir: &'a Path,
     report_dir: &'a Path,
+    /// The kind of each example and bench of the workspace members, by its root file.
+    target_kinds: &'a FxHashMap<PathBuf, TargetKind>,
 }
 
 /// What a `cargo check` run of the lint prints. Each prints the errors of a failed build, and
@@ -334,6 +342,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         target_dir,
         run_dir,
         report_dir,
+        target_kinds,
     } = *session;
     let CheckPass {
         cha_index_path,
@@ -441,6 +450,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         report_dir: Some(report_dir.to_path_buf()),
         cache_dir: cache_dir.map(Path::to_path_buf),
         cha_index_path: cha_index_path.map(Path::to_path_buf),
+        target_kinds: target_kinds.clone(),
         ..LintRunConfig::default()
     };
     let run_config_path = run_dir.join("run_config.json");
@@ -507,4 +517,38 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         bail!(message);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heapguard_report::SCHEMA_VERSION;
+
+    /// kyle-elliott/heapguard#72: the report of `shared` of `a1` does not stand for the library
+    /// `shared` of `a2`, whose report is missing.
+    #[test]
+    fn a_report_counts_only_for_its_own_package() {
+        let selected = ["a1", "a2"].map(|name| SelectedPkg {
+            name: name.to_owned(),
+            spec: format!("{name}@0.1.0"),
+            has_lib_or_bin: true,
+        });
+        let report = |package: &str| CrateReport {
+            schema_version: SCHEMA_VERSION,
+            crate_name: "shared".to_owned(),
+            package: package.to_owned(),
+            target_kind: TargetKind::Lib,
+            is_bin: false,
+            functions: Vec::new(),
+            instances: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        for (name, reported, missing) in [
+            ("one member reported", &["a1"][..], &["a2"][..]),
+            ("both members reported", &["a1", "a2"], &[]),
+        ] {
+            let crates: Vec<CrateReport> = reported.iter().map(|p| report(p)).collect();
+            assert_eq!(unreported_packages(&selected, &crates), missing, "{name}");
+        }
+    }
 }

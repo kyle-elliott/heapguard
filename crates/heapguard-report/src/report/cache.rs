@@ -3,6 +3,7 @@
 
 use super::{parse_location, witness_entries};
 use crate::config::SCHEMA_VERSION;
+use crate::crate_id::CrateId;
 use crate::json;
 use heapguard_analysis::{AnalysisResult, CallGraph, IncompleteReason, SourceSpan, WitnessFrame};
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
@@ -23,6 +24,10 @@ pub struct CrateSummaryCache {
     pub schema_version: u32,
     /// The crate.
     pub crate_name: String,
+    /// The package of the crate, which `--closed-world` checks again when the workspace index
+    /// closes a call that the crate leaves unresolved.
+    #[serde(default)]
+    pub package: String,
     /// The stable crate id of the crate (`StableCrateId`), which tells it from another crate of
     /// the same name.
     #[serde(default)]
@@ -93,17 +98,19 @@ pub struct WorkspaceChaIndex {
 }
 
 impl WorkspaceChaIndex {
-    /// Merge `trait_impls` from all crate caches in the workspace into a deduplicated CHA index.
+    /// Merge `trait_impls` from all crate caches in the workspace into a CHA index that lists each
+    /// impl once: by its crate and its cache key, since two crates of one name (two workspace
+    /// members with one `[lib] name`) give their impls the same keys.
     #[must_use]
     pub fn merge_from_caches(caches: &[CrateSummaryCache], open_traits: Vec<String>) -> Self {
-        let mut merged: BTreeMap<&str, BTreeMap<&str, &TraitImplSummary>> = BTreeMap::new();
+        let mut merged: BTreeMap<&str, BTreeMap<(u64, &str), &TraitImplSummary>> = BTreeMap::new();
         let mut workspace_crates = BTreeSet::new();
         for cache in caches {
             workspace_crates.insert(cache.stable_crate_id);
             for (trait_method_key, entries) in &cache.trait_impls {
                 let bucket = merged.entry(trait_method_key.as_str()).or_default();
                 for entry in entries {
-                    bucket.insert(entry.impl_cache_key.as_str(), entry);
+                    bucket.insert((entry.impl_crate, entry.impl_cache_key.as_str()), entry);
                 }
             }
         }
@@ -136,32 +143,35 @@ impl WorkspaceChaIndex {
     /// The impls over which `--closed-world` closes a call of the trait method with the cache key
     /// `trait_method_cache_key` and the path `trait_def_path` of a trait of the crate with the
     /// stable id `trait_crate`, both for the extractor and for the choice of the crates that Pass
-    /// 2 checks again. `None` if an `--open-trait` pattern keeps the trait open, a crate outside
-    /// the workspace defines it (its impls in other crates are unknown), an impl under its key
-    /// implements the trait of another crate of the same name, or it has no known impl, an open
-    /// blanket impl, or more than [`MAX_WORKSPACE_CHA_TARGETS`] impls.
+    /// 2 checks again: those of the trait of that crate, not those of a trait at the same path in
+    /// another crate of the same name. `None` if an `--open-trait` pattern keeps the trait open, a
+    /// crate outside the workspace defines it (its impls in other crates are unknown), or it has
+    /// no known impl, an open blanket impl, or more than [`MAX_WORKSPACE_CHA_TARGETS`] impls.
     #[must_use]
-    pub fn closes(
-        &self,
+    pub fn closes<'a>(
+        &'a self,
         trait_crate: u64,
         trait_method_cache_key: &str,
         trait_def_path: &str,
-    ) -> Option<&[TraitImplSummary]> {
+    ) -> Option<impl Iterator<Item = &'a TraitImplSummary> + Clone + use<'a>> {
         if !self.workspace_crates.contains(&trait_crate)
             || self.is_trait_open(trait_method_cache_key, trait_def_path)
         {
             return None;
         }
-        let entries = self.trait_impls.get(trait_method_cache_key)?;
-        if entries.is_empty()
-            || entries.len() > MAX_WORKSPACE_CHA_TARGETS
-            || entries
-                .iter()
-                .any(|e| e.is_open_blanket || e.trait_crate != trait_crate)
-        {
-            return None;
+        let impls = self
+            .trait_impls
+            .get(trait_method_cache_key)?
+            .iter()
+            .filter(move |e| e.trait_crate == trait_crate);
+        let mut count = 0;
+        for entry in impls.clone() {
+            count += 1;
+            if entry.is_open_blanket || count > MAX_WORKSPACE_CHA_TARGETS {
+                return None;
+            }
         }
-        Some(entries.as_slice())
+        (count > 0).then_some(impls)
     }
 
     /// Effect-only fingerprint used to detect fixed-point convergence across Pass 2 iterations.
@@ -310,15 +320,15 @@ impl CachedFunctionSummary {
 
 impl CrateSummaryCache {
     #[must_use]
-    /// The cache of the local functions of `graph` in the crate `crate_name` with the stable crate
-    /// id `stable_crate_id`.
+    /// The cache of the local functions of `graph` in the crate `id` with the stable crate id
+    /// `stable_crate_id`.
     pub fn from_analysis(
-        crate_name: impl Into<String>,
+        id: CrateId<'_>,
         stable_crate_id: u64,
         graph: &CallGraph,
         result: &AnalysisResult,
     ) -> Self {
-        let crate_name = crate_name.into();
+        let crate_name = id.crate_name;
         let mut summaries = FxHashMap::default();
         for node in graph.nodes() {
             if !node.is_local {
@@ -334,7 +344,7 @@ impl CrateSummaryCache {
                 // local key, and crate-qualified key for reliable cross-crate resolution!
                 let already_qualified = sum
                     .key
-                    .strip_prefix(crate_name.as_str())
+                    .strip_prefix(crate_name)
                     .is_some_and(|rest| rest.starts_with("::"));
                 // The canonical path of a generic function names its polymorphic body, not one of
                 // its instances: the walk registers each local function with its own parameters
@@ -350,7 +360,7 @@ impl CrateSummaryCache {
                 } else {
                     summaries.insert(sum.key.clone(), entry.clone());
                     let mut qualified = String::with_capacity(crate_name.len() + 2 + sum.key.len());
-                    qualified.push_str(&crate_name);
+                    qualified.push_str(crate_name);
                     qualified.push_str("::");
                     qualified.push_str(&sum.key);
                     summaries.insert(qualified, entry);
@@ -359,7 +369,8 @@ impl CrateSummaryCache {
         }
         Self {
             schema_version: SCHEMA_VERSION,
-            crate_name,
+            crate_name: crate_name.to_owned(),
+            package: id.package.to_owned(),
             stable_crate_id,
             summaries,
             trait_impls: BTreeMap::new(),

@@ -1,11 +1,12 @@
-//! The packages of an analysis: the selection and the fingerprints that force cargo to check
-//! them again.
+//! The packages of an analysis: the selection, the kinds of their targets that the lint cannot
+//! tell apart, and the fingerprints that force cargo to check them again.
 
 use crate::args::CommonArgs;
 use cargo_metadata::PackageId;
-use rustc_hash::FxHashSet;
+use heapguard_report::TargetKind;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The subdirectory of HeapGuard's target directory that `--mode fast` and `--mode cached` build
 /// in ([`AnalysisMode::target_subdir`](crate::AnalysisMode::target_subdir)).
@@ -22,9 +23,9 @@ pub(crate) struct SelectedPkg {
     pub(crate) name: String,
     /// Unambiguous Cargo package spec `name@version` so self-referential dev-deps never collide.
     pub(crate) spec: String,
-    /// The crate names of the library and binary targets of the package (`-` written as `_`):
-    /// the names of the reports and summary caches that a check of the package writes.
-    pub(crate) crate_names: Vec<String>,
+    /// The package has a library or a binary target, of which a check of its library and binaries
+    /// writes a report.
+    pub(crate) has_lib_or_bin: bool,
 }
 
 /// The name of the crate of a target or package name, as the compiler writes it: `-` as `_`.
@@ -33,25 +34,44 @@ fn crate_name_of(name: &str) -> String {
 }
 
 impl SelectedPkg {
-    /// A workspace member with the crates of its library and binary targets.
+    /// A workspace member.
     fn from_package(pkg: &cargo_metadata::Package) -> Self {
         Self {
             name: pkg.name.to_string(),
             spec: pkg.id.repr.clone(),
-            crate_names: pkg
+            has_lib_or_bin: pkg
                 .targets
                 .iter()
-                .filter(|t| !(t.is_example() || t.is_test() || t.is_bench() || t.is_custom_build()))
-                .map(|t| crate_name_of(&t.name))
-                .collect(),
+                .any(|t| !(t.is_example() || t.is_test() || t.is_bench() || t.is_custom_build())),
         }
     }
+}
 
-    /// True if a check of the package compiles the crate `crate_name`, the crate of a report or
-    /// summary cache: a `[lib] name` or a binary of its own may differ from the package name.
-    pub(crate) fn produces_crate(&self, crate_name: &str) -> bool {
-        self.crate_names.iter().any(|c| c == crate_name)
-    }
+/// The kind of each example and bench of the workspace members, by the canonical path of the root
+/// file of its crate: the lint cannot tell an example from a binary, or a bench from an
+/// integration test, by what Cargo tells their compilations.
+pub(crate) fn example_and_bench_kinds(
+    metadata: &cargo_metadata::Metadata,
+) -> FxHashMap<PathBuf, TargetKind> {
+    metadata
+        .workspace_packages()
+        .into_iter()
+        .flat_map(|pkg| &pkg.targets)
+        .filter_map(|t| {
+            let kind = if t.is_example() {
+                TargetKind::Example
+            } else if t.is_bench() {
+                TargetKind::Bench
+            } else {
+                return None;
+            };
+            let root = t.src_path.as_std_path();
+            Some((
+                fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+                kind,
+            ))
+        })
+        .collect()
 }
 
 /// True if `entry_name`, a directory of `.fingerprint`, belongs to the package `pkg_name`. Cargo
@@ -139,9 +159,9 @@ pub(crate) fn select_packages(
             } else {
                 let name = req.split('@').next().unwrap_or(req).to_owned();
                 out.push(SelectedPkg {
-                    crate_names: vec![crate_name_of(&name)],
                     name,
                     spec: req.clone(),
+                    has_lib_or_bin: true,
                 });
             }
         }

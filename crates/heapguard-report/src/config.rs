@@ -1,7 +1,9 @@
 //! Shared run configuration, filtering options, and CLI ↔ lint IPC protocol.
 
+use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::LintCategory;
 use crate::json;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -198,6 +200,10 @@ pub struct LintRunConfig {
     pub summary_cache_paths: Vec<PathBuf>,
     /// Workspace CHA index path for `--closed-world`.
     pub cha_index_path: Option<PathBuf>,
+    /// The kind of each example and bench of the workspace members, by the canonical path of the
+    /// root file of its crate. Cargo compiles an example as it compiles a binary, and a bench as
+    /// an integration test, so only the targets of the manifest tell them apart.
+    pub target_kinds: FxHashMap<PathBuf, TargetKind>,
 }
 
 impl Default for LintRunConfig {
@@ -219,30 +225,32 @@ impl Default for LintRunConfig {
             cache_dir: None,
             summary_cache_paths: Vec::new(),
             cha_index_path: None,
+            target_kinds: FxHashMap::default(),
         }
     }
 }
 
 impl LintRunConfig {
-    /// The file of the JSON report of the crate `crate_name` (its binary target when `is_bin`):
-    /// `report_path`, else its file in `report_dir`; none when the run writes no report.
+    /// The file of the JSON report of the crate `id`: `report_path`, else its file in
+    /// `report_dir`; none when the run writes no report.
     #[must_use]
-    pub fn report_destination(&self, crate_name: &str, is_bin: bool) -> Option<PathBuf> {
+    pub fn report_destination(&self, id: CrateId<'_>) -> Option<PathBuf> {
         destination(
             self.report_path.as_deref(),
             self.report_dir.as_deref(),
-            || crate_file_name(crate_name, is_bin, "report"),
+            || id.report_file_name(),
         )
     }
 
-    /// The file of the summary cache of the crate `crate_name` (its binary target when
-    /// `is_bin`): `cache_out_path`, else its file in `cache_dir`; none when the run writes none.
+    /// The file of the summary cache of the crate `id` with the stable crate id
+    /// `stable_crate_id`: `cache_out_path`, else its file in `cache_dir`; none when the run writes
+    /// none.
     #[must_use]
-    pub fn cache_destination(&self, crate_name: &str, is_bin: bool) -> Option<PathBuf> {
+    pub fn cache_destination(&self, id: CrateId<'_>, stable_crate_id: u64) -> Option<PathBuf> {
         destination(
             self.cache_out_path.as_deref(),
             self.cache_dir.as_deref(),
-            || crate_file_name(crate_name, is_bin, "cache"),
+            || id.cache_file_name(stable_crate_id),
         )
     }
 
@@ -281,11 +289,4 @@ fn destination(
     explicit
         .map(Path::to_path_buf)
         .or_else(|| dir.map(|dir| dir.join(file_name())))
-}
-
-/// The name of the `kind` JSON file of a crate (`report`, `cache`): the binary target of a
-/// package has its own, beside the one of its library of the same name.
-fn crate_file_name(crate_name: &str, is_bin: bool, kind: &str) -> String {
-    let target = if is_bin { ".bin" } else { "" };
-    format!("{crate_name}{target}.{kind}.json")
 }

@@ -60,7 +60,7 @@ jobs:
           cp -R "$files/ringbuf-gate" "$RUNNER_TEMP/gate"
           cd "$RUNNER_TEMP/renamed"
           cargo heapguard check --mode deep --assert-alloc-free 'ring::Ring::record'
-          test -s target/heapguard/reports/ring.report.json
+          test -s target/heapguard/reports/ring.ring.lib.report.json
           cd "$RUNNER_TEMP/gate"
           if cargo heapguard check --mode deep --assert-alloc-free 'ring::Ring::push'; then
             echo "the gate on the allocating Ring::push passed" >&2

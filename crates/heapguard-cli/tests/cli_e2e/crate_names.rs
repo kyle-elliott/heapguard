@@ -1,6 +1,7 @@
-//! Crates that share a name, such as two versions of a dependency, and a module named like a
-//! dependency: each keeps its own effects, the summary of a workspace member stands only for its
-//! own crate, and the keys that tell their functions apart depend only on the code.
+//! Crates that share a name, such as two versions of a dependency or two workspace members with
+//! one `[lib] name`, and a module named like a dependency: each keeps its own effects and its own
+//! report, the summary of a workspace member stands only for its own crate, and the keys that tell
+//! their functions apart depend only on the code.
 
 use super::cli_bin;
 use std::fmt::Write;
@@ -416,5 +417,299 @@ fn cli_summary_cache_stands_only_for_its_own_crate() {
             ("through_v2".to_owned(), true)
         ],
         "`through_v1` allocates through `make` of `foo` 1: {report}"
+    );
+}
+
+/// Writes the files of `files` under `root`, each at its path.
+fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (path, content) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).unwrap();
+        fs::write(path, content).unwrap();
+    }
+}
+
+/// The report of `check` of the workspace of `manifest` with the options `args`, which name the
+/// JSON file `-o <root>/report.json`, and what it printed on stdout.
+fn check_workspace(root: &Path, args: &[&str]) -> (serde_json::Value, String) {
+    let report_path = root.join("report.json");
+    let out = Command::new(cli_bin())
+        .args(["check", "--workspace"])
+        .args(args)
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .arg("-o")
+        .arg(&report_path)
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "`check` runs:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = serde_json::from_str(&fs::read_to_string(&report_path).expect("read the report"))
+        .expect("JSON report");
+    (report, String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// kyle-elliott/heapguard#72: each crate of a workspace keeps a report of its own where two members
+/// give their libraries or their binaries one name (`[lib] name = "shared"`, `[[bin]] name =
+/// "tool"`), and where the library, the binary, their unit tests, an example, an integration test
+/// and a bench of a package share its name. The summary table tells them apart, and a member that
+/// depends on both `shared` reads the summary cache of each: `third` allocates through `first`,
+/// and `fourth` is allocation-free through `second`, though the procedural macro `m` of `a3` uses
+/// `a2` as well, so that Cargo compiles `a2` twice.
+#[test]
+fn cli_crates_that_share_a_name_keep_their_own_reports() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let bin = |function: &str| {
+        format!(
+            "fn {function}() -> Box<u8> {{\n    Box::new(1)\n}}\n\nfn main() {{\n    let _ = {function}();\n}}\n"
+        )
+    };
+    let tool = |package: &str| {
+        format!(
+            "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/main.rs\"\n"
+        )
+    };
+    let (in_bin, in_example, in_bench, one, two, t1, t2) = (
+        bin("in_bin"),
+        bin("in_example"),
+        bin("in_bench"),
+        bin("one"),
+        bin("two"),
+        tool("t1"),
+        tool("t2"),
+    );
+    write_files(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"a1\", \"a2\", \"a3\", \"m\", \"p\", \"t1\", \"t2\"]\n\
+                 resolver = \"3\"\n",
+            ),
+            ("p/src/main.rs", &in_bin),
+            ("p/examples/p.rs", &in_example),
+            ("p/benches/p.rs", &in_bench),
+            (
+                "p/tests/p.rs",
+                "fn in_test() -> u8 {\n    1\n}\n\n#[test]\nfn t() {\n    let _ = in_test();\n}\n",
+            ),
+            ("t1/Cargo.toml", &t1),
+            ("t1/src/main.rs", &one),
+            ("t2/Cargo.toml", &t2),
+            ("t2/src/main.rs", &two),
+        ],
+    );
+    let shared = "[lib]\nname = \"shared\"";
+    let first = "pub fn first() -> Vec<u8> {\n    vec![1]\n}\n";
+    write_lib(&root.join("a1"), "a1", "0.1.0", shared, first);
+    let second = "pub fn second() -> u8 {\n    2\n}\n";
+    write_lib(&root.join("a2"), "a2", "0.1.0", shared, second);
+    write_lib(
+        &root.join("a3"),
+        "a3",
+        "0.1.0",
+        "[dependencies]\nshared = { path = \"../a1\", package = \"a1\" }\n\
+         s2 = { path = \"../a2\", package = \"a2\" }\nm = { path = \"../m\" }",
+        "pub fn third() -> Vec<u8> {\n    shared::first()\n}\n\n\
+         pub fn fourth() -> u8 {\n    s2::second()\n}\n",
+    );
+    write_lib(
+        &root.join("m"),
+        "m",
+        "0.1.0",
+        "[lib]\nproc-macro = true\n\n[dependencies]\ns2 = { path = \"../a2\", package = \"a2\" }",
+        "#[proc_macro]\npub fn same(input: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \
+         let _ = s2::second();\n    input\n}\n",
+    );
+    let bench = "[[bench]]\nname = \"p\"\nharness = false\ntest = true";
+    write_lib(&root.join("p"), "p", "0.1.0", bench, "pub fn in_lib() {}\n");
+
+    let (report, stdout) = check_workspace(
+        root,
+        &[
+            "--lib",
+            "--bins",
+            "--tests",
+            "--examples",
+            "--format",
+            "summary",
+        ],
+    );
+    let crates = report["crates"].as_array().expect("crates");
+    let functions: Vec<(&str, &str, &str, Vec<&str>)> = crates
+        .iter()
+        .map(|krate| {
+            let mut names: Vec<&str> = krate["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|f| f["display_name"].as_str())
+                .filter(|&name| name != "main")
+                .collect();
+            names.sort_unstable();
+            let field = |name: &str| krate[name].as_str().unwrap();
+            (
+                field("package"),
+                field("crate_name"),
+                field("target_kind"),
+                names,
+            )
+        })
+        .collect();
+    let expected: Vec<(&str, &str, &str, Vec<&str>)> = [
+        ("a3", "a3", "lib", &["fourth", "third"][..]),
+        ("a3", "a3", "lib_test", &["fourth", "third"]),
+        ("m", "m", "lib", &["same"]),
+        ("m", "m", "lib_test", &["same"]),
+        ("p", "p", "lib", &["in_lib"]),
+        ("p", "p", "lib_test", &["in_lib"]),
+        ("p", "p", "bin", &["in_bin"]),
+        ("p", "p", "bin_test", &["in_bin"]),
+        ("p", "p", "example", &["in_example"]),
+        ("p", "p", "test", &["in_test", "t"]),
+        ("p", "p", "bench", &["in_bench"]),
+        ("a1", "shared", "lib", &["first"]),
+        ("a1", "shared", "lib_test", &["first"]),
+        ("a2", "shared", "lib", &["second"]),
+        ("a2", "shared", "lib_test", &["second"]),
+        ("t1", "tool", "bin", &["one"]),
+        ("t1", "tool", "bin_test", &["one"]),
+        ("t2", "tool", "bin", &["two"]),
+        ("t2", "tool", "bin_test", &["two"]),
+    ]
+    .into_iter()
+    .map(|(package, krate, kind, names)| (package, krate, kind, names.to_vec()))
+    .collect();
+    assert_eq!(functions, expected, "a report of each crate: {report}");
+
+    let mut effects: Vec<(&str, bool, bool)> = crates
+        .iter()
+        .filter(|krate| {
+            krate["target_kind"] == "lib"
+                && matches!(krate["package"].as_str(), Some("a1" | "a2" | "a3"))
+        })
+        .flat_map(|krate| krate["functions"].as_array().unwrap())
+        .map(|f| {
+            (
+                f["display_name"].as_str().unwrap(),
+                f["allocation_free"] == true,
+                f["effects"]["incomplete"] == true,
+            )
+        })
+        .collect();
+    effects.sort_unstable();
+    assert_eq!(
+        effects,
+        [
+            ("first", false, false),
+            ("fourth", true, false),
+            ("second", true, false),
+            ("third", false, false),
+        ],
+        "each function with its own effects, through the cache of its own crate: {report}"
+    );
+
+    let labels: Vec<String> = stdout
+        .lines()
+        .skip_while(|line| !line.starts_with("Crate "))
+        .skip(2)
+        .take_while(|line| !line.starts_with("---"))
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // The label, then the six counts.
+            fields[..fields.len() - 6].join(" ")
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "a3",
+            "a3 (lib test)",
+            "m",
+            "m (lib test)",
+            "p",
+            "p (lib test)",
+            "p (bin)",
+            "p (bin test)",
+            "p (example)",
+            "p (test)",
+            "p (bench)",
+            "shared (a1)",
+            "shared (a1, lib test)",
+            "shared (a2)",
+            "shared (a2, lib test)",
+            "tool (t1, bin)",
+            "tool (t1, bin test)",
+            "tool (t2, bin)",
+            "tool (t2, bin test)",
+        ],
+        "the summary table:\n{stdout}"
+    );
+}
+
+/// kyle-elliott/heapguard#72: two members with one `[lib] name` implement a trait of the workspace
+/// with impls at one path, and `--closed-world` closes a `dyn` call over both: `run` allocates
+/// through the impl of `a1` and changes an atomic through that of `a2`.
+#[test]
+fn cli_closed_world_closes_over_the_impls_of_members_that_share_a_name() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"codec\", \"a1\", \"a2\", \"app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    let codec = "[dependencies]\ncodec = { path = \"../codec\" }";
+    write_lib(
+        &root.join("codec"),
+        "codec",
+        "0.1.0",
+        "",
+        "pub trait Codec {\n    fn encode(&self) -> usize;\n}\n",
+    );
+    write_lib(
+        &root.join("app"),
+        "app",
+        "0.1.0",
+        codec,
+        "pub fn run(c: &dyn codec::Codec) -> usize {\n    c.encode()\n}\n",
+    );
+    let shared = format!("[lib]\nname = \"shared\"\n\n{codec}");
+    for (member, encode) in [
+        ("a1", "vec![1u8].len()"),
+        (
+            "a2",
+            "COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)",
+        ),
+    ] {
+        let lib = format!(
+            "static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n\n\
+             pub struct S;\n\nimpl codec::Codec for S {{\n    fn encode(&self) -> usize {{\n        \
+             {encode}\n    }}\n}}\n"
+        );
+        write_lib(&root.join(member), member, "0.1.0", &shared, &lib);
+    }
+
+    let (report, _) = check_workspace(root, &["--closed-world", "--format", "json"]);
+    let run = report["crates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|krate| krate["crate_name"] == "app")
+        .flat_map(|krate| krate["functions"].as_array().unwrap())
+        .find(|f| f["display_name"] == "run")
+        .unwrap_or_else(|| panic!("no `run`: {report}"));
+    let has = |field: &serde_json::Value, flag: &str| {
+        field
+            .as_str()
+            .is_some_and(|flags| flags.split(" | ").any(|f| f == flag))
+    };
+    assert!(
+        has(&run["effects"]["may"], "ALLOCATE") && has(&run["extended_effects"], "ATOMIC"),
+        "`run` allocates through `a1` and changes an atomic through `a2`: {run}"
     );
 }

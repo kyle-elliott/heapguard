@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use config::HeapGuardFileConfig;
 use doctor::cmd_doctor;
 use heapguard_report::{
-    CrateReport, DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport,
+    CrateId, CrateReport, DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport,
     checks_through_instances, diff_reports, holds_through_instances, hotspots, render_diff,
     render_effect_card, render_hotspots, render_workspace_summary, to_sarif,
 };
@@ -286,7 +286,7 @@ fn holds_alloc_free<'a>(
     krate: &'a CrateReport,
     func: &'a FunctionReportEntry,
     ignore_cold: bool,
-    reported: &mut FxHashSet<(&'a str, bool, &'a str)>,
+    reported: &mut FxHashSet<(CrateId<'a>, &'a str)>,
 ) -> bool {
     if func.is_allocation_free(ignore_cold) {
         return true;
@@ -305,7 +305,7 @@ fn holds_alloc_free<'a>(
         return true;
     }
     if instances.is_empty() {
-        if reported.insert((&krate.crate_name, krate.is_bin, &func.key)) {
+        if reported.insert((krate.id(), &func.key)) {
             let label = report.crate_label(krate);
             eprintln!(
                 "heapguard: FAILED {assertion} for `{label}::{}`:",
@@ -334,11 +334,7 @@ fn holds_alloc_free<'a>(
         failing.len()
     );
     for (instance_crate, instance) in failing {
-        if reported.insert((
-            &instance_crate.crate_name,
-            instance_crate.is_bin,
-            &instance.key,
-        )) {
+        if reported.insert((instance_crate.id(), &instance.key)) {
             eprintln!(
                 "{}",
                 render_effect_card(&report.crate_label(instance_crate), instance)
@@ -375,6 +371,8 @@ fn cmd_inspect(mut args: InspectArgs) -> Result<ExitCode> {
             .map(|(krate, func)| {
                 serde_json::json!({
                     "crate": krate.crate_name,
+                    "package": krate.package,
+                    "target_kind": krate.target_kind,
                     "is_bin": krate.is_bin,
                     "function": func,
                 })
