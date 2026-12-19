@@ -839,7 +839,14 @@ fn evaluate_direct_callee(
     }
     let target = graph.node(callee_id).name;
     let counts_edge = !callee_sum.is_model_derived || callee_sum.is_cached_summary;
-    let callee_primary = callee_sum.primary_site.as_ref();
+    // The witness of a call that is unknown through the conditions of its callee leads to the
+    // first of them, unless the primary site of the callee allocates or is unknown already: like
+    // an unknown site, a condition comes before a deallocation.
+    let callee_primary = callee_sum.primary_site.as_ref().filter(|primary| {
+        !foreign_conditions
+            || primary.effects.may.allocates_or_reallocates()
+            || primary.effects.incomplete
+    });
     let caller_frame = WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone());
     // The primary witness of a callee in the caller's cycle may run through this call again: the
     // witness from the call on is the call's, without the cycle.
