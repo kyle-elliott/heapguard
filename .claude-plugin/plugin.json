@@ -1,6 +1,6 @@
 {
   "name": "heapguard",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Teaches coding agents to run cargo-heapguard, read its reports, fix failed allocation-free gates and prove allocation cuts",
   "author": {
     "name": "HeapGuard Contributors"

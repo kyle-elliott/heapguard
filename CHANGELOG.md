@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-12-19)
+
+`--mode cached` reads summaries of the dependencies; the call depth limit is replaced by a bound on
+polymorphic recursion; fixes of witnesses, diagnostics and crate labels.
 
 - A crate of crates.io that the standard library also depends on (`hashbrown`, `libc`, `gimli`)
   keeps its name in keys and witnesses (`count::<hashbrown::HashMap<u32, u32>>`) instead of a
