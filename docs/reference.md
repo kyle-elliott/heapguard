@@ -255,7 +255,15 @@ JSON report, `toolchain.source` tells where the toolchain comes from: `env` (`HE
 does not resolve has a null `path` (`rustc` for the toolchain) and its `error`.
 `doctor --target <TRIPLE>` also reports the standard library of that target (`target.std`, the
 directory where `rustup target add` installs it) and fails, with the command that installs it,
-when the toolchain does not have it:
+when the toolchain does not have it.
+
+When the parts resolve, `doctor` compiles a generated crate with the lint in its self-check mode
+and reports each check (`self_check.checks`: its `name`, the number of items it `checked` and its
+`problems`), for the target of `--target` when its standard library is installed, else for the
+host. The checks verify the rules of HeapGuard that depend on the toolchain: `std spelling`, the
+items of `core` and `alloc` that `std` re-exports at the same path. A problem, or a self-check that
+does not run (`self_check.error`), fails `doctor`: the build of HeapGuard does not match its
+toolchain.
 
 ```json
 {
@@ -273,6 +281,10 @@ when the toolchain does not have it:
   },
   "driver": {
     "path": "/home/me/.dylint_drivers/nightly-2026-12-07-x86_64-unknown-linux-gnu/dylint-driver",
+    "error": null
+  },
+  "self_check": {
+    "checks": [{ "name": "std spelling", "checked": 8623, "problems": [] }],
     "error": null
   }
 }

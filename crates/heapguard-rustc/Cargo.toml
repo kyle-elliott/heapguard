@@ -19,6 +19,7 @@ heapguard-analysis.workspace = true
 heapguard-models.workspace = true
 heapguard-report.workspace = true
 rustc-hash.workspace = true
+smallvec.workspace = true
 
 [lints]
 workspace = true

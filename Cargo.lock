@@ -500,6 +500,7 @@ dependencies = [
  "heapguard-models",
  "heapguard-report",
  "rustc-hash",
+ "smallvec",
 ]
 
 [[package]]

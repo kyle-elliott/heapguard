@@ -16,6 +16,9 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = 32;
 pub const DEFAULT_MAX_FN_TARGETS: usize = 64;
 /// Environment variable pointing the lint pass to a serialized [`LintRunConfig`] JSON file.
 pub const CONFIG_PATH_ENV: &str = "HEAPGUARD_CONFIG_PATH";
+/// Environment variable that turns the lint pass into the self-check of `cargo heapguard doctor`:
+/// the file that receives its [`SelfCheckReport`](crate::SelfCheckReport) in place of an analysis.
+pub const SELF_CHECK_ENV: &str = "HEAPGUARD_SELF_CHECK";
 
 /// A legacy `HEAPGUARD_*` variable of a direct Dylint run, and how [`LintRunConfig::overlay_env`]
 /// applies its value.

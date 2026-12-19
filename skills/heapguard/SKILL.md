@@ -43,7 +43,7 @@ and through what?" It does not count allocations at run time.
 ## Before the first run
 
 ```bash
-cargo heapguard doctor        # exit 0: toolchain, lint library and driver resolve
+cargo heapguard doctor        # exit 0: toolchain, lint library and driver resolve, self-check passes
 cargo heapguard --version     # 0.1.4 (<commit> <date>): note it in your report
 ```
 

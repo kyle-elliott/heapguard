@@ -13,6 +13,24 @@ const MISSING_TOOLCHAIN: &str = "nightly-1999-01-01";
 /// A target that no toolchain has a standard library for.
 const MISSING_TARGET: &str = "heapguard-unknown-none";
 
+/// Asserts that the self-check of `report` ran and that each of its checks covered items and found
+/// no problem: the rules of HeapGuard that depend on the toolchain hold on it.
+fn assert_self_check_passed(name: &str, report: &serde_json::Value) {
+    let run = &report["self_check"];
+    let checks = run["checks"].as_array();
+    assert!(
+        run["error"].is_null()
+            && checks.is_some_and(|checks| {
+                !checks.is_empty()
+                    && checks.iter().all(|check| {
+                        check["checked"].as_u64().is_some_and(|n| n > 0)
+                            && check["problems"].as_array().is_some_and(Vec::is_empty)
+                    })
+            }),
+        "{name}: the self-check must pass with 0 problems: {report:#}"
+    );
+}
+
 /// Each part of the report, with the key of its path.
 const PARTS: [(&str, &str); 3] = [
     ("toolchain", "rustc"),
@@ -94,8 +112,9 @@ fn cli_installed_binary_runs_the_installed_driver() {
 }
 
 /// `doctor --json` reports every part, the failed ones with their error, and fails when one does
-/// not resolve. `cli_bin` has the lint library and the driver beside it; the lint library of a
-/// missing toolchain is nowhere.
+/// not resolve; when they resolve, the self-check of the lint passes, else it does not run.
+/// `cli_bin` has the lint library and the driver beside it; the lint library of a missing
+/// toolchain is nowhere.
 #[test]
 fn cli_doctor_reports_every_part() {
     let version = Command::new(cli_bin())
@@ -144,6 +163,11 @@ fn cli_doctor_reports_every_part() {
         if let Some(toolchain) = toolchain {
             assert_eq!(report["toolchain"]["name"], toolchain, "{name}: {report:#}");
         }
+        if ok {
+            assert_self_check_passed(name, &report);
+        } else {
+            assert!(report["self_check"].is_null(), "{name}: {report:#}");
+        }
         for (part, path_key) in PARTS {
             let check = &report[part];
             if failed.contains(&part) {
@@ -165,7 +189,8 @@ fn cli_doctor_reports_every_part() {
 }
 
 /// kyle-elliott/heapguard#59: `doctor --target` reports the standard library of the target, and
-/// fails with the command that installs it when the toolchain has none.
+/// fails with the command that installs it when the toolchain has none. The self-check passes on
+/// the standard library of the target.
 #[test]
 fn cli_doctor_checks_the_standard_library_of_a_target() {
     for (target, installed) in [(INSTALLED_TARGET, true), (MISSING_TARGET, false)] {
@@ -196,6 +221,7 @@ fn cli_doctor_checks_the_standard_library_of_a_target() {
                     && check["error"].is_null(),
                 "{target}: the standard library must resolve to a directory: {report:#}"
             );
+            assert_self_check_passed(target, &report);
         } else {
             let toolchain = report["toolchain"]["name"]
                 .as_str()

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `cargo heapguard doctor` runs a self-check of the lint on a generated crate when the toolchain,
+  the lint library and the driver resolve (for `--target` when its standard library is installed):
+  it verifies the rules of HeapGuard that depend on the toolchain, first which items of `core` and
+  `alloc` `std` re-exports at the same path. The JSON report holds `self_check` (each check with the
+  items it covered and its problems); a problem fails `doctor`.
+
 ## 0.1.4 (2026-12-19)
 
 A soundness fix for a module named like a dependency, one report for each crate of a workspace,

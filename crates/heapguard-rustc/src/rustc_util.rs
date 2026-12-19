@@ -1,5 +1,6 @@
 //! Shared compiler-query and MIR helpers internal to `heapguard-rustc`.
 
+use crate::identity::{distinct_end, root_file};
 use heapguard_analysis::{FunctionNode, LocalEffectFact};
 use heapguard_models::AbstractSize;
 use heapguard_report::CachedFunctionSummary;
@@ -12,7 +13,7 @@ use rustc_middle::ty::{
     self, AliasTyKind, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind,
     TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
 };
-use rustc_span::{FileName, RemapPathScopeComponents, Symbol, sym};
+use rustc_span::{Symbol, sym};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
@@ -293,38 +294,6 @@ fn starts_a_path(text: &str, prefix: &str) -> bool {
 /// among the items of that other crate. Any value but those identities and 0 does: a hash starts
 /// at 0, which a 0 would leave as it is.
 const LOCAL_ITEM: u64 = 1;
-
-/// The path of the root source file of `krate` as its crate records it: absolute, after the
-/// remapping of its paths (`/rustc/<commit>/library/std/src/lib.rs` for the standard library).
-fn root_file(tcx: TyCtxt<'_>, krate: CrateNum) -> PathBuf {
-    match tcx
-        .sess
-        .source_map()
-        .span_to_filename(tcx.def_span(krate.as_def_id()))
-    {
-        FileName::Real(name) => name
-            .embeddable_name(RemapPathScopeComponents::DIAGNOSTICS)
-            .1
-            .to_path_buf(),
-        name => PathBuf::from(name.prefer_remapped_unconditionally().to_string()),
-    }
-}
-
-/// How many components at the end of the path `root` tell it apart from each of `others`, at
-/// least one: one more than it shares with any of them, or all of `root` when that is the end of
-/// another. `None` when one of `others` is `root`.
-fn distinct_end<'a>(root: &Path, mut others: impl Iterator<Item = &'a Path>) -> Option<usize> {
-    let len = root.components().count();
-    others.try_fold(1, |end, other| {
-        let common = root
-            .components()
-            .rev()
-            .zip(other.components().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        (common < len.max(other.components().count())).then(|| end.max(common + 1).min(len))
-    })
-}
 
 /// The identity of `krate` in a key: a hash of the last `end` components of `root`, its root
 /// source file, which tell it apart from the other crates that print alike
@@ -834,10 +803,10 @@ pub(crate) fn apply_cached_summary(node: &mut FunctionNode, cached: &CachedFunct
 
 #[cfg(test)]
 mod tests {
-    use super::{distinct_end, path_end_hash, starts_a_path};
+    use super::{path_end_hash, starts_a_path};
     use rustc_hash::FxHasher;
     use std::hash::Hasher;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     #[test]
     fn a_crate_name_starts_a_path_only_as_its_first_segment() {
@@ -878,53 +847,5 @@ mod tests {
             ),
             ("4eec3d405b383cad".to_owned(), "3a8a3b9885399235".to_owned())
         );
-    }
-
-    #[test]
-    fn the_end_of_a_root_file_tells_its_crate_apart() {
-        const REGISTRY: &str = "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f";
-        for (name, root, others, expected) in [
-            (
-                "two versions of crates.io: the directory of the package",
-                format!("{REGISTRY}/foo-1.0.0/src/lib.rs"),
-                vec![format!("{REGISTRY}/foo-2.0.0/src/lib.rs")],
-                Some("foo-1.0.0/src/lib.rs"),
-            ),
-            (
-                "one version in the standard library and on crates.io: their registries",
-                "/cargo/registry/25cdd57fae9f0462/hashbrown-0.17.1/src/lib.rs".to_owned(),
-                vec![format!("{REGISTRY}/hashbrown-0.17.1/src/lib.rs")],
-                Some("25cdd57fae9f0462/hashbrown-0.17.1/src/lib.rs"),
-            ),
-            (
-                "the most that another crate shares",
-                "/w/a/foo/src/lib.rs".to_owned(),
-                vec![
-                    "/w/b/foo/src/lib.rs".to_owned(),
-                    "/w/foo2/src/lib.rs".to_owned(),
-                ],
-                Some("a/foo/src/lib.rs"),
-            ),
-            (
-                "a root file at the end of another's: all of it",
-                "foo/src/lib.rs".to_owned(),
-                vec!["/w/foo/src/lib.rs".to_owned()],
-                Some("foo/src/lib.rs"),
-            ),
-            (
-                "the root file of another crate: none",
-                "/w/foo/src/lib.rs".to_owned(),
-                vec!["/w/foo/src/lib.rs".to_owned()],
-                None,
-            ),
-        ] {
-            let root = Path::new(&root);
-            let end = distinct_end(root, others.iter().map(Path::new));
-            let tail = end.map(|end| {
-                let skip = root.components().count() - end;
-                root.components().skip(skip).collect::<PathBuf>()
-            });
-            assert_eq!(tail.as_deref(), expected.map(Path::new), "case `{name}`");
-        }
     }
 }

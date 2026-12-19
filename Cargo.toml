@@ -26,6 +26,7 @@ dylint_testing = { git = "https://github.com/trailofbits/dylint", rev = "5c86a60
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+smallvec = "1"
 
 heapguard-models = { path = "crates/heapguard-models" }
 heapguard-analysis = { path = "crates/heapguard-analysis" }
