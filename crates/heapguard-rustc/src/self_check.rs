@@ -2,6 +2,7 @@
 //! depend on the toolchain, verified on the crates that a generated crate loads.
 
 use crate::identity::check_std_spelling;
+use crate::models::{check_signature_guard, check_specs};
 use heapguard_report::SelfCheckReport;
 use rustc_middle::ty::TyCtxt;
 
@@ -9,6 +10,10 @@ use rustc_middle::ty::TyCtxt;
 #[must_use]
 pub fn self_check(tcx: TyCtxt<'_>) -> SelfCheckReport {
     SelfCheckReport {
-        checks: vec![check_std_spelling(tcx)],
+        checks: vec![
+            check_std_spelling(tcx),
+            check_specs(tcx),
+            check_signature_guard(tcx),
+        ],
     }
 }

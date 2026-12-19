@@ -20,8 +20,8 @@ use crate::rustc_util::{
 };
 use heapguard_analysis::{CallTarget, InstanceId, NameId, NodeId};
 use heapguard_models::{
-    AbstractSize, CollectionOp, CompanionKind, CompanionTiming, ExtendedEffects, UnresolvedReason,
-    classify_extended_effects,
+    AbstractSize, CollectionOp, CompanionKind, CompanionTiming, ExtendedEffects, Model,
+    UnresolvedReason,
 };
 use rustc_attr_ir::LangItem;
 use rustc_hir::def_id::DefId;
@@ -355,16 +355,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         callee_args: GenericArgs<'tcx>,
     ) -> Resolved<'tcx> {
         // `Any::type_id` and `Error::type_id` return a compile-time `TypeId`.
-        let virt_path = self.names.def_path(callee_def_id);
-        if matches!(
-            virt_path.as_str(),
-            "core::any::Any::type_id"
-                | "std::any::Any::type_id"
-                | "core::error::Error::type_id"
-                | "std::error::Error::type_id"
-        ) {
+        if self
+            .models
+            .model(Instance::new_raw(callee_def_id, callee_args))
+            == Some(Model::Omitted)
+        {
             return Resolved::omitted(ExtendedEffects::empty());
         }
+        let virt_path = self.names.def_path(callee_def_id);
 
         let name = self.intern(NameSource::Item(callee_def_id));
         let receiver_types = site
@@ -609,11 +607,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 let try_site = CallSite { args: &[], ..*site };
                 return self.resolve_fn_pointer(&try_site, &try_fn.node, try_fn_ty);
             }
-            let def_path = self.names.def_path(callee_inst.def_id());
-            let ext = classify_extended_effects(
-                &def_path,
-                self.tcx.is_foreign_item(callee_inst.def_id()),
-            );
+            let mut ext = self.models.extended(callee_inst.def_id());
+            if self.tcx.is_foreign_item(callee_inst.def_id()) {
+                ext |= ExtendedEffects::FFI;
+            }
             return Resolved::omitted(ext);
         }
 

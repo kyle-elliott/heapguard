@@ -7,7 +7,7 @@
 //! their symbol instead, [`is_pure_c_library_function`](crate::is_pure_c_library_function)).
 
 use super::TyPattern::{Adt, Ref};
-use super::{Model, ModelSpec, ModelTarget, Platform, PureCondition, impl_of, item};
+use super::{Model, ModelSpec, ModelTarget, NamePattern, Platform, PureCondition, impl_of, item};
 
 /// Never uses the heap.
 const PURE: Model = Model::Pure(PureCondition::Always);
@@ -553,7 +553,8 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
     item(
         "std::sys::net::connection::socket::UdpSocket::send_to",
         PURE,
-    ),
+    )
+    .on(Platform::NotWasm),
     impl_of(
         "std::os::fd::AsFd",
         "as_fd",
@@ -561,7 +562,7 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         PURE,
     )
     .on(Platform::Unix),
-    item("std::sys::path::windows_prefix::parse_prefix", PURE),
+    item("std::sys::path::windows_prefix::parse_prefix", PURE).on(Platform::Windows),
     item("std::sys::process::unix::common::Command::stderr", PURE).on(Platform::Unix),
     item("std::sys::process::unix::common::Command::stdin", PURE).on(Platform::Unix),
     item("std::sys::process::unix::common::Command::stdout", PURE).on(Platform::Unix),
@@ -569,7 +570,6 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
     item("std::sys::process::windows::Command::stdin", PURE).on(Platform::Windows),
     item("std::sys::process::windows::Command::stdout", PURE).on(Platform::Windows),
     item("std::sys::random::hashmap_random_keys", PURE),
-    item("std::sys::random::linux::hashmap_random_keys", PURE).on(Platform::Linux),
     impl_of(
         "std::io::Write",
         "write",
@@ -666,7 +666,14 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
     .on(Platform::Unix),
     impl_of("std::io::Read", "read_exact", Adt("std::fs::File"), PURE),
     impl_of("std::io::Write", "write_all", Adt("std::fs::File"), PURE),
-    item("std::io::BufWriter::flush_buf::BufGuard::remaining", PURE),
+    // The guard of the buffer that `BufWriter::flush_buf` defines in its body.
+    ModelSpec::new(
+        ModelTarget::Named {
+            scope: "std::io::BufWriter::flush_buf",
+            name: NamePattern::Exact("remaining"),
+        },
+        PURE,
+    ),
     impl_of(
         "std::os::fd::AsRawFd",
         "as_raw_fd",
@@ -755,6 +762,7 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::sys::cmath",
             except: &[],
+            trait_impls: true,
         },
         PURE,
     ),
@@ -762,6 +770,7 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::sys::io::error",
             except: &[],
+            trait_impls: true,
         },
         PURE,
     ),
@@ -769,6 +778,7 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::sys::pal",
             except: &[],
+            trait_impls: true,
         },
         PURE,
     ),
@@ -776,6 +786,7 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::sys::sync",
             except: &[],
+            trait_impls: true,
         },
         PURE,
     ),

@@ -1,0 +1,29 @@
+warning: Heap allocation · 8 bytes
+  --> $DIR/pure_leaves_with_callbacks.rs:17:33
+   |
+LL |     RawWaker::new(Box::into_raw(Box::new(data)).cast(), &NOOP)
+   |                                 ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           boxed_clone()
+             └─ std::boxed::Box::<*const ()>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Heap allocation · 8 bytes
+  --> $DIR/pure_leaves_with_callbacks.rs:22:10
+   |
+LL |     drop(vec![data]);
+   |          ^^^^^^^^^^
+   |
+   = note: allocation witness:
+           boxed_wake()
+             └─ std::boxed::Box::<[*const (); 1]>::new_uninit()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+
+warning: 2 warnings emitted
+

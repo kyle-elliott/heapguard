@@ -38,18 +38,6 @@ const DEALLOC: Model = terminal(
     "alloc::alloc::dealloc",
     HeapEffects::DEALLOCATE,
 );
-/// `alloc::alloc::box_free`: [`AllocatorTerminalKind::Dealloc`].
-const BOX_FREE: Model = terminal(
-    AllocatorTerminalKind::Dealloc,
-    "alloc::alloc::box_free",
-    HeapEffects::DEALLOCATE,
-);
-/// `alloc::alloc::exchange_malloc`: [`AllocatorTerminalKind::ExchangeMalloc`].
-const EXCHANGE_MALLOC: Model = terminal(
-    AllocatorTerminalKind::ExchangeMalloc,
-    "alloc::alloc::exchange_malloc",
-    HeapEffects::ALLOCATE,
-);
 /// `allocator::allocate`: [`AllocatorTerminalKind::AllocatorTrait`].
 const ALLOCATOR_ALLOCATE: Model = terminal(
     AllocatorTerminalKind::AllocatorTrait,
@@ -161,8 +149,6 @@ pub(super) const TERMINAL_SPECS: &[ModelSpec] = &[
     item("std::alloc::dealloc", DEALLOC),
     item("std::sys::alloc::unix::dealloc", DEALLOC).on(Platform::Unix),
     item("std::sys::alloc::windows::dealloc", DEALLOC).on(Platform::Windows),
-    item("alloc::alloc::box_free", BOX_FREE),
-    item("alloc::alloc::exchange_malloc", EXCHANGE_MALLOC),
     item("std::alloc::Allocator::allocate", ALLOCATOR_ALLOCATE),
     impl_of(
         "std::alloc::Allocator",

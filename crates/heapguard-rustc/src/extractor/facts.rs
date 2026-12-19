@@ -1,21 +1,15 @@
 //! The facts of types and functions that the walk asks: layouts, drop glue that frees heap
-//! memory, allocation-free markers and the functions of the standard library that never
-//! allocate.
+//! memory, allocation-free markers and the companion calls of modeled calls.
 
-use super::names::Names;
+use crate::models::is_pure_core_type;
 use crate::rustc_util::{
-    SysrootCrate, assoc_named, instantiated_fn_sig, is_alloc_or_std_crate, is_concrete_monomorphic,
-    is_core_or_std_crate, normalize_projection,
+    assoc_named, instantiated_fn_sig, is_alloc_or_std_crate, is_concrete_monomorphic,
+    normalize_projection,
 };
-use heapguard_models::{
-    CallTypeContext, CollectTarget, CompanionKind, CorePurity, ElemCloneSource, core_purity,
-    is_pure_stdlib_path, is_stdlib_panic_path,
-};
+use heapguard_models::{CompanionKind, ElemCloneSource};
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::print::with_no_visible_paths;
 use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::sym;
-use rustc_target::spec::{Env, Os};
 
 /// Returns true when `ty` is concrete enough for `layout_of` and `needs_drop` queries without
 /// risking a delayed ICE on un-revealed async/RPIT opaque types or aliases.
@@ -29,7 +23,7 @@ fn is_concrete_ty(ty: Ty<'_>) -> bool {
 /// un-normalized aliases, or type errors — preventing `rustc_ty_utils::layout`
 /// from emitting a delayed ICE on un-revealed async/RPIT opaque types
 /// (e.g. `rmcp::ServerHandler::handle_request::{opaque#0}`).
-pub(super) fn safe_layout_of<'tcx>(
+pub(crate) fn safe_layout_of<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
@@ -38,162 +32,6 @@ pub(super) fn safe_layout_of<'tcx>(
         return None;
     }
     tcx.layout_of(typing_env.as_query_input(ty)).ok()
-}
-
-pub(super) fn build_call_type_context<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    names: &Names<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-    instance: Instance<'tcx>,
-    def_path: &str,
-) -> CallTypeContext {
-    let mut ctx = CallTypeContext::default();
-    let def_id = instance.def_id();
-
-    if tcx.is_diagnostic_item(sym::iterator_collect_fn, def_id)
-        && let Some(target_ty) = instance.args.types().nth(1)
-    {
-        match target_ty.kind() {
-            TyKind::Adt(adt, adt_args) if tcx.is_diagnostic_item(sym::Vec, adt.did()) => {
-                ctx.collect_target = Some(CollectTarget::Vec);
-                if let Some(elem_ty) = adt_args.types().next() {
-                    populate_elem_layout(tcx, names, typing_env, elem_ty, &mut ctx);
-                }
-                return ctx;
-            }
-            TyKind::Adt(adt, _) if is_other_modeled_collect_target(tcx, adt.did()) => {
-                ctx.collect_target = Some(CollectTarget::OtherModeled);
-            }
-            _ => {
-                ctx.collect_target = Some(CollectTarget::Unmodeled);
-            }
-        }
-    }
-
-    if is_zero_alloc_string_from(tcx, instance) {
-        ctx.zero_alloc_buffer_move = true;
-    }
-
-    if is_str_to_string(tcx, instance) {
-        ctx.str_to_string = true;
-        return ctx;
-    }
-
-    if is_cow_to_owned_method(tcx, def_id, def_path)
-        && let Some(borrowed_ty) = instance.args.types().next()
-    {
-        match borrowed_ty.kind() {
-            TyKind::Str => {}
-            TyKind::Slice(elem_ty) => {
-                populate_elem_layout(tcx, names, typing_env, *elem_ty, &mut ctx);
-                return ctx;
-            }
-            TyKind::Adt(adt, _)
-                if is_core_or_std_crate(tcx, adt.did())
-                    && tcx
-                        .opt_item_name(adt.did())
-                        .is_some_and(|n| matches!(n.as_str(), "Path" | "OsStr" | "CStr")) => {}
-            _ => {
-                ctx.cow_borrowed_is_unmodeled = true;
-            }
-        }
-    }
-
-    // The one type argument of `RawVecInner<A>`, which optimized MIR calls once it inlines
-    // `RawVec<T, A>`, is the allocator: the layout of the element is an argument of the call.
-    if def_path.starts_with("alloc::raw_vec::RawVecInner") {
-        return ctx;
-    }
-    let Some(first_ty) = instance.args.types().next() else {
-        return ctx;
-    };
-    populate_elem_layout(tcx, names, typing_env, first_ty, &mut ctx);
-    ctx
-}
-
-fn populate_elem_layout<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    names: &Names<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-    elem_ty: Ty<'tcx>,
-    ctx: &mut CallTypeContext,
-) {
-    if let Some(layout) = safe_layout_of(tcx, typing_env, elem_ty)
-        && layout.is_sized()
-    {
-        ctx.elem_size = Some(layout.size.bytes());
-    } else {
-        // `elem_type_name` is only formatted for symbolic sizes when the byte size is unknown.
-        ctx.elem_type_name = Some(names.ty(elem_ty));
-    }
-}
-
-fn is_string_adt(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
-    if tcx.is_diagnostic_item(sym::String, adt_did) {
-        return true;
-    }
-    is_alloc_or_std_crate(tcx, adt_did) && tcx.opt_item_name(adt_did) == Some(sym::String)
-}
-
-fn is_cow_to_owned_method(tcx: TyCtxt<'_>, def_id: DefId, def_path: &str) -> bool {
-    is_alloc_or_std_crate(tcx, def_id)
-        && tcx
-            .opt_item_name(def_id)
-            .is_some_and(|n| matches!(n.as_str(), "to_mut" | "into_owned"))
-        && def_path.contains("Cow::")
-}
-
-fn is_other_modeled_collect_target(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
-    is_string_adt(tcx, adt_did) || tcx.is_diagnostic_item(sym::HashMap, adt_did)
-}
-
-/// Whether `instance` is `<str as ToString>::to_string`: the blanket `impl<T: Display + ?Sized>
-/// ToString for T` with `T = str`.
-fn is_str_to_string<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
-    let def_id = instance.def_id();
-    tcx.opt_item_name(def_id) == Some(sym::to_string)
-        && instance
-            .args
-            .types()
-            .next()
-            .is_some_and(|self_ty| matches!(self_ty.kind(), TyKind::Str))
-        && tcx
-            .opt_associated_item(def_id)
-            .and_then(|item| item.trait_item_def_id())
-            .and_then(|trait_item| tcx.trait_of_assoc(trait_item))
-            .is_some_and(|trait_id| {
-                is_alloc_or_std_crate(tcx, trait_id)
-                    && tcx
-                        .opt_item_name(trait_id)
-                        .is_some_and(|name| name.as_str() == "ToString")
-            })
-}
-
-/// Whether `instance` is `<String as From<Box<str>>>::from` or `<String as From<String>>::from`,
-/// which moves ownership of an existing buffer without allocating.
-fn is_zero_alloc_string_from<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
-    let def_id = instance.def_id();
-    if tcx.opt_item_name(def_id) != Some(sym::from) {
-        return false;
-    }
-    let sig = instantiated_fn_sig(tcx, instance);
-    let TyKind::Adt(out_adt, _) = sig.output().kind() else {
-        return false;
-    };
-    if !is_string_adt(tcx, out_adt.did()) {
-        return false;
-    }
-    let [src_ty] = sig.inputs() else {
-        return false;
-    };
-    match src_ty.kind() {
-        TyKind::Adt(src_adt, _) if is_string_adt(tcx, src_adt.did()) => true,
-        TyKind::Adt(src_adt, src_args) if src_adt.is_box() => src_args
-            .types()
-            .next()
-            .is_some_and(|inner| matches!(inner.kind(), TyKind::Str)),
-        _ => false,
-    }
 }
 
 /// A callback, iterator step, or element clone invoked by a modeled standard-library call.
@@ -280,7 +118,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
         CompanionKind::None => {}
         CompanionKind::IteratorNext => {
             if let Some(iter_ty) = instance.args.types().next()
-                && !is_pure_core_primitive_ty(tcx, iter_ty, 0)
+                && !is_pure_core_type(tcx, iter_ty, 0)
                 && let Some(iter_trait) = tcx.get_diagnostic_item(sym::Iterator)
                 && let Some(next_fn) = assoc_named(tcx, iter_trait, "next")
             {
@@ -294,7 +132,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
         CompanionKind::IntoIterNext { arg_idx } => {
             let sig = instantiated_fn_sig(tcx, instance);
             if let Some(&into_iter_ty) = sig.inputs().get(arg_idx)
-                && !is_pure_core_primitive_ty(tcx, into_iter_ty, 0)
+                && !is_pure_core_type(tcx, into_iter_ty, 0)
                 && let Some(into_iter_trait) = tcx.get_diagnostic_item(sym::IntoIterator)
             {
                 if let Some(into_iter_fn) = assoc_named(tcx, into_iter_trait, "into_iter") {
@@ -309,7 +147,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
                     && let Some(next_fn) = assoc_named(tcx, iter_trait, "next")
                     && let Some(iter_ty) =
                         normalize_projection(tcx, typing_env, into_iter_assoc, into_iter_ty)
-                    && !is_pure_core_primitive_ty(tcx, iter_ty, 0)
+                    && !is_pure_core_type(tcx, iter_ty, 0)
                 {
                     out.push(CompanionCall::item(
                         next_fn,
@@ -405,7 +243,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
                     }),
             };
             if let Some(elem_ty) = elem_ty
-                && !is_pure_core_primitive_ty(tcx, elem_ty, 0)
+                && !is_pure_core_type(tcx, elem_ty, 0)
                 && let Some(clone_trait) = tcx.get_diagnostic_item(sym::Clone)
                 && let Some(clone_fn) = assoc_named(tcx, clone_trait, "clone")
             {
@@ -522,145 +360,8 @@ pub(super) fn is_heap_owning_drop_ty<'tcx>(
     true
 }
 
-/// Whether the function `def_id` of the standard library (or of `std_detect`), printed as
-/// `def_path` and instantiated with `args`, never uses the heap: a panic, a pure path of the
-/// models, or a `core` function whose path or type arguments rule out an allocating
-/// implementation.
-pub(super) fn is_known_pure_stdlib<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    def_path: &str,
-    args: Option<GenericArgs<'tcx>>,
-) -> bool {
-    // NEVER treat a higher-order combinator as pure when instantiated with a closure, fn item,
-    // coroutine, or function pointer, whatever its path: its MIR shows the allocations inside the
-    // callback (`opt.map(|x| Box::new(x))`).
-    if args.is_some_and(|generic_args| generic_args.types().any(is_callable)) {
-        return false;
-    }
-    let Some(krate) = SysrootCrate::of(tcx, def_id.krate) else {
-        return tcx.crate_name(def_id.krate).as_str() == "std_detect";
-    };
-    // Cold panic and abort helpers, and the abort messages on their way.
-    if krate.is_stdlib()
-        && (is_stdlib_panic_path(def_path) || is_panic_output_write(tcx, def_path, args))
-    {
-        return true;
-    }
-    match krate {
-        SysrootCrate::Core => match core_purity(def_path) {
-            CorePurity::BodyDecides => false,
-            CorePurity::Pure => true,
-            CorePurity::PureForCoreTypes => args.is_none_or(|generic_args| {
-                generic_args
-                    .types()
-                    .all(|t| is_pure_core_primitive_ty(tcx, t, 0))
-            }),
-        },
-        SysrootCrate::Alloc => is_pure_stdlib_path(def_path),
-        SysrootCrate::Std => {
-            is_pure_stdlib_path(def_path)
-                || is_pure_eager_storage(tcx, def_path, args)
-                || is_pure_dir_entry_query(tcx, def_path)
-        }
-        SysrootCrate::ProcMacro => false,
-    }
-}
-
-/// Whether `ty`, behind references, is a closure, a coroutine, a function item or a function
-/// pointer.
-fn is_callable(ty: Ty<'_>) -> bool {
-    matches!(
-        ty.peel_refs().kind(),
-        TyKind::Closure(..)
-            | TyKind::Coroutine(..)
-            | TyKind::CoroutineClosure(..)
-            | TyKind::FnDef(..)
-            | TyKind::FnPtr(..)
-    )
-}
-
-/// A method of the `const`-initialized thread-local `EagerStorage<T>`, which never allocates or
-/// registers a destructor when `!mem::needs_drop::<T>()` (guarded by
-/// `if const { mem::needs_drop::<T>() }`).
-fn is_pure_eager_storage<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_path: &str,
-    args: Option<GenericArgs<'tcx>>,
-) -> bool {
-    def_path.contains("::thread::local_impl::EagerStorage::")
-        && args
-            .and_then(|generic_args| generic_args.types().next())
-            .is_some_and(|ty| {
-                is_concrete_ty(ty) && !ty.needs_drop(tcx, TypingEnv::fully_monomorphized())
-            })
-}
-
-/// `io::Write::write_fmt` into the panic output of `std` on unix (`sys::stdio::panic_output`, the
-/// private `std::sys::stdio::unix::Stderr`, whose `write` is a `write(2)`): `rtabort!` and
-/// `rtprintpanic!` format a runtime message there on the way to an abort, which the walk treats
-/// like the panic entry points. `def_path` is the path in `std` ([`Names::def_path`]), also where
-/// the crate prints the trait of `core` (`core::io::Write`); the writer is named by the module
-/// that defines it, which no re-export changes.
-fn is_panic_output_write<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_path: &str,
-    args: Option<GenericArgs<'tcx>>,
-) -> bool {
-    def_path == "std::io::Write::write_fmt"
-        && args
-            .and_then(|generic_args| generic_args.types().next())
-            .is_some_and(|writer| {
-                matches!(writer.kind(), TyKind::Adt(adt, _)
-                    if with_no_visible_paths!(tcx.def_path_str(adt.did()))
-                        == "std::sys::stdio::unix::Stderr")
-            })
-}
-
-/// `DirEntry::metadata` and `DirEntry::file_type` on Linux with glibc: an `fstatat` of the entry
-/// name in the open directory, and the `d_type` of the entry or that metadata. Other targets
-/// build the path of the entry.
-fn is_pure_dir_entry_query(tcx: TyCtxt<'_>, def_path: &str) -> bool {
-    matches!(
-        def_path,
-        "std::fs::DirEntry::metadata" | "std::fs::DirEntry::file_type"
-    ) && tcx.sess.target.os == Os::Linux
-        && tcx.sess.target.env != Env::Musl
-}
-
-/// Whether `ty` is built solely from primitive types and pure `core` containers, so any `core`
-/// trait implementation on it must live in `core` and cannot allocate. A type of `core` is named
-/// by the module that defines it, which a re-export by a dependency does not hide.
-fn is_pure_core_primitive_ty(tcx: TyCtxt<'_>, ty: Ty<'_>, depth: usize) -> bool {
-    if depth > 6 {
-        return false;
-    }
-    match ty.kind() {
-        TyKind::Bool
-        | TyKind::Char
-        | TyKind::Int(_)
-        | TyKind::Uint(_)
-        | TyKind::Float(_)
-        | TyKind::Str
-        | TyKind::Never => true,
-        TyKind::Ref(_, inner, _)
-        | TyKind::RawPtr(inner, _)
-        | TyKind::Slice(inner)
-        | TyKind::Array(inner, _) => is_pure_core_primitive_ty(tcx, *inner, depth + 1),
-        TyKind::Tuple(elems) => elems
-            .iter()
-            .all(|t| is_pure_core_primitive_ty(tcx, t, depth + 1)),
-        TyKind::Adt(adt, args) => {
-            if SysrootCrate::of(tcx, adt.did().krate) != Some(SysrootCrate::Core) {
-                return false;
-            }
-            let path = with_no_visible_paths!(tcx.def_path_str(adt.did()));
-            if path.contains("::alloc::") || path.contains("::fmt::") || path.contains("::task::") {
-                return false;
-            }
-            args.types()
-                .all(|t| is_pure_core_primitive_ty(tcx, t, depth + 1))
-        }
-        _ => false,
-    }
+/// Whether `adt_did` is `String`.
+fn is_string_adt(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
+    tcx.is_diagnostic_item(sym::String, adt_did)
+        || (is_alloc_or_std_crate(tcx, adt_did) && tcx.opt_item_name(adt_did) == Some(sym::String))
 }

@@ -8,7 +8,6 @@
 use super::facts::safe_layout_of;
 use crate::rustc_util::{assoc_named, instantiated_fn_sig, normalize_projection};
 use heapguard_models::{ElementLayout, InPlaceCollect};
-use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_middle::mir::UnevaluatedConst;
 use rustc_middle::ty::{Instance, Ty, TyCtxt, TyKind, TypingEnv};
@@ -42,7 +41,7 @@ impl InPlaceItems {
         })
     }
 
-    /// The facts of the call of `instance`, a `collect` into a `Vec` ([`is_vec_collect`]), when
+    /// The facts of the call of `instance`, a `collect` into a `Vec` (a model that reads the facts of a collect in place), when
     /// the standard library collects its iterator in place.
     pub(super) fn facts<'tcx>(
         &self,
@@ -69,19 +68,6 @@ impl InPlaceItems {
             expand_by: Some(step(tcx, typing_env, self.expand_by, iter)?).filter(|&n| n != 0),
         })
     }
-}
-
-/// `Iterator::collect` or `FromIterator::from_iter` of an implementation: the callees whose
-/// result may be a `Vec` that std collects in place.
-pub(super) fn is_vec_collect(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    tcx.is_diagnostic_item(sym::iterator_collect_fn, def_id)
-        || (tcx.opt_item_name(def_id) == Some(sym::from_iter)
-            && tcx.def_kind(def_id) == DefKind::AssocFn
-            && tcx
-                .associated_item(def_id)
-                .trait_item_def_id()
-                .and_then(|item| tcx.trait_of_assoc(item))
-                .is_some_and(|tr| tcx.is_diagnostic_item(sym::FromIterator, tr)))
 }
 
 /// The trait of `krate` named `name`; private traits too.

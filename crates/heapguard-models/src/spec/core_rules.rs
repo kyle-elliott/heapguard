@@ -26,6 +26,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::any",
             except: &[],
+            trait_impls: false,
         },
         PURE,
     ),
@@ -33,6 +34,16 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::arch",
             except: &[],
+            trait_impls: false,
+        },
+        PURE,
+    ),
+    // The intrinsics of the architectures, which `core::arch` re-exports.
+    ModelSpec::new(
+        ModelTarget::Module {
+            path: "core::core_arch",
+            except: &[],
+            trait_impls: false,
         },
         PURE,
     ),
@@ -40,6 +51,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::hint",
             except: &[],
+            trait_impls: false,
         },
         PURE,
     ),
@@ -47,6 +59,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::marker",
             except: &[],
+            trait_impls: false,
         },
         PURE,
     ),
@@ -54,25 +67,29 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::mem",
             except: &[
-                "take",
-                "drop",
-                "ManuallyDrop::drop",
-                "MaybeUninit::assume_init_drop",
+                "core::mem::take",
+                "core::mem::drop",
+                "core::mem::ManuallyDrop::drop",
+                "core::mem::MaybeUninit::assume_init_drop",
             ],
+            trait_impls: false,
         },
         PURE,
     ),
     ModelSpec::new(
         ModelTarget::Module {
             path: "core::ptr",
-            except: &["drop_glue", "hash"],
+            except: &["core::ptr::drop_glue", "core::ptr::hash"],
+            trait_impls: false,
         },
         PURE,
     ),
+    // The portable SIMD types, which `core::simd` re-exports.
     ModelSpec::new(
         ModelTarget::Module {
-            path: "core::simd",
+            path: "core::core_simd",
             except: &[],
+            trait_impls: false,
         },
         PURE,
     ),
@@ -80,6 +97,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::sync::atomic",
             except: &[],
+            trait_impls: false,
         },
         PURE,
     ),
@@ -117,6 +135,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::alloc",
             except: &[],
+            trait_impls: true,
         },
         Model::BodyDecides,
     ),
@@ -151,6 +170,7 @@ pub(super) const PANIC_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::panicking",
             except: &[],
+            trait_impls: true,
         },
         Model::Panic,
     ),
@@ -158,6 +178,7 @@ pub(super) const PANIC_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "alloc::panicking",
             except: &[],
+            trait_impls: true,
         },
         Model::Panic,
     ),
@@ -165,6 +186,7 @@ pub(super) const PANIC_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::panicking",
             except: &[],
+            trait_impls: true,
         },
         Model::Panic,
     ),
@@ -206,6 +228,15 @@ pub(super) const PANIC_SPECS: &[ModelSpec] = &[
     ModelSpec::new(
         ModelTarget::Named {
             scope: "core",
+            name: NamePattern::Exact("assert_failed"),
+        },
+        Model::Panic,
+    ),
+    // The checks of the indices of `Vec` (`split_off`, `insert`, `remove`), each a function
+    // `assert_failed` in the body of its method.
+    ModelSpec::new(
+        ModelTarget::Named {
+            scope: "alloc",
             name: NamePattern::Exact("assert_failed"),
         },
         Model::Panic,

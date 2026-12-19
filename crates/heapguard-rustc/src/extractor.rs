@@ -20,14 +20,16 @@ use crate::assume::AssumeRules;
 use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_methods};
 use crate::cold::mark_cold_only_closures;
 use crate::identity::ids::{self, item_id};
-use crate::identity::{NameSource, NameTable, PrintedNames};
+use crate::identity::{CrateNames, NameSource, NameTable, PathResolver, PrintedNames};
 use crate::indirect::{CrateIndirectIndex, SpecContext, format_spec_suffix};
+use crate::models::{CustomAllocators, ModelIndex};
 use crate::rustc_util::{
     canonical_def_key, instantiate_ty, is_analyzable_body_owner, is_definition_up_to_regions,
     polymorphic_instance,
 };
 use callee::Summaries;
 use facts::has_alloc_free_marker;
+pub(crate) use facts::safe_layout_of;
 use heapguard_analysis::{
     AnalysisResult, CallGraph, CompilerNames, EdgeId, FrameName, IncompleteReason, InstanceId,
     ItemId, LocalEffectFact, NameId, NameRenderer, NameText, NodeId, SolverConfig, WitnessFrame,
@@ -35,7 +37,7 @@ use heapguard_analysis::{
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
-    EffectSummary, ModelLookup, ModelRegistry,
+    EffectSummary, ModelLookup,
 };
 use heapguard_report::{
     CachedFunctionSummary, DEFAULT_MAX_FN_TARGETS, ReportKeys, TraitImplSummary,
@@ -51,6 +53,7 @@ use rustc_middle::ty::{
     Instance, InstanceKind, List, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
 };
 use rustc_span::Span;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -221,7 +224,9 @@ impl<'tcx> CrateAnalysis<'tcx> {
     /// SCC fixed-point solving across the entire local crate.
     #[must_use]
     pub fn analyze_crate(tcx: TyCtxt<'tcx>, config: &ExtractorConfig) -> Self {
-        let mut extractor = MirExtractor::new(tcx, config);
+        let crates = CrateNames::new(tcx);
+        let resolver = PathResolver::new(tcx, &crates);
+        let mut extractor = MirExtractor::new(tcx, config, &resolver);
         extractor.discover_local_crate();
         extractor.run_worklist();
         extractor.mark_unwalked_local_nodes();
@@ -276,7 +281,7 @@ struct WorkItem<'tcx> {
 }
 
 /// The modeled collection operation of a modeled `CallGraph` node and the companion calls of its
-/// model, so a call of the node never repeats `build_call_type_context` or `models.lookup`.
+/// model, so a call of the node never repeats the lookup of its model or the facts of its call.
 #[derive(Debug, Clone)]
 pub(super) struct ModeledCallMeta {
     pub(super) op: CollectionOp,
@@ -290,7 +295,10 @@ struct MirExtractor<'cfg, 'tcx> {
     names: Names<'tcx>,
     /// What each compiler name of the graph prints.
     name_table: NameTable<'tcx>,
-    models: ModelRegistry,
+    /// The specs of the models, resolved on demand.
+    models: ModelIndex<'cfg, 'tcx>,
+    /// The functions that the user names as allocators.
+    custom_allocators: CustomAllocators,
     assume: AssumeRules,
     /// The summaries of the caches of other crates, by the node of each function: an instance by
     /// its own id, a function by its polymorphic body ([`InstanceId::of_item`]). The ids hold the
@@ -335,7 +343,11 @@ struct MirExtractor<'cfg, 'tcx> {
 }
 
 impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
-    fn new(tcx: TyCtxt<'tcx>, config: &'cfg ExtractorConfig) -> Self {
+    fn new(
+        tcx: TyCtxt<'tcx>,
+        config: &'cfg ExtractorConfig,
+        resolver: &'cfg PathResolver<'cfg, 'tcx>,
+    ) -> Self {
         let cached_summaries = config
             .external_caches
             .iter()
@@ -344,7 +356,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             .collect();
         Self {
             tcx,
-            models: ModelRegistry::new(config.custom_allocators.clone()),
+            models: ModelIndex::new(tcx, resolver),
+            custom_allocators: CustomAllocators::new(&config.custom_allocators),
             names: Names::new(tcx),
             name_table: NameTable::default(),
             assume: AssumeRules::new(config.assume_alloc_free.iter().map(String::as_str)),
@@ -529,15 +542,21 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
 
     /// The frames of the model texts `tail` below the node `node_id`, without those at the start
     /// that repeat the name of the node: the witness shows that name once.
-    fn model_tail<'a>(
+    fn model_tail(
         &mut self,
         node_id: NodeId,
-        tail: impl IntoIterator<Item = &'a str>,
+        tail: impl IntoIterator<Item = Cow<'static, str>>,
     ) -> Vec<WitnessFrame> {
         let node_name = self.name_text(self.graph.node(node_id).name);
         tail.into_iter()
-            .skip_while(|frame| *frame == node_name.as_ref())
-            .map(|frame| WitnessFrame::named(FrameName::Fn(self.graph.names.intern_owned(frame))))
+            .skip_while(|frame| frame.as_ref() == node_name.as_ref())
+            .map(|frame| {
+                let name = match frame {
+                    Cow::Borrowed(text) => self.graph.names.intern_static(text),
+                    Cow::Owned(text) => self.graph.names.intern_owned(&text),
+                };
+                WitnessFrame::named(FrameName::Fn(name))
+            })
             .collect()
     }
 
@@ -551,7 +570,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     ) {
         match lookup {
             ModelLookup::Terminal(term) => {
-                let witness_tail = self.model_tail(node_id, [term.canonical_name.as_ref()]);
+                let witness_tail = self.model_tail(node_id, [term.canonical_name.clone()]);
                 let node = self.graph.node_mut(node_id);
                 node.is_model_derived = true;
                 node.local_effects = term.effects;
@@ -573,7 +592,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 let witness_tail = if sem.effects.is_allocation_free() {
                     Vec::new()
                 } else {
-                    self.model_tail(node_id, sem.witness_tail.iter().copied())
+                    self.model_tail(
+                        node_id,
+                        sem.witness_tail.iter().map(|&frame| Cow::Borrowed(frame)),
+                    )
                 };
                 let node = self.graph.node_mut(node_id);
                 node.is_model_derived = true;

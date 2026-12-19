@@ -26,6 +26,7 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::sync::atomic",
             except: &[],
+            trait_impls: true,
         },
         ATOMIC,
     ),
@@ -74,6 +75,7 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::fs",
             except: &[],
+            trait_impls: true,
         },
         IO_BLOCKING,
     ),
@@ -81,6 +83,7 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::net",
             except: &[],
+            trait_impls: true,
         },
         IO_BLOCKING,
     ),
@@ -94,6 +97,7 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::io::stdio",
             except: &[],
+            trait_impls: true,
         },
         IO_BLOCKING,
     ),
