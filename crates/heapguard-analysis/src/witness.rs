@@ -54,6 +54,9 @@ pub struct Witness {
     pub frames: Vec<WitnessFrame>,
     /// Number of real user/library call edges traversed before reaching the allocation model/terminal.
     pub call_edges: usize,
+    /// The witness of the callee whose frames follow the first frame, when this witness extends
+    /// one ([`WitnessStore::prepend_frame`]).
+    pub rest: Option<WitnessId>,
 }
 
 /// Arena storing all witnesses produced during analysis.
@@ -75,6 +78,16 @@ impl WitnessStore {
     ///
     /// When the store holds `u32::MAX` witnesses.
     pub fn insert(&mut self, frames: Vec<WitnessFrame>, call_edges: usize) -> WitnessId {
+        self.push(frames, call_edges, None)
+    }
+
+    /// Stores a witness that extends `rest`, if any.
+    fn push(
+        &mut self,
+        frames: Vec<WitnessFrame>,
+        call_edges: usize,
+        rest: Option<WitnessId>,
+    ) -> WitnessId {
         let id = WitnessId(
             u32::try_from(self.witnesses.len()).expect("WitnessStore index exceeds u32::MAX"),
         );
@@ -82,6 +95,7 @@ impl WitnessStore {
             id,
             frames,
             call_edges,
+            rest,
         });
         id
     }
@@ -108,7 +122,9 @@ impl WitnessStore {
         }
     }
 
-    /// Create a new witness by prepending a caller frame to an existing callee witness.
+    /// A witness of the call `caller_frame` into a callee whose witness is `callee_witness`: the
+    /// caller frame, then the first `max_depth` frames of the callee witness, with one more call
+    /// edge when `increment_edge`. Each call keeps its frame, a recursive one too.
     pub fn prepend_frame(
         &mut self,
         caller_frame: WitnessFrame,
@@ -119,10 +135,48 @@ impl WitnessStore {
         let existing = &self.witnesses[callee_witness.0 as usize];
         let mut frames = Vec::with_capacity((existing.frames.len() + 1).min(max_depth + 1));
         frames.push(caller_frame);
-        for frame in existing.frames.iter().take(max_depth) {
-            Self::push_frame_dedup(&mut frames, frame.clone());
-        }
+        frames.extend(existing.frames.iter().take(max_depth).cloned());
         let call_edges = existing.call_edges + usize::from(increment_edge);
-        self.insert(frames, call_edges)
+        self.push(frames, call_edges, Some(callee_witness))
     }
+
+    /// The witness from one of the first `max_depth` frames of `witness` on whose first frame is
+    /// the located call `call`: `witness` runs through that call, so a witness of the call that
+    /// extended `witness` would show the call twice. None when `call` has no location, as then it
+    /// tells no call apart from another of the same function.
+    #[must_use]
+    pub(crate) fn starting_with(
+        &self,
+        call: &WitnessFrame,
+        witness: WitnessId,
+        max_depth: usize,
+    ) -> Option<WitnessId> {
+        let span = call.span.as_ref()?;
+        let mut next = Some(witness);
+        for _ in 0..max_depth {
+            let current = self.get(next?);
+            if current.frames.first().is_some_and(|head| {
+                head.span
+                    .as_ref()
+                    .is_some_and(|head_span| same_location(head_span, span))
+                    && head.function_name == call.function_name
+            }) {
+                return Some(current.id);
+            }
+            next = current.rest;
+        }
+        None
+    }
+}
+
+/// True if `a` and `b` locate the same call. A location that a report gives back, such as the
+/// first frame of the summary of another crate, has no byte offsets: then its file, line and column
+/// decide. Else the offsets tell apart the calls of a chain, which start at the same column.
+fn same_location(a: &SourceSpan, b: &SourceSpan) -> bool {
+    a.line == b.line
+        && a.col == b.col
+        && (a.byte_end == 0
+            || b.byte_end == 0
+            || (a.byte_start == b.byte_start && a.byte_end == b.byte_end))
+        && a.file == b.file
 }

@@ -692,24 +692,32 @@ fn evaluate_direct_callee(
     }
     let counts_edge = !callee_sum.is_model_derived || callee_sum.is_cached_summary;
     let callee_primary = callee_sum.primary_site.as_ref();
-    let base_witness = match callee_primary {
-        Some(ps) => witnesses.prepend_frame(
-            WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone()),
+    let caller_frame = WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone());
+    // The primary witness of a callee in the caller's cycle may run through this call again: the
+    // witness from the call on is the call's, without the cycle.
+    let cycle_free = callee_primary.and_then(|ps| {
+        witnesses.starting_with(&caller_frame, ps.witness, config.max_witness_depth)
+    });
+    let (base_witness, total_edges) = if let Some(witness) = cycle_free {
+        (witness, witnesses.get(witness).call_edges)
+    } else if let Some(ps) = callee_primary {
+        let witness = witnesses.prepend_frame(
+            caller_frame,
             ps.witness,
             counts_edge,
             config.max_witness_depth,
-        ),
-        None => witnesses.insert(
+        );
+        (witness, if counts_edge { ps.call_edges + 1 } else { 0 })
+    } else {
+        let witness = witnesses.insert(
             vec![
-                WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone()),
+                caller_frame,
                 WitnessFrame::named(callee_sum.display_name.clone()),
             ],
             usize::from(counts_edge),
-        ),
+        );
+        (witness, usize::from(counts_edge))
     };
-
-    let callee_edges = callee_primary.map_or(0, |p| p.call_edges);
-    let total_edges = if counts_edge { callee_edges + 1 } else { 0 };
 
     let mut effects = callee_sum.effects;
     let mut hot_effects = callee_sum.hot_effects;

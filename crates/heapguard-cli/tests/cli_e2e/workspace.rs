@@ -711,3 +711,109 @@ pub fn spawn_and_join() {
         );
     }
 }
+
+/// kyle-elliott/heapguard#55: a witness names each call once, also across crates. `b` walks its
+/// own instance of the recursive `a::walk` (it knows the closure), whose recursive call reaches
+/// `walk` through the summary of `a`, and that summary's witness starts at the same call. The
+/// witness of `b` then starts there instead of showing the call twice, and `call_edges` counts the
+/// calls of the frames.
+#[test]
+fn cli_cross_crate_witness_names_a_recursive_call_once() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (name, deps, body) in [
+        (
+            "a",
+            "",
+            r#"pub struct Node {
+    pub value: u32,
+    pub bad: bool,
+    pub children: Vec<Node>,
+}
+
+pub fn walk(node: &Node, visit: &dyn Fn(u32)) -> Result<(), String> {
+    visit(node.value);
+    if node.bad {
+        return Err(format!("bad {}", node.value));
+    }
+    for child in &node.children {
+        walk(child, visit)?;
+    }
+    Ok(())
+}
+"#,
+        ),
+        (
+            "b",
+            "\n[dependencies]\na = { path = \"../a\" }\n",
+            "pub fn call_walk(node: &a::Node) -> Result<(), String> {\n    a::walk(node, &|_| {})\n}\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{deps}"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
+    }
+    let report_path = root.join("report.json");
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "deep", "--workspace", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .args(["--format", "json", "-o"])
+        .arg(&report_path)
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "`check` runs:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let diagnostic = report["crates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|krate| krate["crate_name"] == "b")
+        .flat_map(|krate| krate["diagnostics"].as_array().unwrap())
+        .find(|diagnostic| diagnostic["function"] == "call_walk")
+        .unwrap_or_else(|| panic!("no diagnostic of `call_walk`: {report}"));
+    // `call_walk` calls `walk` (line 2), which calls itself (line 13), which calls `visit`
+    // (line 8): three calls.
+    assert_eq!(
+        diagnostic["witness"],
+        serde_json::json!([
+            "call_walk",
+            "a::walk",
+            "walk",
+            "std::ops::Fn::call (unresolved dynamic dispatch)"
+        ]),
+        "{diagnostic}"
+    );
+    let locations: Vec<&str> = diagnostic["witness_locations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        matches!(
+            locations.as_slice(),
+            [call, recursion, visit]
+                if call.ends_with("lib.rs:2:5")
+                    && recursion.ends_with("lib.rs:13:9")
+                    && visit.ends_with("lib.rs:8:5")
+        ),
+        "{diagnostic}"
+    );
+    assert_eq!(diagnostic["call_edges"], 3, "{diagnostic}");
+}

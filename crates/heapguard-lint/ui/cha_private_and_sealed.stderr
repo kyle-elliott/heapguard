@@ -87,9 +87,10 @@ LL |         let b = Box::new((**self).get());
    |
    = note: allocation witness:
            <&T as Forwarded>::get()
-             └─ std::boxed::Box::<u64>::new()
-                  └─ alloc::alloc::exchange_malloc()
-                       └─ allocator::allocate()
+             └─ <&T as Forwarded>::get()
+                  └─ std::boxed::Box::<u64>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
 warning: Transitive allocation · 1 call edge

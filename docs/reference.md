@@ -93,6 +93,13 @@ name the items of the standard library that `std` does not re-export by their cr
 (`alloc::collections::btree::node::NodeRef::new_leaf`), also when a module of the crate declares
 `extern crate alloc;` or a dependency re-exports the crate (`pub extern crate alloc;`).
 
+Each call has a frame, a recursive one too: the witness of `return index(&next);` in `index`
+starts with two `index` frames, the recursive call and then the call in `index` that allocates
+(`stream.command.clone()`), and the same holds for a call of another function of a cycle. A
+witness names a call once: when the path of the callee runs through the same call again, also
+through the summary of another crate, the witness starts at that call, and `call_edges` counts the
+calls of that shorter path.
+
 ## Gates
 
 | Form | Checks |
