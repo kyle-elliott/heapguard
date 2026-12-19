@@ -10,16 +10,20 @@ use super::resolve::{CallSite, CompanionJoin, Resolved};
 use super::{MirExtractor, WorkItem};
 use crate::assume::{CalleeNames, Site};
 use crate::cold::cold_call_blocks;
+use crate::identity::NameSource;
+use crate::identity::ids;
 use crate::indirect::LocalIndirectFacts;
 use crate::mir_lower::{
     MirBlockCall, compute_must_execute_blocks, local_const_str_len, local_debug_name,
     lower_mir_to_cfg, operand_const_u64,
 };
-use crate::rustc_util::{instantiate_ty, is_concrete_monomorphic, operand_plain_local};
+use crate::rustc_util::{
+    canonical_def_key, instantiate_ty, is_concrete_monomorphic, operand_plain_local,
+};
 use crate::span::{project_to_user_span, to_source_span};
 use heapguard_analysis::{
-    CallTarget, EdgeId, LocalEffectFact, NodeId, RefinedCallEffect, SourceSpan, WitnessFrame,
-    capacity_refinement, interpret_cfg,
+    CallTarget, EdgeId, FrameName, LocalEffectFact, NameId, NodeId, RefinedCallEffect, SourceSpan,
+    WitnessFrame, capacity_refinement, interpret_cfg,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CollectionOp, EffectSummary, ExtendedEffects,
@@ -30,6 +34,7 @@ use rustc_hir::def_id::LocalDefId;
 use rustc_middle::mir::{self, BasicBlock, Body, Operand, Rvalue, StatementKind, TerminatorKind};
 use rustc_middle::ty::{InstanceKind, Ty, TyKind};
 use rustc_span::{Span, Spanned};
+use std::rc::Rc;
 
 /// The companion calls of a modeled call that join in full when abstract interpretation proves
 /// the buffer operation of the call allocation-free, and otherwise with their unknowns only.
@@ -249,14 +254,18 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         target: CallTarget,
         source_span: SourceSpan,
         raw_span: Span,
-        display: String,
+        name: NameId,
         flags: EdgeFlags,
     ) -> EdgeId {
+        let callee_name = match target {
+            CallTarget::Unresolved(reason) => FrameName::Unresolved(name, reason),
+            CallTarget::Direct(_) | CallTarget::Indirect(_) => FrameName::Fn(name),
+        };
         let edge_id = self.graph.add_edge(
             walk.item.node_id,
             target,
             source_span,
-            display,
+            callee_name,
             flags.is_drop,
             flags.is_unwind,
         );
@@ -319,10 +328,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             spec_depth: item.spec_depth,
         };
         let resolved = self.resolve_call_target(&site, walk.body, func);
-        if resolved.display.is_empty() {
+        let Some(name) = resolved.name else {
             self.merge_omitted_extended(item.node_id, resolved.extended);
             return;
-        }
+        };
 
         let is_unwind = walk.body.basic_blocks[bb].is_cleanup;
         let is_cold = walk.cold_calls[bb.as_usize()] || self.target_is_cold(&resolved.target);
@@ -330,7 +339,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let assumed_by = self.site_rule(walk, &resolved, &source_span, raw_span);
         let Resolved {
             target,
-            display,
+            name: _,
             op,
             elem_size,
             extended,
@@ -360,7 +369,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             target,
             source_span,
             raw_span,
-            display,
+            name,
             EdgeFlags {
                 extended,
                 ..EdgeFlags::call(
@@ -511,17 +520,17 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     self.resolve_fn_pointer(&ptr_site, &fn_ptr.node, fn_ty)
                 }
             };
-            if resolved.display.is_empty() {
+            let Some(name) = resolved.name else {
                 self.merge_omitted_extended(item.node_id, resolved.extended);
                 continue;
-            }
+            };
             let is_cold = flags.is_cold || self.target_is_cold(&resolved.target);
             self.record_edge(
                 walk,
                 resolved.target,
                 source_span.clone(),
                 raw_span,
-                resolved.display,
+                name,
                 EdgeFlags {
                     is_unwind: flags.is_unwind || comp.unwind_only,
                     is_cold,
@@ -554,29 +563,44 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         } else {
             (source_span.line, source_span.line)
         };
+        let caller_path = self.names.def_path(walk.item.instance.def_id());
+        let caller_display = self.name_text(caller.name);
         let site = Site {
-            caller_path: &caller.def_path,
-            caller_display: &caller.display_name,
+            caller_path: &caller_path,
+            caller_display: &caller_display,
             file: &source_span.file,
             lines,
         };
+        let display = resolved
+            .name
+            .map_or_else(Rc::default, |name| self.name_text(name));
         let by_display = CalleeNames {
-            def_path: &resolved.display,
+            def_path: &display,
             cache_key: "",
-            display: &resolved.display,
+            display: &display,
             link_symbol: None,
         };
         let rule = match &resolved.target {
             CallTarget::Direct(node) => {
                 let target = self.graph.node(*node);
+                let target_display = self.name_text(target.name);
+                // A node of an instance is named by its function; another (an impl of the
+                // closed-world index) by its name alone.
+                let (def_path, cache_key) = match self.name_source(target.name) {
+                    Some(NameSource::Instance(instance)) => (
+                        self.names.def_path(instance.def_id()),
+                        canonical_def_key(self.tcx, instance.def_id()),
+                    ),
+                    _ => (target_display.as_ref().to_owned(), String::new()),
+                };
                 let names = CalleeNames {
-                    def_path: &target.def_path,
-                    cache_key: &target.cache_key,
-                    display: &target.display_name,
+                    def_path: &def_path,
+                    cache_key: &cache_key,
+                    display: &target_display,
                     link_symbol: None,
                 };
                 self.assume.site_rule(&names, &site).or_else(|| {
-                    (target.display_name != resolved.display)
+                    (target_display != display)
                         .then(|| self.assume.site_rule(&by_display, &site))
                         .flatten()
                 })
@@ -661,10 +685,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         };
         for (dtor_def_id, dtor_args, definite) in dtors {
             let resolved = self.resolve_fn_def(&site, dtor_def_id, dtor_args);
-            if resolved.display.is_empty() {
+            let Some(name) = resolved.name else {
                 self.merge_omitted_extended(item.node_id, resolved.extended);
                 continue;
-            }
+            };
             let is_cold = walk.cold_calls[bb.as_usize()] || self.target_is_cold(&resolved.target);
             let assumed_by = self.site_rule(walk, &resolved, &source_span, raw_span);
             let edge_id = self.record_edge(
@@ -672,7 +696,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 resolved.target,
                 source_span.clone(),
                 raw_span,
-                resolved.display,
+                name,
                 EdgeFlags {
                     extended: resolved.extended,
                     ..EdgeFlags::call(
@@ -689,9 +713,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         // The drop glue of a type parameter, which only an instance knows: a call through the
         // type parameters.
         if let Some((param_ty, definite)) = type_param {
+            let name = self.intern(NameSource::DropOf(param_ty));
             let resolved = Resolved::unresolved(
                 UnresolvedReason::TypeParameterDrop,
-                format!("drop({})", self.names.ty(param_ty)),
+                name,
                 ExtendedEffects::empty(),
             );
             let assumed_by = self.site_rule(walk, &resolved, &source_span, raw_span);
@@ -700,7 +725,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 resolved.target,
                 source_span,
                 raw_span,
-                resolved.display,
+                name,
                 EdgeFlags::call(
                     false,
                     definite && walk.must_exec_blocks.contains(&bb),
@@ -726,13 +751,15 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         {
             return None;
         }
-        let type_name = self.names.ty(inst_ty);
-        let drop_node = self.graph.get_or_insert_node(
-            format!("drop_in_place::<{inst_ty}>"),
-            format!("drop_in_place<{type_name}>"),
-            "core::ptr::drop_in_place",
-            false,
-        );
+        let id = ids::drop_glue(self.tcx, inst_ty);
+        let drop_node = if let Some(node) = self.graph.node_of(id) {
+            node
+        } else {
+            let name = self.intern(NameSource::DropInPlace(inst_ty));
+            self.graph.get_or_insert_node(id, name, None, false)
+        };
+        let deallocate = FrameName::Fn(self.graph.names.intern_static("allocator::deallocate"));
+        let drop_name = self.intern(NameSource::DropOf(inst_ty));
         let node = self.graph.node_mut(drop_node);
         if !node.is_model_derived {
             node.is_model_derived = true;
@@ -742,7 +769,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 size: AbstractSize::Unknown,
                 predicate: AbstractPredicate::Always,
                 head_span: None,
-                witness_tail: vec![WitnessFrame::named("allocator::deallocate")],
+                witness_tail: vec![WitnessFrame::named(deallocate)],
             });
         }
         Some(self.record_edge(
@@ -750,7 +777,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             CallTarget::Direct(drop_node),
             to_source_span(self.tcx, raw_span),
             raw_span,
-            format!("drop({type_name})"),
+            drop_name,
             EdgeFlags {
                 is_drop: true,
                 ..EdgeFlags::call(

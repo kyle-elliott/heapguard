@@ -1,13 +1,14 @@
 //! The witnesses: the call chains that explain where an allocation comes from.
 
 use crate::graph::{SourceSpan, WitnessId};
+use crate::names::FrameName;
 use serde::{Deserialize, Serialize};
 
 /// A single frame in an allocation witness call stack.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WitnessFrame {
     /// The name of the function.
-    pub function_name: String,
+    pub name: FrameName,
     /// The location of the call in this function, when it is known.
     pub span: Option<SourceSpan>,
     /// A remark that the frame shows, such as a refinement.
@@ -17,9 +18,9 @@ pub struct WitnessFrame {
 impl WitnessFrame {
     /// A frame without a location.
     #[must_use]
-    pub fn named(name: impl Into<String>) -> Self {
+    pub const fn named(name: FrameName) -> Self {
         Self {
-            function_name: name.into(),
+            name,
             span: None,
             note: None,
         }
@@ -27,9 +28,9 @@ impl WitnessFrame {
 
     /// A frame at `span`, or without a location when `span` names none.
     #[must_use]
-    pub fn with_span(name: impl Into<String>, span: SourceSpan) -> Self {
+    pub fn with_span(name: FrameName, span: SourceSpan) -> Self {
         Self {
-            function_name: name.into(),
+            name,
             span: if span.is_dummy() { None } else { Some(span) },
             note: None,
         }
@@ -112,12 +113,9 @@ impl WitnessStore {
         &self.witnesses
     }
 
-    /// Appends `frame` to `frames` unless the previous frame already has the same function name.
+    /// Appends `frame` to `frames` unless the previous frame already has the same name.
     pub(crate) fn push_frame_dedup(frames: &mut Vec<WitnessFrame>, frame: WitnessFrame) {
-        if frames
-            .last()
-            .is_none_or(|prev| prev.function_name != frame.function_name)
-        {
+        if frames.last().is_none_or(|prev| prev.name != frame.name) {
             frames.push(frame);
         }
     }
@@ -159,7 +157,7 @@ impl WitnessStore {
                 head.span
                     .as_ref()
                     .is_some_and(|head_span| same_location(head_span, span))
-                    && head.function_name == call.function_name
+                    && head.name == call.name
             }) {
                 return Some(current.id);
             }

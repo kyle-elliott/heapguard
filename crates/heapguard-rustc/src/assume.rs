@@ -105,6 +105,11 @@ impl AssumeRules {
         rules
     }
 
+    /// Some rule names a callee without a site.
+    pub(crate) fn has_callee_rules(&self) -> bool {
+        !self.callees.is_empty()
+    }
+
     /// Some rule names a call site.
     pub(crate) fn has_site_rules(&self) -> bool {
         !self.sites.is_empty()

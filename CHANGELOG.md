@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Each function instance is told apart by its identity in the compiler, not by its printed path.
+  Instances that printed alike shared one summary: the instances of a generic function over the
+  closures of the instances of another generic function (`with_mut::<bool, {closure@…}>` called
+  from two methods), the items at one path in several `const _` blocks, and the methods of two
+  impls of one trait for one type under specialization. One could report the effects of the
+  other: a method whose `assert!` may panic without `PANIC`, a receiver over atomics with the
+  `LOCK` of a receiver over a mutex, a specialized `Copy` impl with the unknown `clone` of the
+  general one. Each now has its own effects, and its own entry in the JSON report.
+- The summary caches and the `--closed-world` index of trait implementations name functions and
+  trait methods by their identity during the run (32 hexadecimal digits) instead of their paths.
+  The caches of an earlier version are not read.
 - `cargo heapguard doctor` runs a self-check of the lint on a generated crate when the toolchain,
   the lint library and the driver resolve (for `--target` when its standard library is installed):
   it verifies the rules of HeapGuard that depend on the toolchain, first which items of `core` and

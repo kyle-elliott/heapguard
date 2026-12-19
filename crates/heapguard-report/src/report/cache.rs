@@ -5,7 +5,10 @@ use super::{parse_location, witness_entries};
 use crate::config::SCHEMA_VERSION;
 use crate::crate_id::CrateId;
 use crate::json;
-use heapguard_analysis::{AnalysisResult, CallGraph, IncompleteReason, SourceSpan, WitnessFrame};
+use heapguard_analysis::{
+    AnalysisResult, CallGraph, FrameName, IncompleteReason, InstanceId, ItemId, NameRenderer,
+    NameStore, SourceSpan, WitnessFrame,
+};
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -32,12 +35,12 @@ pub struct CrateSummaryCache {
     /// the same name.
     #[serde(default)]
     pub stable_crate_id: u64,
-    /// The summary of each function by its cache key.
-    pub summaries: FxHashMap<String, CachedFunctionSummary>,
-    /// Map from canonical trait-method key (`<trait_crate>::...::Trait::method`)
-    /// to concrete trait-impl method summaries defined in this crate.
+    /// The summary of each local function, by its instance: an instance of a generic function by
+    /// its own, the polymorphic body of a function by [`InstanceId::of_item`].
+    pub summaries: FxHashMap<InstanceId, CachedFunctionSummary>,
+    /// The impls that this crate defines of each trait method, by the trait method.
     #[serde(default)]
-    pub trait_impls: BTreeMap<String, Vec<TraitImplSummary>>,
+    pub trait_impls: BTreeMap<ItemId, Vec<TraitImplSummary>>,
     /// The trait methods of the `dyn Trait` and type-parameter calls that this crate leaves
     /// unresolved: `--closed-world` Pass 2 checks a crate again only when the workspace index
     /// closes one of them ([`WorkspaceChaIndex::closes`]).
@@ -45,33 +48,28 @@ pub struct CrateSummaryCache {
     pub unresolved_virtual_methods: Vec<UnresolvedTraitMethod>,
 }
 
-/// A trait method of a call that a crate leaves unresolved, by both names that the patterns of
+/// A trait method of a call that a crate leaves unresolved, with both names that the patterns of
 /// `--open-trait` match ([`WorkspaceChaIndex::closes`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct UnresolvedTraitMethod {
-    /// The canonical cache key of the trait method (`<trait_crate>::...::Trait::method`).
+    /// The trait method.
+    pub method: ItemId,
+    /// The crate-qualified definition path of the trait method (`<trait_crate>::...::Trait::method`).
     pub cache_key: String,
     /// The path of the trait method as the models name it, through its visible re-export.
     pub def_path: String,
-    /// The stable crate id of the crate that defines the trait, which tells it from a trait at
-    /// the same path in another crate of the same name.
-    #[serde(default)]
-    pub trait_crate: u64,
 }
 
 /// A single concrete (or blanket) implementation of a trait method exported for workspace CHA.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraitImplSummary {
-    /// Compiler-canonical cache key of the implementing method (deduplication key).
-    pub impl_cache_key: String,
-    /// Human-readable display name (e.g. `<PeModule as Module>::load_base`).
-    pub impl_display_name: String,
-    /// The stable crate id of the crate that defines the trait.
-    #[serde(default)]
-    pub trait_crate: u64,
-    /// The stable crate id of the crate that defines the impl.
-    #[serde(default)]
-    pub impl_crate: u64,
+    /// The impl.
+    pub impl_block: ItemId,
+    /// The method of the impl that implements the trait method: the method that it defines, its
+    /// inherited default method, or the impl itself for an open blanket impl.
+    pub method: InstanceId,
+    /// The name of the method in witnesses (e.g. `<PeModule as Module>::load_base`).
+    pub name: String,
     /// True if this impl is an open blanket impl (`impl<T: ...> Trait for T`): any type may
     /// implement the trait through it, so the index cannot close the trait.
     #[serde(default)]
@@ -90,8 +88,8 @@ pub struct WorkspaceChaIndex {
     /// have impls in any crate.
     #[serde(default)]
     pub workspace_crates: BTreeSet<u64>,
-    /// Map from canonical trait-method key to all concrete impls across the workspace.
-    pub trait_impls: BTreeMap<String, Vec<TraitImplSummary>>,
+    /// The impls across the workspace of each trait method, by the trait method.
+    pub trait_impls: BTreeMap<ItemId, Vec<TraitImplSummary>>,
     /// The patterns of `--open-trait`, which keep traits open ([`Self::is_trait_open`]).
     #[serde(default)]
     pub open_traits: Vec<String>,
@@ -99,24 +97,23 @@ pub struct WorkspaceChaIndex {
 
 impl WorkspaceChaIndex {
     /// Merge `trait_impls` from all crate caches in the workspace into a CHA index that lists each
-    /// impl once: by its crate and its cache key, since two crates of one name (two workspace
-    /// members with one `[lib] name`) give their impls the same keys.
+    /// impl method once.
     #[must_use]
     pub fn merge_from_caches(caches: &[CrateSummaryCache], open_traits: Vec<String>) -> Self {
-        let mut merged: BTreeMap<&str, BTreeMap<(u64, &str), &TraitImplSummary>> = BTreeMap::new();
+        let mut merged: BTreeMap<ItemId, BTreeMap<InstanceId, &TraitImplSummary>> = BTreeMap::new();
         let mut workspace_crates = BTreeSet::new();
         for cache in caches {
             workspace_crates.insert(cache.stable_crate_id);
-            for (trait_method_key, entries) in &cache.trait_impls {
-                let bucket = merged.entry(trait_method_key.as_str()).or_default();
+            for (&trait_method, entries) in &cache.trait_impls {
+                let bucket = merged.entry(trait_method).or_default();
                 for entry in entries {
-                    bucket.insert((entry.impl_crate, entry.impl_cache_key.as_str()), entry);
+                    bucket.insert(entry.method, entry);
                 }
             }
         }
         let trait_impls = merged
             .into_iter()
-            .map(|(k, map)| (k.to_owned(), map.into_values().cloned().collect()))
+            .map(|(k, map)| (k, map.into_values().cloned().collect()))
             .collect();
         Self {
             schema_version: SCHEMA_VERSION,
@@ -140,30 +137,25 @@ impl WorkspaceChaIndex {
         })
     }
 
-    /// The impls over which `--closed-world` closes a call of the trait method with the cache key
-    /// `trait_method_cache_key` and the path `trait_def_path` of a trait of the crate with the
-    /// stable id `trait_crate`, both for the extractor and for the choice of the crates that Pass
-    /// 2 checks again: those of the trait of that crate, not those of a trait at the same path in
-    /// another crate of the same name. `None` if an `--open-trait` pattern keeps the trait open, a
-    /// crate outside the workspace defines it (its impls in other crates are unknown), or it has
-    /// no known impl, an open blanket impl, or more than [`MAX_WORKSPACE_CHA_TARGETS`] impls.
+    /// The impls over which `--closed-world` closes a call of the trait method `method`, with the
+    /// cache key `trait_method_cache_key` and the path `trait_def_path`, both for the extractor
+    /// and for the choice of the crates that Pass 2 checks again. `None` if an `--open-trait`
+    /// pattern keeps the trait open, a crate outside the workspace defines it (its impls in other
+    /// crates are unknown), or it has no known impl, an open blanket impl, or more than
+    /// [`MAX_WORKSPACE_CHA_TARGETS`] impls.
     #[must_use]
     pub fn closes<'a>(
         &'a self,
-        trait_crate: u64,
+        method: ItemId,
         trait_method_cache_key: &str,
         trait_def_path: &str,
     ) -> Option<impl Iterator<Item = &'a TraitImplSummary> + Clone + use<'a>> {
-        if !self.workspace_crates.contains(&trait_crate)
+        if !self.workspace_crates.contains(&method.crate_id())
             || self.is_trait_open(trait_method_cache_key, trait_def_path)
         {
             return None;
         }
-        let impls = self
-            .trait_impls
-            .get(trait_method_cache_key)?
-            .iter()
-            .filter(move |e| e.trait_crate == trait_crate);
+        let impls = self.trait_impls.get(&method)?.iter();
         let mut count = 0;
         for entry in impls.clone() {
             count += 1;
@@ -183,9 +175,9 @@ impl WorkspaceChaIndex {
     pub fn effect_fingerprint(
         &self,
     ) -> BTreeMap<
-        String,
+        ItemId,
         Vec<(
-            String,
+            InstanceId,
             EffectSummary,
             Option<EffectSummary>,
             ExtendedEffects,
@@ -194,12 +186,12 @@ impl WorkspaceChaIndex {
     > {
         self.trait_impls
             .iter()
-            .map(|(k, entries)| {
+            .map(|(&k, entries)| {
                 let sig = entries
                     .iter()
                     .map(|e| {
                         (
-                            e.impl_cache_key.clone(),
+                            e.method,
                             e.summary.effects,
                             e.summary.hot_effects,
                             e.summary.extended_effects,
@@ -207,7 +199,7 @@ impl WorkspaceChaIndex {
                         )
                     })
                     .collect();
-                (k.clone(), sig)
+                (k, sig)
             })
             .collect()
     }
@@ -233,10 +225,7 @@ fn path_matches_segment(path: &str, needle: &str) -> bool {
 /// The summary of one function of another crate, as a cache holds it.
 pub struct CachedFunctionSummary {
     /// The name of the function in diagnostics.
-    pub display_name: String,
-    #[serde(default)]
-    /// The uninstantiated path of the function.
-    pub def_path: String,
+    pub name: String,
     /// The heap effects of the function.
     pub effects: EffectSummary,
     /// `effects` outside cold paths (`None` in caches that predate it: all hot).
@@ -263,24 +252,25 @@ pub struct CachedFunctionSummary {
 }
 
 impl CachedFunctionSummary {
-    /// Builds a cached summary entry from an analyzed node summary.
+    /// The cached summary of the function `name` with the summary `sum`, whose witnesses are in
+    /// `witnesses` and `names` renders.
     #[must_use]
     pub fn from_node_summary(
-        def_path: String,
+        name: String,
         sum: &heapguard_analysis::FunctionSummary,
         witnesses: &heapguard_analysis::WitnessStore,
+        names: &NameRenderer<'_>,
     ) -> Self {
         let ((witness_frames, witness_locations), call_edges, predicate) = match &sum.primary_site {
             Some(site) => (
-                witness_entries(witnesses.get(site.witness)),
+                witness_entries(witnesses.get(site.witness), names),
                 site.call_edges,
                 site.condition.clone(),
             ),
             None => ((Vec::new(), Vec::new()), 0, AbstractPredicate::Unknown),
         };
         Self {
-            display_name: sum.display_name.clone(),
-            def_path,
+            name,
             effects: sum.effects,
             hot_effects: Some(sum.hot_effects),
             extended_effects: sum.extended_effects,
@@ -292,11 +282,11 @@ impl CachedFunctionSummary {
         }
     }
 
-    /// The witness to splice below the frame of the function in a crate that calls it: the
-    /// location of the first frame, where the function itself makes the next call, and the frames
-    /// after it. The first frame names the function as its own crate does, so it is left out.
-    #[must_use]
-    pub fn witness_tail(&self) -> (Option<SourceSpan>, Vec<WitnessFrame>) {
+    /// The witness to splice below the frame of the function in a crate that calls it, its names
+    /// in `names`: the location of the first frame, where the function itself makes the next
+    /// call, and the frames after it. The first frame names the function as its own crate does,
+    /// so it is left out.
+    pub fn witness_tail(&self, names: &mut NameStore) -> (Option<SourceSpan>, Vec<WitnessFrame>) {
         let location = |idx: usize| {
             self.witness_locations
                 .get(idx)
@@ -309,7 +299,7 @@ impl CachedFunctionSummary {
             .enumerate()
             .skip(1)
             .map(|(idx, name)| WitnessFrame {
-                function_name: name.clone(),
+                name: FrameName::Fn(names.intern_owned(name)),
                 span: location(idx),
                 note: None,
             })
@@ -321,14 +311,14 @@ impl CachedFunctionSummary {
 impl CrateSummaryCache {
     #[must_use]
     /// The cache of the local functions of `graph` in the crate `id` with the stable crate id
-    /// `stable_crate_id`.
+    /// `stable_crate_id`, whose names `names` renders.
     pub fn from_analysis(
         id: CrateId<'_>,
         stable_crate_id: u64,
         graph: &CallGraph,
         result: &AnalysisResult,
+        names: &NameRenderer<'_>,
     ) -> Self {
-        let crate_name = id.crate_name;
         let mut summaries = FxHashMap::default();
         for node in graph.nodes() {
             if !node.is_local {
@@ -336,40 +326,17 @@ impl CrateSummaryCache {
             }
             if let Some(sum) = result.summaries.get(&node.id) {
                 let entry = CachedFunctionSummary::from_node_summary(
-                    node.def_path.clone(),
+                    names.name(node.name).as_ref().to_owned(),
                     sum,
                     &result.witnesses,
+                    names,
                 );
-                // Store under canonical DefPath cache_key (invariant across `pub use` re-exports),
-                // local key, and crate-qualified key for reliable cross-crate resolution!
-                let already_qualified = sum
-                    .key
-                    .strip_prefix(crate_name)
-                    .is_some_and(|rest| rest.starts_with("::"));
-                // The canonical path of a generic function names its polymorphic body, not one of
-                // its instances: the walk registers each local function with its own parameters
-                // before any instance, so the first node of a path holds it.
-                let need_cache_key = !node.cache_key.is_empty() && node.cache_key != sum.key;
-                if need_cache_key {
-                    summaries
-                        .entry(node.cache_key.clone())
-                        .or_insert_with(|| entry.clone());
-                }
-                if already_qualified {
-                    summaries.insert(sum.key.clone(), entry);
-                } else {
-                    summaries.insert(sum.key.clone(), entry.clone());
-                    let mut qualified = String::with_capacity(crate_name.len() + 2 + sum.key.len());
-                    qualified.push_str(crate_name);
-                    qualified.push_str("::");
-                    qualified.push_str(&sum.key);
-                    summaries.insert(qualified, entry);
-                }
+                summaries.insert(node.instance, entry);
             }
         }
         Self {
             schema_version: SCHEMA_VERSION,
-            crate_name: crate_name.to_owned(),
+            crate_name: id.crate_name.to_owned(),
             package: id.package.to_owned(),
             stable_crate_id,
             summaries,

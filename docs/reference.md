@@ -373,10 +373,12 @@ summarizes each function bottom-up over the strongly connected components of tha
   On other targets (Windows, macOS, the BSDs) every C library function stays unknown. These calls
   keep the `FFI` extended effect. Trust a call whose arguments rule out the heap with
   `--assume-alloc-free` (`'sysconf@src/pool.rs:42'` for a `sysconf(_SC_PAGESIZE)`).
-- **Cross-crate summary caching**: per-crate summaries, keyed by the compiler-canonical `DefPath`
-  (the same across `pub use` re-exports), let `--mode cached` resolve calls into other workspace
-  crates without `-Zalways-encode-mir`. The summary of a crate stands only for its own functions,
-  not for those of another crate of the same name.
+- **Cross-crate summary caching**: per-crate summaries, keyed by the identity of each function in
+  the compiler during the run (the hash of its definition path, and of its arguments for an
+  instance; the same across `pub use` re-exports), let `--mode cached` resolve calls into other
+  workspace crates without `-Zalways-encode-mir`. The summary of a crate stands only for its own
+  functions, not for those of another crate of the same name. A run rewrites the caches of its
+  crates; they hold nothing that a later build of HeapGuard reads.
 - **Crates that share a name**: two versions of one crate (`syn` 1 and 2), or a crate of
   crates.io and the one of the same name that the standard library uses (`hashbrown`), print their
   items by the same paths (`foo::make`). So does an item at the root of the analyzed crate named

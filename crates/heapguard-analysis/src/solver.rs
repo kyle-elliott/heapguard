@@ -5,6 +5,7 @@ use crate::graph::{
     CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, IncompleteReason, NodeId,
     RefinedCallEffect, SourceSpan,
 };
+use crate::names::{FrameName, NameId};
 use crate::witness::{WitnessFrame, WitnessStore};
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects, HeapEffects,
@@ -28,7 +29,7 @@ pub struct AllocationSite {
     /// The location of the site.
     pub span: SourceSpan,
     /// The name of the function that the site calls.
-    pub target_name: String,
+    pub target: NameId,
     /// The call edges between the site and the allocation.
     pub call_edges: usize,
     /// The site runs only while unwinding.
@@ -92,10 +93,6 @@ const CACHED_UNKNOWN: &str = "unknown in the summary of another crate";
 pub struct FunctionSummary {
     /// The node of the function.
     pub node_id: NodeId,
-    /// The instance key of the function.
-    pub key: String,
-    /// The name of the function in diagnostics.
-    pub display_name: String,
     /// The heap effects of the function and its calls.
     pub effects: EffectSummary,
     /// `effects` without those of cold call sites (see `AllocationSite::hot_effects`).
@@ -217,8 +214,9 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
 
                     let edge_eval = evaluate_edge(
                         edge,
-                        node.display_name.as_str(),
+                        node.name,
                         node.is_cold,
+                        graph,
                         &summaries,
                         &mut witnesses,
                         config,
@@ -233,7 +231,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                             unknown_through_edge(
                                 edge,
                                 &site,
-                                node.display_name.as_str(),
+                                node.name,
                                 &summaries,
                                 &mut witnesses,
                                 config,
@@ -329,7 +327,7 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
         if !node.local_effects.is_allocation_free() {
             let mut frames = Vec::with_capacity(1 + fact.witness_tail.len());
             frames.push(WitnessFrame::with_span(
-                node.display_name.clone(),
+                FrameName::Fn(node.name),
                 fact.head_span.as_ref().unwrap_or(&node.span).clone(),
             ));
             for tail in &fact.witness_tail {
@@ -343,7 +341,7 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
                 condition: fact.predicate.clone(),
                 witness: w_id,
                 span: node.span.clone(),
-                target_name: node.display_name.clone(),
+                target: node.name,
                 call_edges: initial_edges,
                 is_unwind_path: false,
                 detail: None,
@@ -353,7 +351,7 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
         }
     } else if !node.has_body && !node.is_model_derived && node.local_effects.incomplete {
         let frames = vec![WitnessFrame::with_span(
-            node.display_name.clone(),
+            FrameName::Fn(node.name),
             node.span.clone(),
         )];
         let w_id = witnesses.insert(frames, 0);
@@ -364,7 +362,7 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
             condition: AbstractPredicate::OpaqueExternal,
             witness: w_id,
             span: node.span.clone(),
-            target_name: node.display_name.clone(),
+            target: node.name,
             call_edges: 0,
             is_unwind_path: false,
             detail: None,
@@ -374,7 +372,7 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
     }
     let unknown_site = node.local_effects.incomplete.then(|| {
         local_unknown_site(
-            &node.display_name,
+            node.name,
             &node.span,
             primary_site.as_ref(),
             node_cold,
@@ -384,8 +382,6 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
 
     FunctionSummary {
         node_id: node.id,
-        key: node.key.clone(),
-        display_name: node.display_name.clone(),
         effects: node.local_effects,
         hot_effects: node_hot,
         extended_effects: node.base_extended_effects(),
@@ -446,7 +442,7 @@ fn edge_unknowns_unresolved(
 /// The unknown site of a function's own unknown effects: its primary site when that is unknown,
 /// else the frame of the function (a summary of another crate that also allocates).
 fn local_unknown_site(
-    display_name: &str,
+    name: NameId,
     span: &SourceSpan,
     primary_site: Option<&AllocationSite>,
     cold: bool,
@@ -461,10 +457,7 @@ fn local_unknown_site(
         };
     }
     let witness = witnesses.insert(
-        vec![WitnessFrame::with_span(
-            display_name.to_owned(),
-            span.clone(),
-        )],
+        vec![WitnessFrame::with_span(FrameName::Fn(name), span.clone())],
         0,
     );
     UnknownSite {
@@ -480,7 +473,7 @@ fn local_unknown_site(
 fn unknown_through_edge(
     edge: &CallEdge,
     site: &AllocationSite,
-    caller_name: &str,
+    caller_name: NameId,
     summaries: &FxHashMap<NodeId, FunctionSummary>,
     witnesses: &mut WitnessStore,
     config: &SolverConfig,
@@ -525,7 +518,7 @@ fn unknown_through_edge(
         site.witness
     } else {
         witnesses.prepend_frame(
-            WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone()),
+            WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone()),
             unknown.witness,
             true,
             config.max_witness_depth,
@@ -585,13 +578,14 @@ const fn is_cold_site(effects: EffectSummary, hot_effects: EffectSummary) -> boo
 /// effects: none on a cold edge or in a cold caller.
 fn evaluate_edge(
     edge: &CallEdge,
-    caller_name: &str,
+    caller_name: NameId,
     caller_cold: bool,
+    graph: &CallGraph,
     summaries: &FxHashMap<NodeId, FunctionSummary>,
     witnesses: &mut WitnessStore,
     config: &SolverConfig,
 ) -> Option<AllocationSite> {
-    let mut site = evaluate_callee(edge, caller_name, summaries, witnesses, config)?;
+    let mut site = evaluate_callee(edge, caller_name, graph, summaries, witnesses, config)?;
     if edge.is_cold || caller_cold {
         site.hot_effects = EffectSummary::bottom();
     }
@@ -601,17 +595,19 @@ fn evaluate_edge(
 
 fn evaluate_callee(
     edge: &CallEdge,
-    caller_name: &str,
+    caller_name: NameId,
+    graph: &CallGraph,
     summaries: &FxHashMap<NodeId, FunctionSummary>,
     witnesses: &mut WitnessStore,
     config: &SolverConfig,
 ) -> Option<AllocationSite> {
     match &edge.callee {
         CallTarget::Unresolved(reason) => {
+            let target = edge.callee_name.name();
             let w_id = witnesses.insert(
                 vec![
-                    WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone()),
-                    WitnessFrame::named(format!("{} ({reason})", edge.callee_display)),
+                    WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone()),
+                    WitnessFrame::named(FrameName::Unresolved(target, *reason)),
                 ],
                 1,
             );
@@ -622,7 +618,7 @@ fn evaluate_callee(
                 condition: reason.to_predicate(),
                 witness: w_id,
                 span: edge.span.clone(),
-                target_name: edge.callee_display.clone(),
+                target,
                 call_edges: 1,
                 is_unwind_path: edge.is_unwind_path,
                 detail: Some(reason.label().to_owned()),
@@ -630,9 +626,15 @@ fn evaluate_callee(
                 cold: false,
             })
         }
-        CallTarget::Direct(callee_id) => {
-            evaluate_direct_callee(edge, *callee_id, caller_name, summaries, witnesses, config)
-        }
+        CallTarget::Direct(callee_id) => evaluate_direct_callee(
+            edge,
+            *callee_id,
+            caller_name,
+            graph,
+            summaries,
+            witnesses,
+            config,
+        ),
         CallTarget::Indirect(targets) => {
             if targets.is_empty() {
                 return None;
@@ -644,6 +646,7 @@ fn evaluate_callee(
                     edge,
                     target_id,
                     caller_name,
+                    graph,
                     summaries,
                     witnesses,
                     config,
@@ -681,7 +684,8 @@ fn evaluate_callee(
 fn evaluate_direct_callee(
     edge: &CallEdge,
     callee_id: NodeId,
-    caller_name: &str,
+    caller_name: NameId,
+    graph: &CallGraph,
     summaries: &FxHashMap<NodeId, FunctionSummary>,
     witnesses: &mut WitnessStore,
     config: &SolverConfig,
@@ -690,9 +694,10 @@ fn evaluate_direct_callee(
     if callee_sum.effects.is_allocation_free() {
         return None;
     }
+    let target = graph.node(callee_id).name;
     let counts_edge = !callee_sum.is_model_derived || callee_sum.is_cached_summary;
     let callee_primary = callee_sum.primary_site.as_ref();
-    let caller_frame = WitnessFrame::with_span(caller_name.to_owned(), edge.span.clone());
+    let caller_frame = WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone());
     // The primary witness of a callee in the caller's cycle may run through this call again: the
     // witness from the call on is the call's, without the cycle.
     let cycle_free = callee_primary.and_then(|ps| {
@@ -710,10 +715,7 @@ fn evaluate_direct_callee(
         (witness, if counts_edge { ps.call_edges + 1 } else { 0 })
     } else {
         let witness = witnesses.insert(
-            vec![
-                caller_frame,
-                WitnessFrame::named(callee_sum.display_name.clone()),
-            ],
+            vec![caller_frame, WitnessFrame::named(FrameName::Fn(target))],
             usize::from(counts_edge),
         );
         (witness, usize::from(counts_edge))
@@ -772,7 +774,7 @@ fn evaluate_direct_callee(
         condition,
         witness: base_witness,
         span: edge.span.clone(),
-        target_name: callee_sum.display_name.clone(),
+        target,
         call_edges: total_edges,
         is_unwind_path: edge.is_unwind_path,
         detail,

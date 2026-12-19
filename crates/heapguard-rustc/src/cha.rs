@@ -10,15 +10,17 @@
 //!   patterns. The impls that the crate under analysis sees join its call graph; the cached
 //!   summaries of the index stand for the impls of the other workspace crates.
 
+use crate::identity::ids::{self, item_id};
 use crate::rustc_util::{
-    canonical_def_key, is_private_in_defining_crate, is_sysroot_crate, polymorphic_instance,
-    resolve_env,
+    is_private_in_defining_crate, is_sysroot_crate, polymorphic_instance, resolve_env,
 };
-use heapguard_analysis::{AnalysisResult, CallGraph, IncompleteReason, NodeId};
+use heapguard_analysis::{
+    AnalysisResult, CallGraph, IncompleteReason, InstanceId, ItemId, NameRenderer, NodeId,
+};
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use heapguard_report::{CachedFunctionSummary, TraitImplSummary};
 use rustc_hash::{FxHashMap, FxHashSet};
-use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
+use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{
     self, GenericArg, GenericArgKind, GenericArgs, Instance, InstanceKind, TyCtxt, TyKind,
     TypeVisitableExt, TypingEnv,
@@ -382,7 +384,7 @@ pub fn resolve_visible_cha_targets<'tcx>(
 #[must_use]
 pub fn discover_inherited_default_methods(
     tcx: TyCtxt<'_>,
-) -> Vec<(String, DefId, Instance<'_>, TypingEnv<'_>)> {
+) -> Vec<(DefId, DefId, Instance<'_>, TypingEnv<'_>)> {
     let mut out = Vec::new();
     for (trait_def_id, impls) in local_trait_impls(tcx) {
         let trait_methods: Vec<_> = tcx
@@ -446,50 +448,46 @@ pub fn discover_inherited_default_methods(
                     Some(inst) => (inst, env),
                     None => polymorphic_instance(tcx, tm.def_id),
                 };
-                out.push((canonical_def_key(tcx, tm.def_id), impl_def_id, inst, env));
+                out.push((tm.def_id, impl_def_id, inst, env));
             }
         }
     }
     out
 }
 
-/// Export all local non-stdlib trait-impl method summaries for `CrateSummaryCache.trait_impls`.
+/// Export all local non-stdlib trait-impl method summaries for `CrateSummaryCache.trait_impls`,
+/// by the trait method; `names` renders the names of the graph.
 #[must_use]
 pub fn collect_local_trait_impl_summaries(
     tcx: TyCtxt<'_>,
     local_nodes: &FxHashMap<LocalDefId, NodeId>,
-    inherited_default_nodes: &[(String, DefId, NodeId)],
+    inherited_default_nodes: &[(DefId, DefId, NodeId)],
     graph: &CallGraph,
     result: &AnalysisResult,
-) -> BTreeMap<String, Vec<TraitImplSummary>> {
-    let mut map: BTreeMap<String, Vec<TraitImplSummary>> = BTreeMap::new();
-    let impl_crate = tcx.stable_crate_id(LOCAL_CRATE).as_u64();
+    names: &NameRenderer<'_>,
+) -> BTreeMap<ItemId, Vec<TraitImplSummary>> {
+    let mut map: BTreeMap<ItemId, Vec<TraitImplSummary>> = BTreeMap::new();
 
     for (trait_def_id, impls) in local_trait_impls(tcx) {
-        let trait_crate = tcx.stable_crate_id(trait_def_id.krate).as_u64();
-
         for impl_def_id in impls {
+            let impl_block = item_id(tcx, impl_def_id);
             // Record open blanket impls so `--closed-world` conservatively stays open.
             if is_open_blanket(tcx, impl_def_id) {
-                let impl_key = canonical_def_key(tcx, impl_def_id);
                 let impl_disp = tcx.def_path_str(impl_def_id);
                 for tm in tcx
                     .associated_items(trait_def_id)
                     .in_definition_order()
                     .filter(|i| i.is_fn())
                 {
-                    let trait_method_key = canonical_def_key(tcx, tm.def_id);
-                    map.entry(trait_method_key)
+                    map.entry(item_id(tcx, tm.def_id))
                         .or_default()
                         .push(TraitImplSummary {
-                            impl_cache_key: impl_key.clone(),
-                            impl_display_name: impl_disp.clone(),
-                            trait_crate,
-                            impl_crate,
+                            impl_block,
+                            method: InstanceId::of_item(impl_block),
+                            name: impl_disp.clone(),
                             is_open_blanket: true,
                             summary: CachedFunctionSummary {
-                                display_name: impl_disp.clone(),
-                                def_path: impl_disp.clone(),
+                                name: impl_disp.clone(),
                                 effects: EffectSummary::unknown(),
                                 hot_effects: None,
                                 extended_effects: ExtendedEffects::empty(),
@@ -519,18 +517,15 @@ pub fn collect_local_trait_impl_summaries(
                 let Some(&node_id) = local_nodes.get(&method_local_id) else {
                     continue;
                 };
-                let Some(cached) = build_cached_summary(graph, result, node_id) else {
+                let Some(cached) = build_cached_summary(graph, result, node_id, names) else {
                     continue;
                 };
-                let trait_method_key = canonical_def_key(tcx, trait_item_did);
-                let impl_cache_key = canonical_def_key(tcx, assoc.def_id);
-                map.entry(trait_method_key)
+                map.entry(item_id(tcx, trait_item_did))
                     .or_default()
                     .push(TraitImplSummary {
-                        impl_cache_key,
-                        impl_display_name: cached.display_name.clone(),
-                        trait_crate,
-                        impl_crate,
+                        impl_block,
+                        method: InstanceId::of_item(item_id(tcx, assoc.def_id)),
+                        name: cached.name.clone(),
                         is_open_blanket: false,
                         summary: cached,
                     });
@@ -539,21 +534,14 @@ pub fn collect_local_trait_impl_summaries(
     }
 
     // Export inherited default method instantiations
-    for (trait_method_key, impl_def_id, node_id) in inherited_default_nodes {
-        if let Some(cached) = build_cached_summary(graph, result, *node_id) {
-            let impl_cache_key = format!(
-                "{}::default@{}",
-                trait_method_key,
-                canonical_def_key(tcx, *impl_def_id)
-            );
-            let trait_def_id = tcx.impl_trait_ref(*impl_def_id).skip_binder().def_id;
-            map.entry(trait_method_key.clone())
+    for &(trait_method, impl_def_id, node_id) in inherited_default_nodes {
+        if let Some(cached) = build_cached_summary(graph, result, node_id, names) {
+            map.entry(item_id(tcx, trait_method))
                 .or_default()
                 .push(TraitImplSummary {
-                    impl_cache_key,
-                    impl_display_name: cached.display_name.clone(),
-                    trait_crate: tcx.stable_crate_id(trait_def_id.krate).as_u64(),
-                    impl_crate,
+                    impl_block: item_id(tcx, impl_def_id),
+                    method: ids::inherited(tcx, trait_method, impl_def_id),
+                    name: cached.name.clone(),
                     is_open_blanket: false,
                     summary: cached,
                 });
@@ -573,12 +561,13 @@ fn build_cached_summary(
     graph: &CallGraph,
     result: &AnalysisResult,
     node_id: NodeId,
+    names: &NameRenderer<'_>,
 ) -> Option<CachedFunctionSummary> {
-    let node = graph.node(node_id);
     let sum = result.summaries.get(&node_id)?;
     Some(CachedFunctionSummary::from_node_summary(
-        node.def_path.clone(),
+        names.name(graph.node(node_id).name).as_ref().to_owned(),
         sum,
         &result.witnesses,
+        names,
     ))
 }

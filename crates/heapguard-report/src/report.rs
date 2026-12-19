@@ -7,7 +7,8 @@ use crate::diagnostic::{ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
     AllocationSite, AnalysisResult, CallEdge, CallGraph, FunctionNode, FunctionSummary,
-    IncompleteReason, NodeId, SourceSpan, UnknownSite, Witness, site_priority,
+    IncompleteReason, ItemId, NameRenderer, NodeId, SourceSpan, UnknownSite, Witness,
+    site_priority,
 };
 use heapguard_models::{EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
@@ -149,6 +150,16 @@ pub fn holds_through_instances(instances_hold: impl IntoIterator<Item = bool>) -
     }) && analyzed
 }
 
+/// The texts of the report format that the names of a crate analysis do not hold
+/// ([`CrateReport::build`]), which the compiler side prints for the reported functions only.
+pub trait ReportKeys {
+    /// The key of the function of `node`: its name, and the suffixes that tell its instance apart
+    /// from another of the same name.
+    fn key(&self, node: NodeId) -> String;
+    /// The canonical path of the generic function of `node` (`generic_def`).
+    fn generic_def(&self, node: NodeId) -> String;
+}
+
 /// The nodes of a crate analysis that shape its report ([`CrateReport::build`]).
 #[derive(Debug, Clone, Copy)]
 pub struct ReportNodes<'a> {
@@ -287,7 +298,12 @@ impl CrateReport {
     /// `nodes.asserted_alloc_free`, giving each `async fn` item the effects of its coroutine body
     /// in `nodes.async_bodies` ([`FunctionEffects`]), with a diagnostic for each of
     /// `diagnostic_sites`: those that [`crate::select_diagnostic_sites`] chose for the terminal.
-    /// `id` is the crate, and `is_bin` tells a binary crate from a library.
+    /// `id` is the crate, and `is_bin` tells a binary crate from a library; `names` renders the
+    /// names of the graph and `keys` the keys of the reported functions.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of one crate analysis that its report reads"
+    )]
     pub fn build(
         id: CrateId<'_>,
         is_bin: bool,
@@ -295,6 +311,8 @@ impl CrateReport {
         result: &AnalysisResult,
         nodes: ReportNodes<'_>,
         diagnostic_sites: &[(&CallEdge, &AllocationSite)],
+        names: &NameRenderer<'_>,
+        keys: &dyn ReportKeys,
     ) -> Self {
         let ReportNodes {
             skip: skip_nodes,
@@ -312,20 +330,26 @@ impl CrateReport {
                 })
         };
         // The local polymorphic bodies that their instances resolve.
-        let type_parameter_bodies: rustc_hash::FxHashSet<&str> = local()
+        let type_parameter_bodies: rustc_hash::FxHashSet<ItemId> = local()
             .filter(|(node, function)| {
                 node.is_polymorphic
                     && function.incomplete_reason == Some(IncompleteReason::TypeParameter)
             })
-            .map(|(node, _)| node.cache_key.as_str())
+            .filter_map(|(node, _)| node.item)
             .collect();
+        let entries = Entries {
+            result,
+            names,
+            keys,
+        };
         let functions = local()
             .map(|(node, function)| {
-                let generic_def = (node.is_generic
-                    && type_parameter_bodies.contains(node.cache_key.as_str()))
-                .then(|| node.cache_key.clone());
+                let generic = node.is_generic
+                    && node
+                        .item
+                        .is_some_and(|item| type_parameter_bodies.contains(&item));
                 let asserted = asserted_alloc_free_nodes.contains(&node.id);
-                function_entry(node, &function, result, asserted, generic_def)
+                entries.function(node, &function, asserted, generic)
             })
             .collect();
         let instances = polymorphic_body_instances
@@ -333,13 +357,7 @@ impl CrateReport {
             .filter_map(|&id| {
                 let node = graph.node(id);
                 let function = FunctionEffects::of(result, id, async_bodies)?;
-                Some(function_entry(
-                    node,
-                    &function,
-                    result,
-                    false,
-                    Some(node.cache_key.clone()),
-                ))
+                Some(entries.function(node, &function, false, true))
             })
             .collect();
 
@@ -347,11 +365,11 @@ impl CrateReport {
             .iter()
             .map(|&(edge, site)| {
                 let (witness, witness_locations) =
-                    witness_entries(result.witnesses.get(site.witness));
+                    witness_entries(result.witnesses.get(site.witness), names);
                 ExprReportEntry {
-                    function: graph.node(edge.caller).display_name.clone(),
+                    function: names.name(graph.node(edge.caller).name).as_ref().to_owned(),
                     span: site.span.clone(),
-                    diagnostic: project_site(site, &result.witnesses),
+                    diagnostic: project_site(site, &result.witnesses, names),
                     witness,
                     witness_locations,
                 }
@@ -393,46 +411,64 @@ impl CrateReport {
     }
 }
 
-/// The report entry of a function or an instance.
-fn function_entry(
-    node: &FunctionNode,
-    function: &FunctionEffects<'_>,
-    result: &AnalysisResult,
-    asserted_alloc_free: bool,
-    generic_def: Option<String>,
-) -> FunctionReportEntry {
-    let primary = function
-        .primary_site
-        .map(|site| witness_entries(result.witnesses.get(site.witness)));
-    let (primary_witness, primary_witness_locations) = primary.unzip();
-    let unknown_witness = function.unknown_site.map(|unknown| {
-        let (frames, locations) = witness_entries(result.witnesses.get(unknown.witness));
-        UnknownWitness {
-            frames,
-            locations,
-            condition: unknown.condition.short_label().to_owned(),
+/// What the entries of the functions of a report read.
+struct Entries<'a> {
+    result: &'a AnalysisResult,
+    names: &'a NameRenderer<'a>,
+    keys: &'a dyn ReportKeys,
+}
+
+impl Entries<'_> {
+    /// The report entry of a function or an instance, with the canonical path of its generic
+    /// function when `generic`.
+    fn function(
+        &self,
+        node: &FunctionNode,
+        function: &FunctionEffects<'_>,
+        asserted_alloc_free: bool,
+        generic: bool,
+    ) -> FunctionReportEntry {
+        let Self {
+            result,
+            names,
+            keys,
+        } = *self;
+        let primary = function
+            .primary_site
+            .map(|site| witness_entries(result.witnesses.get(site.witness), names));
+        let (primary_witness, primary_witness_locations) = primary.unzip();
+        let unknown_witness = function.unknown_site.map(|unknown| {
+            let (frames, locations) = witness_entries(result.witnesses.get(unknown.witness), names);
+            UnknownWitness {
+                frames,
+                locations,
+                condition: unknown.condition.short_label().to_owned(),
+            }
+        });
+        FunctionReportEntry {
+            key: keys.key(node.id),
+            display_name: names.name(node.name).as_ref().to_owned(),
+            is_local: node.is_local,
+            effects: function.effects,
+            hot_effects: (function.hot_effects != function.effects).then_some(function.hot_effects),
+            extended_effects: function.extended_effects,
+            allocation_free: function.is_allocation_free(false),
+            hot_allocation_free: function.is_allocation_free(true),
+            asserted_alloc_free,
+            primary_witness,
+            primary_witness_locations,
+            unknown_witness,
+            incomplete_reason: function.incomplete_reason,
+            generic_def: generic.then(|| keys.generic_def(node.id)),
         }
-    });
-    FunctionReportEntry {
-        key: function.summary.key.clone(),
-        display_name: function.summary.display_name.clone(),
-        is_local: node.is_local,
-        effects: function.effects,
-        hot_effects: (function.hot_effects != function.effects).then_some(function.hot_effects),
-        extended_effects: function.extended_effects,
-        allocation_free: function.is_allocation_free(false),
-        hot_allocation_free: function.is_allocation_free(true),
-        asserted_alloc_free,
-        primary_witness,
-        primary_witness_locations,
-        unknown_witness,
-        incomplete_reason: function.incomplete_reason,
-        generic_def,
     }
 }
 
 /// The frame names of a witness and the location of each, `file:line:col`.
-fn witness_entries(witness: &Witness) -> (Vec<String>, Vec<Option<String>>) {
+fn witness_entries(
+    witness: &Witness,
+    names: &NameRenderer<'_>,
+) -> (Vec<String>, Vec<Option<String>>) {
     witness
         .frames
         .iter()
@@ -442,7 +478,7 @@ fn witness_entries(witness: &Witness) -> (Vec<String>, Vec<Option<String>>) {
                 .as_ref()
                 .filter(|span| !span.is_dummy())
                 .map(|span| format!("{}:{}:{}", span.file, span.line, span.col));
-            (frame.function_name.clone(), location)
+            (names.frame(frame.name), location)
         })
         .unzip()
 }

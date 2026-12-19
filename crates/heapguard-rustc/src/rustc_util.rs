@@ -1,7 +1,7 @@
 //! Shared compiler-query and MIR helpers internal to `heapguard-rustc`.
 
 use crate::identity::{distinct_end, root_file};
-use heapguard_analysis::{FunctionNode, LocalEffectFact};
+use heapguard_analysis::{CallGraph, LocalEffectFact, NodeId};
 use heapguard_models::AbstractSize;
 use heapguard_report::CachedFunctionSummary;
 use rustc_hash::{FxHashMap, FxHasher};
@@ -782,15 +782,21 @@ pub(crate) fn const_array_len<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<u
 
 /// Hydrates a `CallGraph` `FunctionNode` from a cross-crate or workspace-CHA cached summary,
 /// preserving exact hot/cold effects, transitive call-edge depth, and `AllocationKind::Unknown`.
-pub(crate) fn apply_cached_summary(node: &mut FunctionNode, cached: &CachedFunctionSummary) {
+pub(crate) fn apply_cached_summary(
+    graph: &mut CallGraph,
+    node_id: NodeId,
+    cached: &CachedFunctionSummary,
+) {
+    let tail =
+        (!cached.effects.is_allocation_free()).then(|| cached.witness_tail(&mut graph.names));
+    let node = graph.node_mut(node_id);
     node.is_model_derived = true;
     node.local_effects = cached.effects;
     node.local_hot_effects = cached.hot_effects;
     node.cached_call_edges = Some(cached.call_edges);
     node.local_extended |= cached.extended_effects;
     node.local_incomplete_reason = cached.incomplete_reason;
-    if !cached.effects.is_allocation_free() {
-        let (head_span, witness_tail) = cached.witness_tail();
+    if let Some((head_span, witness_tail)) = tail {
         node.local_fact = Some(LocalEffectFact {
             kind: cached.effects.classify(cached.call_edges > 0),
             size: AbstractSize::Unknown,
