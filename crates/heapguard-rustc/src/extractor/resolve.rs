@@ -10,15 +10,15 @@ use crate::cha::{VisibleChaTargets, resolve_local_cha_targets, resolve_visible_c
 use crate::identity::NameSource;
 use crate::identity::ids::{self, item_id};
 use crate::indirect::{
-    LocalIndirectFacts, MAX_SPEC_DEPTH, ParamSpec, SpecCall, SpecContext, argument_fns,
+    LocalIndirectFacts, MAX_SPEC_DEPTH, ParamSpec, SpecCall, SpecContext, SymbolicValue,
     build_call_spec_context, extract_const_provenance_facts, filter_compatible_fn_targets,
-    is_type_parameter_method, lazy_static_init_fns, placeholder_argument,
+    is_type_parameter_method, lazy_static_init_fns, symbolic_value,
 };
 use crate::rustc_util::{
     apply_cached_summary, fold_cached_conditions, identity_instance_env, instantiate_ty,
     instantiated_fn_sig, is_intrinsic, operand_plain_local, resolve_env,
 };
-use heapguard_analysis::{CallTarget, ConditionId, ConditionKind, InstanceId, NameId, NodeId};
+use heapguard_analysis::{CallTarget, ConditionId, InstanceId, NameId, NodeId};
 use heapguard_models::{
     AbstractSize, CollectionOp, CompanionKind, CompanionTiming, ExtendedEffects, Model,
     UnresolvedReason,
@@ -48,6 +48,12 @@ pub(super) struct CallSite<'a, 'tcx> {
     pub(super) chain: &'a Rc<CallChain<'tcx>>,
     /// The specialization depth of the caller.
     pub(super) spec_depth: usize,
+    /// The function pointers of the arguments of a call that has no MIR operands: the values that
+    /// the settlement of a condition passes ([`ConditionExpr::values`]), by the index of the MIR
+    /// local of each in the callee.
+    ///
+    /// [`ConditionExpr::values`]: heapguard_analysis::ConditionExpr::values
+    pub(super) arg_values: Option<&'a SpecContext<'tcx>>,
 }
 
 /// How a companion call of a modeled call joins the call.
@@ -240,7 +246,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 site.span,
             )
         });
-        let init_site = CallSite { args: &[], ..*site };
+        let init_site = CallSite {
+            args: &[],
+            arg_values: None,
+            ..*site
+        };
         self.resolve_fn_candidates(&init_site, known.as_deref(), Some(init_ty.fn_sig(self.tcx)))
     }
 
@@ -254,14 +264,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     ) -> Resolved<'tcx> {
         // The function pointers of an argument of a function whose callers settle them: a
         // condition of the function, which a value that may also be another function leaves
-        // unknown.
+        // unknown, as the value that a condition returns.
         if let Some(fns) = known
-            && let Some(param) = fns
-                .iter()
-                .find_map(|&inst| placeholder_argument(self.tcx, inst))
+            && let Some(value) = fns.iter().find_map(|&inst| symbolic_value(inst))
         {
-            return match fns {
-                [placeholder] => self.condition_of_argument(*placeholder, param),
+            return match (fns, value) {
+                ([placeholder], SymbolicValue::Argument(param)) => {
+                    self.condition_of_argument(*placeholder, param)
+                }
                 _ => Resolved::unresolved(
                     UnresolvedReason::FunctionPointer,
                     self.graph.names.intern_static("fn_ptr"),
@@ -375,12 +385,41 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             // `<fn(..) as FnOnce>::call_once(f, args)`: a call through the pointer `f`.
             // Clear `args` and `op` because `site.args` holds `[f, args_tuple]`, not the
             // unwrapped callee's positional parameters.
+            // The same call that a condition settles: the functions of the pointer are the value
+            // of its receiver.
+            Ok(Some(callee_inst))
+                if let InstanceKind::Shim(ty::ShimKind::FnPtr(_, self_ty)) = callee_inst.def
+                    && self_ty.is_fn_ptr()
+                    && site.args.is_empty()
+                    && let Some(values) = site.arg_values =>
+            {
+                let known = values.iter().find_map(|(param, value)| match value {
+                    ParamSpec::ConstFns(fns) if *param == 1 => Some(fns.as_slice()),
+                    _ => None,
+                });
+                let unwrapped_site = CallSite {
+                    args: &[],
+                    arg_values: None,
+                    ..*site
+                };
+                let mut resolved = self.resolve_fn_candidates(
+                    &unwrapped_site,
+                    known,
+                    Some(self_ty.fn_sig(self.tcx)),
+                );
+                resolved.op = None;
+                resolved
+            }
             Ok(Some(callee_inst))
                 if let InstanceKind::Shim(ty::ShimKind::FnPtr(_, self_ty)) = callee_inst.def
                     && self_ty.is_fn_ptr()
                     && let Some(receiver) = site.args.first() =>
             {
-                let unwrapped_site = CallSite { args: &[], ..*site };
+                let unwrapped_site = CallSite {
+                    args: &[],
+                    arg_values: None,
+                    ..*site
+                };
                 let mut resolved =
                     self.resolve_fn_pointer(&unwrapped_site, &receiver.node, self_ty);
                 resolved.op = None;
@@ -393,7 +432,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 if let InstanceKind::Shim(ty::ShimKind::FnPtr(_, self_ty)) = callee_inst.def
                     && let TyKind::FnDef(inner_did, inner_args) = *self_ty.kind() =>
             {
-                let unwrapped_site = CallSite { args: &[], ..*site };
+                let unwrapped_site = CallSite {
+                    args: &[],
+                    arg_values: None,
+                    ..*site
+                };
                 let mut resolved =
                     self.resolve_fn_def(&unwrapped_site, inner_did, inner_args.skip_binder());
                 resolved.op = None;
@@ -544,8 +587,15 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if !is_dyn && !callee_args.has_param() {
             return Resolved::unresolved(UnresolvedReason::MissingMir, item_name, ext);
         }
-        if let Some(resolved_cha) =
-            self.try_resolve_virtual_cha(site, callee_def_id, callee_args, item_name)
+        // A borrow that keeps a value of placeholders for the call leaves it a condition, whose
+        // settlement checks that the instance writes no function behind the borrow.
+        let kept = site.args.iter().any(|arg| {
+            operand_plain_local(&arg.node)
+                .is_some_and(|local| site.facts.condition_kept.contains(&local))
+        });
+        if !kept
+            && let Some(resolved_cha) =
+                self.try_resolve_virtual_cha(site, callee_def_id, callee_args, item_name)
         {
             return resolved_cha;
         }
@@ -556,7 +606,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     Resolved::unresolved(UnresolvedReason::DynamicDispatch, item_name, ext)
                 })
         } else {
-            self.condition_of_trait_method(callee_def_id, callee_args, name_with_args, ext)
+            let values = self.call_values(site);
+            self.condition_of_trait_method(callee_def_id, callee_args, values, name_with_args, ext)
         }
     }
 
@@ -690,7 +741,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 && let Some(&try_fn_ty) =
                     instantiated_fn_sig(self.tcx, callee_inst).inputs().first()
             {
-                let try_site = CallSite { args: &[], ..*site };
+                let try_site = CallSite {
+                    args: &[],
+                    arg_values: None,
+                    ..*site
+                };
                 return self.resolve_fn_pointer(&try_site, &try_fn.node, try_fn_ty);
             }
             let mut ext = self.models.extended(callee_inst.def_id());
@@ -826,7 +881,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if self.tcx.is_foreign_item(did) {
             return none;
         }
-        let candidate_spec = if self.tcx.is_mir_available(did) {
+        let candidate_spec = if let Some(values) = site.arg_values {
+            values.clone()
+        } else if self.tcx.is_mir_available(did) {
             build_call_spec_context(
                 self.tcx,
                 &SpecCall {
@@ -852,9 +909,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         // polymorphic body under that environment. The calls of the callee through the argument
         // placeholders of the caller are the caller's conditions.
         let polymorphic = candidate_spec.iter().any(|(_, value)| match value {
-            ParamSpec::ConstFns(fns) => fns.iter().any(|&inst| {
-                inst.args.has_param() || placeholder_argument(self.tcx, inst).is_some()
-            }),
+            ParamSpec::ConstFns(fns) => fns
+                .iter()
+                .any(|&inst| inst.args.has_param() || symbolic_value(inst).is_some()),
             ParamSpec::UnsizeConcrete(ty) => ty.has_param(),
         });
         let env = if polymorphic {
@@ -878,61 +935,6 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             polymorphic,
         };
         (Some(spec), site.spec_depth + 1)
-    }
-
-    /// The values that the call at `site` passes to the arguments of `callee_inst`, a function of
-    /// another crate without MIR, whose calls through them are conditions of its summary
-    /// ([`ConditionKind::Argument`]): the functions of each, when they are known.
-    fn summary_argument_spec(
-        &self,
-        site: &CallSite<'_, 'tcx>,
-        callee_inst: Instance<'tcx>,
-    ) -> SpecContext<'tcx> {
-        let mut spec = SpecContext::new();
-        let crate_id = self
-            .tcx
-            .stable_crate_id(callee_inst.def_id().krate)
-            .as_u64();
-        let Some(argument_nodes) = self.summaries.argument_nodes(crate_id) else {
-            return spec;
-        };
-        let id = InstanceId::of_item(item_id(self.tcx, callee_inst.def_id()));
-        if !argument_nodes.contains(&id) {
-            return spec;
-        }
-        let Some(cache) = self.summaries.of_crate(crate_id) else {
-            return spec;
-        };
-        let Some(summary) = cache.summaries.get(&id) else {
-            return spec;
-        };
-        for site_condition in &summary.conditions {
-            let Some(ConditionKind::Argument(index)) = cache
-                .conditions
-                .get(site_condition.condition as usize)
-                .and_then(|condition| condition.expr.as_ref())
-                .map(|expr| expr.kind)
-            else {
-                continue;
-            };
-            let param = index as usize + 1;
-            if spec.iter().any(|&(known, _)| known == param) {
-                continue;
-            }
-            if let Some(arg) = site.args.get(index as usize)
-                && let Some(fns) = argument_fns(
-                    self.tcx,
-                    (site.caller, site.typing_env),
-                    &arg.node,
-                    site.facts,
-                    site.span,
-                )
-            {
-                spec.push((param, ParamSpec::ConstFns(fns)));
-            }
-        }
-        spec.sort_unstable_by_key(|&(param, _)| param);
-        spec
     }
 }
 

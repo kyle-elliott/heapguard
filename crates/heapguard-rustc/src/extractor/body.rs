@@ -341,6 +341,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             span: raw_span,
             chain: &item.chain,
             spec_depth: item.spec_depth,
+            arg_values: None,
         };
         let mut resolved = self.resolve_call_target(&site, walk.body, func);
         if call_site_panics(
@@ -535,6 +536,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 span: raw_span,
                 chain: &item.chain,
                 spec_depth: item.spec_depth,
+                arg_values: None,
             };
             let resolved = match comp.callee {
                 CompanionCallee::Item(def_id, args) => {
@@ -744,6 +746,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             span: raw_span,
             chain: &item.chain,
             spec_depth: item.spec_depth,
+            arg_values: None,
         };
         let targets = self.drop_targets(&site, inst_ty);
         if targets.is_empty() {

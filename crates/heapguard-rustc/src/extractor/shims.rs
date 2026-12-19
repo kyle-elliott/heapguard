@@ -34,6 +34,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             span: DUMMY_SP,
             chain: &item.chain,
             spec_depth: item.spec_depth,
+            arg_values: None,
         };
         let at = BodylessSite {
             span: self.graph.node(node).span.clone(),

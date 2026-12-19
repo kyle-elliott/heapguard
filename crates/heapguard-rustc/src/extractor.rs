@@ -29,9 +29,7 @@ use crate::identity::ids::{self, item_id};
 use crate::identity::{
     CanonicalPrinter, CrateNames, NameSource, NameTable, PathResolver, PrintedNames,
 };
-use crate::indirect::{
-    CrateIndirectIndex, ParamSpec, SpecContext, format_spec_suffix, placeholder_argument,
-};
+use crate::indirect::{CrateIndirectIndex, SpecContext, format_spec_suffix, has_symbolic_values};
 use crate::models::{ModelIndex, UserAllocators};
 use crate::rustc_util::{
     instantiate_ty, is_analyzable_body_owner, is_definition_up_to_regions, polymorphic_instance,
@@ -842,12 +840,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             self.note_contract_impl(node_id, instance);
         }
         // An instance under argument placeholders only serves the summary of their function.
-        let placeholders = spec.is_some_and(|(_, spec)| {
-            spec.iter().any(|(_, value)| {
-                matches!(value, ParamSpec::ConstFns(fns)
-                    if fns.iter().any(|&inst| placeholder_argument(self.tcx, inst).is_some()))
-            })
-        });
+        let placeholders = spec.is_some_and(|(_, spec)| has_symbolic_values(spec));
         if listed_generic && !placeholders {
             self.generic_instances.push(node_id);
         }

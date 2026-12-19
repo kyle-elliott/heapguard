@@ -13,16 +13,18 @@ use crate::identity::NameSource;
 use crate::identity::expr::{Instantiated, NoExpr, condition_expr, instantiate_condition};
 use crate::identity::ids::{self, item_id};
 use crate::indirect::{
-    LocalIndirectFacts, ParamSpec, SpecContext, argument_placeholder, holds_open_fn_ptr,
+    LocalIndirectFacts, ParamSpec, SpecContext, argument_fns, argument_placeholders,
+    keeps_condition_argument,
 };
-use crate::rustc_util::{fold_cached_conditions, instantiated_fn_sig};
+use crate::rustc_util::{fold_cached_conditions, instantiated_fn_sig, resolve_env};
 use heapguard_analysis::{
-    CallTarget, Condition, ConditionExpr, ConditionKind, InstanceId, NameId, NodeId, SourceSpan,
-    WitnessFrame,
+    ArgValue, CallTarget, Condition, ConditionExpr, ConditionKind, InstanceId, NameId, NodeId,
+    SourceSpan, ValueExpr, WitnessFrame,
 };
 use heapguard_models::{ExtendedEffects, UnresolvedReason};
 use heapguard_report::{CachedCondition, CachedConditionSite, CachedFunctionSummary};
 use rustc_attr_ir::LangItem;
+use rustc_hash::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{
     GenericArg, GenericArgs, Instance, Ty, TyKind, TypeVisitableExt, TypingEnv, Unnormalized,
@@ -45,21 +47,29 @@ pub(super) struct BodylessSite {
 impl<'tcx> MirExtractor<'_, 'tcx> {
     /// The call of the trait method `method` with the arguments `args`, named `name`, which no
     /// instance resolves while they hold type parameters: a condition of the caller, or an
-    /// unknown (`condition limit reached`) when its types are too large for one.
+    /// unknown (`condition limit reached`) when its types are too large for one. A call that
+    /// passes the values `values` of placeholders is a condition of its own, which a caller
+    /// settles with what it passes ([`ConditionExpr::values`]).
     pub(super) fn condition_of_trait_method(
         &mut self,
         method: DefId,
         args: GenericArgs<'tcx>,
+        values: Vec<ArgValue>,
         name: NameId,
         extended: ExtendedEffects,
     ) -> Resolved<'tcx> {
-        let id = ids::instance_id(self.tcx, Instance::new_raw(method, args));
+        let base = ids::instance_id(self.tcx, Instance::new_raw(method, args));
+        let id = if values.is_empty() {
+            base
+        } else {
+            ids::with_values(base, &values)
+        };
         if let Some(existing) = self.graph.conditions.id_of(id) {
             return Resolved::condition(existing, name, extended);
         }
         let kind = ConditionKind::TraitMethod(item_id(self.tcx, method));
         let expr = match condition_expr(self.tcx, kind, args) {
-            Ok(expr) => Some(expr),
+            Ok(expr) => Some(ConditionExpr { values, ..expr }),
             Err(NoExpr::Outside) => None,
             Err(NoExpr::TooLarge) => {
                 return Resolved::unresolved(UnresolvedReason::ConditionLimit, name, extended);
@@ -82,10 +92,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     }
 
     /// The call through the function pointers of parameter `param` (the index of its MIR local)
-    /// of the function whose placeholder `placeholder` is ([`argument_placeholder`]): a condition
+    /// of the function whose placeholder `placeholder` is ([`argument_placeholders`]): a condition
     /// of that function, which each of its calls settles with the functions that it passes.
     ///
-    /// [`argument_placeholder`]: crate::indirect::argument_placeholder
+    /// [`argument_placeholders`]: crate::indirect::argument_placeholders
     pub(super) fn condition_of_argument(
         &mut self,
         placeholder: Instance<'tcx>,
@@ -113,34 +123,105 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             expr: Some(ConditionExpr {
                 kind,
                 args: Vec::new(),
+                values: Vec::new(),
             }),
         });
         Resolved::condition(condition, name, extended)
     }
 
+    /// The values of the placeholders that the call at `site` passes in its arguments
+    /// ([`ConditionExpr::values`]): an argument that holds exactly one placeholder.
+    pub(super) fn call_values(&self, site: &CallSite<'_, 'tcx>) -> Vec<ArgValue> {
+        site.args
+            .iter()
+            .enumerate()
+            .filter_map(|(index, arg)| {
+                let fns = argument_fns(
+                    self.tcx,
+                    (site.caller, site.typing_env),
+                    &arg.node,
+                    site.facts,
+                    site.span,
+                )?;
+                let [inst] = fns.as_slice() else {
+                    return None;
+                };
+                let (value, _) = self.indirect_index.symbolic_returns.value_expr(*inst)?;
+                Some(ArgValue {
+                    param: u32::try_from(index + 1).ok()?,
+                    value,
+                })
+            })
+            .collect()
+    }
+
+    /// The values that the call at `site` passes to the arguments of `callee_inst`, a function of
+    /// another crate without MIR, whose summary has conditions that read them
+    /// ([`ConditionExpr::argument_indices`]): the functions of each, when they are known.
+    pub(super) fn summary_argument_spec(
+        &self,
+        site: &CallSite<'_, 'tcx>,
+        callee_inst: Instance<'tcx>,
+    ) -> SpecContext<'tcx> {
+        let mut spec = SpecContext::new();
+        let crate_id = self
+            .tcx
+            .stable_crate_id(callee_inst.def_id().krate)
+            .as_u64();
+        let Some(argument_nodes) = self.summaries.argument_nodes(crate_id) else {
+            return spec;
+        };
+        let id = InstanceId::of_item(item_id(self.tcx, callee_inst.def_id()));
+        if !argument_nodes.contains(&id) {
+            return spec;
+        }
+        let Some(cache) = self.summaries.of_crate(crate_id) else {
+            return spec;
+        };
+        let Some(summary) = cache.summaries.get(&id) else {
+            return spec;
+        };
+        let indices = summary.conditions.iter().flat_map(|site_condition| {
+            cache
+                .conditions
+                .get(site_condition.condition as usize)
+                .and_then(|condition| condition.expr.as_ref())
+                .into_iter()
+                .flat_map(ConditionExpr::argument_indices)
+        });
+        for index in indices {
+            let param = index as usize + 1;
+            if spec.iter().any(|&(known, _)| known == param) {
+                continue;
+            }
+            if let Some(arg) = site.args.get(index as usize)
+                && let Some(fns) = argument_fns(
+                    self.tcx,
+                    (site.caller, site.typing_env),
+                    &arg.node,
+                    site.facts,
+                    site.span,
+                )
+            {
+                spec.push((param, ParamSpec::ConstFns(fns)));
+            }
+        }
+        spec.sort_unstable_by_key(|&(param, _)| param);
+        spec
+    }
+
     /// Registers and walks the node of the function `instance`, whose node is `node_id`, with the
     /// calls through the function pointers of its arguments as conditions
-    /// ([`FunctionNode::argument_node`](heapguard_analysis::FunctionNode::argument_node)), when an argument holds a function pointer by its type
-    /// that the caller chooses ([`holds_open_fn_ptr`]): a placeholder stands for the value of each
-    /// such argument ([`argument_placeholder`]).
+    /// ([`FunctionNode::argument_node`](heapguard_analysis::FunctionNode::argument_node)), when an argument may hold a function pointer that the
+    /// caller chooses: a placeholder stands for the value of each such argument
+    /// ([`argument_placeholders`]).
     pub(super) fn register_argument_node(
         &mut self,
         node_id: NodeId,
         instance: Instance<'tcx>,
         typing_env: TypingEnv<'tcx>,
     ) {
-        let sig = instantiated_fn_sig(self.tcx, instance);
-        let spec: SpecContext<'tcx> = sig
-            .inputs()
-            .iter()
-            .enumerate()
-            .filter(|&(_, &ty)| holds_open_fn_ptr(self.tcx, typing_env, ty, &self.indirect_index))
-            .map(|(index, _)| {
-                let param = index + 1;
-                let placeholder = argument_placeholder(instance, param);
-                (param, ParamSpec::ConstFns(vec![placeholder]))
-            })
-            .collect();
+        let spec = argument_placeholders(self.tcx, instance, typing_env, &self.indirect_index);
         if spec.is_empty() {
             return;
         }
@@ -240,14 +321,16 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             span: DUMMY_SP,
             chain: &item.chain,
             spec_depth: item.spec_depth,
+            arg_values: None,
         };
+        let unkept = self.unkept_values(item, summary, conditions);
         for cached in &summary.conditions {
             let at = self.settle_site(node, summary, cached);
             let condition = conditions.get(cached.condition as usize);
             if let Some(ConditionKind::Argument(index)) =
                 condition.and_then(|condition| condition.expr.as_ref().map(|expr| expr.kind))
             {
-                let resolved = self.settle_argument(item, &site, index as usize);
+                let resolved = self.settle_argument(item, &site, index, &unkept);
                 self.record_bodyless_call(node, &site, resolved, &at, true, false);
                 continue;
             }
@@ -271,6 +354,15 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 });
             match instantiated {
                 Some(Instantiated::TraitMethod(method, args)) => {
+                    // The functions that the instance passes in the arguments of the call.
+                    let values = condition
+                        .and_then(|condition| condition.expr.as_ref())
+                        .filter(|expr| !expr.values.is_empty())
+                        .map(|expr| self.settle_values(item, &expr.values, &unkept));
+                    let site = CallSite {
+                        arg_values: values.as_ref(),
+                        ..site
+                    };
                     let resolved = self.resolve_fn_def(&site, method, args);
                     self.record_bodyless_call(node, &site, resolved, &at, true, false);
                 }
@@ -312,6 +404,111 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         self.graph.node_mut(node).is_model_derived = false;
     }
 
+    /// The function pointers of the arguments of a call of a condition with the values `values`
+    /// in the instance of `item`: those that the call of the instance passes in an argument of
+    /// the function, which its specialization holds, and those that a call of another condition
+    /// returns, from the MIR of the instance that settles it. A value that neither tells, or
+    /// that a condition may change (`unkept`), has no entry, so the call through it stays
+    /// unknown. The summary bounds how deep values nest.
+    fn settle_values(
+        &self,
+        item: &WorkItem<'tcx>,
+        values: &[ArgValue],
+        unkept: &FxHashSet<ValueExpr>,
+    ) -> SpecContext<'tcx> {
+        values
+            .iter()
+            .filter(|value| !unkept.contains(&value.value))
+            .filter_map(|value| {
+                let fns = match &value.value {
+                    ValueExpr::Argument(index) => {
+                        item.spec_ctx.iter().find_map(|(param, spec)| match spec {
+                            ParamSpec::ConstFns(fns) if *param == *index as usize + 1 => {
+                                Some(fns.clone())
+                            }
+                            _ => None,
+                        })?
+                    }
+                    ValueExpr::Return(expr) => {
+                        let (callee, env, _) = self.settled_instance(item, expr)?;
+                        let spec = self.settle_values(item, &expr.values, unkept);
+                        LocalIndirectFacts::returned_by(
+                            self.tcx,
+                            &self.indirect_index,
+                            (callee, env),
+                            spec,
+                        )?
+                    }
+                };
+                Some((value.param as usize, ParamSpec::ConstFns(fns)))
+            })
+            .collect()
+    }
+
+    /// The instance that the call of the trait-method condition `expr` runs in the instance of
+    /// `item`, with its typing environment and the trait method that it calls.
+    fn settled_instance(
+        &self,
+        item: &WorkItem<'tcx>,
+        expr: &ConditionExpr,
+    ) -> Option<(Instance<'tcx>, TypingEnv<'tcx>, Instance<'tcx>)> {
+        let tcx = self.tcx;
+        let Some(Instantiated::TraitMethod(method, args)) =
+            instantiate_condition(tcx, self.printer.crates(), expr, item.instance.args)
+        else {
+            return None;
+        };
+        let args = tcx
+            .try_normalize_erasing_regions(item.typing_env, Unnormalized::new(args))
+            .ok()?;
+        let (env, _) = resolve_env(args, item.typing_env);
+        let callee = Instance::try_resolve(tcx, env, method, args).ok()??;
+        Some((callee, env, Instance::new_raw(method, args)))
+    }
+
+    /// The values that a call of a condition of `summary`, settled in the instance of `item`, may
+    /// change ([`keeps_condition_argument`]): the summary's body borrowed them for the call, so
+    /// another use of them may see other functions. They stay unknown for every condition.
+    fn unkept_values(
+        &self,
+        item: &WorkItem<'tcx>,
+        summary: &CachedFunctionSummary,
+        conditions: &[CachedCondition],
+    ) -> FxHashSet<ValueExpr> {
+        let mut unkept = FxHashSet::default();
+        for cached in &summary.conditions {
+            let Some(expr) = conditions
+                .get(cached.condition as usize)
+                .and_then(|condition| condition.expr.as_ref())
+                .filter(|expr| !expr.values.is_empty())
+            else {
+                continue;
+            };
+            let callee = self.settled_instance(item, expr);
+            for value in &expr.values {
+                let arg = value.param as usize - 1;
+                let kept = callee.is_some_and(|(callee, env, method)| {
+                    instantiated_fn_sig(self.tcx, method)
+                        .inputs()
+                        .get(arg)
+                        .is_some_and(|&input| {
+                            keeps_condition_argument(
+                                self.tcx,
+                                &self.indirect_index,
+                                (callee, env),
+                                input,
+                                arg,
+                            )
+                        })
+                });
+                if !kept {
+                    unkept.insert(value.value.clone());
+                }
+            }
+        }
+        unkept
+    }
+
     /// The calls of the instance of `item` through the function pointers of its argument
     /// `index`: those of the functions of the value that the call passes there, which its
     /// specialization holds ([`MirExtractor::specialize`]); unknown without them.
@@ -319,12 +516,18 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         &mut self,
         item: &WorkItem<'tcx>,
         site: &CallSite<'_, 'tcx>,
-        index: usize,
+        index: u32,
+        unkept: &FxHashSet<ValueExpr>,
     ) -> Resolved<'tcx> {
-        let fns = item.spec_ctx.iter().find_map(|(param, value)| match value {
-            ParamSpec::ConstFns(fns) if *param == index + 1 => Some(fns.as_slice()),
-            _ => None,
-        });
+        let fns = item
+            .spec_ctx
+            .iter()
+            .find_map(|(param, value)| match value {
+                ParamSpec::ConstFns(fns) if *param == index as usize + 1 => Some(fns.as_slice()),
+                _ => None,
+            })
+            .filter(|_| !unkept.contains(&ValueExpr::Argument(index)));
+        let index = index as usize;
         // The signature of the calls when the argument is a function pointer itself.
         let call_sig = instantiated_fn_sig(self.tcx, item.instance)
             .inputs()

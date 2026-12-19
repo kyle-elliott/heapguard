@@ -759,7 +759,14 @@ summarizes each function bottom-up over the strongly connected components of tha
   (`f: fn(u32) -> bool`, a `&Rule` with a `fn` field) has the calls through them as conditions of
   its summary, which a crate that calls it settles with the functions that it passes, also through
   the functions that pass the argument on; a call that passes functions that it does not know
-  leaves them `unresolved function pointer`, as the report of the function itself does. The
+  leaves them `unresolved function pointer`, as the report of the function itself does. A value
+  of a type parameter carries them too: the conditions that get it record that value, and the
+  value that such a condition returns (`append_all<I: IntoIterator>(iter: I)` calls
+  `<I as IntoIterator>::into_iter(iter)`, then the `next` of the iterator that it returns), so the
+  caller that passes a `Filter` of a function pointer settles `next` with that pointer. A value
+  that a condition gets behind a borrow stays unknown for every condition of the function when
+  the instance that settles it may write another function behind it, unless it is the receiver
+  of a standard accessor (`Iterator::next`) or a safe generic function keeps it. The
   summaries of a crate hold each condition once, and the witness of a condition to its first two
   frames. Summaries hold nothing that a later build of HeapGuard reads: Cargo
   builds a dependency again for a new build of HeapGuard, another toolchain, and other options

@@ -5,14 +5,14 @@
 //! type, the impl of the closed-world index). The hash is that of `TyCtxt::type_id_hash`, so it is
 //! the same in every crate of a run.
 
-use crate::indirect::{ParamSpec, placeholder_argument};
+use crate::indirect::{ParamSpec, symbolic_value};
 use crate::rustc_util::is_definition_up_to_regions;
-use heapguard_analysis::{InstanceId, ItemId};
+use heapguard_analysis::{ArgValue, InstanceId, ItemId};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hashes::Hash128;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{Instance, ParamEnv, Ty, TyCtxt, TypeVisitableExt};
-use std::hash::Hasher;
+use rustc_middle::ty::{Instance, InstanceKind, ParamEnv, Ty, TyCtxt, TypeVisitableExt};
+use std::hash::{Hash, Hasher};
 
 /// The family of the id of an instance with its arguments ([`instance_id`]).
 const TAG_INSTANCE: u8 = 0;
@@ -29,6 +29,8 @@ const TAG_CHA: u8 = 4;
 const TAG_INHERITED: u8 = 5;
 /// The family of the id of the function pointers of an argument ([`fn_value`]).
 const TAG_ARGUMENT: u8 = 6;
+/// The family of the id of a condition with the values of its arguments ([`with_values`]).
+const TAG_VALUES: u8 = 7;
 /// The kind of a parameter that a `dyn Trait` of a known type specializes.
 const SPEC_UNSIZE: u8 = 0;
 /// The kind of a parameter that a closed set of functions specializes.
@@ -134,19 +136,29 @@ pub(crate) fn drop_glue<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> InstanceId {
 }
 
 /// The id of the function that the function pointer value `inst` points to ([`instance_id`]), or
-/// of the function pointers that the argument whose placeholder it is holds
-/// ([`argument_placeholder`]): the id of their condition.
-///
-/// [`argument_placeholder`]: crate::indirect::argument_placeholder
+/// of the value that a placeholder stands for ([`crate::indirect::symbolic_value`]): the function
+/// pointers of an argument of the function whose summary the walk makes, or the value that a call
+/// of a condition returns. A summary reads its values relative to its own function
+/// ([`ArgValue`]), so the placeholders of the same argument of two functions are one value, and
+/// a function that both pass it to is one specialization.
 pub(crate) fn fn_value<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> InstanceId {
-    let id = instance_id(tcx, inst);
-    let Some(param) = placeholder_argument(tcx, inst) else {
-        return id;
+    let (Some(_), InstanceKind::Virtual(_, index)) = (symbolic_value(inst), inst.def) else {
+        return instance_id(tcx, inst);
     };
     let mut hasher = StableHasher::new();
     hasher.write_u8(TAG_ARGUMENT);
-    write_halves(&mut hasher, id.0);
-    hasher.write_u64(param as u64);
+    hasher.write_u64(index as u64);
+    finish(hasher)
+}
+
+/// The id of the condition `base` called with the argument values `values`
+/// ([`ConditionExpr::values`](heapguard_analysis::ConditionExpr::values)): a call of the same
+/// trait method with other values is another condition.
+pub(crate) fn with_values(base: InstanceId, values: &[ArgValue]) -> InstanceId {
+    let mut hasher = StableHasher::new();
+    hasher.write_u8(TAG_VALUES);
+    write_halves(&mut hasher, base.0);
+    values.hash(&mut hasher);
     finish(hasher)
 }
 

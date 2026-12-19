@@ -113,6 +113,50 @@ pub struct ConditionExpr {
     pub kind: ConditionKind,
     /// The generic arguments.
     pub args: Vec<ArgExpr>,
+    /// The function pointers that the call passes in its arguments, when they are values that the
+    /// caller of the function settles: those of an argument of the function, or of the value that
+    /// a call of another condition returns (`<I as Iterator>::next` of the iterator that
+    /// `<I as IntoIterator>::into_iter` makes of argument 1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<ArgValue>,
+}
+
+impl ConditionExpr {
+    /// The arguments of the function whose values the condition reads: the one of an
+    /// [`ConditionKind::Argument`] condition and those of its [`ConditionExpr::values`].
+    pub fn argument_indices(&self) -> impl Iterator<Item = u32> + '_ {
+        let own = match self.kind {
+            ConditionKind::Argument(index) => Some(index),
+            ConditionKind::TraitMethod(_) | ConditionKind::Drop => None,
+        };
+        own.into_iter().chain(self.values.iter().flat_map(|value| {
+            let nested: Box<dyn Iterator<Item = u32> + '_> = match &value.value {
+                ValueExpr::Argument(index) => Box::new(std::iter::once(*index)),
+                ValueExpr::Return(expr) => Box::new(expr.argument_indices()),
+            };
+            nested
+        }))
+    }
+}
+
+/// The function pointers that a call of a condition passes in its argument `param` (the index of
+/// its MIR local in the callee).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ArgValue {
+    /// The argument of the call, by the index of its MIR local in the callee.
+    pub param: u32,
+    /// The value.
+    pub value: ValueExpr,
+}
+
+/// A value that the caller of a function settles: the function pointers that it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueExpr {
+    /// Argument `i` of the function, as the caller passes it.
+    Argument(u32),
+    /// The value that a call of the condition returns, with the values of its own arguments.
+    Return(Box<ConditionExpr>),
 }
 
 /// A generic argument of a [`ConditionExpr`].
