@@ -18,15 +18,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use config::HeapGuardFileConfig;
 use doctor::cmd_doctor;
 use heapguard_report::{
-    CrateId, CrateReport, DiagnosticFilter, FunctionMatch, FunctionReportEntry, ReportCondition,
-    WorkspaceReport, diff_reports, hotspots, render_diff, render_effect_card, render_hotspots,
+    CrateId, CrateReport, DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport,
+    conditions_phrase, diff_reports, hotspots, render_diff, render_effect_card, render_hotspots,
     render_workspace_summary, to_sarif,
 };
 use packages::{CACHED_TARGET_SUBDIR, DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR};
 use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -283,10 +282,6 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     })
 }
 
-/// The most conditions that the line of a passing assertion names; the effect card of the
-/// function (`cargo heapguard inspect`) lists all of them.
-const MAX_LISTED_CONDITIONS: usize = 4;
-
 /// Checks one function of `krate` that an allocation-free assertion (`--assert-alloc-free`, its
 /// prefix form or an in-source marker) names, and prints the effect card of each failure once
 /// (`reported`, by crate and function key), after the name of the `assertion`; false if it may
@@ -341,36 +336,6 @@ fn holds_alloc_free<'a>(
         }
     }
     false
-}
-
-/// The conditions of a passing assertion as a phrase: ``"`A` is"``, ``"`A` and `B` are"``, or
-/// the first [`MAX_LISTED_CONDITIONS`] and how many more.
-fn conditions_phrase<'a>(conditions: impl Iterator<Item = &'a ReportCondition>) -> String {
-    let texts: Vec<&str> = conditions
-        .map(|condition| condition.text.as_str())
-        .collect();
-    let listed = &texts[..texts.len().min(MAX_LISTED_CONDITIONS)];
-    let mut phrase = String::new();
-    for (index, text) in listed.iter().enumerate() {
-        if index > 0 {
-            phrase.push_str(
-                if index + 1 == listed.len() && texts.len() == listed.len() {
-                    " and "
-                } else {
-                    ", "
-                },
-            );
-        }
-        phrase.push('`');
-        phrase.push_str(text);
-        phrase.push('`');
-    }
-    let more = texts.len() - listed.len();
-    if more > 0 {
-        let _ = write!(phrase, " and {more} more");
-    }
-    phrase.push_str(if texts.len() == 1 { " is" } else { " are" });
-    phrase
 }
 
 /// Runs the analysis of a command without diagnostics on the terminal, with the options of the
@@ -444,7 +409,7 @@ fn cmd_diff(args: &DiffArgs) -> Result<ExitCode> {
         .with_context(|| format!("failed to load baseline report `{}`", args.before.display()))?;
     let after = WorkspaceReport::load_json(&args.after)
         .with_context(|| format!("failed to load candidate report `{}`", args.after.display()))?;
-    let diff = diff_reports(&before, &after);
+    let diff = diff_reports(&before, &after)?;
 
     let output = match args.format {
         DiffFormat::Terminal => render_diff(&diff),

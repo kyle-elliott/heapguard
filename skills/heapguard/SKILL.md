@@ -73,9 +73,9 @@ repository, since it changes `Cargo.lock`.
 Options that change the answer:
 
 - `--mode deep` reads the MIR of the dependencies; gates and audits use it. `cached` (the default)
-  reads summaries of the dependencies, in which a generic function stays unknown through its type
-  parameters; `fast` sees only the MIR that the dependencies export. Both report more unknown
-  effects.
+  reads summaries of the dependencies, whose generic functions each instance completes with its
+  own types (a condition that it cannot rebuild stays unknown); `fast` sees only the MIR that the
+  dependencies export. Both report more unknown effects.
 - `--profile release` analyzes the code that ships, without `cfg(debug_assertions)` code. Inlining
   follows the profile, including `[profile.*.package."*"] opt-level`, so analyze the profile of the
   product.
@@ -114,7 +114,9 @@ guarantees and where it trusts an assumption.
    the function to the allocation, with `file:line:col`.
 2. **Classify it.** `category` (direct, reallocation, conditional, transitive, unknown,
    deallocation), `condition` (`capacity exhausted (16/16)`, `iterator-dependent`,
-   `input-dependent`, `unresolved dynamic dispatch`), and `cold`.
+   `input-dependent`, `unresolved dynamic dispatch`), and `cold`. A generic function lists the
+   calls through its type parameters under `conditions` instead: it is allocation-free if they
+   are, and each instance (`first_clone::<String>`) has its own verdict and findings.
 3. **Read the source** behind every finding you report or fix. The witness says where to look.
 4. **Decide.** A hot allocation on a path the user cares about: fix it. A cold one: leave it unless
    asked. An unknown effect is neither free nor allocating: resolve it (`--mode deep`,
@@ -152,7 +154,10 @@ heapguard claim that the source disproves is a finding about heapguard, not abou
    and the effect card below it: its primary witness ends at the allocation.
 2. **The function allocates or has an unknown effect:** remove the allocation from the function or
    from the callee the witness names. Do not delete or weaken the gate, and do not add
-   `--assume-alloc-free`, `--ignore-cold` or `--no-unknown` to turn it green.
+   `--assume-alloc-free`, `--ignore-cold` or `--no-unknown` to turn it green. A generic function
+   that is `allocation-free if` its conditions are fails through the card of an instance that
+   allocates: fix that instance's type or its caller
+   ([references/gates.md](references/gates.md#generic-functions)).
 3. **`matched no functions`:** the function was renamed, moved or removed. Find its successor,
    prove it with `cargo heapguard inspect '<new path>' --mode deep`, and point the gate at the new
    path. Ask the user only when no successor exists.

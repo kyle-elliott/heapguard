@@ -28,6 +28,9 @@ pub struct HeapGuardFileConfig {
     /// The number of functions that one value may point to: a call through a function pointer
     /// that may reach more stays unknown.
     pub max_fn_targets: Option<usize>,
+    /// The most conditions of one generic function (the calls through its type parameters that
+    /// each instance resolves): a function with more is unknown.
+    pub max_conditions: Option<usize>,
     /// Default Cargo features to activate.
     pub features: Vec<String>,
     /// Activate all Cargo features by default.

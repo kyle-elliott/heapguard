@@ -8,10 +8,11 @@ what the analysis resolves, and how `cargo heapguard` runs the compiler. The
 
 ### Allocation-free
 
-An allocation-free function neither allocates nor reallocates on any path, and has no unknown
-effect. A deallocation (the drop of an owned heap value) does not count: it fails neither
-`--assert-alloc-free` nor `--deny-alloc`. The `heap_deallocation` lint (`allow` by default) reports
-it, and the JSON report keeps it in the `effects` of the function.
+An allocation-free function neither allocates nor reallocates on any path, has no unknown effect,
+and has no [condition](#conditions-of-generic-functions). A deallocation (the drop of an owned heap
+value) does not count: it fails neither `--assert-alloc-free` nor `--deny-alloc`. The
+`heap_deallocation` lint (`allow` by default) reports it, and the JSON report keeps it in the
+`effects` of the function.
 
 The entry of an `async fn` (or `gen fn`) holds the effects of its body too: the item only builds
 the future, and the body (`name::{closure#0}`, which keeps an entry of its own) runs when the
@@ -45,17 +46,15 @@ only on a cold path and reaches an unknown effect on a hot one is a cold allocat
 
 A call whose effects HeapGuard cannot resolve is a `heap_unknown_effect`, and the function that
 makes it has `effects.incomplete`: a `dyn` call that neither the local code, the privacy of the
-trait nor `--closed-world` resolves, a trait method of a type parameter in a generic body, the drop
-of a value whose destructor depends on a type parameter of a generic body (`drop(x)` or the end of
-the scope of an `x: T`, an `Option<T>` or a `(T, u8)`, the elements of a `Vec<T>`, the drop glue
-that `ptr::drop_in_place` runs on `[T]` in the `Drop` of a buffer; condition
-`drop of a type parameter`), a function pointer that no immutable static table holds, foreign
-code other than the [foreign functions that use no heap](#the-analysis) (condition
+trait nor `--closed-world` resolves, a function pointer that no immutable static table holds,
+foreign code other than the [foreign functions that use no heap](#the-analysis) (condition
 `FFI boundary`), a function of a dependency without MIR in `--mode fast` (condition
-`opaque external call`; `--mode cached` reads the summary of the dependency, in which the calls of
-a generic function through its type parameters stay unknown), or a call past the recursion limit.
-The walk follows each call chain to its end, however deep, except a polymorphic recursion: a
-function that recurs with ever larger generic arguments (`f::<T>` calling `f::<Vec<T>>`), which
+`opaque external call`; `--mode cached` reads the summary of the dependency), a call past the
+recursion limit, or a [condition](#conditions-of-generic-functions) that no instance decides:
+`generic target of an indirect call`, `condition that the call cannot instantiate` and
+`condition limit reached`. The walk follows each call chain to its end, however deep, except a
+polymorphic recursion: a function that recurs with ever larger generic arguments (`f::<T>` calling
+`f::<Vec<T>>`), which
 `cargo check` accepts and a build rejects. It enters no instance of a function that recurs on the
 chain with larger generic arguments than at each instance before more often than
 `--max-recursion` (32 by default; `max_recursion` in `heapguard.toml`); a recursion down a type
@@ -67,10 +66,10 @@ value that only borrows, guards or weakly points to a `T` (`&T`, `MutexGuard<'_,
 `PhantomData<T>`) drops none. An incomplete function also carries
 `unknown_witness` in the JSON report: the frames and locations of the shortest path to a call whose
 effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`): a hot unknown
-before a cold one, and a drop of a type parameter after every other unknown that is as hot, however
-long their paths. Its primary witness shows a known allocation first, a cold one before a hot
-unknown, so the effect card of a failed assertion prints both. The summary of another crate
-carries the path and the condition of its unknown as well, so a path through that crate continues
+before a cold one, however long their paths. Its primary witness shows a known allocation first, a
+cold one before a hot unknown, so the effect card of a failed assertion prints both. The summary
+of another crate carries the path and the condition of its unknown as well, so a path through that
+crate continues
 to the unknown call. A call whose callee both allocates and has an unknown effect is one
 allocation diagnostic, whose witness leads to the allocation that the callee's primary witness
 shows; the unknown is a `heap_unknown_effect` at the call that makes it and the `unknown_witness`
@@ -79,25 +78,53 @@ of each function that reaches it.
 `--no-unknown` leaves `heap_unknown_effect` diagnostics out of the report and `--deny-alloc`; it
 makes no function allocation-free.
 
-### Polymorphic bodies
+### Conditions of generic functions
 
-A polymorphic body whose only unknowns are calls through its type parameters (`s.put(2)` in
-`fn total<S: Store>(s: &S)`, or the drop of a `T`) has `"incomplete_reason": "type_parameter"` in
-the JSON report; other incomplete functions have `"unresolved"`. The assertions check such a body
-through its monomorphic instances that the run analyzed, in its own crate and in the crates that
-call it (the report of a crate lists its instances of other crates' bodies under `instances`; that
-takes the summary caches of `--mode cached` or `--mode deep`): `--assert-alloc-free total` passes
-when each instance passes, such as `total::<Mem>`, and fails when one may allocate or when there is
-none. This trusts the closed world of the workspace: a crate outside it may instantiate the body
-with another type. A body that may allocate or reallocate apart from the calls through its type
-parameters (`may` of its `effects` holds `ALLOCATE` or `REALLOCATE`; of its `hot_effects` under
-`--ignore-cold`) fails whatever its instances do, as a function that is not generic:
-`vec![x.clone()]` allocates for every `T`. This holds even when each analyzed instance passes:
-`fn make<T: Default>() -> Box<T>` fails although its only instance, `make::<()>`, boxes a
-zero-sized value, since another `T` allocates. A function that is not generic and calls a
-polymorphic body through a function pointer that erases its type arguments (the drop of a
-`bytes::Bytes` made by `Bytes::from_owner` calls `bytes::bytes::owned_drop::<T>`, which drops the
-owner) has `"unresolved"`: no instance resolves the call.
+A generic body calls through its type parameters: a trait method of a type that a type parameter
+decides (`s.put(2)` in `fn total<S: Store>(s: &S)`, `<<I as IntoIterator>::IntoIter as
+Iterator>::next` in a `for` loop over an `I: IntoIterator`, `f(1)` of an `F: Fn(u32)`), or the drop
+of such a type (`drop(x)` or the end of the scope of an `x: T`, an `Option<T>` or a `(T, U)`, the
+elements of a `Vec<T>`, the drop glue that `ptr::drop_in_place` runs on `[T]` in the `Drop` of a
+buffer). Each monomorphic instance resolves these calls, so they are the **conditions** of the
+body, not unknowns. The JSON report lists them under `conditions` (`<S as Store>::put`, `drop(T)`),
+each with its witness from the function to the call, and a generic function that calls another
+takes on the conditions of its callee that its own type parameters decide. A call that the privacy
+of the trait or `--closed-world` resolves is no condition, and a drop of a type that needs none
+under the bounds of the body or of its caller (`T: Copy`) has no effect.
+
+The `effects` of a function with conditions are its effects when none of its conditions allocates
+or is unknown. The function is not allocation-free (`allocation_free` is false), but
+**allocation-free if** its conditions are: the effect card, `summary` (column `FreeIf`) and the
+gates show it. A condition is cold when only cold paths reach it (`"cold": true`); `--ignore-cold`
+leaves it out. Conditions make no diagnostic: a generic body that allocates nothing of its own
+shows no `heap_unknown_effect` at `s.put(2)` and passes `--deny-alloc`, while the callers that
+instantiate it with an allocating type report the allocation at their call.
+
+Each monomorphic instance has its own verdict: `total::<Mem>` is allocation-free when
+`<Mem as Store>::put` is, and `total::<Heap>` allocates when `<Heap as Store>::put` does, with the
+witness through that impl. Its entry carries the `generic_item` of its body, and the report of a
+crate lists its instances of the generic functions of other workspace crates under `instances`.
+`--mode deep` walks each instance with the MIR of the dependency. `--mode cached` reads the summary
+of the generic function, whose conditions each instance instantiates with its own type arguments
+(`dep::first_clone::<String>` resolves `<String as Clone>::clone`); a condition whose type the
+summary cannot rebuild for the instance, such as a type that holds a `dyn` type or a closure, is an
+unknown (`condition that the call cannot instantiate`).
+
+A body that may allocate or reallocate apart from its conditions (`may` of its `effects` holds
+`ALLOCATE` or `REALLOCATE`; of its `hot_effects` under `--ignore-cold`) is allocating, as a
+function that is not generic: `vec![x.clone()]` allocates for every `T`, and
+`fn make<T: Default>() -> Box<T>` allocates, although its only instance, `make::<()>`, boxes a
+zero-sized value.
+
+A function that is not generic never has conditions: a condition that reaches it is an unknown. A
+generic function that a call reaches under the bounds of its own declaration rather than with the
+arguments of the call, through a function pointer that erases its type arguments or through
+`--closed-world`, has conditions that the call does not decide (the drop of a `bytes::Bytes` made
+by `Bytes::from_owner` calls `bytes::bytes::owned_drop::<T>` through its vtable): its conditions
+are an unknown of the caller, `generic target of an indirect call`. A generic function with more
+conditions than `--max-conditions` (512 by default; `max_conditions` in `heapguard.toml`), with a
+condition whose type has more than 256 nodes, or in a cycle whose conditions do not settle, is
+unknown (`condition limit reached`).
 
 ### Witnesses
 
@@ -143,6 +170,27 @@ Each function has one entry, whose `key` is unique in the report of its crate. A
 has the entry of its definition (`Crew::<D>::home`) and one for each monomorphic instance; a call
 from another generic function (`Crew::<D>::home` in `perform::<D>`) adds none, and neither does a
 method of an impl that is generic over lifetimes only (`S::copy` of `impl<'a> S<'a>`).
+
+A generic function with [conditions](#conditions-of-generic-functions) passes an assertion when it
+is allocation-free under its conditions and each monomorphic instance of it that the run analyzed
+is allocation-free: the entries of its own crate and the `instances` of the other workspace crates
+(that takes the summary caches of `--mode cached` or `--mode deep`). It then prints its conditions,
+at most four and then how many more (`inspect` lists all of them):
+
+```text
+heapguard: `demo::first_clone::<T>` is allocation-free if `<T as std::clone::Clone>::clone` is
+```
+
+An instance that may allocate or is unknown fails the assertion of the body, which prints its
+conditions and the effect card of each failing instance
+(``FAILED allocation-free assertion for `demo::first_clone::<T>`: it is allocation-free if
+`<T as std::clone::Clone>::clone` is, and 1 of its 2 analyzed instances may allocate or are
+unknown``). A generic function that allocates apart from its conditions, or has an unknown effect,
+fails as any other function. The pass trusts the closed world of the workspace: a crate outside it
+may instantiate the body with a type whose methods or `Drop` allocate, and the conditions name what
+such a type has to provide. An in-source marker on a generic function follows the same rule; when
+the lint runs without `cargo heapguard`, it checks the instances of the crate of the function.
+`--ignore-cold` leaves cold conditions out of the check and the line.
 
 #### Names
 
@@ -264,16 +312,48 @@ Primary allocation witness:
                 └─ allocator::allocate()
 ```
 
+The card of a generic function with conditions says after its name whether it is allocation-free
+under them, and lists each condition, with `(cold paths only)` for a cold one, and its witness
+after the effects:
+
+```text
+demo::count_items::<I>
+
+Allocation-free if `<<I as std::iter::IntoIterator>::IntoIter as std::iter::Iterator>::count` and `<I as std::iter::IntoIterator>::into_iter` are.
+
+Effects:
+    Heap allocation:   None
+    ...
+
+Conditions:
+    <<I as std::iter::IntoIterator>::IntoIter as std::iter::Iterator>::count
+        count_items::<I>()  at src/lib.rs:6:5
+          └─ <<I as std::iter::IntoIterator>::IntoIter as std::iter::Iterator>::count()
+    <I as std::iter::IntoIterator>::into_iter
+        count_items::<I>()  at src/lib.rs:6:5
+          └─ <I as std::iter::IntoIterator>::into_iter()
+```
+
 `inspect --json` prints the report entries of the matching functions, each as `{crate, package,
 target_kind, is_bin, function}`.
 
 ### JSON report
 
-`check --format json -o <file>` writes `{"schema_version", "crates": [...]}` (`schema_version` 2
-since HeapGuard 0.2), one report per crate with its `functions`, its `instances` of other crates'
-generic functions, its `diagnostics`, and the matches of the rules of the run (`rule_matches`).
-The fields, with jq recipes, are listed in
+`check --format json -o <file>` writes `{"schema_version", "crates": [...]}` (`schema_version` 3
+since HeapGuard 0.3, which lists the `conditions` of generic functions; 2 since HeapGuard 0.2),
+one report per crate with its `functions`, its `instances` of the generic functions of other
+workspace crates, its `diagnostics`, and the matches of the rules of the run (`rule_matches`). The
+fields, with jq recipes, are listed in
 [`skills/heapguard/references/report-json.md`](../skills/heapguard/references/report-json.md).
+
+### Summary
+
+`summary` (and `check --format summary`) prints a row per crate and the totals: the local
+functions (`Funcs`), the allocation-free ones (`Free`), the generic ones that are allocation-free
+under their conditions (`FreeIf`), and the allocation diagnostics in the function itself
+(`Direct`), under a condition such as `capacity exhausted` (`Cond`) and in callees (`Trans`), and
+the `heap_unknown_effect` diagnostics (`Unknown`). With `--ignore-cold` (or `ignore_cold` in
+`heapguard.toml`), `Free` and `FreeIf` judge the hot paths.
 
 ### Hotspots
 
@@ -287,29 +367,28 @@ where `sites` is `direct + cond + trans`.
 ### Diff
 
 `diff before.json after.json` compares two reports per crate and lists the functions that became
-allocating, gained an unknown effect or gained allocation sites (`regressions`), and those that
-became allocation-free, lost their unknown effects (became complete) or lost sites
-(`improvements`). A function appears once, with the first kind of
+allocating (also those that were allocation-free under their conditions), gained an unknown
+effect, gained conditions or gained allocation sites (`regressions`), and those that became
+allocation-free, lost their unknown effects (became complete), lost conditions or lost sites
+(`improvements`). Conditions compare by their text, and the table lists the gained ones with `+`
+and the lost ones with `-`. A function appears once, with the first kind of
 [`diff --format json`](../skills/heapguard/references/report-json.md#diff---format-json) that
 applies: a regression wins over an improvement. `--format json` writes them;
 `--fail-on-regression` exits with 1 when there is a regression. A crate pairs with the crate of the
-same package, name and kind; a report of HeapGuard 0.1.3 or earlier names no package, and against
-it the crates pair by crate name and `is_bin`. It pairs the functions of two paired crates by their
-`key`, which depends only on the code: a function keeps its key under another version of HeapGuard
-and another `-C metadata`. Produce both reports with one version of HeapGuard all the same, or the
-diff mixes changes of the analysis into changes of the code. A report of HeapGuard 0.1
-(`schema_version` 1) spells keys otherwise. Against it, the functions that no key pairs then pair
-by their keys read without crate hashes (`#0123456789abcdef`), lifetimes, the default allocator,
-the parentheses around `dyn` types and the `::` before generic arguments, with `<impl ..>` paths as
-methods of their self types, the body of an async function as its coroutine and each path that
-starts with `core::` or `alloc::` as starting with `std::`. The functions still left then pair by
-their keys read with each path inside brackets by its last segment, as 0.1 names the items of
-other crates through the re-exports that the crate sees (`serde::Serialize` for
-`serde_core::Serialize`). Either pass pairs two keys only where they are the only keys of their
-reports that read alike; a closure that 0.1 names by its span never pairs. The functions that still have no partner, such as a
+same package, name and kind. It pairs the functions of two paired crates by their `key`, which
+depends only on the code: a function keeps its key under another version of HeapGuard and another
+`-C metadata`. Produce both reports with one version of HeapGuard all the same, or the diff mixes
+changes of the analysis into changes of the code. The functions that have no partner, such as a
 renamed, removed or added function or those of a crate that only one report holds, are counted in
 `unpaired_before` and `unpaired_after` of the crate and of the totals, and the table shows them
 under the crate as `unpaired functions` when there are any: their changes are not listed.
+
+`diff` reads reports of schema 3 and of schema 2 (HeapGuard 0.2). A report of schema 2 records no
+conditions: it holds the calls through type parameters as unknowns, and marks a generic function
+whose only unknowns they are with `"incomplete_reason": "type_parameter"`. Against it, `diff`
+compares no conditions, and neither the completeness nor the allocation freedom of such a function,
+so the diff of an upgrade lists the changes of the other functions only. A report of schema 1
+(HeapGuard 0.1) fails the diff: write the baseline again with this version.
 
 ### SARIF
 
@@ -368,8 +447,8 @@ summarizes each function bottom-up over the strongly connected components of tha
 - **Monomorphization-aware interprocedural analysis**: `fn duplicate<T: Clone>(x: &T) -> T` is
   proven allocation-free for `duplicate::<u64>` and `duplicate::<Arc<u64>>`, while
   `duplicate::<String>` and `duplicate::<Box<u64>>` are flagged with full monomorphized witnesses.
-  The generic body itself (`duplicate::<T>`) is not allocation-free: its `<T as Clone>::clone` may
-  run any implementation, so it is `heap_unknown_effect` unless the privacy of the trait or
+  The generic body itself (`duplicate::<T>`) is allocation-free if `<T as Clone>::clone` is: that
+  call is its [condition](#conditions-of-generic-functions), unless the privacy of the trait or
   `--closed-world` resolves it.
 - **Zero-sized types and empty collections**: `Box::new(())`, `Vec::new()`,
   `Vec::with_capacity(0)`, `HashMap::default()` and `Arc::clone(&a)` are proven allocation-free,
@@ -403,8 +482,9 @@ summarizes each function bottom-up over the strongly connected components of tha
   `write!` into a writer (`fmt::write`, which `fmt::Write::write_fmt` and `io::Write::write_fmt`
   call) has the effects of the `write_str` and `write_char` of the writer's type: a writer that
   counts bytes or writes to a `File` or a socket stays allocation-free, one that grows a `Vec`
-  (also an `io::Write` into a `Vec<u8>`) allocates, and a `&mut dyn fmt::Write` or a writer of a
-  type parameter is `heap_unknown_effect`. The `Display` and `Debug` of `io::Error` are
+  (also an `io::Write` into a `Vec<u8>`) allocates, a `&mut dyn fmt::Write` is
+  `heap_unknown_effect`, and the methods of a writer of a type parameter are conditions of the
+  generic function. The `Display` and `Debug` of `io::Error` are
   `heap_unknown_effect`: they format a custom error through `dyn Error`, and an OS error through
   `std`.
 - **Function-pointer tables in immutable statics**: a call through a function pointer read from a
@@ -450,10 +530,12 @@ summarizes each function bottom-up over the strongly connected components of tha
   and into the dependencies, each of which writes its summaries beside its build artifacts when
   Cargo builds it, so later runs read them while Cargo keeps that build. The summary of a crate
   stands only for its own functions, not for those of another crate of the same name. A generic
-  function has the summary of its body, whose calls through its type parameters are unknown, and the
-  summaries of the instances that its own crate analyzed. Summaries hold nothing that a later build
-  of HeapGuard reads: Cargo builds a dependency again for a new build of HeapGuard, another
-  toolchain, and other options that change a summary (`--max-recursion`, `--max-fn-targets`,
+  function has the summary of its body, with its conditions, which a crate that calls an instance
+  instantiates with the arguments of the instance, and the summaries of the instances that its own
+  crate analyzed. The summaries of a crate hold each condition once, and the witness of a condition
+  to its first two frames. Summaries hold nothing that a later build of HeapGuard reads: Cargo
+  builds a dependency again for a new build of HeapGuard, another toolchain, and other options
+  that change a summary (`--max-recursion`, `--max-fn-targets`, `--max-conditions`,
   `--include-unwind`, `--custom-allocator`, `--assume-alloc-free`). A rule of the user
   that matches in the analysis of a dependency counts once in `rule_matches` of each workspace
   crate that reads its summaries, directly or through those of another dependency.
@@ -582,9 +664,9 @@ has the standard library of the host only: `rustup target add --toolchain nightl
 `heapguard.toml` (beside `--manifest-path`, else in the current directory, or `--config <file>`)
 sets the options of every command; unknown keys are errors. Its keys: `mode`, `closed_world`,
 `open_traits`, `profile`, `target`, `features`, `all_features`, `no_default_features`,
-`include_derives`, `include_unwind`, `max_recursion`, `max_fn_targets`, `custom_allocators`,
-`assume_alloc_free`, `assert_alloc_free`, `assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`,
-`ignore_cold`. Command-line options add to its lists.
+`include_derives`, `include_unwind`, `max_recursion`, `max_fn_targets`, `max_conditions`,
+`custom_allocators`, `assume_alloc_free`, `assert_alloc_free`, `assert_alloc_free_prefix`,
+`deny_alloc`, `no_unknown`, `ignore_cold`. Command-line options add to its lists.
 
 When the lint runs through `cargo dylint` rather than `cargo heapguard`, it reads `[heapguard_lint]`
 of `dylint.toml`:
@@ -593,6 +675,7 @@ of `dylint.toml`:
 [heapguard_lint]
 max_recursion = 32
 max_fn_targets = 64
+max_conditions = 512
 include_unwind_paths = false
 include_drops = true
 skip_derive_macros = true

@@ -7,6 +7,7 @@ use std::sync::Once;
 
 mod closed_world;
 mod cold;
+mod conditions;
 mod crate_names;
 mod dependencies;
 mod doctor;

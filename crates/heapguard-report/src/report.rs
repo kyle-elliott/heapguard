@@ -51,10 +51,17 @@ pub struct FunctionReportEntry {
     /// The canonical path of the function, crate-relative for a function of the analyzed crate
     /// (`scan::count::<u8>`, `<Frame as Decode>::decode`), unique in the report of its crate.
     pub key: String,
-    /// The name of the function in a report of schema 1, which its diagnostics name it by; never
-    /// written.
-    #[serde(rename = "display_name", default, skip_serializing)]
-    pub legacy_display_name: Option<String>,
+    /// The function comes from a report of schema 2 (HeapGuard 0.2), whose `incomplete_reason`
+    /// tells that its only unknowns are calls through its type parameters: the conditions of
+    /// schema 3 as unknowns, which [`crate::diff_reports`] compares neither as conditions nor
+    /// as unknowns. Never written.
+    #[serde(
+        rename = "incomplete_reason",
+        default,
+        deserialize_with = "is_type_parameter_reason",
+        skip_serializing
+    )]
+    pub conditions_not_recorded: bool,
     /// The function belongs to the analyzed crate.
     pub is_local: bool,
     /// The heap effects of the function.
@@ -98,6 +105,27 @@ pub struct FunctionReportEntry {
     /// [`WorkspaceReport::instances_of`] links them for `--assert-alloc-free`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generic_item: Option<ItemId>,
+}
+
+/// The `incomplete_reason` of a function entry of schema 2
+/// ([`FunctionReportEntry::conditions_not_recorded`]).
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Schema2IncompleteReason {
+    /// Every unknown is a call through a type parameter of a polymorphic body.
+    TypeParameter,
+    /// Some unknown stays unknown in every instance.
+    Unresolved,
+}
+
+/// True if the `incomplete_reason` of a function entry of schema 2 is `type_parameter`.
+fn is_type_parameter_reason<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    Ok(matches!(
+        Option::<Schema2IncompleteReason>::deserialize(deserializer)?,
+        Some(Schema2IncompleteReason::TypeParameter)
+    ))
 }
 
 /// A condition of a generic function ([`FunctionReportEntry::conditions`]).
@@ -148,7 +176,10 @@ impl FunctionReportEntry {
 
     /// The conditions that an allocation-free check under `ignore_cold` reads: those outside
     /// cold paths under `ignore_cold`, else all.
-    pub fn checked_conditions(&self, ignore_cold: bool) -> impl Iterator<Item = &ReportCondition> {
+    pub fn checked_conditions(
+        &self,
+        ignore_cold: bool,
+    ) -> impl Iterator<Item = &ReportCondition> + Clone {
         self.conditions
             .iter()
             .filter(move |condition| !(ignore_cold && condition.cold))
@@ -315,8 +346,8 @@ pub struct CrateReport {
     pub is_bin: bool,
     /// The local functions.
     pub functions: Vec<FunctionReportEntry>,
-    /// The instances of generic functions of other crates that the crate analyzed, of those whose
-    /// polymorphic body is incomplete only through its type parameters (see
+    /// The monomorphic instances of generic functions of other crates of the workspace that the
+    /// crate analyzed, of those whose polymorphic body has conditions (see
     /// `FunctionReportEntry::generic_item`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instances: Vec<FunctionReportEntry>,
@@ -367,7 +398,7 @@ pub struct RuleMatches {
 impl CrateReport {
     #[must_use]
     /// The report of the local functions of `graph` except `nodes.skip` and of the
-    /// `nodes.polymorphic_body_instances` of other crates' functions, marking those of
+    /// `nodes.conditional_instances` of other crates' functions, marking those of
     /// `nodes.asserted_alloc_free`, giving each `async fn` item the effects of its coroutine body
     /// in `nodes.async_bodies` ([`FunctionEffects`]), with a diagnostic for each of
     /// `diagnostic_sites`: those that [`crate::select_diagnostic_sites`] chose for the terminal.
@@ -526,7 +557,7 @@ impl Entries<'_> {
         }
         FunctionReportEntry {
             key,
-            legacy_display_name: None,
+            conditions_not_recorded: false,
             is_local: node.is_local,
             effects: function.effects,
             hot_effects: (function.hot_effects != function.effects).then_some(function.hot_effects),

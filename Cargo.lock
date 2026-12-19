@@ -454,6 +454,7 @@ dependencies = [
  "anyhow",
  "cargo_metadata",
  "clap",
+ "heapguard-analysis",
  "heapguard-report",
  "rustc-hash",
  "serde",

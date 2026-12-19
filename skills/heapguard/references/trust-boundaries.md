@@ -3,9 +3,13 @@
 ## The claim
 
 `allocation_free: true` means: on every path of the function's MIR, including cold paths, no call
-reaches an allocation or a reallocation, and every call was resolved. A deallocation (the drop of
-an owned heap value) does not count. `hot_allocation_free` makes the same claim for the paths that
-do not lead to a panic or an `Err` return.
+reaches an allocation or a reallocation, every call was resolved, and the function has no
+conditions. A deallocation (the drop of an owned heap value) does not count. `hot_allocation_free`
+makes the same claim for the paths that do not lead to a panic or an `Err` return.
+
+A generic function with `conditions` claims less: it is allocation-free if its conditions are, the
+calls through its type parameters that each instance resolves (`<T as std::clone::Clone>::clone`,
+`drop(T)`). Each instance has its own verdict.
 
 The claim is about MIR, before LLVM optimizes:
 
@@ -18,18 +22,17 @@ The claim is about MIR, before LLVM optimizes:
 ## Unknown effects
 
 `heap_unknown_effect` and `effects.incomplete: true` mean heapguard could not see what a call does:
-a `dyn` call, a trait method of a type parameter in a generic body, the drop of a value whose
-destructor depends on a type parameter of a generic body (`drop(x)` or the end of the scope of an
-`x: T`, an `Option<T>`, the elements of a `Vec<T>`, `ptr::drop_in_place::<[T]>`; condition
-`drop of a type parameter`; none when the bounds make `T: Copy`), a function pointer that no
-immutable static table holds (or a table of more than `--max-fn-targets` functions), foreign code,
-a function of a dependency without MIR in `--mode fast` or, in `--mode cached`, a generic function
-of a dependency through its type parameters (use `--mode deep`), or a call past `--max-recursion`
-(only a polymorphic recursion, `f::<T>` calling `f::<Vec<T>>`, reaches it: the walk follows every
-other call chain to its end; a local instance that only such calls reach has an unknown entry of
-its own: `polymorphic recursion limit reached`). An unknown effect is neither allocation-free nor
-allocating. Gates fail on it. `--no-unknown` hides unknown diagnostics from the report and from
-`--deny-alloc`; it removes no unknown from a function.
+a `dyn` call, a function pointer that no immutable static table holds (or a table of more than
+`--max-fn-targets` functions), foreign code, a function of a dependency without MIR in
+`--mode fast`, a call past `--max-recursion` (only a polymorphic recursion, `f::<T>` calling
+`f::<Vec<T>>`, reaches it: the walk follows every other call chain to its end; a local instance
+that only such calls reach has an unknown entry of its own: `polymorphic recursion limit
+reached`), or a condition that no instance decides: `generic target of an indirect call` (below),
+`condition that the call cannot instantiate` (in `--mode cached`, a condition of a dependency's
+summary whose type the instance cannot rebuild, such as one holding a `dyn` type; `--mode deep`
+walks the instance) and `condition limit reached` (more than `--max-conditions`). An unknown
+effect is neither allocation-free nor allocating. Gates fail on it. `--no-unknown` hides unknown
+diagnostics from the report and from `--deny-alloc`; it removes no unknown from a function.
 
 Foreign code is an unknown (`FFI boundary`), except the functions that heapguard knows to use no
 heap: the SIMD kernels of `blake3`, the stack pointer read of `psm` (`stacker`), and on Linux
@@ -42,23 +45,26 @@ crate (`errno`'s `errno_location`, linked to `__errno_location`). A C library fu
 allocate (`sysconf`, `dlsym`, `localtime_r`, `getaddrinfo`, `strdup`, `opendir`) stays unknown, and
 so does every C library function on Windows, macOS and the BSDs.
 
-A generic body whose only unknowns are calls through its type parameters has
-`incomplete_reason: "type_parameter"`. An assertion on it holds when every instance that the run
-analyzed holds and at least one exists, unless the body allocates or reallocates apart from those
-calls (`effects.may`, or `hot_effects.may` under `--ignore-cold`): then it fails like any other
-function. A crate outside the workspace may instantiate it with another type, whose `Drop` or trait
-methods may allocate. This applies to nearly every generic body that takes a value of a type
-parameter, since it drops the value; `unknown_witness` names any other unknown of the body that is
-as hot before the drop.
+## Conditions of generic functions
+
+The calls of a generic body through its type parameters (a trait method of `T`, of
+`<I as IntoIterator>::IntoIter`, of an `F: Fn`, and the drop of a `T`, an `Option<T>` or the
+elements of a `Vec<T>`; none when the bounds make `T: Copy`) are its `conditions`, not unknowns:
+they make no diagnostic, and `--deny-alloc` passes a generic body that allocates nothing of its
+own. An assertion on the generic function holds when it allocates nothing apart from its
+conditions (`effects.may`, or `hot_effects.may` under `--ignore-cold`) and every monomorphic
+instance that the run analyzed in the workspace is allocation-free; with no instance, it holds on
+the conditions alone. A crate outside the workspace may instantiate it with another type, whose
+`Drop` or trait methods may allocate: the conditions list what such a type must provide.
 
 A function pointer to a generic function whose type argument the pointer erases reaches the generic
-body, not an instance, so a function that is not generic gets an unknown that no instance resolves
-(`incomplete_reason: "unresolved"`). The drop of a `bytes::Bytes` is one: a `Bytes` made by
+body, not an instance, so the caller gets its conditions as an unknown that no instance resolves
+(`generic target of an indirect call`). The drop of a `bytes::Bytes` is one: a `Bytes` made by
 `Bytes::from_owner` drops its owner through `bytes::bytes::owned_drop::<T>` in its vtable, so every
-function that drops a `Bytes` shows `drop(T) (drop of a type parameter)` below
-`<bytes::Bytes as std::ops::Drop>::drop`. If no owner that the program passes to `from_owner`
-allocates in its `Drop`, trust the call with `--assume-alloc-free bytes::bytes::owned_drop`; that
-trusts the drop of every owner without checking it.
+function that drops a `Bytes` shows that unknown below `<bytes::Bytes as std::ops::Drop>::drop`. If
+no owner that the program passes to `from_owner` allocates in its `Drop`, trust the call with
+`--assume-alloc-free bytes::bytes::owned_drop`; that trusts the drop of every owner without
+checking it.
 
 ## Assumptions that the result trusts
 
@@ -96,8 +102,9 @@ trusts the drop of every owner without checking it.
   profile (also `opt-level` of dependencies in `[profile.*.package."*"]`) changes which calls the
   MIR holds.
 - The features of the run: test-only features in the dependency graph bring test-support code in.
-- The mode: `fast` sees only the MIR that the dependencies export, `cached` their summaries (a
-  generic function stays unknown through its type parameters), `deep` all of their MIR.
+- The mode: `fast` sees only the MIR that the dependencies export, `cached` their summaries (an
+  instance of a generic function instantiates the conditions of its summary; a condition it cannot
+  rebuild stays unknown), `deep` all of their MIR.
 - The version of heapguard: `cargo heapguard --version` names the commit. A `diff` of reports of
   two versions mixes changes of the analysis into changes of the code; produce both with one
   version.
