@@ -492,8 +492,10 @@ pub(super) fn functions(report: &serde_json::Value) -> &[serde_json::Value] {
 /// kyle-elliott/heapguard#38: each function has one entry, with a name of its own. The calls of a
 /// method of an impl that is generic over lifetimes only share the entry of its definition, so
 /// an assertion on it fails once; a call from a generic function (`Crew::<D>::home`) adds no
-/// entry either. Each instance of a function that takes a closure of a generic function names the
-/// instance whose closure it takes, also of a closure inside the arguments of another closure.
+/// entry either, nor do the calls of a generic constructor from generic functions with other
+/// bounds (`Wrap::<N>::Node`). Each instance of a function that takes a closure of a generic
+/// function names the instance whose closure it takes, also of a closure inside the arguments of
+/// another closure.
 #[test]
 fn cli_each_function_has_one_entry_with_a_name_of_its_own() {
     let (report, stderr) = check_package(
@@ -539,6 +541,23 @@ pub fn outer<T: Copy + Into<u64>>(t: T) -> u64 {
 pub fn both() -> u64 {
     outer(1u8) + outer(2u16)
 }
+
+pub enum Wrap<N> {
+    Node(N),
+    Exit,
+}
+
+pub fn wrap_copy<N: Copy>(n: Option<N>) -> Option<Wrap<N>> {
+    n.map(Wrap::Node)
+}
+
+pub fn wrap_clone<N: Clone>(n: Option<N>) -> Option<Wrap<N>> {
+    n.map(Wrap::Node)
+}
+
+pub fn wrap_any<N>(n: Option<N>) -> Option<Wrap<N>> {
+    n.map(Wrap::Node)
+}
 ",
         &["--assert-alloc-free", "S::copy"],
     );
@@ -549,13 +568,14 @@ pub fn both() -> u64 {
     for name in [
         "S::copy",
         "Crew::<D>::home",
+        "Wrap::<N>::Node",
         "names::<&mut {closure@outer::<u8>::{closure#0}}>",
         "each_leaf::<{closure@names::<&mut {closure@outer::<u8>::{closure#0}}>::{closure#0}}>",
         "each_leaf::<{closure@names::<&mut {closure@outer::<u16>::{closure#0}}>::{closure#0}}>",
     ] {
         assert!(names.contains(&name), "no `{name}` in {names:?}");
     }
-    for method in ["::copy", "::home"] {
+    for method in ["::copy", "::home", "::Node"] {
         assert_eq!(
             names.iter().filter(|name| name.ends_with(method)).count(),
             1,

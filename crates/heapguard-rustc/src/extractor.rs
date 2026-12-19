@@ -721,13 +721,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     /// The node of `instance` under `typing_env`, a local root when `is_local`, or of its 1-CFA
     /// specialization `spec` with its id. A polymorphic instance has a node for each environment
     /// of its callers (soundness: the walk of its body resolves what the bounds of the
-    /// environment tell, `I::Item = u32`, so a caller with other bounds must not share it). An
+    /// environment tell, `I::Item = u32`, so a caller with other bounds must not share it),
+    /// except a constructor, which has no body: its node is that of its declared environment. An
     /// instance that stands for a local definition under its declared environment
     /// ([`MirExtractor::definition_node`]) shares its node; another polymorphic instance of a
-    /// local definition gets a node that is no local root ([`MirExtractor::is_reported`]). A new
-    /// node gets the effects of the rule that describes the instance without its body
-    /// ([`MirExtractor::bodyless`]), else of a foreign function, else none yet: the walk enters
-    /// its body.
+    /// local definition, or one under the environment of a caller, gets a node that is no local
+    /// root ([`MirExtractor::is_reported`]). A new node gets the effects of the rule that
+    /// describes the instance without its body ([`MirExtractor::bodyless`]), else of a foreign
+    /// function, else none yet: the walk enters its body.
     fn register_instance(
         &mut self,
         instance: Instance<'tcx>,
@@ -736,10 +737,12 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         spec: Option<(InstanceId, &SpecContext<'tcx>)>,
     ) -> NodeId {
         let specialized = spec.is_some();
-        let env = if instance.args.has_non_region_param() {
-            typing_env.param_env
-        } else {
+        let env = if !instance.args.has_non_region_param() {
             ParamEnv::empty()
+        } else if matches!(self.tcx.def_kind(instance.def_id()), DefKind::Ctor(..)) {
+            self.tcx.param_env(instance.def_id())
+        } else {
+            typing_env.param_env
         };
         let id = if let Some((id, _)) = spec {
             id
@@ -772,7 +775,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             walked_generic || (generic && matches!(rule, Some(Bodyless::Cached(..))));
         // Never mark 1-CFA specialized clones or the instances of a generic caller as local roots
         // so `CrateReport.functions` counts each local function exactly once.
-        let is_root = is_local && !specialized && self.is_reported(instance);
+        let is_root = is_local && !specialized && self.is_reported(instance, env);
         let node_id = self.insert_callee_node(&callee, is_root);
         if !specialized {
             self.instance_nodes.insert((instance, env), node_id);
@@ -805,20 +808,23 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         node_id
     }
 
-    /// Whether the report lists the unspecialized `instance` of a local function: its definition,
-    /// which [`MirExtractor::discover_local_crate`] registers first (a constructor, which has no
-    /// body to register, at its first call with the arguments of its definition), or a monomorphic
-    /// instance. Another polymorphic instance (`Crew::<'_, D>::home`, called from a generic
-    /// `perform::<D>`) is the generic body under the environment of a generic caller: its entry
-    /// would only repeat that of the definition, whose instances resolve both
+    /// Whether the report lists the unspecialized `instance` of a local function under the
+    /// environment `env` of its node: its definition under its declared environment, which
+    /// [`MirExtractor::discover_local_crate`] registers first (a constructor, which has no body
+    /// to register, at its first call with the arguments of its definition), or a monomorphic
+    /// instance. The report lists a definition once: its nodes under the environments of its
+    /// callers serve their verdicts. Another polymorphic instance (`Crew::<'_, D>::home`, called
+    /// from a generic `perform::<D>`) is the generic body under the environment of a generic
+    /// caller: its entry would only repeat that of the definition, whose instances resolve both
     /// (kyle-elliott/heapguard#38), and its name that of another such instance whose type
     /// parameters print alike. Its node stays apart, so its callers keep what that environment
     /// tells about its type parameters.
-    fn is_reported(&self, instance: Instance<'tcx>) -> bool {
+    fn is_reported(&self, instance: Instance<'tcx>, env: ParamEnv<'tcx>) -> bool {
         !instance.args.has_non_region_param()
             || instance.def_id().as_local().is_none_or(|def_id| {
                 !self.local_nodes.contains_key(&def_id)
                     && is_definition_up_to_regions(self.tcx, instance.def_id(), instance.args)
+                    && env == self.tcx.param_env(def_id)
             })
     }
 

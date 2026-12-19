@@ -446,7 +446,7 @@ impl CrateReport {
             names,
             keys,
         };
-        let functions = local()
+        let functions: Vec<FunctionReportEntry> = local()
             .map(|(node, function)| {
                 let generic = node.is_generic
                     && node
@@ -456,7 +456,7 @@ impl CrateReport {
                 entries.function(node, &function, asserted, generic)
             })
             .collect();
-        let instances = conditional_instances
+        let instances: Vec<FunctionReportEntry> = conditional_instances
             .iter()
             .filter_map(|&id| {
                 let node = graph.node(id);
@@ -464,6 +464,12 @@ impl CrateReport {
                 Some(entries.function(node, &function, false, true))
             })
             .collect();
+
+        debug_assert!(
+            has_unique_keys(&functions) && has_unique_keys(&instances),
+            "a function has two entries in the report of `{}`",
+            id.crate_name
+        );
 
         let diagnostics = diagnostic_sites
             .iter()
@@ -612,6 +618,13 @@ impl Entries<'_> {
             .map(|(_, _, _, condition)| condition)
             .collect()
     }
+}
+
+/// No two of `entries` share a key: the report lists each function once.
+fn has_unique_keys(entries: &[FunctionReportEntry]) -> bool {
+    let mut keys: Vec<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
+    keys.sort_unstable();
+    keys.windows(2).all(|pair| pair[0] != pair[1])
 }
 
 /// The frame names of a witness and the location of each, `file:line:col`.
