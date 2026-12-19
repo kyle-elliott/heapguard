@@ -37,7 +37,7 @@ impl SharedModel {
             Self::RcNew => shared_block(call, CollectionOp::RcNew),
             Self::MakeMut => SemanticModelSummary::conditional_alloc(
                 CollectionOp::ArcMakeMut,
-                call.elem_size(),
+                call.ctx.elem_type_size(),
                 AbstractPredicate::InputDependent,
             )
             .via(&["alloc::boxed::Box::new", "allocator::allocate"])
@@ -53,9 +53,9 @@ impl SharedModel {
     /// The facts of the call that [`SharedModel::evaluate`] and the walk read.
     pub(super) const fn context_needs(self) -> ContextNeeds {
         match self {
-            Self::CowToMut | Self::CowIntoOwned => {
-                ContextNeeds::ELEM_LAYOUT.union(ContextNeeds::COW_BORROWED)
-            }
+            // A string or a path owns bytes, whose count the call does not know: its unsized
+            // type is no element, so only a borrowed slice gives a layout.
+            Self::CowToMut | Self::CowIntoOwned => ContextNeeds::COW_BORROWED,
             Self::ArcClone | Self::RcClone | Self::ArcNew | Self::RcNew | Self::MakeMut => {
                 ContextNeeds::ELEM_LAYOUT
             }

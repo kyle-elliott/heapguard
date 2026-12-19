@@ -128,7 +128,7 @@ impl CollectionModel {
             ),
             Self::HashMapInsert => SemanticModelSummary::conditional_grow(
                 CollectionOp::HashMapInsert,
-                call.op_elem_size(CollectionOp::HashMapInsert),
+                call.ctx.op_elem_size(CollectionOp::HashMapInsert),
                 AbstractPredicate::CapacityExhausted,
             )
             .via(&["hashbrown::RawTable::reserve_rehash", "allocator::allocate"]),
@@ -170,7 +170,7 @@ impl CollectionModel {
                 }
                 SemanticModelSummary::conditional_alloc(
                     CollectionOp::SliceToVec,
-                    call.elem_size(),
+                    call.ctx.elem_type_size(),
                     AbstractPredicate::NonEmptyInput,
                 )
                 .via(&["RawVec::with_capacity_in", "allocator::allocate"])

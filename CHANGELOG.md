@@ -74,6 +74,11 @@ Other changes:
   function that takes a callback (a function pointer, a closure, a `dyn Fn*`, or a type parameter
   bounded by `Fn*`): its body decides, so the callback is analyzed. The panic helper that runs the
   closure of `catch_unwind` and the closure-taking atomic updates (`fetch_update`) are walked.
+- Soundness: a generic function that grows an empty collection of a type parameter
+  (`Vec::new()` or `VecDeque::new()`, then `push`, `insert`, `reserve`, `extend` or
+  `extend_from_slice`) was reported allocation-free, as an element of unknown size was taken as
+  zero-sized. It now may allocate; an instance with zero-sized elements (`Vec<()>`) still does
+  not (#81).
 - The models and rules of the standard library describe the items they name, not the printed
   paths of those items: they hold for an item that `std` re-exports from `core` or `alloc` (a
   `#![no_std]` crate's `core::iter::Iterator::collect`, `std::rt::begin_panic`), for a method that a

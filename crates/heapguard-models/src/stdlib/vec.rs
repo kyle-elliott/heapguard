@@ -122,7 +122,7 @@ impl VecModel {
                 call,
                 SemanticModelSummary::conditional_alloc(
                     CollectionOp::VecClone,
-                    call.elem_size(),
+                    call.ctx.elem_type_size(),
                     AbstractPredicate::NonEmptyInput,
                 )
                 .via(&["RawVec::with_capacity_in", "allocator::allocate"]),
@@ -143,7 +143,7 @@ impl VecModel {
                 SemanticModelSummary::new(
                     CollectionOp::VecFromElem,
                     EffectSummary::conditional(HeapEffects::ALLOCATE),
-                    call.elem_size(),
+                    call.ctx.elem_type_size(),
                     AbstractPredicate::InputDependent,
                 )
                 .via(&["allocator::allocate"])
@@ -156,13 +156,19 @@ impl VecModel {
                 if call.zst {
                     return SemanticModelSummary::free(CollectionOp::BoxNew);
                 }
-                SemanticModelSummary::definite_alloc(CollectionOp::BoxNew, call.elem_size())
-                    .via(&["alloc::alloc::exchange_malloc", "allocator::allocate"])
+                SemanticModelSummary::definite_alloc(
+                    CollectionOp::BoxNew,
+                    call.ctx.elem_type_size(),
+                )
+                .via(&["alloc::alloc::exchange_malloc", "allocator::allocate"])
             }
             Self::BoxClone => clone_of_first_type_arg(
                 call,
-                SemanticModelSummary::definite_alloc(CollectionOp::BoxNew, call.elem_size())
-                    .via(&["alloc::boxed::Box::new", "allocator::allocate"]),
+                SemanticModelSummary::definite_alloc(
+                    CollectionOp::BoxNew,
+                    call.ctx.elem_type_size(),
+                )
+                .via(&["alloc::boxed::Box::new", "allocator::allocate"]),
             ),
         }
     }
