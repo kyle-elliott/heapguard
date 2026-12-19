@@ -18,14 +18,15 @@ use clap::{Parser, Subcommand, ValueEnum};
 use config::HeapGuardFileConfig;
 use doctor::cmd_doctor;
 use heapguard_report::{
-    CrateId, CrateReport, DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport,
-    checks_through_instances, diff_reports, holds_through_instances, hotspots, render_diff,
-    render_effect_card, render_hotspots, render_workspace_summary, to_sarif,
+    CrateId, CrateReport, DiagnosticFilter, FunctionMatch, FunctionReportEntry, ReportCondition,
+    WorkspaceReport, diff_reports, hotspots, render_diff, render_effect_card, render_hotspots,
+    render_workspace_summary, to_sarif,
 };
 use packages::{CACHED_TARGET_SUBDIR, DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR};
 use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -282,12 +283,16 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     })
 }
 
+/// The most conditions that the line of a passing assertion names; the effect card of the
+/// function (`cargo heapguard inspect`) lists all of them.
+const MAX_LISTED_CONDITIONS: usize = 4;
+
 /// Checks one function of `krate` that an allocation-free assertion (`--assert-alloc-free`, its
 /// prefix form or an in-source marker) names, and prints the effect card of each failure once
 /// (`reported`, by crate and function key), after the name of the `assertion`; false if it may
-/// allocate or is unknown. A polymorphic body that is unknown only through its type parameters,
-/// and allocates nothing apart from them ([`checks_through_instances`]), holds through the
-/// instances that the workspace analyzed ([`holds_through_instances`]).
+/// allocate or is unknown. A generic function that is allocation-free under its conditions holds
+/// when each monomorphic instance of it that the workspace analyzed is allocation-free
+/// ([`WorkspaceReport::instances_of`]); it prints its conditions.
 fn holds_alloc_free<'a>(
     report: &'a WorkspaceReport,
     assertion: &str,
@@ -299,46 +304,35 @@ fn holds_alloc_free<'a>(
     if func.is_allocation_free(ignore_cold) {
         return true;
     }
-    let instances =
-        if checks_through_instances(func.incomplete_reason, func.checked_effects(ignore_cold)) {
-            report.instances_of(func)
-        } else {
-            Vec::new()
-        };
-    if holds_through_instances(
-        instances
-            .iter()
-            .map(|(_, instance)| instance.is_allocation_free(ignore_cold)),
-    ) {
-        return true;
-    }
-    if instances.is_empty() {
+    let label = report.crate_label(krate);
+    if !func.is_allocation_free_if_conditions(ignore_cold) {
         if reported.insert((krate.id(), &func.key)) {
-            let label = report.crate_label(krate);
             eprintln!("heapguard: FAILED {assertion} for `{label}::{}`:", func.key);
             eprintln!("{}", render_effect_card(&label, func));
         }
         return false;
     }
-    let analyzed = instances.len();
+    let conditions = conditions_phrase(func.checked_conditions(ignore_cold));
+    let instances = report.instances_of(func);
     let failing: Vec<_> = instances
-        .into_iter()
+        .iter()
         .filter(|(_, instance)| !instance.is_allocation_free(ignore_cold))
         .collect();
-    let unknown_call = func
-        .unknown_witness
-        .as_ref()
-        .and_then(|unknown| unknown.frames.last())
-        .map_or("", String::as_str);
-    let label = report.crate_label(krate);
+    if failing.is_empty() {
+        eprintln!(
+            "heapguard: `{label}::{}` is allocation-free if {conditions}",
+            func.key
+        );
+        return true;
+    }
     eprintln!(
-        "heapguard: FAILED {assertion} for `{label}::{}`: its only unknowns are calls \
-         through its type parameters (`{unknown_call}`), and {} of its {analyzed} analyzed \
-         instances may allocate or are unknown:",
+        "heapguard: FAILED {assertion} for `{label}::{}`: it is allocation-free if {conditions}, \
+         and {} of its {} analyzed instances may allocate or are unknown:",
         func.key,
-        failing.len()
+        failing.len(),
+        instances.len()
     );
-    for (instance_crate, instance) in failing {
+    for &&(instance_crate, instance) in &failing {
         if reported.insert((instance_crate.id(), &instance.key)) {
             eprintln!(
                 "{}",
@@ -347,6 +341,36 @@ fn holds_alloc_free<'a>(
         }
     }
     false
+}
+
+/// The conditions of a passing assertion as a phrase: ``"`A` is"``, ``"`A` and `B` are"``, or
+/// the first [`MAX_LISTED_CONDITIONS`] and how many more.
+fn conditions_phrase<'a>(conditions: impl Iterator<Item = &'a ReportCondition>) -> String {
+    let texts: Vec<&str> = conditions
+        .map(|condition| condition.text.as_str())
+        .collect();
+    let listed = &texts[..texts.len().min(MAX_LISTED_CONDITIONS)];
+    let mut phrase = String::new();
+    for (index, text) in listed.iter().enumerate() {
+        if index > 0 {
+            phrase.push_str(
+                if index + 1 == listed.len() && texts.len() == listed.len() {
+                    " and "
+                } else {
+                    ", "
+                },
+            );
+        }
+        phrase.push('`');
+        phrase.push_str(text);
+        phrase.push('`');
+    }
+    let more = texts.len() - listed.len();
+    if more > 0 {
+        let _ = write!(phrase, " and {more} more");
+    }
+    phrase.push_str(if texts.len() == 1 { " is" } else { " are" });
+    phrase
 }
 
 /// Runs the analysis of a command without diagnostics on the terminal, with the options of the

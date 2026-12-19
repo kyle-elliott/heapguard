@@ -1,28 +1,3 @@
-warning: Unknown · drop of a type parameter
-  --> $DIR/type_parameter_drop.rs:9:5
-   |
-LL |     drop(x)
-   |     ^^^^^^^
-   |
-   = note: allocation witness:
-           drop_it::<T>()
-             └─ std::mem::drop::<T>()
-                  └─ drop(T) (drop of a type parameter)
-   = note: condition: drop of a type parameter
-   = note: `#[warn(heap_unknown_effect)]` on by default
-
-warning: Unknown · drop of a type parameter
-  --> $DIR/type_parameter_drop.rs:20:5
-   |
-LL |     drop(x)
-   |     ^^^^^^^
-   |
-   = note: allocation witness:
-           drop_option::<T>()
-             └─ std::mem::drop::<std::option::Option<T>>()
-                  └─ drop(T) (drop of a type parameter)
-   = note: condition: drop of a type parameter
-
 warning: Transitive allocation · 2 call edges
   --> $DIR/type_parameter_drop.rs:59:30
    |
@@ -55,38 +30,5 @@ LL |     drop_it(Noisy)
                                            └─ allocator::allocate()
    = note: condition: capacity exhausted
 
-warning: Unknown · drop of a type parameter
-  --> $DIR/type_parameter_drop.rs:16:1
-   |
-LL | }
-   | ^
-   |
-   = note: allocation witness:
-           end_of_scope::<T>()
-             └─ drop(T) (drop of a type parameter)
-   = note: condition: drop of a type parameter
-
-warning: Unknown · drop of a type parameter
-  --> $DIR/type_parameter_drop.rs:26:1
-   |
-LL | }
-   | ^
-   |
-   = note: allocation witness:
-           drop_tuple::<T>()
-             └─ drop(T) (drop of a type parameter)
-   = note: condition: drop of a type parameter
-
-warning: Unknown · drop of a type parameter
-  --> $DIR/type_parameter_drop.rs:31:1
-   |
-LL | }
-   | ^
-   |
-   = note: allocation witness:
-           drop_vec::<T>()
-             └─ drop(T) (drop of a type parameter)
-   = note: condition: drop of a type parameter
-
-warning: 7 warnings emitted
+warning: 2 warnings emitted
 

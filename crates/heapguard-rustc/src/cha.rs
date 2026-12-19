@@ -15,9 +15,7 @@ use crate::identity::ids::{self, item_id};
 use crate::rustc_util::{
     is_private_in_defining_crate, is_sysroot_crate, polymorphic_instance, resolve_env,
 };
-use heapguard_analysis::{
-    AnalysisResult, CallGraph, IncompleteReason, InstanceId, ItemId, NameRenderer, NodeId,
-};
+use heapguard_analysis::{AnalysisResult, CallGraph, InstanceId, ItemId, NameRenderer, NodeId};
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
 use heapguard_report::{CachedFunctionSummary, TraitImplSummary};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -498,7 +496,7 @@ pub(crate) fn collect_local_trait_impl_summaries<'tcx>(
                                 witness_locations: Vec::new(),
                                 call_edges: 0,
                                 predicate: AbstractPredicate::UnresolvedDynamicDispatch,
-                                incomplete_reason: Some(IncompleteReason::Unresolved),
+                                conditions: Vec::new(),
                                 unknown: None,
                             },
                         });
@@ -563,16 +561,18 @@ fn method_requires_sized_self(tcx: TyCtxt<'_>, method_def_id: DefId) -> bool {
 }
 
 /// The name of the node `node_id` in witnesses and its summary for the index of trait
-/// implementations.
+/// implementations, whose conditions are unknowns: a `dyn` call reaches the impl without its type
+/// arguments.
 fn build_cached_summary(
     graph: &CallGraph,
     result: &AnalysisResult,
     node_id: NodeId,
     names: &NameRenderer<'_>,
 ) -> Option<(String, CachedFunctionSummary)> {
-    let sum = result.summaries.get(&node_id)?;
-    Some((
-        names.name(graph.node(node_id).name).as_ref().to_owned(),
-        CachedFunctionSummary::from_node_summary(sum, &result.witnesses, names),
-    ))
+    result.summaries.contains_key(&node_id).then(|| {
+        (
+            names.name(graph.node(node_id).name).as_ref().to_owned(),
+            CachedFunctionSummary::from_node_summary(node_id, graph, result, names, None),
+        )
+    })
 }

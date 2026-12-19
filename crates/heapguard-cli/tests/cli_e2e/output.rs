@@ -727,12 +727,12 @@ fn cli_several_checks_print_each_crate_once() {
     }
 }
 
-/// kyle-elliott/heapguard#48: the drop of a value of a type parameter is an unknown of the type
-/// parameter, so an assertion on the generic body fails without an instance and holds through an
-/// instance whose type needs no drop. It ranks after every other unknown: a body that also calls
-/// through `dyn` names the dynamic call, though the drop is closer.
+/// kyle-elliott/heapguard#48, #89: the drop of a value of a type parameter is a condition of the
+/// generic body, so an assertion on the body holds under it without an instance, holds with an
+/// instance whose type needs no drop, and fails with an instance whose destructor allocates. A
+/// body that also calls through `dyn` is unknown through the dynamic call and lists the drop.
 #[test]
-fn cli_drop_of_a_type_parameter_is_an_unknown_that_ranks_last() {
+fn cli_drop_of_a_type_parameter_is_a_condition() {
     let source = r"pub fn drop_it<T>(x: T) {
     drop(x)
 }
@@ -755,8 +755,9 @@ pub fn both<T>(x: T, sink: &dyn Sink) -> usize {
     let gate = ["--assert-alloc-free", "drop_it"];
     let (report, stderr) = check_package("tdrop", source, &gate);
     assert!(
-        stderr.contains("FAILED allocation-free assertion for `tdrop::drop_it::<T>`"),
-        "no instance shows the drop of `T`:\n{stderr}"
+        stderr.contains("`tdrop::drop_it::<T>` is allocation-free if `drop(T)` is")
+            && !stderr.contains("FAILED"),
+        "the body holds under the drop of `T`:\n{stderr}"
     );
     let entry = |name: &str| {
         functions(&report)
@@ -765,21 +766,19 @@ pub fn both<T>(x: T, sink: &dyn Sink) -> usize {
             .unwrap_or_else(|| panic!("no `{name}` in {report}"))
     };
     let drop_it = entry("drop_it::<T>");
-    assert_eq!(drop_it["incomplete_reason"], "type_parameter", "{drop_it}");
+    assert_eq!(drop_it["allocation_free"], false, "{drop_it}");
+    assert_eq!(drop_it["effects"]["incomplete"], false, "{drop_it}");
     assert_eq!(
-        drop_it["unknown_witness"]["frames"],
-        serde_json::json!([
-            "drop_it::<T>",
-            "std::mem::drop::<T>",
-            "drop(T) (drop of a type parameter)"
-        ]),
+        drop_it["conditions"][0]["witness"],
+        serde_json::json!(["drop_it::<T>", "std::mem::drop::<T>", "drop(T)"]),
         "{drop_it}"
     );
     let both = entry("both::<T>");
     assert_eq!(
         both["unknown_witness"]["condition"], "unresolved dynamic dispatch",
-        "the dynamic call ranks before the drop of `T`: {both}"
+        "the dynamic call is the unknown of `both`: {both}"
     );
+    assert_eq!(both["conditions"][0]["text"], "drop(T)", "{both}");
 
     let (_, stderr) = check_package(
         "tdrop",
@@ -789,6 +788,22 @@ pub fn both<T>(x: T, sink: &dyn Sink) -> usize {
     assert!(
         !stderr.contains("FAILED allocation-free assertion"),
         "the only instance drops a `u32`, which needs no drop:\n{stderr}"
+    );
+
+    let (_, stderr) = check_package(
+        "tdrop",
+        &format!(
+            "{source}\npub struct Noisy;\n\nimpl Drop for Noisy {{\n    fn drop(&mut self) {{\n        \
+             drop(vec![1u8]);\n    }}\n}}\n\npub fn drop_noisy() {{\n    drop_it(Noisy)\n}}\n"
+        ),
+        &gate,
+    );
+    assert!(
+        stderr.contains(
+            "FAILED allocation-free assertion for `tdrop::drop_it::<T>`: it is allocation-free if \
+             `drop(T)` is, and 1 of its 1 analyzed instances"
+        ),
+        "the destructor of the instance's type allocates:\n{stderr}"
     );
 }
 

@@ -476,8 +476,8 @@ pub fn forward_cold(n: usize, hook: &dyn Fn() -> u64) -> u64 { a::collect_cold(n
         )
     };
 
-    // `total::<S>` is unknown through `S::put`, and its only instance, `total::<Mem>` in `b`,
-    // allocates nothing.
+    // `total::<S>` is allocation-free if `S::put` is, and its only instance, `total::<Mem>` in
+    // `b`, allocates nothing.
     let (ok, stderr) = check(&[]);
     assert!(ok, "the instance of `total` is allocation-free:\n{stderr}");
     let report: serde_json::Value =
@@ -492,14 +492,15 @@ pub fn forward_cold(n: usize, hook: &dyn Fn() -> u64) -> u64 { a::collect_cold(n
             .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no `{name}` in the {list} of `{krate}`: {report}"))
     };
+    let total = entry("a", "functions", "total::<S>");
     assert_eq!(
-        entry("a", "functions", "total::<S>")["incomplete_reason"],
-        "type_parameter"
+        total["conditions"][0]["text"], "<S as Store>::put",
+        "{total}"
     );
-    assert_eq!(
-        entry("b", "functions", "dynamic")["incomplete_reason"],
-        "unresolved"
-    );
+    assert_eq!(total["effects"]["incomplete"], false, "{total}");
+    let dynamic = entry("b", "functions", "dynamic");
+    assert_eq!(dynamic["effects"]["incomplete"], true, "{dynamic}");
+    assert!(dynamic.get("conditions").is_none(), "{dynamic}");
     let instance = entry("b", "instances", "a::total::<a::Mem>");
     assert_eq!(instance["allocation_free"], true, "{instance}");
     assert_eq!(
@@ -588,7 +589,7 @@ pub fn forward_cold(n: usize, hook: &dyn Fn() -> u64) -> u64 { a::collect_cold(n
     assert!(
         stderr.contains("FAILED allocation-free assertion for `a::total::<S>`")
             && stderr.contains("FAILED in-source alloc_free assertion for `a::total::<S>`")
-            && stderr.contains("trait method of a type parameter")
+            && stderr.contains("it is allocation-free if `<S as Store>::put` is")
             && stderr.contains("a::total::<a::Heap> (analyzed in b)"),
         "expected the allocating instance in the failure, got:\n{stderr}"
     );

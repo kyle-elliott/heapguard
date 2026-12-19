@@ -1,8 +1,10 @@
 //! Shared compiler-query and MIR helpers internal to `heapguard-rustc`.
 
-use heapguard_analysis::{CallGraph, LocalEffectFact, LocalUnknownFact, NodeId};
-use heapguard_models::AbstractSize;
-use heapguard_report::CachedFunctionSummary;
+use heapguard_analysis::{
+    CallGraph, FrameName, LocalEffectFact, LocalUnknownFact, NodeId, WitnessFrame,
+};
+use heapguard_models::{AbstractPredicate, AbstractSize, UnresolvedReason};
+use heapguard_report::{CachedCondition, CachedConditionSite, CachedFunctionSummary};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_middle::mir::{self, Body, Operand, Place};
@@ -412,11 +414,14 @@ pub(crate) fn const_array_len<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<u
 
 /// Hydrates a `CallGraph` `FunctionNode` from a cross-crate or workspace-CHA cached summary,
 /// preserving exact hot/cold effects, transitive call-edge depth, `AllocationKind::Unknown`, and
-/// the path to its unknown when the primary witness leads to an allocation.
+/// the path to its unknown when the primary witness leads to an allocation. The conditions of
+/// the summary, which refer to `conditions`, are unknowns of the node: the node does not settle
+/// them.
 pub(crate) fn apply_cached_summary(
     graph: &mut CallGraph,
     node_id: NodeId,
     cached: &CachedFunctionSummary,
+    conditions: &[CachedCondition],
 ) {
     let tail =
         (!cached.effects.is_allocation_free()).then(|| cached.witness_tail(&mut graph.names));
@@ -430,14 +435,34 @@ pub(crate) fn apply_cached_summary(
             cold: unknown.cold,
         }
     });
+    let condition = cached
+        .conditions
+        .iter()
+        .min_by_key(|site| (site.cold, site.call_edges))
+        .map(|site| uninstantiable_condition(graph, site, conditions));
     let node = graph.node_mut(node_id);
-    node.local_unknown = unknown;
+    node.local_unknown = match (unknown, condition) {
+        (Some(unknown), Some(condition))
+            if (condition.cold, condition.call_edges) < (unknown.cold, unknown.call_edges) =>
+        {
+            Some(condition)
+        }
+        (None, condition) => condition,
+        (unknown, _) => unknown,
+    };
     node.is_model_derived = true;
     node.local_effects = cached.effects;
     node.local_hot_effects = cached.hot_effects;
+    if !cached.conditions.is_empty() {
+        node.local_effects.incomplete = true;
+        if let Some(hot) = &mut node.local_hot_effects
+            && cached.conditions.iter().any(|site| !site.cold)
+        {
+            hot.incomplete = true;
+        }
+    }
     node.cached_call_edges = Some(cached.call_edges);
     node.local_extended |= cached.extended_effects;
-    node.local_incomplete_reason = cached.incomplete_reason;
     if let Some((head_span, witness_tail)) = tail {
         node.local_fact = Some(LocalEffectFact {
             kind: cached.effects.classify(cached.call_edges > 0),
@@ -446,5 +471,29 @@ pub(crate) fn apply_cached_summary(
             head_span,
             witness_tail,
         });
+    }
+}
+
+/// The condition `site` of a summary, whose conditions are `conditions`, as an unknown of the
+/// node of the summary: the path of the summary, then the call through the type parameters.
+fn uninstantiable_condition(
+    graph: &mut CallGraph,
+    site: &CachedConditionSite,
+    conditions: &[CachedCondition],
+) -> LocalUnknownFact {
+    let (head_span, mut witness_tail) = site.witness_tail(&mut graph.names);
+    if let Some(condition) = conditions.get(site.condition as usize) {
+        let name = graph.names.intern_owned(&condition.text);
+        witness_tail.push(WitnessFrame::named(FrameName::Unresolved(
+            name,
+            UnresolvedReason::UninstantiableCondition,
+        )));
+    }
+    LocalUnknownFact {
+        condition: AbstractPredicate::UninstantiableCondition,
+        head_span,
+        witness_tail,
+        call_edges: site.call_edges,
+        cold: site.cold,
     }
 }

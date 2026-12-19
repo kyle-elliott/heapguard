@@ -25,18 +25,6 @@ LL |         *Box::new(2u64) + (**self).run()
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: Unknown · trait method of a type parameter
-  --> $DIR/arc_dyn_and_cold_hint.rs:30:27
-   |
-LL |         *Box::new(2u64) + (**self).run()
-   |                           ^^^^^^^^^^^^^^
-   |
-   = note: allocation witness:
-           <&T as Worker>::run()
-             └─ <T as Worker>::run (trait method of a type parameter)
-   = note: condition: trait method of a type parameter
-   = note: `#[warn(heap_unknown_effect)]` on by default
-
 warning: Heap allocation · 16 bytes
   --> $DIR/arc_dyn_and_cold_hint.rs:36:30
    |
@@ -102,6 +90,7 @@ LL |     w.run()
            run_arc_worker()
              └─ Worker::run (unresolved dynamic dispatch)
    = note: condition: unresolved dynamic dispatch
+   = note: `#[warn(heap_unknown_effect)]` on by default
 
 warning: Heap allocation · 16 bytes
   --> $DIR/arc_dyn_and_cold_hint.rs:62:30
@@ -214,5 +203,5 @@ LL |     v.sort();
                                       └─ allocator::allocate()
    = note: condition: capacity exhausted
 
-warning: 16 warnings emitted
+warning: 15 warnings emitted
 

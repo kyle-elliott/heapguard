@@ -6,9 +6,9 @@ use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::{ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
-    AllocationSite, AnalysisResult, CallEdge, CallGraph, FunctionNode, FunctionSummary,
-    IncompleteReason, ItemId, NameRenderer, NodeId, SourceSpan, UnknownSite, Witness,
-    site_priority,
+    AllocationSite, AnalysisResult, CallEdge, CallGraph, ConditionKind, ConditionSite,
+    FunctionNode, FunctionSummary, ItemId, NameRenderer, NodeId, SourceSpan, UnknownSite,
+    WitnessFrame, site_priority,
 };
 use heapguard_models::{EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
@@ -18,8 +18,9 @@ use std::path::Path;
 mod cache;
 
 pub use cache::{
-    CachedFunctionSummary, CachedUnknown, CrateSummaryCache, MAX_WORKSPACE_CHA_TARGETS,
-    TraitImplSummary, UnresolvedTraitMethod, WorkspaceChaIndex, open_trait_matches,
+    CachedCondition, CachedConditionSite, CachedConditions, CachedFunctionSummary, CachedUnknown,
+    CrateSummaryCache, MAX_CACHED_CONDITION_FRAMES, MAX_WORKSPACE_CHA_TARGETS, TraitImplSummary,
+    UnresolvedTraitMethod, WorkspaceChaIndex, open_trait_matches,
 };
 
 /// Structured expression-level diagnostic entry.
@@ -64,11 +65,12 @@ pub struct FunctionReportEntry {
     #[serde(default)]
     /// The auxiliary effects of the function.
     pub extended_effects: ExtendedEffects,
-    /// The function provably neither allocates nor reallocates, and has no unknown effect
-    /// ([`FunctionEffects::is_allocation_free`]). A deallocation (the drop of an owned heap value)
-    /// does not count, as for `--deny-alloc`; `effects` shows it.
+    /// The function provably neither allocates nor reallocates, has no unknown effect and no
+    /// condition ([`FunctionEffects::is_allocation_free`]). A deallocation (the drop of an owned
+    /// heap value) does not count, as for `--deny-alloc`; `effects` shows it.
     pub allocation_free: bool,
-    /// True if the function allocates nothing outside cold paths (`--ignore-cold` gates on it).
+    /// True if the function allocates nothing and has no condition outside cold paths
+    /// (`--ignore-cold` gates on it).
     #[serde(default)]
     pub hot_allocation_free: bool,
     #[serde(default)]
@@ -85,15 +87,36 @@ pub struct FunctionReportEntry {
     /// The shortest witness to a call whose effects are unknown, when `effects.incomplete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_witness: Option<UnknownWitness>,
-    /// Why `effects` are incomplete: `type_parameter` for a polymorphic body whose unknowns are
-    /// all calls through its type parameters, which each instance resolves; else `unresolved`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incomplete_reason: Option<IncompleteReason>,
+    /// The conditions of a generic function: the calls through its type parameters that each
+    /// instance resolves (`<T as std::clone::Clone>::clone`, `drop(T)`). `effects` are the
+    /// effects of the function when none of them allocates or is unknown; `allocation_free` is
+    /// false while it has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<ReportCondition>,
     /// The id of the generic function in the run that wrote the report, on its polymorphic body
-    /// when that is incomplete only through its type parameters and on the instances of that body:
-    /// `--assert-alloc-free` checks the body through its instances.
+    /// when that has conditions and on the monomorphic instances of that body:
+    /// [`WorkspaceReport::instances_of`] links them for `--assert-alloc-free`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generic_item: Option<ItemId>,
+}
+
+/// A condition of a generic function ([`FunctionReportEntry::conditions`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportCondition {
+    /// The call: `<T as std::clone::Clone>::clone`, `drop(T)`.
+    pub text: String,
+    /// The canonical path of the trait method (`std::clone::Clone::clone`); none for a drop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trait_method: Option<String>,
+    /// The type that the condition is on: the self type of the trait method, or the dropped type.
+    pub on: String,
+    /// The frames from the function to the call.
+    pub witness: Vec<String>,
+    /// The source location of each frame of `witness` (see
+    /// `ExprReportEntry::witness_locations`).
+    pub locations: Vec<Option<String>>,
+    /// Only cold paths reach the call: `--ignore-cold` leaves it out.
+    pub cold: bool,
 }
 
 /// The shortest path from a function to a call whose effects are unknown.
@@ -109,10 +132,26 @@ pub struct UnknownWitness {
 
 impl FunctionReportEntry {
     /// Returns true if the function satisfies an allocation-free check under `ignore_cold`, as
-    /// [`FunctionEffects::is_allocation_free`] decided it.
+    /// [`FunctionEffects::is_allocation_free`] decided it: it has no condition either.
     #[must_use]
     pub const fn is_allocation_free(&self, ignore_cold: bool) -> bool {
         self.allocation_free || (ignore_cold && self.hot_allocation_free)
+    }
+
+    /// Returns true if the function neither allocates nor reallocates and has no unknown effect
+    /// under `ignore_cold` when its conditions do not: allocation-free under its conditions.
+    #[must_use]
+    pub const fn is_allocation_free_if_conditions(&self, ignore_cold: bool) -> bool {
+        self.checked_effects(ignore_cold)
+            .is_alloc_and_realloc_free()
+    }
+
+    /// The conditions that an allocation-free check under `ignore_cold` reads: those outside
+    /// cold paths under `ignore_cold`, else all.
+    pub fn checked_conditions(&self, ignore_cold: bool) -> impl Iterator<Item = &ReportCondition> {
+        self.conditions
+            .iter()
+            .filter(move |condition| !(ignore_cold && condition.cold))
     }
 
     /// The heap effects that an allocation-free check under `ignore_cold` reads: those outside
@@ -124,33 +163,6 @@ impl FunctionReportEntry {
             _ => self.effects,
         }
     }
-}
-
-/// Whether an allocation-free assertion checks a function that is not allocation-free itself
-/// through its instances: a polymorphic body whose only unknowns are calls through its type
-/// parameters (`incomplete_reason`), and that neither allocates nor reallocates apart from them
-/// (`effects`, those that the assertion reads). A body that does fails whatever its type
-/// parameters do (kyle-elliott/heapguard#34).
-#[must_use]
-pub const fn checks_through_instances(
-    incomplete_reason: Option<IncompleteReason>,
-    effects: EffectSummary,
-) -> bool {
-    matches!(incomplete_reason, Some(IncompleteReason::TypeParameter))
-        && !effects.may.allocates_or_reallocates()
-}
-
-/// Whether an allocation-free assertion holds for a body that it checks through its instances
-/// ([`checks_through_instances`]): when at least one of its instances was analyzed and each holds
-/// (`instances_hold`). `cargo heapguard` passes the instances of the workspace
-/// ([`WorkspaceReport::instances_of`]); the lint passes those of the crate.
-#[must_use]
-pub fn holds_through_instances(instances_hold: impl IntoIterator<Item = bool>) -> bool {
-    let mut analyzed = false;
-    instances_hold.into_iter().all(|holds| {
-        analyzed = true;
-        holds
-    }) && analyzed
 }
 
 /// The part of the keys of the report ([`CrateReport::build`]) that the names of a crate analysis
@@ -171,14 +183,15 @@ pub struct ReportNodes<'a> {
     /// The coroutine body of each local `async fn` or `gen fn` item and of each instance of one,
     /// by the node of the item or instance.
     pub async_bodies: &'a FxHashMap<NodeId, NodeId>,
-    /// The instances of other crates' polymorphic bodies that the crate analyzed.
-    pub polymorphic_body_instances: &'a [NodeId],
+    /// The monomorphic instances of other crates' generic functions with conditions that the
+    /// crate analyzed.
+    pub conditional_instances: &'a [NodeId],
 }
 
 /// The effects of a local function as its report entry and its allocation-free assertions see
 /// them. An `async fn` item only builds its future; the coroutine body runs when the future is
 /// polled, so the item holds the effects of the body too.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FunctionEffects<'a> {
     /// The summary of the function itself.
     pub summary: &'a FunctionSummary,
@@ -192,8 +205,9 @@ pub struct FunctionEffects<'a> {
     pub primary_site: Option<&'a AllocationSite>,
     /// The shortest path to an unknown call of the function, else of its coroutine body.
     pub unknown_site: Option<&'a UnknownSite>,
-    /// Why the function, else its coroutine body, is incomplete.
-    pub incomplete_reason: Option<IncompleteReason>,
+    /// The conditions of the function and of its coroutine body, each with the node whose site
+    /// it is.
+    pub conditions: Vec<(NodeId, ConditionSite)>,
 }
 
 impl<'a> FunctionEffects<'a> {
@@ -213,11 +227,15 @@ impl<'a> FunctionEffects<'a> {
             extended_effects: summary.extended_effects,
             primary_site: summary.primary_site.as_ref(),
             unknown_site: summary.unknown_site.as_ref(),
-            incomplete_reason: summary.incomplete_reason,
+            conditions: summary
+                .conditions
+                .iter()
+                .map(|site| (node, *site))
+                .collect(),
         };
-        if let Some(body) = async_bodies
+        if let Some((&body_node, body)) = async_bodies
             .get(&node)
-            .and_then(|body| result.summaries.get(body))
+            .and_then(|body_node| Some((body_node, result.summaries.get(body_node)?)))
         {
             // The body runs only if the future is polled.
             function.effects = function.effects.seq_conditional(body.effects);
@@ -233,23 +251,37 @@ impl<'a> FunctionEffects<'a> {
             if function.unknown_site.is_none() {
                 function.unknown_site = body.unknown_site.as_ref();
             }
-            // An unresolved call of either makes the item unresolved.
-            function.incomplete_reason = match (function.incomplete_reason, body.incomplete_reason)
-            {
-                (Some(IncompleteReason::Unresolved), _)
-                | (_, Some(IncompleteReason::Unresolved)) => Some(IncompleteReason::Unresolved),
-                (own, body) => own.or(body),
-            };
+            // The conditions of the body that the item does not have itself.
+            for site in &body.conditions {
+                if function
+                    .conditions
+                    .iter()
+                    .all(|(_, own)| own.condition != site.condition)
+                {
+                    function.conditions.push((body_node, *site));
+                }
+            }
         }
         Some(function)
     }
 
     /// Returns true if the function satisfies an allocation-free check under `ignore_cold`: it
-    /// neither allocates nor reallocates (a deallocation does not count) and has no unknown effect.
+    /// neither allocates nor reallocates (a deallocation does not count), has no unknown effect,
+    /// and has no condition (outside cold paths under `ignore_cold`).
     #[must_use]
     pub fn is_allocation_free(&self, ignore_cold: bool) -> bool {
-        self.effects.is_alloc_and_realloc_free()
-            || (ignore_cold && self.hot_effects.is_alloc_and_realloc_free())
+        (self.effects.is_alloc_and_realloc_free() && self.conditions.is_empty())
+            || (ignore_cold
+                && self.hot_effects.is_alloc_and_realloc_free()
+                && self.conditions.iter().all(|(_, site)| site.cold))
+    }
+
+    /// Returns true if the function neither allocates nor reallocates and has no unknown effect
+    /// under `ignore_cold` when its conditions do not: allocation-free under its conditions.
+    #[must_use]
+    pub const fn is_allocation_free_if_conditions(&self, ignore_cold: bool) -> bool {
+        self.checked_effects(ignore_cold)
+            .is_alloc_and_realloc_free()
     }
 
     /// The heap effects that an allocation-free check under `ignore_cold` reads: those outside
@@ -359,7 +391,7 @@ impl CrateReport {
             skip: skip_nodes,
             asserted_alloc_free: asserted_alloc_free_nodes,
             async_bodies,
-            polymorphic_body_instances,
+            conditional_instances,
         } = nodes;
         let local = || {
             graph
@@ -370,15 +402,14 @@ impl CrateReport {
                     Some((node, FunctionEffects::of(result, node.id, async_bodies)?))
                 })
         };
-        // The local polymorphic bodies that their instances resolve.
-        let type_parameter_bodies: rustc_hash::FxHashSet<ItemId> = local()
-            .filter(|(node, function)| {
-                node.is_polymorphic
-                    && function.incomplete_reason == Some(IncompleteReason::TypeParameter)
-            })
+        // The local generic functions whose polymorphic bodies have conditions, which their
+        // instances settle.
+        let conditional_bodies: rustc_hash::FxHashSet<ItemId> = local()
+            .filter(|(node, function)| node.is_polymorphic && !function.conditions.is_empty())
             .filter_map(|(node, _)| node.item)
             .collect();
         let entries = Entries {
+            graph,
             result,
             names,
             keys,
@@ -388,12 +419,12 @@ impl CrateReport {
                 let generic = node.is_generic
                     && node
                         .item
-                        .is_some_and(|item| type_parameter_bodies.contains(&item));
+                        .is_some_and(|item| conditional_bodies.contains(&item));
                 let asserted = asserted_alloc_free_nodes.contains(&node.id);
                 entries.function(node, &function, asserted, generic)
             })
             .collect();
-        let instances = polymorphic_body_instances
+        let instances = conditional_instances
             .iter()
             .filter_map(|&id| {
                 let node = graph.node(id);
@@ -455,6 +486,7 @@ impl CrateReport {
 
 /// What the entries of the functions of a report read.
 struct Entries<'a> {
+    graph: &'a CallGraph,
     result: &'a AnalysisResult,
     names: &'a NameRenderer<'a>,
     keys: &'a dyn ReportKeys,
@@ -474,6 +506,7 @@ impl Entries<'_> {
             result,
             names,
             keys,
+            ..
         } = *self;
         let primary = function
             .primary_site
@@ -504,19 +537,65 @@ impl Entries<'_> {
             primary_witness,
             primary_witness_locations,
             unknown_witness,
-            incomplete_reason: function.incomplete_reason,
+            conditions: self.conditions(&function.conditions),
             generic_item: if generic { node.item } else { None },
         }
+    }
+
+    /// The report entries of the conditions `sites`, each a site of its node: hot before cold,
+    /// trait methods before drops, fewer call edges first, then by text.
+    fn conditions(&self, sites: &[(NodeId, ConditionSite)]) -> Vec<ReportCondition> {
+        let Self {
+            graph,
+            result,
+            names,
+            ..
+        } = *self;
+        let mut conditions: Vec<(bool, bool, u32, ReportCondition)> = sites
+            .iter()
+            .map(|(node, site)| {
+                let condition = graph.conditions.get(site.condition);
+                let (witness, locations) =
+                    frame_entries(&result.condition_witness(graph, *node, site), names);
+                (
+                    site.cold,
+                    condition.kind == ConditionKind::Drop,
+                    site.call_edges,
+                    ReportCondition {
+                        text: names.name(condition.name).as_ref().to_owned(),
+                        trait_method: condition
+                            .trait_method
+                            .map(|name| names.name(name).as_ref().to_owned()),
+                        on: names.name(condition.on).as_ref().to_owned(),
+                        witness,
+                        locations,
+                        cold: site.cold,
+                    },
+                )
+            })
+            .collect();
+        conditions.sort_by(|a, b| (a.0, a.1, a.2, &a.3.text).cmp(&(b.0, b.1, b.2, &b.3.text)));
+        conditions
+            .into_iter()
+            .map(|(_, _, _, condition)| condition)
+            .collect()
     }
 }
 
 /// The frame names of a witness and the location of each, `file:line:col`.
 fn witness_entries(
-    witness: &Witness,
+    witness: &heapguard_analysis::Witness,
     names: &NameRenderer<'_>,
 ) -> (Vec<String>, Vec<Option<String>>) {
-    witness
-        .frames
+    frame_entries(&witness.frames, names)
+}
+
+/// The names of `frames` and the location of each, `file:line:col`.
+fn frame_entries(
+    frames: &[WitnessFrame],
+    names: &NameRenderer<'_>,
+) -> (Vec<String>, Vec<Option<String>>) {
+    frames
         .iter()
         .map(|frame| {
             let location = frame
@@ -709,28 +788,22 @@ impl WorkspaceReport {
         id.label(self.crates.iter().map(CrateReport::id))
     }
 
-    /// The instances that the workspace analyzed of `body`, a polymorphic body that is incomplete
-    /// only through its type parameters: those of its own crate and those that other crates
-    /// list, each with the crate whose report holds it. Empty for any other function. A
-    /// polymorphic instance with the same status, such as the call of the body from another
-    /// generic function, is left out: its own instances are listed.
+    /// The monomorphic instances that the workspace analyzed of `body`, a generic function with
+    /// conditions: those of its own crate and those that other crates list, each with the crate
+    /// whose report holds it. Empty for a function without conditions. Another polymorphic
+    /// entry of the function, which has conditions of its own, is left out.
     #[must_use]
     pub fn instances_of(
         &self,
         body: &FunctionReportEntry,
     ) -> Vec<(&CrateReport, &FunctionReportEntry)> {
-        let (Some(IncompleteReason::TypeParameter), Some(item)) =
-            (body.incomplete_reason, body.generic_item)
-        else {
+        let Some(item) = body.generic_item.filter(|_| !body.conditions.is_empty()) else {
             return Vec::new();
         };
         self.crates
             .iter()
             .flat_map(|c| c.functions.iter().chain(&c.instances).map(move |f| (c, f)))
-            .filter(|(_, f)| {
-                f.generic_item == Some(item)
-                    && f.incomplete_reason != Some(IncompleteReason::TypeParameter)
-            })
+            .filter(|(_, f)| f.generic_item == Some(item) && f.conditions.is_empty())
             .collect()
     }
 }

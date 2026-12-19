@@ -19,6 +19,8 @@ pub(crate) enum NameSource<'tcx> {
     DropInPlace(Ty<'tcx>),
     /// `drop(T)` of a type parameter.
     DropOf(Ty<'tcx>),
+    /// A type (`T`, `<I as std::iter::IntoIterator>::IntoIter`): what a condition is on.
+    Type(Ty<'tcx>),
 }
 
 /// The compiler names of one crate analysis.
@@ -80,6 +82,7 @@ impl CompilerNames for PrintedNames<'_, '_> {
                 self.printer.write_ty(ty, out);
                 out.push(')');
             }
+            NameSource::Type(ty) => self.printer.write_ty(ty, out),
         }
     }
 }

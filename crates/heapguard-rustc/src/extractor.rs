@@ -11,6 +11,7 @@
 mod body;
 mod callee;
 mod chain;
+mod conditions;
 mod drops;
 mod facts;
 mod formatting;
@@ -30,14 +31,14 @@ use crate::rustc_util::{
     instantiate_ty, is_analyzable_body_owner, is_definition_up_to_regions, polymorphic_instance,
 };
 use crate::summaries::{CrateSummaries, SummarySources};
-use callee::Summaries;
+use callee::{Bodyless, Summaries};
 use chain::CallChain;
 use facts::has_alloc_free_marker;
 pub(crate) use facts::safe_layout_of;
 use heapguard_analysis::{
-    AnalysisResult, CallGraph, CompilerNames, EdgeId, FrameName, IncompleteReason, InstanceId,
-    ItemId, LocalEffectFact, NameId, NameRenderer, NameText, NodeId, SolverConfig, WitnessFrame,
-    has_crate_marks, solve, write_resolved_marks,
+    AnalysisResult, CallGraph, CompilerNames, DEFAULT_MAX_CONDITIONS, EdgeId, FrameName,
+    InstanceId, ItemId, LocalEffectFact, NameId, NameRenderer, NameText, NodeId, SolverConfig,
+    WitnessFrame, has_crate_marks, solve, write_resolved_marks,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
@@ -71,6 +72,8 @@ pub struct ExtractorConfig {
     /// The number of functions that one value may point to: a call through a function pointer
     /// that may reach more stays unresolved.
     pub max_fn_targets: usize,
+    /// The most conditions of one generic function: a function with more is unknown.
+    pub max_conditions: usize,
     /// Count the calls that run only while unwinding.
     pub include_unwind_paths: bool,
     /// Count heap-owning drop glue.
@@ -94,6 +97,7 @@ impl Default for ExtractorConfig {
         Self {
             max_recursion: heapguard_report::DEFAULT_MAX_RECURSION,
             max_fn_targets: DEFAULT_MAX_FN_TARGETS,
+            max_conditions: DEFAULT_MAX_CONDITIONS,
             include_unwind_paths: false,
             include_drops: true,
             custom_allocators: Vec::new(),
@@ -131,10 +135,10 @@ pub struct CrateAnalysis<'tcx> {
     /// The trait methods of the `dyn Trait` and type-parameter calls that this crate leaves
     /// unresolved, sorted.
     pub unresolved_virtual_methods: Vec<UnresolvedTraitMethod>,
-    /// The analyzed instances of generic functions of other crates whose polymorphic body is
-    /// incomplete only through its type parameters, as their summary caches record it: the
-    /// report lists them, and `--assert-alloc-free` checks such a body through its instances.
-    pub polymorphic_body_instances: Vec<NodeId>,
+    /// The analyzed monomorphic instances of generic functions of other crates whose polymorphic
+    /// body has conditions, as their summary caches record it: the report lists them, and
+    /// `--assert-alloc-free` checks each of them with such a body.
+    pub conditional_instances: Vec<NodeId>,
     /// The printer of the compiler names.
     printer: CanonicalPrinter<'tcx>,
     /// What each compiler name of the graph prints.
@@ -162,10 +166,7 @@ impl fmt::Debug for CrateAnalysis<'_> {
                 "unresolved_virtual_methods",
                 &self.unresolved_virtual_methods,
             )
-            .field(
-                "polymorphic_body_instances",
-                &self.polymorphic_body_instances,
-            )
+            .field("conditional_instances", &self.conditional_instances)
             .finish_non_exhaustive()
     }
 }
@@ -266,10 +267,11 @@ impl<'tcx> CrateAnalysis<'tcx> {
         let solver_config = SolverConfig {
             include_unwind_paths: config.include_unwind_paths,
             include_drops: config.include_drops,
+            max_conditions: config.max_conditions,
             ..SolverConfig::default()
         };
         let result = solve(&extractor.graph, &solver_config);
-        let polymorphic_body_instances = extractor.polymorphic_body_instances();
+        let conditional_instances = extractor.conditional_instances();
         let mut unresolved_virtual_methods: Vec<UnresolvedTraitMethod> = extractor
             .unresolved_virtual_methods
             .iter()
@@ -312,7 +314,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
             derive_owners: extractor.derive_owners,
             alloc_free_owners: extractor.alloc_free_owners,
             unresolved_virtual_methods,
-            polymorphic_body_instances,
+            conditional_instances,
             printer: extractor.printer,
             name_table: extractor.name_table,
             inherited_default_nodes: extractor.inherited_default_nodes,
@@ -362,9 +364,9 @@ struct MirExtractor<'cfg, 'tcx> {
     /// stands only for a function of its own crate, not for one at the same path in another
     /// crate of the same name.
     summaries: &'cfg CrateSummaries<'tcx>,
-    /// The instances of generic functions with a node that no rule describes, when there are
-    /// summaries: those whose polymorphic summary is incomplete only through its type parameters
-    /// are [`MirExtractor::polymorphic_body_instances`].
+    /// The instances of generic functions that the walk entered or that a summary describes,
+    /// when there are summaries of the workspace: those whose polymorphic summary has conditions
+    /// are [`MirExtractor::conditional_instances`].
     generic_instances: Vec<NodeId>,
     cha_index: Option<&'cfg WorkspaceChaIndex>,
     max_recursion: usize,
@@ -502,18 +504,16 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
     }
 
-    /// The monomorphic instances of other crates' generic functions that the walk entered, of
-    /// those whose cached polymorphic summary (under the canonical path of the function, in the
-    /// cache of its crate) is incomplete only through its type parameters.
-    fn polymorphic_body_instances(&self) -> Vec<NodeId> {
+    /// The monomorphic instances of other crates' generic functions that the walk entered or
+    /// that a summary describes, of those whose cached polymorphic summary (under the canonical
+    /// path of the function, in the cache of its crate) has conditions.
+    fn conditional_instances(&self) -> Vec<NodeId> {
         self.generic_instances
             .iter()
             .copied()
             .filter(|&node_id| {
                 let node = self.graph.node(node_id);
                 !node.is_local
-                    && node.has_body
-                    && !node.is_model_derived
                     && !node.is_polymorphic
                     && node
                         .item
@@ -521,9 +521,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                             self.summaries
                                 .workspace_summary(item.crate_id(), InstanceId::of_item(item))
                         })
-                        .is_some_and(|body| {
-                            body.incomplete_reason == Some(IncompleteReason::TypeParameter)
-                        })
+                        .is_some_and(|body| !body.conditions.is_empty())
             })
             .collect()
     }
@@ -763,8 +761,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         };
         let rule = self.bodyless(&callee, summaries);
         let is_foreign = callee.is_foreign;
-        let generic =
-            rule.is_none() && callee.is_generic() && self.summaries.has_workspace_summaries();
+        let generic = callee.is_generic() && self.summaries.has_workspace_summaries();
+        let walked_generic = generic && rule.is_none();
+        let listed_generic =
+            walked_generic || (generic && matches!(rule, Some(Bodyless::Cached(..))));
         // Never mark 1-CFA specialized clones, the nodes of a caller's facts or the instances of a
         // generic caller as local roots so `CrateReport.functions` counts each local function
         // exactly once.
@@ -774,10 +774,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         if !specialized {
             self.instance_nodes.insert((instance, drop_free), node_id);
         }
-        if generic {
+        if listed_generic {
             self.generic_instances.push(node_id);
         }
-        if generic && let Some((_, spec)) = spec {
+        if walked_generic && let Some((_, spec)) = spec {
             self.report_specs.insert(node_id, spec.clone());
         }
         match rule {

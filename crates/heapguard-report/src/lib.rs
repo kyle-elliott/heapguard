@@ -30,11 +30,12 @@ pub use diff::{CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, diff_repor
 pub use json::JsonFileError;
 #[doc(inline)]
 pub use report::{
-    CachedFunctionSummary, CachedUnknown, CrateReport, CrateSummaryCache, ExprReportEntry,
-    FunctionEffects, FunctionMatch, FunctionReportEntry, MAX_WORKSPACE_CHA_TARGETS, ReportKeys,
-    ReportNodes, RuleFlag, RuleMatches, TraitImplSummary, UnknownWitness, UnresolvedTraitMethod,
-    WorkspaceChaIndex, WorkspaceReport, checks_through_instances, holds_through_instances,
-    normalize_path_text, open_trait_matches, spell_type_text,
+    CachedCondition, CachedConditionSite, CachedConditions, CachedFunctionSummary, CachedUnknown,
+    CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects, FunctionMatch,
+    FunctionReportEntry, MAX_CACHED_CONDITION_FRAMES, MAX_WORKSPACE_CHA_TARGETS, ReportCondition,
+    ReportKeys, ReportNodes, RuleFlag, RuleMatches, TraitImplSummary, UnknownWitness,
+    UnresolvedTraitMethod, WorkspaceChaIndex, WorkspaceReport, normalize_path_text,
+    open_trait_matches, spell_type_text,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
@@ -169,7 +170,7 @@ decode_instruction()
                 None,
             ]),
             unknown_witness: None,
-            incomplete_reason: None,
+            conditions: Vec::new(),
             generic_item: None,
         };
         let card = render_effect_card("decoder", &func);
@@ -332,7 +333,7 @@ decode_instruction()
                 witness_locations: Vec::new(),
                 call_edges: 0,
                 predicate: AbstractPredicate::Never,
-                incomplete_reason: None,
+                conditions: Vec::new(),
                 unknown: None,
             },
         };
@@ -362,7 +363,7 @@ decode_instruction()
                     witness_locations: Vec::new(),
                     call_edges: 0,
                     predicate: AbstractPredicate::Unknown,
-                    incomplete_reason: Some(heapguard_analysis::IncompleteReason::Unresolved),
+                    conditions: Vec::new(),
                     unknown: None,
                 },
             }],
@@ -461,7 +462,7 @@ decode_instruction()
             },
             primary_witness_locations: None,
             unknown_witness: None,
-            incomplete_reason: None,
+            conditions: Vec::new(),
             generic_item: None,
         };
         let mk_diag = |func: &str| ExprReportEntry {
@@ -572,7 +573,7 @@ decode_instruction()
                     primary_witness: None,
                     primary_witness_locations: None,
                     unknown_witness: None,
-                    incomplete_reason: None,
+                    conditions: Vec::new(),
                     generic_item: None,
                 }],
                 instances: Vec::new(),
@@ -654,7 +655,7 @@ decode_instruction()
             primary_witness: None,
             primary_witness_locations: None,
             unknown_witness: None,
-            incomplete_reason: None,
+            conditions: Vec::new(),
             generic_item: None,
         };
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
@@ -817,7 +818,7 @@ decode_instruction()
             primary_witness: None,
             primary_witness_locations: None,
             unknown_witness: None,
-            incomplete_reason: None,
+            conditions: Vec::new(),
             generic_item: None,
         };
         let mk_crate = |package: &str, target_kind, is_bin, function| CrateReport {

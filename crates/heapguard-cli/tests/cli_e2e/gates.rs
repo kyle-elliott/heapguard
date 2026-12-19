@@ -6,8 +6,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// kyle-elliott/heapguard#3: `--assert-alloc-free` must not pass a generic function whose trait-method
-/// call through a type parameter may allocate; its allocating instance must show the impl.
+/// kyle-elliott/heapguard#3, #89: `--assert-alloc-free` must not pass a generic function one of
+/// whose instances allocates through its condition, the trait-method call through a type
+/// parameter; its allocating instance must show the impl.
 /// kyle-elliott/heapguard#24: an incomplete function names the call that makes it incomplete, also
 /// when its primary witness is a known allocation.
 #[test]
@@ -24,7 +25,7 @@ fn cli_generic_trait_parameter_call_is_not_allocation_free() {
         root.join("src/lib.rs"),
         r"pub trait Source { fn size(&self) -> usize; }
 
-/// Any implementation may allocate, so this is not provably allocation-free.
+/// Allocation-free if `<S as Source>::size` is.
 pub fn generic_size<S: Source>(source: &S) -> usize { source.size() }
 
 pub struct Heap;
@@ -59,12 +60,14 @@ pub fn calls_boxed_dyn_size(source: &dyn Source) -> usize {
     let generic = check("generic_size");
     assert!(
         !generic.status.success(),
-        "generic_size calls `S::size`, which may allocate: it must fail --assert-alloc-free"
+        "generic_size::<Heap> allocates through `S::size`: it must fail --assert-alloc-free"
     );
     let generic_stderr = String::from_utf8_lossy(&generic.stderr);
     assert!(
-        generic_stderr.contains("trait method of a type parameter"),
-        "expected the unresolved type-parameter call in the witness, got:\n{generic_stderr}"
+        generic_stderr.contains(
+            "it is allocation-free if `<S as Source>::size` is, and 1 of its 2 analyzed instances"
+        ) && generic_stderr.contains("generic_repro::generic_size::<Heap>"),
+        "expected the condition of the body and its allocating instance, got:\n{generic_stderr}"
     );
 
     let heap = check("heap_size");

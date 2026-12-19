@@ -1,15 +1,3 @@
-warning: Unknown · trait method of a type parameter
-  --> $DIR/deep_chains_and_polymorphic_recursion.rs:15:9
-   |
-LL |         self.0.walk()
-   |         ^^^^^^^^^^^^^
-   |
-   = note: allocation witness:
-           <N<T> as Walk>::walk()
-             └─ <T as Walk>::walk (trait method of a type parameter)
-   = note: condition: trait method of a type parameter
-   = note: `#[warn(heap_unknown_effect)]` on by default
-
 warning: Transitive allocation · 2 call edges
   --> $DIR/deep_chains_and_polymorphic_recursion.rs:22:9
    |
@@ -108,6 +96,7 @@ LL |     grow(1u8, depth)
                                                                                                                                                                    └─ grow::<((((((((((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),),),),),),),),)>()
                                                                                                                                                                         └─ grow::<(((((((((((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),)>()
    = note: condition: polymorphic recursion limit reached
+   = note: `#[warn(heap_unknown_effect)]` on by default
 
-warning: 4 warnings emitted
+warning: 3 warnings emitted
 
