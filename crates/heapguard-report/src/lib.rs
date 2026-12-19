@@ -8,12 +8,13 @@ mod diff;
 mod json;
 mod report;
 mod sarif;
+mod self_check;
 mod summary;
 
 #[doc(inline)]
 pub use config::{
     CONFIG_PATH_ENV, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_FN_TARGETS, DiagnosticFilter,
-    LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION,
+    LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION, SELF_CHECK_ENV,
 };
 #[doc(inline)]
 pub use crate_id::{CrateId, TargetKind};
@@ -35,6 +36,8 @@ pub use report::{
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
+#[doc(inline)]
+pub use self_check::{SelfCheck, SelfCheckReport};
 #[doc(inline)]
 pub use summary::{
     Hotspot, hotspots, render_effect_card, render_hotspots, render_workspace_summary,

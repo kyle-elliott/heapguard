@@ -14,8 +14,8 @@ use crate::runtime::{RuntimeEnv, discover_runtime, target_spec_name};
 use anyhow::{Context, Result, bail};
 use cargo_metadata::{Metadata, MetadataCommand};
 use heapguard_report::{
-    CONFIG_PATH_ENV, CrateReport, CrateSummaryCache, DiagnosticFilter, LEGACY_ENV_VARS,
-    LintRunConfig, TargetKind, WorkspaceChaIndex, WorkspaceReport,
+    CONFIG_PATH_ENV, CrateReport, CrateSummaryCache, DiagnosticFilter, LintRunConfig, TargetKind,
+    WorkspaceChaIndex, WorkspaceReport,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::env;
@@ -23,7 +23,7 @@ use std::fs;
 use std::io::{self, BufReader};
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 
 /// The rounds of closed-world Pass 2 at most, each a `cargo check` of the affected packages with
@@ -349,9 +349,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         packages,
         output,
     } = *pass;
-    // The toolchain's own cargo and rustc: a version-manager shim (mise, proxies with a pinned
-    // `RUSTUP_TOOLCHAIN`) would otherwise compile with another toolchain the lint cannot load into.
-    let mut cmd = Command::new(rt.toolchain_bin.join("cargo"));
+    let mut cmd = rt.cargo_with_lint()?;
     cmd.arg("check");
     if let Some(mp) = &common.manifest_path {
         cmd.arg("--manifest-path").arg(mp);
@@ -417,26 +415,6 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     driver_rustflags.push(' ');
     driver_rustflags.push_str(CAP_LINTS_WARN);
 
-    // The driver links to the toolchain's `rustc_driver` library: Windows finds it on `PATH` (the
-    // toolchain's `bin`), Linux and macOS on the dynamic library path (the toolchain's `lib`).
-    let prepend = |var: &str, dir: PathBuf| -> Result<std::ffi::OsString> {
-        let cur = env::var_os(var).unwrap_or_default();
-        Ok(env::join_paths(
-            std::iter::once(dir).chain(env::split_paths(&cur)),
-        )?)
-    };
-    cmd.env("PATH", prepend("PATH", rt.toolchain_bin.clone())?);
-    let dylib_var = match env::consts::OS {
-        "windows" => None,
-        "macos" => Some("DYLD_LIBRARY_PATH"),
-        _ => Some("LD_LIBRARY_PATH"),
-    };
-    if let (Some(var), Some(toolchain)) = (dylib_var, rt.toolchain_bin.parent()) {
-        cmd.env(var, prepend(var, toolchain.join("lib"))?);
-    }
-
-    let dylint_libs = serde_json::to_string(&[rt.lint_lib_path.to_string_lossy().as_ref()])?;
-
     let run_config = LintRunConfig {
         max_call_depth: common.resolved_max_depth(),
         max_fn_targets: common.resolved_max_fn_targets(),
@@ -456,18 +434,8 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     let run_config_path = run_dir.join("run_config.json");
     run_config.save_json(&run_config_path)?;
 
-    // An empty `RUSTC_WRAPPER` overrides a configured `build.rustc-wrapper`: a caching wrapper
-    // (sccache) would replay cached outputs without running the lint and writing its reports.
-    cmd.env("RUSTC", rt.toolchain_bin.join("rustc"))
-        .env("RUSTC_WRAPPER", "")
-        .env("RUSTUP_TOOLCHAIN", &rt.toolchain)
-        .env("DYLINT_LIBS", dylint_libs)
-        .env("DYLINT_RUSTFLAGS", driver_rustflags.trim_start())
-        .env("RUSTC_WORKSPACE_WRAPPER", &rt.driver_path)
+    cmd.env("DYLINT_RUSTFLAGS", driver_rustflags.trim_start())
         .env(CONFIG_PATH_ENV, &run_config_path);
-    for var in LEGACY_ENV_VARS {
-        cmd.env_remove(var);
-    }
     if !rustflags.trim().is_empty() {
         cmd.env("RUSTFLAGS", rustflags.trim());
     }

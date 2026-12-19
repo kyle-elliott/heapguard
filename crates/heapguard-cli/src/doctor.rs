@@ -1,18 +1,45 @@
 //! `cargo heapguard doctor`: resolves the toolchain, the lint library and the Dylint driver as an
-//! analysis does ([`crate::runtime`]), and the standard library of a `--target`, and reports each
-//! part, the failed ones too.
+//! analysis does ([`crate::runtime`]), and the standard library of a `--target`, runs the
+//! self-check of the lint on a generated crate when they resolve, and reports each part, the failed
+//! ones too.
 
 use crate::VERSION;
 use crate::args::DoctorArgs;
 use crate::runtime::{
-    ToolchainSource, find_driver, find_lint_library, find_target_std, requested_toolchain,
-    resolve_toolchain,
+    RuntimeEnv, ToolchainSource, find_driver, find_lint_library, find_target_std,
+    requested_toolchain, resolve_toolchain,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use heapguard_report::{CONFIG_PATH_ENV, SELF_CHECK_ENV, SelfCheck, SelfCheckReport};
 use serde::Serialize;
 use std::fmt::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+/// The manifest of the crate that the self-check compiles, a workspace of its own.
+const SELF_CHECK_MANIFEST: &str = "[package]
+name = \"heapguard_self_check\"
+version = \"0.0.0\"
+edition = \"2024\"
+
+[lib]
+path = \"lib.rs\"
+
+[workspace]
+";
+
+/// The source of the crate that the self-check compiles: it loads `std` and `proc_macro`, whose
+/// items the rules of HeapGuard name.
+const SELF_CHECK_LIB: &str =
+    "//! The crate that `cargo heapguard doctor` runs the self-check of the lint on.
+
+extern crate proc_macro;
+";
+
+/// The last lines of the error output of a failed `cargo check` of the self-check that its error
+/// shows: the compiler's error, without the whole build log.
+const SELF_CHECK_ERROR_LINES: usize = 20;
 
 /// The parts that an analysis runs with, as `doctor` reports them.
 #[derive(Debug, Serialize)]
@@ -30,6 +57,85 @@ struct DoctorReport {
     /// The standard library of `--target`, when `doctor` gets one.
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<TargetCheck>,
+    /// The self-check of the lint on a generated crate, when the parts resolve.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    self_check: Option<SelfCheckRun>,
+}
+
+/// The self-check of [`DoctorReport`]: the lint verifies the rules of HeapGuard that depend on the
+/// toolchain on the crates that a generated crate loads, for `--target` when it names a target
+/// whose standard library is installed, else for the host.
+#[derive(Debug, Serialize)]
+struct SelfCheckRun {
+    /// Each check, with the number of items that it covered and its problems.
+    checks: Vec<SelfCheck>,
+    /// Why the self-check did not run.
+    error: Option<String>,
+}
+
+impl SelfCheckRun {
+    /// Runs the self-check with the parts of `rt`, for `target` or the host.
+    fn run(rt: &RuntimeEnv, target: Option<&str>) -> Self {
+        match run_self_check(rt, target) {
+            Ok(report) => Self {
+                checks: report.checks,
+                error: None,
+            },
+            Err(err) => Self {
+                checks: Vec::new(),
+                error: Some(format!("{err:#}")),
+            },
+        }
+    }
+
+    /// The self-check ran and found no problem.
+    fn passed(&self) -> bool {
+        self.error.is_none() && self.checks.iter().all(|check| check.problems.is_empty())
+    }
+}
+
+/// Compiles a generated crate with the lint in its self-check mode ([`SELF_CHECK_ENV`]), for
+/// `target` or the host, and reads the report that the lint writes.
+fn run_self_check(rt: &RuntimeEnv, target: Option<&str>) -> Result<SelfCheckReport> {
+    let dir = tempfile::Builder::new()
+        .prefix("heapguard-doctor-")
+        .tempdir()
+        .context("failed to create the directory of the self-check crate")?;
+    let root = dir.path();
+    let manifest = root.join("Cargo.toml");
+    fs::write(&manifest, SELF_CHECK_MANIFEST).context("failed to write the self-check crate")?;
+    fs::write(root.join("lib.rs"), SELF_CHECK_LIB)
+        .context("failed to write the self-check crate")?;
+    let report_path = root.join("self-check.json");
+    let target_dir = root.join("target");
+    // A configured `build.build-dir` would keep the build outside the directory of the crate.
+    let build_dir = toml::Value::String(target_dir.to_string_lossy().into_owned());
+    let mut cmd = rt.cargo_with_lint()?;
+    cmd.args(["check", "--quiet", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .arg("--config")
+        .arg(format!("build.build-dir={build_dir}"))
+        .current_dir(root)
+        .env(SELF_CHECK_ENV, &report_path)
+        .env_remove(CONFIG_PATH_ENV);
+    if let Some(target) = target {
+        cmd.args(["--target", target]);
+    }
+    let out = cmd
+        .output()
+        .context("failed to run `cargo check` of the self-check crate")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
+        bail!(
+            "`cargo check` of the self-check crate failed with exit code {:?}:\n{}",
+            out.status.code(),
+            lines[lines.len().saturating_sub(SELF_CHECK_ERROR_LINES)..].join("\n")
+        );
+    }
+    SelfCheckReport::load_json(&report_path).context("the lint wrote no self-check")
 }
 
 /// The target of [`DoctorReport`].
@@ -106,6 +212,10 @@ impl DoctorReport {
                 },
             }
         });
+        let bin = resolved
+            .as_ref()
+            .ok()
+            .map(|toolchain| toolchain.bin.clone());
         let toolchain = match resolved {
             Ok(toolchain) => ToolchainCheck {
                 name: toolchain.name,
@@ -122,16 +232,36 @@ impl DoctorReport {
         };
         let lint_library = PartCheck::of(find_lint_library(&toolchain.name));
         let driver = PartCheck::of(find_driver(&toolchain.name));
+        let self_check = match (bin, &lint_library.path, &driver.path) {
+            (Some(toolchain_bin), Some(lint_lib_path), Some(driver_path))
+                if target.as_ref().is_none_or(|t| t.error.is_none()) =>
+            {
+                let rt = RuntimeEnv {
+                    toolchain: toolchain.name.clone(),
+                    toolchain_bin,
+                    driver_path: driver_path.clone(),
+                    lint_lib_path: lint_lib_path.clone(),
+                };
+                let installed = target
+                    .as_ref()
+                    .filter(|t| t.std.is_some())
+                    .map(|t| t.name.as_str());
+                Some(SelfCheckRun::run(&rt, installed))
+            }
+            _ => None,
+        };
         Self {
             ok: toolchain.error.is_none()
                 && lint_library.error.is_none()
                 && driver.error.is_none()
-                && target.as_ref().is_none_or(|t| t.error.is_none()),
+                && target.as_ref().is_none_or(|t| t.error.is_none())
+                && self_check.as_ref().is_some_and(SelfCheckRun::passed),
             version: VERSION,
             toolchain,
             lint_library,
             driver,
             target,
+            self_check,
         }
     }
 
@@ -168,6 +298,17 @@ impl DoctorReport {
             let _ = writeln!(out, "target:       {}", target.name);
             let _ = writeln!(out, "target std:   {std}");
         }
+        if let Some(run) = &self.self_check {
+            for check in &run.checks {
+                let _ = writeln!(
+                    out,
+                    "self-check:   {}: {} items, {} problems",
+                    check.name,
+                    check.checked,
+                    check.problems.len()
+                );
+            }
+        }
         if self.ok {
             let _ = writeln!(out, "ok");
         }
@@ -182,6 +323,16 @@ impl DoctorReport {
         ] {
             if let Some(error) = error {
                 let _ = writeln!(out, "FAILED {part}: {error}");
+            }
+        }
+        if let Some(run) = &self.self_check {
+            if let Some(error) = &run.error {
+                let _ = writeln!(out, "FAILED self-check: {error}");
+            }
+            for check in &run.checks {
+                for problem in &check.problems {
+                    let _ = writeln!(out, "FAILED self-check: {}: {problem}", check.name);
+                }
             }
         }
         out

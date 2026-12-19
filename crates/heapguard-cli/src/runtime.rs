@@ -2,6 +2,7 @@
 
 use crate::args::CommonArgs;
 use anyhow::{Context, Result, anyhow, bail};
+use heapguard_report::LEGACY_ENV_VARS;
 use serde::Serialize;
 use std::env;
 use std::fs;
@@ -21,6 +22,47 @@ pub(crate) struct RuntimeEnv {
     pub(crate) driver_path: PathBuf,
     /// The lint library.
     pub(crate) lint_lib_path: PathBuf,
+}
+
+impl RuntimeEnv {
+    /// The `cargo` of the toolchain, with the environment that runs the lint library in the Dylint
+    /// driver for each crate that it compiles. The toolchain's own cargo and rustc: a
+    /// version-manager shim (mise, proxies with a pinned `RUSTUP_TOOLCHAIN`) would otherwise
+    /// compile with another toolchain the lint cannot load into. The legacy `HEAPGUARD_*`
+    /// variables are cleared, so ambient ones cannot leak into the run.
+    pub(crate) fn cargo_with_lint(&self) -> Result<Command> {
+        let mut cmd = Command::new(self.toolchain_bin.join("cargo"));
+        // The driver links to the toolchain's `rustc_driver` library: Windows finds it on `PATH`
+        // (the toolchain's `bin`), Linux and macOS on the dynamic library path (the toolchain's
+        // `lib`).
+        let prepend = |var: &str, dir: PathBuf| -> Result<std::ffi::OsString> {
+            let cur = env::var_os(var).unwrap_or_default();
+            Ok(env::join_paths(
+                std::iter::once(dir).chain(env::split_paths(&cur)),
+            )?)
+        };
+        cmd.env("PATH", prepend("PATH", self.toolchain_bin.clone())?);
+        let dylib_var = match env::consts::OS {
+            "windows" => None,
+            "macos" => Some("DYLD_LIBRARY_PATH"),
+            _ => Some("LD_LIBRARY_PATH"),
+        };
+        if let (Some(var), Some(toolchain)) = (dylib_var, self.toolchain_bin.parent()) {
+            cmd.env(var, prepend(var, toolchain.join("lib"))?);
+        }
+        let dylint_libs = serde_json::to_string(&[self.lint_lib_path.to_string_lossy().as_ref()])?;
+        // An empty `RUSTC_WRAPPER` overrides a configured `build.rustc-wrapper`: a caching wrapper
+        // (sccache) would replay cached outputs without running the lint and writing its reports.
+        cmd.env("RUSTC", self.toolchain_bin.join("rustc"))
+            .env("RUSTC_WRAPPER", "")
+            .env("RUSTUP_TOOLCHAIN", &self.toolchain)
+            .env("DYLINT_LIBS", dylint_libs)
+            .env("RUSTC_WORKSPACE_WRAPPER", &self.driver_path);
+        for var in LEGACY_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        Ok(cmd)
+    }
 }
 
 fn lint_lib_prefix() -> String {

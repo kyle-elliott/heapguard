@@ -24,12 +24,16 @@ mod assume;
 mod cha;
 mod cold;
 mod extractor;
+mod identity;
 mod indirect;
 mod mir_lower;
 mod rustc_util;
+mod self_check;
 mod span;
 
 #[doc(inline)]
 pub use extractor::{CrateAnalysis, ExtractorConfig};
+#[doc(inline)]
+pub use self_check::self_check;
 #[doc(inline)]
 pub use span::{is_from_derive_macro, project_to_user_span, to_source_span};

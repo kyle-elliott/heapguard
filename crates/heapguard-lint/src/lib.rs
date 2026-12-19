@@ -22,7 +22,7 @@ use crate_id::{local_package, local_target_kind};
 use heapguard_analysis::{IncompleteReason, NodeId};
 use heapguard_report::{
     CrateId, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
-    ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, checks_through_instances,
+    ProjectedDiagnostic, ReportNodes, SELF_CHECK_ENV, WorkspaceChaIndex, checks_through_instances,
     holds_through_instances, project_site, select_diagnostic_sites,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, project_to_user_span};
@@ -156,6 +156,9 @@ struct HeapGuardPass {
     /// Cross-crate summary cache prepared in `check_crate` and written to its file in
     /// `check_crate_post`.
     summary_cache: Option<(PathBuf, CrateSummaryCache)>,
+    /// The file of the self-check of `cargo heapguard doctor` ([`SELF_CHECK_ENV`]), which the
+    /// pass runs in place of the analysis.
+    self_check: Option<PathBuf>,
 }
 
 impl HeapGuardPass {
@@ -170,6 +173,7 @@ impl HeapGuardPass {
             alloc_free_violations: Vec::new(),
             report: None,
             summary_cache: None,
+            self_check: std::env::var_os(SELF_CHECK_ENV).map(PathBuf::from),
         }
     }
 
@@ -210,6 +214,15 @@ impl Default for HeapGuardPass {
 impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
     fn check_crate(&mut self, cx: &LateContext<'tcx>) {
         let tcx = cx.tcx;
+        if let Some(path) = &self.self_check {
+            if let Err(err) = heapguard_rustc::self_check(tcx).save_json(path) {
+                tcx.dcx().warn(format!(
+                    "heapguard: failed to write the self-check: {}",
+                    error_chain(&err)
+                ));
+            }
+            return;
+        }
         let crate_sym = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
         let crate_name = crate_sym.as_str();
         // Skip Cargo `build.rs` scripts so workspace reports focus on target library/binary crates.

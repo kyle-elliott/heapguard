@@ -178,7 +178,7 @@ Install heapguard and audit the heap allocations of this repository with it.
 | `cargo heapguard summary` | Prints a table of allocation-free and allocating functions per crate |
 | `cargo heapguard hotspots` | Lists the functions with the most allocations (`--format json` for a JSON array) |
 | `cargo heapguard diff <before> <after>` | Compares two JSON reports |
-| `cargo heapguard doctor` | Checks the toolchain, the lint library and the driver of the install (`--target <triple>`: and the target's standard library) |
+| `cargo heapguard doctor` | Checks the toolchain, the lint library and the driver of the install (`--target <triple>`: and the target's standard library), and runs the self-check of the lint |
 
 `cargo heapguard <command> --help` lists the options of each.
 
