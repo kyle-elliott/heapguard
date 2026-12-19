@@ -39,7 +39,8 @@ use heapguard_report::{
     UnresolvedTraitMethod, WorkspaceChaIndex,
 };
 use in_place::InPlaceItems;
-use names::{InstanceKey, Names};
+use names::InstanceKey;
+pub(crate) use names::Names;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId, LocalDefId};

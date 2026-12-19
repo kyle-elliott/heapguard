@@ -4,6 +4,7 @@ use heapguard_analysis::{FunctionNode, LocalEffectFact};
 use heapguard_models::AbstractSize;
 use heapguard_report::CachedFunctionSummary;
 use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hir::CoroutineKind;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_middle::mir::{self, Body, Operand, Place};
@@ -11,9 +12,10 @@ use rustc_middle::ty::{
     self, AliasTyKind, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind,
     TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
 };
-use rustc_span::{Symbol, sym};
+use rustc_span::{FileName, RemapPathScopeComponents, Symbol, sym};
 use std::fmt::Write;
-use std::hash::Hasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 /// A crate of the compiler's sysroot whose items the analysis knows by their own crate: the
 /// standard library (`core`, `alloc`, `std`) and `proc_macro`.
@@ -152,7 +154,7 @@ pub(crate) fn is_concrete_monomorphic<'tcx, T: TypeVisitable<TyCtxt<'tcx>>>(valu
 /// count: the compiler prints its items without its name.
 #[derive(Debug, Default)]
 pub(crate) struct SharedCrates {
-    /// The stable crate id of each such crate.
+    /// The identity of each such crate ([`crate_identity`]).
     ids: FxHashMap<CrateNum, u64>,
     /// The name of each such crate with a trailing `::`, once.
     prefixes: Vec<String>,
@@ -169,13 +171,24 @@ impl SharedCrates {
         crates.sort_unstable();
         let mut shared = Self::default();
         for group in crates.chunk_by(|a, b| a.0 == b.0) {
-            if let [(name, _), _, ..] = group {
-                shared.prefixes.push(format!("{name}::"));
-                shared.ids.extend(
-                    group
-                        .iter()
-                        .map(|&(_, krate)| (krate, tcx.stable_crate_id(krate).as_u64())),
-                );
+            let [(name, _), _, ..] = group else {
+                continue;
+            };
+            shared.prefixes.push(format!("{name}::"));
+            let roots: Vec<PathBuf> = group
+                .iter()
+                .map(|&(_, krate)| root_file(tcx, krate))
+                .collect();
+            for (index, (&(_, krate), root)) in group.iter().zip(&roots).enumerate() {
+                let others = roots
+                    .iter()
+                    .enumerate()
+                    .filter(|&(other, _)| other != index)
+                    .map(|(_, other)| other.as_path());
+                let end = distinct_end(root, others);
+                shared
+                    .ids
+                    .insert(krate, crate_identity(tcx, krate, root, end));
             }
         }
         shared
@@ -189,24 +202,86 @@ impl SharedCrates {
     }
 }
 
-/// The hash of the monomorphic `args` of `def_id` that `name`, its printed path, does not tell
-/// apart (kyle-elliott/heapguard#14), and of the crates of the items of the path whose name
-/// another crate shares ([`SharedCrates`]), if any; `found` receives each closure-like type that
-/// the hash covers, in the order of the path. The compiler prints a local closure, coroutine or
-/// coroutine closure by its span alone, without the generic arguments of its parent, and a
-/// closure that a macro expands by the span in the macro: two instances whose arguments differ
-/// only in such types print alike. No hash of closure-like types for the path of a polymorphic
-/// instance: those keep sharing a node, whose calls through type parameters stay unknown, while
-/// each monomorphic instance gets one of its own. No hash for any other path: the hash leaves the
-/// key of a function that a path tells apart as it is.
+/// The path of the root source file of `krate` as its crate records it: absolute, after the
+/// remapping of its paths (`/rustc/<commit>/library/std/src/lib.rs` for the standard library).
+fn root_file(tcx: TyCtxt<'_>, krate: CrateNum) -> PathBuf {
+    match tcx
+        .sess
+        .source_map()
+        .span_to_filename(tcx.def_span(krate.as_def_id()))
+    {
+        FileName::Real(name) => name
+            .embeddable_name(RemapPathScopeComponents::DIAGNOSTICS)
+            .1
+            .to_path_buf(),
+        name => PathBuf::from(name.prefer_remapped_unconditionally().to_string()),
+    }
+}
+
+/// How many components at the end of the path `root` tell it apart from each of `others`, at
+/// least one: one more than it shares with any of them, or all of `root` when that is the end of
+/// another. `None` when one of `others` is `root`.
+fn distinct_end<'a>(root: &Path, mut others: impl Iterator<Item = &'a Path>) -> Option<usize> {
+    let len = root.components().count();
+    others.try_fold(1, |end, other| {
+        let common = root
+            .components()
+            .rev()
+            .zip(other.components().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        (common < len.max(other.components().count())).then(|| end.max(common + 1).min(len))
+    })
+}
+
+/// The identity of `krate` in a key: a hash of the last `end` components of `root`, its root
+/// source file, which tell it apart from the other crates that print alike
+/// (`hashbrown-0.14.5/src/lib.rs`, `foo1/src/lib.rs`). Neither the build of HeapGuard, the
+/// `-C metadata` of the crate nor the directory of the checkout changes it; a stable crate id
+/// would change with each (kyle-elliott/heapguard#71). Only a crate whose root file is that of
+/// another crate (`end` is `None`) falls back to its stable crate id.
+fn crate_identity(tcx: TyCtxt<'_>, krate: CrateNum, root: &Path, end: Option<usize>) -> u64 {
+    match end {
+        Some(end) => path_end_hash(root, end),
+        None => tcx.stable_crate_id(krate).as_u64(),
+    }
+}
+
+/// The hash of the last `end` components of the path `root`, the same on every host.
+fn path_end_hash(root: &Path, end: usize) -> u64 {
+    let mut hasher = FxHasher::default();
+    let components = root.components();
+    for component in components.clone().skip(components.count() - end) {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .as_ref()
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// What `name`, the printed path of `def_id` with `args`, leaves out of the identity of the
+/// instance: the hash of the identities of the crates of its items whose paths print like those
+/// of another crate ([`SharedCrates`]), if any; and in `found`, each closure-like type of the
+/// monomorphic `args` that the path prints alike for two types, in the order of the path, which
+/// the caller names by its path. The compiler prints a local closure, coroutine or coroutine
+/// closure by its span alone, without the generic arguments of its parent, and a closure that a
+/// macro expands by the span in the macro: two instances whose arguments differ only in such
+/// types print alike (kyle-elliott/heapguard#14). None for the path of a polymorphic instance:
+/// those keep sharing a node, whose calls through type parameters stay unknown, while each
+/// monomorphic instance gets one of its own. Neither for any other path: a path that tells its
+/// function apart stays the key as it is. The hash covers only what the code determines, so the
+/// same code gets the same keys under every build of HeapGuard and every `-C metadata`
+/// (kyle-elliott/heapguard#71).
 pub(crate) fn unprinted_identity<'tcx>(
     tcx: TyCtxt<'tcx>,
     shared: &SharedCrates,
     name: &str,
     def_id: DefId,
     args: GenericArgs<'tcx>,
-    found: Option<&mut Vec<Ty<'tcx>>>,
-) -> Option<u64> {
+    found: &mut Vec<Ty<'tcx>>,
+) -> Option<FxHasher> {
     let mut visitor = UnprintedIdentity::new(tcx, shared, name, args.has_param(), found)?;
     visitor.visit_def(def_id);
     // The path of a closure shows the arguments of its parent, which determine the others.
@@ -216,41 +291,24 @@ pub(crate) fn unprinted_identity<'tcx>(
         args.as_slice()
     };
     visitor.visit_args(printed);
-    visitor.hash()
+    visitor.hasher
 }
 
-/// Appends `#` and the hash of [`unprinted_identity`] to `name`, the printed path of `def_id`
-/// with `args`, when it has one.
-pub(crate) fn append_unprinted_identity<'tcx>(
+/// What `name`, which prints `ty`, leaves out of the identity of `ty`; see
+/// [`unprinted_identity`].
+pub(crate) fn unprinted_ty_identity<'tcx>(
     tcx: TyCtxt<'tcx>,
     shared: &SharedCrates,
-    name: &mut String,
-    def_id: DefId,
-    args: GenericArgs<'tcx>,
-) {
-    if let Some(hash) = unprinted_identity(tcx, shared, name, def_id, args, None) {
-        push_identity_hash(name, hash);
-    }
-}
-
-/// Appends `#` and a hash to `name`, which ends in the printed `ty`, when the printed `ty` does
-/// not tell it apart; see [`unprinted_identity`].
-pub(crate) fn append_unprinted_ty_identity<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    shared: &SharedCrates,
-    name: &mut String,
+    name: &str,
     ty: Ty<'tcx>,
-) {
-    let Some(mut visitor) = UnprintedIdentity::new(tcx, shared, name, ty.has_param(), None) else {
-        return;
-    };
+    found: &mut Vec<Ty<'tcx>>,
+) -> Option<FxHasher> {
+    let mut visitor = UnprintedIdentity::new(tcx, shared, name, ty.has_param(), found)?;
     ty.visit_with(&mut visitor);
-    if let Some(hash) = visitor.hash() {
-        push_identity_hash(name, hash);
-    }
+    visitor.hasher
 }
 
-/// Appends `#` and `hash`, a hash of [`unprinted_identity`], to `name`.
+/// Appends `#` and `hash`, a hash of what a path leaves out ([`unprinted_identity`]), to `name`.
 pub(crate) fn push_identity_hash(name: &mut String, hash: u64) {
     let _ = write!(name, "#{hash:016x}");
 }
@@ -258,14 +316,14 @@ pub(crate) fn push_identity_hash(name: &mut String, hash: u64) {
 /// The visitor of [`unprinted_identity`].
 struct UnprintedIdentity<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
-    /// Hashes the local closure-like types that the path prints alike.
+    /// Finds the local closure-like types that the path prints alike.
     closures: bool,
     /// The crates whose items the path prints alike, when it may name one.
     shared: Option<&'a SharedCrates>,
-    /// The hash of the types and crates found so far; `None` before the first.
+    /// The hash of the crates found so far; `None` before the first.
     hasher: Option<FxHasher>,
-    /// Receives each closure-like type found, when the caller names them.
-    found: Option<&'a mut Vec<Ty<'tcx>>>,
+    /// Receives each closure-like type found.
+    found: &'a mut Vec<Ty<'tcx>>,
 }
 
 impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for UnprintedIdentity<'_, 'tcx> {
@@ -295,17 +353,23 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for UnprintedIdentity<'_, 'tcx> {
                 ty.super_visit_with(self);
             }
             TyKind::Closure(did, args) => {
-                self.visit_closure_like(ty, did, args.as_closure().parent_args());
+                self.visit_closure_like(ty, did, args.as_closure().parent_args(), true);
             }
             TyKind::Coroutine(did, args) => {
-                self.visit_closure_like(ty, did, args.as_coroutine().parent_args());
+                // The compiler prints the body of an `async fn` by the path of the function.
+                let by_span = !self
+                    .tcx
+                    .coroutine_kind(did)
+                    .is_some_and(CoroutineKind::is_fn_like);
+                self.visit_closure_like(ty, did, args.as_coroutine().parent_args(), by_span);
             }
             TyKind::CoroutineClosure(did, args) => {
-                self.visit_closure_like(ty, did, args.as_coroutine_closure().parent_args());
+                let args = args.as_coroutine_closure();
+                self.visit_closure_like(ty, did, args.parent_args(), true);
             }
             // The arguments of a witness are those of the parent of its coroutine.
             TyKind::CoroutineWitness(did, args) => {
-                self.visit_closure_like(ty, did, args.as_slice());
+                self.visit_closure_like(ty, did, args.as_slice(), true);
             }
             _ => ty.super_visit_with(self),
         }
@@ -321,7 +385,7 @@ impl<'a, 'tcx> UnprintedIdentity<'a, 'tcx> {
         shared: &'a SharedCrates,
         name: &str,
         has_param: bool,
-        found: Option<&'a mut Vec<Ty<'tcx>>>,
+        found: &'a mut Vec<Ty<'tcx>>,
     ) -> Option<Self> {
         // Every closure-like type prints with `@`.
         let closures = !has_param && name.contains('@');
@@ -341,7 +405,7 @@ impl<'a, 'tcx> UnprintedIdentity<'a, 'tcx> {
         }
     }
 
-    /// Hashes the stable crate id of the crate of `did` when another crate shares its name.
+    /// Hashes the identity of the crate of `did` when its items print like those of another.
     fn visit_def(&mut self, did: DefId) {
         if let Some(&id) = self.shared.and_then(|shared| shared.ids.get(&did.krate)) {
             self.hasher.get_or_insert_default().write_u64(id);
@@ -349,25 +413,21 @@ impl<'a, 'tcx> UnprintedIdentity<'a, 'tcx> {
     }
 
     /// Visits the closure-like type `ty` of `did` with the arguments of its parent, which
-    /// determine its signature and captures. The compiler prints an upstream one with those
-    /// arguments, and a local one by its span alone.
+    /// determine its signature and captures. The compiler prints an upstream one, and the body
+    /// of an `async fn` (not `by_span`), with those arguments, and a local one by its span alone.
     fn visit_closure_like(
         &mut self,
         ty: Ty<'tcx>,
         did: DefId,
         parent_args: &[ty::GenericArg<'tcx>],
+        by_span: bool,
     ) {
         self.visit_def(did);
-        if !did.is_local() || !self.closures {
+        if !(by_span && did.is_local() && self.closures) {
             self.visit_args(parent_args);
         } else if self.span_prints_alike(did, parent_args) {
-            // The stable hash of the whole type covers the types inside it.
-            self.hasher
-                .get_or_insert_default()
-                .write_u128(self.tcx.type_id_hash(ty).as_u128());
-            if let Some(found) = self.found.as_deref_mut() {
-                found.push(ty);
-            }
+            // The caller names it by its path, which prints the arguments of its parent.
+            self.found.push(ty);
         }
     }
 
@@ -381,11 +441,6 @@ impl<'a, 'tcx> UnprintedIdentity<'a, 'tcx> {
         }
         let span = self.tcx.def_span(did);
         span.from_expansion() && span.desugaring_kind().is_none()
-    }
-
-    /// The hash of the types found, when any was found.
-    fn hash(&self) -> Option<u64> {
-        self.hasher.as_ref().map(FxHasher::finish)
     }
 }
 
@@ -639,5 +694,78 @@ pub(crate) fn apply_cached_summary(node: &mut FunctionNode, cached: &CachedFunct
             head_span,
             witness_tail,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{distinct_end, path_end_hash};
+    use rustc_hash::FxHasher;
+    use std::hash::Hasher;
+    use std::path::{Path, PathBuf};
+
+    /// The hashes in keys hold their values from one build of HeapGuard to the next, which
+    /// `diff` needs to pair the functions of two reports (kyle-elliott/heapguard#71): a newer
+    /// hasher that changed them would fail here instead of changing the keys silently.
+    #[test]
+    fn a_key_hash_keeps_its_value() {
+        let crate_hash = path_end_hash(Path::new("/home/a/foo-1.0.0/src/lib.rs"), 3);
+        let mut key_hash = FxHasher::default();
+        key_hash.write_u64(crate_hash);
+        assert_eq!(
+            (
+                format!("{crate_hash:016x}"),
+                format!("{:016x}", key_hash.finish())
+            ),
+            ("4eec3d405b383cad".to_owned(), "3a8a3b9885399235".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_root_file_tells_its_crate_apart() {
+        const REGISTRY: &str = "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f";
+        for (name, root, others, expected) in [
+            (
+                "two versions of crates.io: the directory of the package",
+                format!("{REGISTRY}/foo-1.0.0/src/lib.rs"),
+                vec![format!("{REGISTRY}/foo-2.0.0/src/lib.rs")],
+                Some("foo-1.0.0/src/lib.rs"),
+            ),
+            (
+                "one version in the standard library and on crates.io: their registries",
+                "/cargo/registry/25cdd57fae9f0462/hashbrown-0.17.1/src/lib.rs".to_owned(),
+                vec![format!("{REGISTRY}/hashbrown-0.17.1/src/lib.rs")],
+                Some("25cdd57fae9f0462/hashbrown-0.17.1/src/lib.rs"),
+            ),
+            (
+                "the most that another crate shares",
+                "/w/a/foo/src/lib.rs".to_owned(),
+                vec![
+                    "/w/b/foo/src/lib.rs".to_owned(),
+                    "/w/foo2/src/lib.rs".to_owned(),
+                ],
+                Some("a/foo/src/lib.rs"),
+            ),
+            (
+                "a root file at the end of another's: all of it",
+                "foo/src/lib.rs".to_owned(),
+                vec!["/w/foo/src/lib.rs".to_owned()],
+                Some("foo/src/lib.rs"),
+            ),
+            (
+                "the root file of another crate: none",
+                "/w/foo/src/lib.rs".to_owned(),
+                vec!["/w/foo/src/lib.rs".to_owned()],
+                None,
+            ),
+        ] {
+            let root = Path::new(&root);
+            let end = distinct_end(root, others.iter().map(Path::new));
+            let tail = end.map(|end| {
+                let skip = root.components().count() - end;
+                root.components().skip(skip).collect::<PathBuf>()
+            });
+            assert_eq!(tail.as_deref(), expected.map(Path::new), "case `{name}`");
+        }
     }
 }

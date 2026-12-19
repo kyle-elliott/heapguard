@@ -224,8 +224,10 @@ became allocation-free, lost their unknown effects (became complete) or lost sit
 (`improvements`). A function appears once, with the first kind of
 [`diff --format json`](../skills/heapguard/references/report-json.md#diff---format-json) that
 applies: a regression wins over an improvement. `--format json` writes them;
-`--fail-on-regression` exits with 1 when there is a regression. Produce both reports with one
-version of HeapGuard, or the diff mixes changes of the analysis into changes of the code.
+`--fail-on-regression` exits with 1 when there is a regression. It pairs the functions of the two
+reports by their `key`, which depends only on the code: a function keeps its key under another
+version of HeapGuard and another `-C metadata`. Produce both reports with one version of HeapGuard
+all the same, or the diff mixes changes of the analysis into changes of the code.
 
 ### SARIF
 
@@ -347,7 +349,10 @@ summarizes each function bottom-up over the strongly connected components of tha
 - **Crates that share a name**: two versions of one crate (`syn` 1 and 2), or a crate of
   crates.io and the one of the same name that the standard library uses (`hashbrown`), print their
   items by the same paths (`foo::make`). Each function keeps its own effects, and witnesses name it
-  by that path.
+  by that path. A `key` in the JSON report that names an item of such a crate
+  (`hold::<foo::Thing>`) ends in `#` and a hash of the end of the path of the crate's root file
+  that tells the crates apart (`foo-1.0.0/src/lib.rs`), so it does not change with the build of
+  HeapGuard, the `-C metadata` of the crate or the directory of the checkout.
 - **Diagnostics at the source**: macro calls like `format!()` and `vec![]` give one diagnostic at
   the macro invocation, and `#[derive(...)]` implementations are left out unless
   `--include-derives` asks for them. Panic and unwind cleanup paths are left out unless

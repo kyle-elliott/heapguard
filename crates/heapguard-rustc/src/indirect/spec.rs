@@ -5,10 +5,8 @@ use super::{
     CrateIndirectIndex, LocalIndirectFacts, ParamSpec, SpecContext, is_dyn_value_ty,
     operand_const_fns, operand_unsize_ty,
 };
-use crate::rustc_util::{
-    SharedCrates, append_unprinted_identity, append_unprinted_ty_identity, instantiate_ty,
-    is_formatter_adt, operand_plain_local,
-};
+use crate::extractor::Names;
+use crate::rustc_util::{instantiate_ty, is_formatter_adt, operand_plain_local};
 use rustc_hash::FxHashSet;
 use rustc_middle::mir::{self, Body, Operand};
 use rustc_middle::ty::{Instance, Ty, TyCtxt, TyKind, TypingEnv, Unnormalized};
@@ -127,10 +125,11 @@ fn maybe_push_param_spec<'tcx>(
 }
 
 /// Format a deterministic suffix for a `SpecContext` so specialized graph nodes have unique keys;
-/// `shared` holds the crates whose items print like those of another crate of the same name.
+/// `names` names the closures and crates that a printed path does not tell apart, as in the keys
+/// of instances.
 pub(crate) fn format_spec_suffix<'tcx>(
     tcx: TyCtxt<'tcx>,
-    shared: &SharedCrates,
+    names: &Names<'tcx>,
     spec_ctx: &[(usize, ParamSpec<'tcx>)],
 ) -> String {
     use std::fmt::Write;
@@ -145,22 +144,24 @@ pub(crate) fn format_spec_suffix<'tcx>(
         }
         match spec {
             ParamSpec::UnsizeConcrete(ty) => {
-                let _ = write!(out, "p{idx}=dyn:{ty}");
-                append_unprinted_ty_identity(tcx, shared, &mut out, *ty);
+                let _ = write!(out, "p{idx}=dyn:");
+                let from = out.len();
+                let _ = write!(out, "{ty}");
+                names.append_unprinted_ty(&mut out, from, *ty);
             }
             ParamSpec::ConstFns(fns) => {
                 // Every function, in one order: two sets that print alike share one node, and
                 // one set reached in two orders keeps one.
-                let mut names: Vec<String> = fns
+                let mut fn_names: Vec<String> = fns
                     .iter()
                     .map(|inst| {
                         let mut name = tcx.def_path_str_with_args(inst.def_id(), inst.args);
-                        append_unprinted_identity(tcx, shared, &mut name, inst.def_id(), inst.args);
+                        names.append_unprinted(&mut name, inst.def_id(), inst.args);
                         name
                     })
                     .collect();
-                names.sort_unstable();
-                let _ = write!(out, "p{idx}=fn:[{}]", names.join(","));
+                fn_names.sort_unstable();
+                let _ = write!(out, "p{idx}=fn:[{}]", fn_names.join(","));
             }
         }
     }
