@@ -9,6 +9,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+mod std_copies;
+
 /// Writes the library crate `name` at `version` to `dir`, with the manifest lines `tail` after its
 /// package and the source `lib`.
 fn write_lib(dir: &Path, name: &str, version: &str, tail: &str, lib: &str) {

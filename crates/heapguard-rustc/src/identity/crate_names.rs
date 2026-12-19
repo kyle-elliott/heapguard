@@ -1,6 +1,8 @@
 //! The label that starts the canonical path of an item of a loaded crate: the crate's name, told
-//! apart from another loaded crate of the same name by the end of its root file (`foo@foo1`), and
-//! from an item at the root of the analyzed crate by a leading `::` (`::dep`).
+//! apart from another loaded crate of the same name by the end of its root file (`foo@foo1`) or,
+//! for a dependency of the standard library that the analyzed crate cannot name, by `@std`
+//! (`hashbrown@std`), and from an item at the root of the analyzed crate by a leading `::`
+//! (`::dep`).
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::ItemKind;
@@ -9,6 +11,11 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::{FileName, RemapPathScopeComponents, Symbol, sym};
 use smallvec::SmallVec;
 use std::path::{Component, Path, PathBuf};
+
+/// The crates of the standard library. A crate that the analyzed crate reaches only through them
+/// is one of their own dependencies (`hashbrown`, `libc`, `gimli` of `std`), which no path of the
+/// analyzed crate names.
+const STANDARD_LIBRARY: [Symbol; 5] = [sym::std, sym::core, sym::alloc, sym::proc_macro, sym::test];
 
 /// The label of each loaded crate, and the loaded crates of each name.
 pub(crate) struct CrateNames {
@@ -35,22 +42,17 @@ impl CrateNames {
         let mut labels = FxHashMap::default();
         for (&name, crates) in &by_name {
             let lead = if shadowed.contains(&name) { "::" } else { "" };
+            let start = format!("{lead}{name}");
             if let [krate] = crates[..] {
-                labels.insert(krate, format!("{lead}{name}").into_boxed_str());
+                labels.insert(krate, start.into_boxed_str());
                 continue;
             }
-            let roots: Vec<PathBuf> = crates.iter().map(|&krate| root_file(tcx, krate)).collect();
-            let shared = shared_end(&roots);
-            for (index, (&krate, root)) in crates.iter().zip(&roots).enumerate() {
-                let others = roots
-                    .iter()
-                    .enumerate()
-                    .filter(|&(other, _)| other != index)
-                    .map(|(_, other)| other.as_path());
-                let distinct = distinguisher(root, others, shared)
-                    .unwrap_or_else(|| format!("{:016x}", tcx.stable_crate_id(krate).as_u64()));
-                labels.insert(krate, format!("{lead}{name}@{distinct}").into_boxed_str());
-            }
+            let (internal, own): (SmallVec<[CrateNum; 2]>, SmallVec<[CrateNum; 2]>) = crates
+                .iter()
+                .copied()
+                .partition(|&krate| only_through_standard_library(tcx, krate));
+            insert_labels(tcx, &mut labels, &start, &own, false);
+            insert_labels(tcx, &mut labels, &start, &internal, true);
         }
         let std_label = if shadowed.contains(&sym::std) {
             "::std"
@@ -70,8 +72,9 @@ impl CrateNames {
         self.std_label
     }
 
-    /// The label of `krate`: `name`, `name@dis`, `::name` or `::name@dis`; `None` for the local
-    /// crate, whose paths start without one.
+    /// The label of `krate`: `name`, `name@dis`, `::name` or `::name@dis` (`dis` is `std` or
+    /// starts with `std/` for a dependency of the standard library); `None` for the local crate,
+    /// whose paths start without one.
     pub(crate) fn label(&self, krate: CrateNum) -> Option<&str> {
         self.labels.get(&krate).map(AsRef::as_ref)
     }
@@ -80,6 +83,62 @@ impl CrateNames {
     pub(crate) fn named(&self, name: Symbol) -> &[CrateNum] {
         self.by_name.get(&name).map_or(&[], |crates| &crates[..])
     }
+}
+
+/// Inserts into `labels` the label of each crate of `crates`, which share their name with another
+/// loaded crate and start their labels with `start` (`name` or `::name`). The dependencies of the
+/// standard library (`internal`) are `start@std`, or `start@std/dis` where several; the others
+/// `start` where one, else `start@dis` (`foo@foo1`), whatever copies of the standard library
+/// share their name. `dis` tells the crates of `crates` alone apart, by the ends of their root
+/// files ([`distinguisher`]), else by their stable crate ids.
+fn insert_labels(
+    tcx: TyCtxt<'_>,
+    labels: &mut FxHashMap<CrateNum, Box<str>>,
+    start: &str,
+    crates: &[CrateNum],
+    internal: bool,
+) {
+    let mark = if internal { "@std" } else { "" };
+    if let [krate] = *crates {
+        labels.insert(krate, format!("{start}{mark}").into_boxed_str());
+        return;
+    }
+    let separator = if internal { '/' } else { '@' };
+    let roots: Vec<PathBuf> = crates.iter().map(|&krate| root_file(tcx, krate)).collect();
+    let shared = shared_end(&roots);
+    for (index, (&krate, root)) in crates.iter().zip(&roots).enumerate() {
+        let others = roots
+            .iter()
+            .enumerate()
+            .filter(|&(other, _)| other != index)
+            .map(|(_, other)| other.as_path());
+        let distinct = distinguisher(root, others, shared)
+            .unwrap_or_else(|| format!("{:016x}", tcx.stable_crate_id(krate).as_u64()));
+        labels.insert(
+            krate,
+            format!("{start}{mark}{separator}{distinct}").into_boxed_str(),
+        );
+    }
+}
+
+/// Whether the analyzed crate reaches `krate` only through a crate of [`STANDARD_LIBRARY`]. For
+/// each loaded crate rustc keeps one chain of dependents up to a crate that the analyzed crate
+/// names (`extern_crate`), a crate it names itself before any other: `krate` is a dependency of
+/// the standard library when that chain passes through one of its crates. The chain of a crate
+/// that the analyzed crate or one of its dependencies names never does, as the standard library
+/// depends on none of their crates. A crate without a chain, which the compiler injects, counts
+/// as reached otherwise.
+fn only_through_standard_library(tcx: TyCtxt<'_>, krate: CrateNum) -> bool {
+    let mut current = krate;
+    while let Some(extern_crate) = tcx.extern_crate(current)
+        && !extern_crate.is_direct()
+    {
+        current = extern_crate.dependency_of;
+        if STANDARD_LIBRARY.contains(&tcx.crate_name(current)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The names of the items at the root of the local crate, which start the paths of its items: a
@@ -154,7 +213,7 @@ fn shared_end(roots: &[PathBuf]) -> usize {
 /// The text after `@` in the label of the crate with the root file `root` among the crates of its
 /// name with the root files `others`: the components of `root` that tell it apart
 /// ([`distinct_end`]) without the last `shared` ones, which all of them have, joined by `/`
-/// (`foo1`, `hashbrown-0.14.5`, `deps/hashbrown-0.15.2`). At least one component stays. `None`
+/// (`foo1`, `hashbrown-0.14.5`, `vendor/hashbrown-0.15.2`). At least one component stays. `None`
 /// when another crate has the same root file.
 fn distinguisher<'a>(
     root: &Path,
@@ -195,14 +254,14 @@ mod tests {
                 vec![Some("foo-1.0.0"), Some("foo-2.0.0")],
             ),
             (
-                "one version in the standard library and on crates.io, and another version",
+                "one version vendored and on crates.io, and another version",
                 vec![
-                    "/rust/deps/hashbrown-0.15.2/src/lib.rs".to_owned(),
+                    "/w/vendor/hashbrown-0.15.2/src/lib.rs".to_owned(),
                     format!("{REGISTRY}/hashbrown-0.15.2/src/lib.rs"),
                     format!("{REGISTRY}/hashbrown-0.14.5/src/lib.rs"),
                 ],
                 vec![
-                    Some("deps/hashbrown-0.15.2"),
+                    Some("vendor/hashbrown-0.15.2"),
                     Some("index.crates.io-1949cf8c6b5b557f/hashbrown-0.15.2"),
                     Some("hashbrown-0.14.5"),
                 ],

@@ -136,9 +136,15 @@ Keys, witnesses and diagnostics name functions and types by their canonical path
 - the items of `core` and `alloc` by their paths in `std` (`std::vec::Vec::<u8>::push`) in every
   crate, `#![no_std]` included, except where `std` names another item or none
   (`core::panicking::panic_fmt`, `core::fmt::rt::Argument::new_display`);
-- a crate that shares its name with another loaded crate by the end of the path of its root file
-  (`foo@foo1::Thing`, `hashbrown@hashbrown-0.15.2::HashMap`), and a crate named like an item at
-  the root of the analyzed crate with a leading `::` (`::dep::make` beside a `mod dep`);
+- a crate that shares its name with another loaded crate that the analyzed crate can name by the
+  end of the path of its root file (`foo@foo1::Thing`, `hashbrown@hashbrown-0.15.2::HashMap`);
+- a dependency of the standard library, which the analyzed crate reaches only through `std`,
+  `core`, `alloc`, `proc_macro` or `test` (`hashbrown`, `libc`, `gimli`), by `@std`
+  (`hashbrown@std::HashMap`) where another loaded crate has its name, else by its name alone; a
+  crate of that name that the analyzed crate can name has no label for it
+  (`hashbrown::HashMap` for one of crates.io, whatever its version);
+- a crate named like an item at the root of the analyzed crate with a leading `::`
+  (`::dep::make` beside a `mod dep`);
 - a method by its self type: `<Frame as Decode>::decode` of a trait impl, `Vec::<u8>::push` and
   `<[u64]>::sort` of an inherent one, `std::io::Read::read` for a trait method that no impl
   resolves; a closure by the path of its parent instance
@@ -423,21 +429,22 @@ summarizes each function bottom-up over the strongly connected components of tha
   workspace crates without `-Zalways-encode-mir`. The summary of a crate stands only for its own
   functions, not for those of another crate of the same name. A run rewrites the caches of its
   crates; they hold nothing that a later build of HeapGuard reads.
-- **Crates that share a name**: two versions of one crate (`syn` 1 and 2), or a crate of
-  crates.io and the one of the same name that the standard library uses (`hashbrown`), name their
-  items by their crate and the end of the path of its root file that tells the crates apart
+- **Crates that share a name**: two versions of one crate (`syn` 1 and 2) name their items by
+  their crate and the end of the path of its root file that tells the crates apart
   (`foo@foo1::make` for `foo1/src/lib.rs`), so a name does not change with the build of
-  HeapGuard, the `-C metadata` of the crate or the directory of the checkout. A dependency named
-  like an item at the root of the analyzed crate (`mod dep` beside the crate `dep`) names its items
-  with a leading `::` (`::dep::make`, `<::dep::Thing as Size>::size`), and a crate that
-  `extern crate other as name;` renames at the root by its own name. Each function keeps its own
-  effects, and the items of the analyzed crate keep their paths (`dep::make` of `mod dep`). Two
-  workspace members whose libraries or binaries have one name (`[lib] name = "shared"`), and the
-  library, binaries, examples, tests and benches of a package that share its name, each keep their
-  own report and summary cache. The tables name such a crate with its package or its kind
-  (`shared (a1)`, `p (bin)`, `p (lib test)`), a gate that names a function after the crate name
-  (`shared::first`) checks it in each crate of that name, and `--closed-world` closes a call over
-  the impls of each.
+  HeapGuard, the `-C metadata` of the crate or the directory of the checkout. The standard
+  library's own copy of a crate of crates.io (`hashbrown`, `libc`, `gimli`) names its items
+  `hashbrown@std::…`, and the crate of crates.io keeps its name, so its keys do not change with
+  its version. A dependency named like an item at the root of the analyzed crate (`mod dep`
+  beside the crate `dep`) names its items with a leading `::` (`::dep::make`,
+  `<::dep::Thing as Size>::size`), and a crate that `extern crate other as name;` renames at the
+  root by its own name. Each function keeps its own effects, and the items of the analyzed crate
+  keep their paths (`dep::make` of `mod dep`). Two workspace members whose libraries or binaries
+  have one name (`[lib] name = "shared"`), and the library, binaries, examples, tests and benches
+  of a package that share its name, each keep their own report and summary cache. The tables name
+  such a crate with its package or its kind (`shared (a1)`, `p (bin)`, `p (lib test)`), a gate
+  that names a function after the crate name (`shared::first`) checks it in each crate of that
+  name, and `--closed-world` closes a call over the impls of each.
 - **Diagnostics at the source**: macro calls like `format!()` and `vec![]` give one diagnostic at
   the macro invocation, and `#[derive(...)]` implementations are left out unless
   `--include-derives` asks for them. Panic and unwind cleanup paths are left out unless
