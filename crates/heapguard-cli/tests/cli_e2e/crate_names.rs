@@ -1,8 +1,9 @@
-//! Crates that share a name, such as two versions of a dependency: each keeps its own effects, the
-//! summary of a workspace member stands only for its own crate, and the keys that tell their
-//! functions apart depend only on the code.
+//! Crates that share a name, such as two versions of a dependency, and a module named like a
+//! dependency: each keeps its own effects, the summary of a workspace member stands only for its
+//! own crate, and the keys that tell their functions apart depend only on the code.
 
 use super::cli_bin;
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -206,6 +207,163 @@ fn cli_keys_stay_under_another_crate_metadata() {
         keys,
         "another `-C metadata` keeps the keys"
     );
+}
+
+/// kyle-elliott/heapguard#73: a module `dep` of `app` prints its `make` like the `make` of the
+/// dependency `dep`, and its `Thing` like the `Thing` of `dep`, so the `size` of the impls of a
+/// trait of `app` for both prints alike too. Each keeps its own effects in either order of the
+/// callers: those of the dependency allocate, those of the module do not, also as the second of
+/// two arguments of a generic function that prints alike whichever `Thing` comes first. The items
+/// of `app` keep the keys that 0.1.3 gives them; the `size` of the impl for the `Thing` of `dep`
+/// ends in a hash.
+#[test]
+fn cli_module_named_like_a_dependency_keeps_its_own_effects() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    write_lib(
+        &root.join("dep"),
+        "dep",
+        "0.1.0",
+        "",
+        "pub fn make() -> usize {\n    vec![1u8, 2, 3].len()\n}\n\npub struct Thing;\n",
+    );
+    write_lib(
+        &root.join("app"),
+        "app",
+        "0.1.0",
+        "[dependencies]\ndep = { path = \"../dep\" }",
+        "",
+    );
+    let items = "mod dep {\n    pub fn make() -> usize {\n        3\n    }\n\n    pub struct Thing;\n}\n\n\
+                 pub trait Size {\n    fn size(&self) -> usize;\n}\n\n\
+                 impl Size for self::dep::Thing {\n    fn size(&self) -> usize {\n        3\n    }\n}\n\n\
+                 impl Size for ::dep::Thing {\n    fn size(&self) -> usize {\n        \
+                 vec![1u8, 2, 3].len()\n    }\n}\n\n\
+                 fn second<A, B: Size>(_a: A, b: B) -> usize {\n    b.size()\n}\n";
+    let dep_callers = [
+        ("through_dep", "::dep::make()"),
+        ("size_dep", "::dep::Thing.size()"),
+        ("second_dep", "second(self::dep::Thing, ::dep::Thing)"),
+    ];
+    let local_callers = [
+        ("through_local", "self::dep::make()"),
+        ("size_local", "self::dep::Thing.size()"),
+        ("second_local", "second(::dep::Thing, self::dep::Thing)"),
+    ];
+    for (first, second) in [(dep_callers, local_callers), (local_callers, dep_callers)] {
+        let mut source = items.to_owned();
+        for (name, call) in first.into_iter().chain(second) {
+            write!(source, "\npub fn {name}() -> usize {{\n    {call}\n}}\n").unwrap();
+        }
+        fs::write(root.join("app/src/lib.rs"), source).unwrap();
+        let (functions, report) = app_allocation_free(&root.join("Cargo.toml"), "deep");
+        assert_eq!(
+            functions,
+            [
+                ("<dep::Thing as Size>::size".to_owned(), false),
+                ("<dep::Thing as Size>::size".to_owned(), true),
+                ("dep::make".to_owned(), true),
+                ("second::<A, B>".to_owned(), false),
+                ("second::<dep::Thing, dep::Thing>".to_owned(), false),
+                ("second::<dep::Thing, dep::Thing>".to_owned(), true),
+                ("second_dep".to_owned(), false),
+                ("second_local".to_owned(), true),
+                ("size_dep".to_owned(), false),
+                ("size_local".to_owned(), true),
+                ("through_dep".to_owned(), false),
+                ("through_local".to_owned(), true)
+            ],
+            "the callers through the crate `dep` allocate, `{}` first: {report}",
+            first[0].0
+        );
+        let mut keys: Vec<&str> = report["crates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|krate| krate["crate_name"] == "app")
+            .flat_map(|krate| krate["functions"].as_array().unwrap())
+            .map(|f| {
+                let key = f["key"].as_str().unwrap();
+                // The hash itself, without its value.
+                key.find('#').map_or(key, |hash| &key[..=hash])
+            })
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "<dep::Thing as Size>::size",
+                "<dep::Thing as Size>::size#",
+                "dep::make",
+                "second::<A, B>",
+                "second::<dep::Thing, dep::Thing>#",
+                "second::<dep::Thing, dep::Thing>#",
+                "second_dep",
+                "second_local",
+                "size_dep",
+                "size_local",
+                "through_dep",
+                "through_local"
+            ],
+            "only the items that name `Thing` of `dep` have a hash, `{}` first: {report}",
+            first[0].0
+        );
+    }
+}
+
+/// kyle-elliott/heapguard#73: a dependency that `extern crate other as helper;` renames at the
+/// root of `app` prints its `make` like the `make` in the function `helper` of `app`, and each
+/// keeps its own effects in either order of the functions: `make` of `other` allocates, that of
+/// `helper` does not.
+#[test]
+fn cli_crate_renamed_like_a_local_item_keeps_its_own_effects() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    write_lib(
+        &root.join("other"),
+        "other",
+        "0.1.0",
+        "",
+        "pub fn make() -> usize {\n    vec![1u8, 2, 3].len()\n}\n",
+    );
+    write_lib(
+        &root.join("app"),
+        "app",
+        "0.1.0",
+        "[dependencies]\nother = { path = \"../other\" }",
+        "",
+    );
+    let helper =
+        "pub fn helper() -> usize {\n    fn make() -> usize {\n        3\n    }\n    make()\n}\n";
+    let through_other = "pub fn through_other() -> usize {\n    helper::make()\n}\n";
+    for (first, second) in [(helper, through_other), (through_other, helper)] {
+        fs::write(
+            root.join("app/src/lib.rs"),
+            format!("extern crate other as helper;\n\n{first}\n{second}"),
+        )
+        .unwrap();
+        let (functions, report) = app_allocation_free(&root.join("Cargo.toml"), "deep");
+        assert_eq!(
+            functions,
+            [
+                ("helper".to_owned(), true),
+                ("helper::make".to_owned(), true),
+                ("through_other".to_owned(), false)
+            ],
+            "`through_other` allocates through `make` of `other`, `helper` first: {}: {report}",
+            first == helper
+        );
+    }
 }
 
 /// kyle-elliott/heapguard#66: the summary of the workspace member `foo` stands for its own `make`,

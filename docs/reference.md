@@ -348,11 +348,17 @@ summarizes each function bottom-up over the strongly connected components of tha
   not for those of another crate of the same name.
 - **Crates that share a name**: two versions of one crate (`syn` 1 and 2), or a crate of
   crates.io and the one of the same name that the standard library uses (`hashbrown`), print their
-  items by the same paths (`foo::make`). Each function keeps its own effects, and witnesses name it
-  by that path. A `key` in the JSON report that names an item of such a crate
+  items by the same paths (`foo::make`). So does an item at the root of the analyzed crate named
+  like one of its dependencies (`mod dep` beside the crate `dep`) for the items under it, and a
+  crate that `extern crate other as name;` renames at the root for its items. Each function keeps
+  its own effects, also a method of an impl for a type that prints like another
+  (`<dep::Thing as Size>::size`), and witnesses name it by that path. A `key` in the JSON report
+  that names an item of such a dependency by a path that starts with the shared name
   (`hold::<foo::Thing>`) ends in `#` and a hash of the end of the path of the crate's root file
   that tells the crates apart (`foo-1.0.0/src/lib.rs`), so it does not change with the build of
-  HeapGuard, the `-C metadata` of the crate or the directory of the checkout.
+  HeapGuard, the `-C metadata` of the crate or the directory of the checkout. The items of the
+  analyzed crate keep their keys (`dep::make` of `mod dep`), and so does an item that prints by
+  another path (`std::option::Option` of `core` beside a `mod core`).
 - **Diagnostics at the source**: macro calls like `format!()` and `vec![]` give one diagnostic at
   the macro invocation, and `#[derive(...)]` implementations are left out unless
   `--include-derives` asks for them. Panic and unwind cleanup paths are left out unless

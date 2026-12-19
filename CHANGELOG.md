@@ -10,6 +10,19 @@
   its crate's root file (`foo-1.0.0/src/lib.rs`) instead of the id that `-C metadata` gives the
   crate. So does the instance of an `async fn` body. Against a report of 0.1.3 or earlier, these
   keys differ once (#71).
+- Soundness: an item at the root of a crate named like one of its dependencies (`mod dep` beside
+  the crate `dep`) prints the items under it like those of the dependency (`dep::make`), and the
+  first one that the analysis reached stood for the other: a call of the allocating `make` of
+  `dep` could be reported allocation-free, depending on the order of the source. So did the
+  methods of the impls of a trait for the `Thing` of the module and that of `dep`
+  (`<dep::Thing as Size>::size`), and the items of a crate that `extern crate other as name;`
+  renames at the root of the crate beside those under a local item `name`. Each function now
+  keeps its own effects, and witnesses still name it by its path. Against a report of 0.1.3,
+  only the keys that name an item of such a dependency by a path that starts with the shared name
+  change, once: they end in `#` and a hash (`wrap::<dep::Thing>` for the `Thing` of `dep`,
+  `<dep::Thing as Size>::size` for its impl). The keys of the analyzed crate's own items stay
+  (`dep::make` of `mod dep`), and so do those that name the items of `core` by their paths in
+  `std` beside a `mod core` (#73).
 
 ## 0.1.3 (2026-12-19)
 
