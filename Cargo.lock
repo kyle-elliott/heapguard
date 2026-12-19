@@ -439,7 +439,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "heapguard-analysis"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cfglib",
  "heapguard-models",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "heapguard-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "cargo_metadata",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "heapguard-driver"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "dylint_driver",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "heapguard-models"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bitflags",
  "serde",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "heapguard-report"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "heapguard-analysis",
  "heapguard-models",
@@ -493,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "heapguard-rustc"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cfglib",
  "heapguard-analysis",
@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "heapguard_lint"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "dylint_linting",
  "dylint_testing",

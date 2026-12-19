@@ -1,15 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.4 (2026-12-19)
 
-- The `key` of a function in the JSON report no longer changes with the build of HeapGuard or the
-  `-C metadata` of a crate, so `diff` pairs the functions of reports of two HeapGuard versions:
-  the instance of a generic function over a closure of a generic function's instance
-  (`helper::<u8, {closure@each::<u8>::{closure#0}}>`) drops the hash that ended its key, and the
-  hash of a function of one of two crates that share a name comes from the end of the path of
-  its crate's root file (`foo-1.0.0/src/lib.rs`) instead of the id that `-C metadata` gives the
-  crate. So does the instance of an `async fn` body. Against a report of 0.1.3 or earlier, these
-  keys differ once (#71).
+A soundness fix for a module named like a dependency, one report for each crate of a workspace,
+report keys and `diff` that hold across HeapGuard versions, and the reviewed C library functions
+matched in any crate that declares them.
+
 - Soundness: an item at the root of a crate named like one of its dependencies (`mod dep` beside
   the crate `dep`) prints the items under it like those of the dependency (`dep::make`), and the
   first one that the analysis reached stood for the other: a call of the allocating `make` of
@@ -23,6 +19,14 @@
   `<dep::Thing as Size>::size` for its impl). The keys of the analyzed crate's own items stay
   (`dep::make` of `mod dep`), and so do those that name the items of `core` by their paths in
   `std` beside a `mod core` (#73).
+- The `key` of a function in the JSON report no longer changes with the build of HeapGuard or the
+  `-C metadata` of a crate, so `diff` pairs the functions of reports of two HeapGuard versions:
+  the instance of a generic function over a closure of a generic function's instance
+  (`helper::<u8, {closure@each::<u8>::{closure#0}}>`) drops the hash that ended its key, and the
+  hash of a function of one of two crates that share a name comes from the end of the path of
+  its crate's root file (`foo-1.0.0/src/lib.rs`) instead of the id that `-C metadata` gives the
+  crate. So does the instance of an `async fn` body. Against a report of 0.1.3 or earlier, these
+  keys differ once (#71).
 - Two workspace members whose libraries or binaries have one name (`[lib] name = "shared"`, a
   `[[bin]]` of one name) wrote the same report and summary cache: the one that finished last hid
   the other, whose functions went unreported and ungated while the run passed, and a crate that
