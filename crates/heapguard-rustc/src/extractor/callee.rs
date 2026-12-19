@@ -16,9 +16,11 @@ use crate::span::to_source_span;
 use heapguard_analysis::NodeId;
 use heapguard_models::{
     CallTypeContext, EffectSummary, ExtendedEffects, ModelLookup, TargetLibc,
-    classify_extended_effects, has_dependency_models, is_pure_foreign_function,
+    classify_extended_effects, has_dependency_models, is_pure_c_library_function,
+    is_pure_foreign_function,
 };
 use heapguard_report::CachedFunctionSummary;
+use rustc_abi::ExternAbi;
 use rustc_hir::def::DefKind;
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
 use rustc_middle::ty::{Instance, TyCtxt, TypeVisitableExt, TypingEnv};
@@ -53,7 +55,9 @@ pub(super) struct Callee<'tcx> {
 }
 
 impl Callee<'_> {
-    /// The link symbol of the function (`#[no_mangle]`, `#[export_name]`).
+    /// The link symbol of the function (`#[no_mangle]`, `#[export_name]`), or of a foreign
+    /// function, its `#[link_name]` or else its name: none for one that the compiler mangles
+    /// (`#[rustc_std_internal_symbol]`).
     fn link_symbol(&self) -> Option<&str> {
         self.attrs.symbol_name.as_ref().map(Symbol::as_str)
     }
@@ -155,12 +159,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 &callee.def_path,
                 Some(callee.instance.args),
             )
-            || (callee.is_foreign
-                && is_pure_foreign_function(
-                    self.tcx.crate_name(def_id.krate).as_str(),
-                    self.tcx.item_name(def_id).as_str(),
-                    target_libc(self.tcx),
-                )))
+            || (callee.is_foreign && is_pure_foreign(self.tcx, callee)))
         .then_some(Bodyless::Free)
     }
 
@@ -275,8 +274,29 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     }
 }
 
-/// The C library of the target, which decides whether the `libc` functions that use no heap are
-/// allocation-free ([`is_pure_foreign_function`]).
+/// Whether the foreign function of `callee` uses no heap: a function of `alloc`, `blake3` or
+/// `psm`, by its crate and name ([`is_pure_foreign_function`]), or a function of the C library,
+/// by the symbol that its declaration of the C ABI (`extern "C"`, `extern "system"`) links to,
+/// whichever crate declares it ([`is_pure_c_library_function`]). Two declarations of one symbol
+/// link to one function, as `errno` declares `__errno_location` as `errno_location`; a
+/// declaration of another ABI (`extern "Rust"`) is no function of the C library.
+fn is_pure_foreign(tcx: TyCtxt<'_>, callee: &Callee<'_>) -> bool {
+    let def_id = callee.instance.def_id();
+    is_pure_foreign_function(
+        tcx.crate_name(def_id.krate).as_str(),
+        tcx.item_name(def_id).as_str(),
+    ) || callee.link_symbol().is_some_and(|symbol| {
+        is_pure_c_library_function(symbol, target_libc(tcx))
+            && matches!(
+                tcx.fn_sig(def_id).skip_binder().abi(),
+                ExternAbi::C { .. } | ExternAbi::System { .. }
+            )
+    })
+}
+
+/// The C library of the target, which decides whether the functions of the C library that use no
+/// heap are allocation-free ([`is_pure_c_library_function`]). It is [`TargetLibc::Other`] on
+/// WebAssembly, where the symbol of a foreign function of an import module is not its name.
 fn target_libc(tcx: TyCtxt<'_>) -> TargetLibc {
     let target = &tcx.sess.target;
     if target.os == Os::Linux && matches!(target.env, Env::Gnu | Env::Musl) {

@@ -1,0 +1,27 @@
+warning: Unknown · FFI boundary
+  --> $DIR/foreign_link_names.rs:42:14
+   |
+LL |     unsafe { renamed::read(fd, (&raw mut byte).cast(), 1) };
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           read_renamed()
+             └─ renamed::read()
+                  └─ renamed::read (FFI)
+   = note: condition: FFI boundary
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Unknown · FFI boundary
+  --> $DIR/foreign_link_names.rs:48:14
+   |
+LL |     unsafe { rust_abi::getpid() }
+   |              ^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           process_id()
+             └─ rust_abi::getpid()
+                  └─ rust_abi::getpid (FFI)
+   = note: condition: FFI boundary
+
+warning: 2 warnings emitted
+
