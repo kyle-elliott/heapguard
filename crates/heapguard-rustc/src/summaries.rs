@@ -5,7 +5,7 @@
 
 use crate::rustc_util::is_sysroot_crate;
 use heapguard_analysis::InstanceId;
-use heapguard_report::{CachedFunctionSummary, CrateSummaryCache, RuleMatches};
+use heapguard_report::{CachedFunctionSummary, ContractViolation, CrateSummaryCache, RuleMatches};
 use rustc_hash::FxHashMap;
 use rustc_hir::def_id::CrateNum;
 use rustc_middle::ty::TyCtxt;
@@ -178,16 +178,32 @@ impl<'tcx> CrateSummaries<'tcx> {
     /// on, by the stable crate id of each analyzed crate, each crate once: a rule that changes the
     /// summary of a dependency changes the results of the crates that read it.
     pub(crate) fn dependency_rule_matches(&self) -> BTreeMap<u64, &[RuleMatches]> {
-        let mut matches = BTreeMap::new();
+        self.by_analyzed_crate(|cache| &cache.rule_matches)
+    }
+
+    /// The impls of trait methods with a contract that break it in the analyses that the
+    /// summaries read so far rest on, by the stable crate id of each analyzed crate, each crate
+    /// once.
+    pub(crate) fn dependency_contract_violations(&self) -> BTreeMap<u64, &[ContractViolation]> {
+        self.by_analyzed_crate(|cache| &cache.contract_violations)
+    }
+
+    /// The entries of `field` of the summaries read so far, by the stable crate id of each
+    /// analyzed crate, each crate once.
+    fn by_analyzed_crate<T>(
+        &self,
+        field: impl Fn(&CrateSummaryCache) -> &BTreeMap<u64, Vec<T>>,
+    ) -> BTreeMap<u64, &[T]> {
+        let mut entries = BTreeMap::new();
         for cache in self
             .crates
             .values()
             .filter_map(|slot| slot.summaries.get()?.as_ref())
         {
-            for (&crate_id, crate_matches) in &cache.rule_matches {
-                matches.entry(crate_id).or_insert(crate_matches.as_slice());
+            for (&crate_id, crate_entries) in field(cache) {
+                entries.entry(crate_id).or_insert(crate_entries.as_slice());
             }
         }
-        matches
+        entries
     }
 }

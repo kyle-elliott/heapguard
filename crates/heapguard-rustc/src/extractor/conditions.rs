@@ -14,7 +14,7 @@ use crate::identity::ids::{self, item_id};
 use crate::indirect::LocalIndirectFacts;
 use crate::rustc_util::fold_cached_conditions;
 use heapguard_analysis::{
-    CallTarget, Condition, ConditionKind, FrameName, NameId, NodeId, SourceSpan, WitnessFrame,
+    CallTarget, Condition, ConditionKind, NameId, NodeId, SourceSpan, WitnessFrame,
 };
 use heapguard_models::{ExtendedEffects, UnresolvedReason};
 use heapguard_report::{CachedCondition, CachedConditionSite, CachedFunctionSummary};
@@ -333,12 +333,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         at: &BodylessSite,
         flags: BodylessEdge,
     ) {
-        let callee_name = match target {
-            CallTarget::Unresolved(reason) => FrameName::Unresolved(name, reason),
-            CallTarget::Direct(_) | CallTarget::Indirect(_) | CallTarget::Condition(_) => {
-                FrameName::Fn(name)
-            }
-        };
+        let callee_name = target.frame(name);
         let edge_id = self.graph.add_edge(
             node,
             target,

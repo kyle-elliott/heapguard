@@ -39,15 +39,30 @@ impl<'tcx> LateLintPass<'tcx> for DependencyPass {
             package: &local_package(crate_name.as_str()),
             target_kind: TargetKind::Lib,
         };
+        let stable_crate_id = tcx.stable_crate_id(LOCAL_CRATE).as_u64();
         let exported = analysis.exported_names();
+        let exported = NameRenderer::new(&analysis.graph.names, &exported);
         let mut cache = CrateSummaryCache::from_analysis(
             id,
-            tcx.stable_crate_id(LOCAL_CRATE).as_u64(),
+            stable_crate_id,
             &analysis.graph,
             &analysis.result,
-            &NameRenderer::new(&analysis.graph.names, &exported),
+            &exported,
         );
+        // The crates that read the summaries report the violations of contracts of the crate, as
+        // no report of its own does: by its names of its own items, as its report would.
+        let own_violations: Vec<_> = analysis
+            .contract_violations(&analysis.renderer())
+            .into_iter()
+            .map(|breach| breach.violation)
+            .collect();
         cache.rule_matches = analysis.rule_matches_by_crate;
+        cache.contract_violations = analysis.dependency_contract_violations;
+        if !own_violations.is_empty() {
+            cache
+                .contract_violations
+                .insert(stable_crate_id, own_violations);
+        }
         if let Err(err) = cache.save_json(&path) {
             tcx.dcx().warn(format!(
                 "heapguard: failed to write the summaries of a dependency: {}",

@@ -11,10 +11,14 @@
 //! The rules are bucketed by the name of the item that they end in, so a callee is matched only
 //! against the rules of its own name, and its paths are printed only then. A function is named by
 //! its canonical path, by its definition path when that differs (an item that its crate
-//! re-exports elsewhere), and, as a method of a trait impl, by the path of the trait method
-//! (`std::io::Read::read`) and by its self type (`std::fs::File::read`, `&std::fs::File::read`).
+//! re-exports elsewhere), for an item of the analyzed crate by its public path as other crates
+//! name it (`tracing_core::Subscriber` in `tracing_core`, where it is
+//! `tracing_core::subscriber::Subscriber`), and, as a method of a trait impl, by the path of the
+//! trait method (`std::io::Read::read`) and by its self type (`std::fs::File::read`,
+//! `&std::fs::File::read`).
 
 use crate::identity::CanonicalPrinter;
+use heapguard_analysis::{CrateMark, write_resolved_marks};
 use heapguard_report::normalize_path_text;
 use rustc_hash::FxHashMap;
 use rustc_hir::def::DefKind;
@@ -162,9 +166,10 @@ impl<'a, 'tcx> CalleeNames<'a, 'tcx> {
     }
 
     /// The paths of the item without arguments: its canonical path, its definition path when that
-    /// differs, and for a method of a trait impl the path of the trait method and the paths by
-    /// the self type. A path of an item of the analyzed crate starts with the name of the crate,
-    /// so that a rule may name it as the other crates do (`two::arena_alloc`).
+    /// differs, for an item of the analyzed crate its public path when that differs, and for a
+    /// method of a trait impl the path of the trait method and the paths by the self type. A path
+    /// of an item of the analyzed crate starts with the name of the crate, so that a rule may name
+    /// it as the other crates do (`two::arena_alloc`).
     pub(crate) fn paths(&mut self) -> &[String] {
         let (tcx, printer, def_id) = (self.tcx, self.printer, self.callee.def_id);
         self.paths.get_or_insert_with(|| {
@@ -187,6 +192,12 @@ impl<'a, 'tcx> CalleeNames<'a, 'tcx> {
             let definition = print(def_id, &|out| printer.write_definition_path(def_id, out));
             if definition != paths[0] {
                 paths.push(definition);
+            }
+            if def_id.is_local() {
+                let public = public_path(printer, def_id);
+                if !paths.contains(&public) {
+                    paths.push(public);
+                }
             }
             if let Some(trait_method) = tcx.trait_item_of(def_id) {
                 paths.push(print(trait_method, &|out| {
@@ -221,6 +232,25 @@ impl<'a, 'tcx> CalleeNames<'a, 'tcx> {
             paths
         })
     }
+}
+
+/// The path of `def_id`, an item of the analyzed crate, as other crates name it: its public path
+/// after the name of the crate, without whitespace and generic arguments.
+fn public_path(printer: &CanonicalPrinter<'_>, def_id: DefId) -> String {
+    let marked = printer.exporting(|| {
+        let mut out = String::new();
+        printer.write_item(def_id, &mut out);
+        out
+    });
+    let mut path = String::with_capacity(marked.len());
+    write_resolved_marks(&marked, &mut path, |crate_mark, out| {
+        out.push_str(match crate_mark {
+            CrateMark::Std => "std",
+            CrateMark::Crate { name, .. } => name,
+        });
+        true
+    });
+    without_generic_args(&without_whitespace(path))
 }
 
 /// Whether `name` is `suffix` or ends with `::suffix`.

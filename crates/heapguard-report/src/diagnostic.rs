@@ -366,7 +366,8 @@ pub fn project_site(
             let prefix = match &site.condition {
                 AbstractPredicate::IteratorDependent
                 | AbstractPredicate::InputDependent
-                | AbstractPredicate::NonEmptyInput => "Potential allocation",
+                | AbstractPredicate::NonEmptyInput
+                | AbstractPredicate::TraitContract => "Potential allocation",
                 _ => "Conditional allocation",
             };
             let label = match (&site.condition, site.detail.as_deref()) {

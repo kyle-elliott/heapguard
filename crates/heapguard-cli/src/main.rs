@@ -19,8 +19,8 @@ use config::HeapGuardFileConfig;
 use doctor::cmd_doctor;
 use heapguard_report::{
     CrateId, CrateReport, DiagnosticFilter, FunctionMatch, FunctionReportEntry, WorkspaceReport,
-    conditions_phrase, diff_reports, hotspots, render_diff, render_effect_card, render_hotspots,
-    render_workspace_summary, to_sarif,
+    conditions_phrase, contracts_phrase, diff_reports, hotspots, render_diff, render_effect_card,
+    render_hotspots, render_workspace_summary, to_sarif,
 };
 use packages::{CACHED_TARGET_SUBDIR, DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR};
 use rustc_hash::FxHashSet;
@@ -267,6 +267,20 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
         }
     }
 
+    // The contracts hold for the impls of the workspace.
+    for (violation, _) in report
+        .contract_violations()
+        .into_iter()
+        .filter(|&(_, in_workspace)| in_workspace)
+    {
+        eprint!(
+            "heapguard: FAILED contract in `{}`: {}",
+            violation.crate_name,
+            violation.render()
+        );
+        failed = true;
+    }
+
     // Enforce `--deny-alloc` CI gate
     if args.deny_alloc {
         let alloc_diags: usize = report
@@ -295,7 +309,8 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
 /// (`reported`, by crate and function key), after the name of the `assertion`; false if it may
 /// allocate or is unknown. A generic function that is allocation-free under its conditions holds
 /// when each monomorphic instance of it that the workspace analyzed is allocation-free
-/// ([`WorkspaceReport::instances_of`]); it prints its conditions.
+/// ([`WorkspaceReport::instances_of`]); it prints its conditions. An allocation-free function
+/// that rests on trait contracts prints them.
 fn holds_alloc_free<'a>(
     report: &'a WorkspaceReport,
     assertion: &str,
@@ -305,6 +320,14 @@ fn holds_alloc_free<'a>(
     reported: &mut FxHashSet<(CrateId<'a>, &'a str)>,
 ) -> bool {
     if func.is_allocation_free(ignore_cold) {
+        if !func.contracts.is_empty() {
+            eprintln!(
+                "heapguard: `{}::{}` is allocation-free under {}",
+                report.crate_label(krate),
+                func.key,
+                contracts_phrase(&func.contracts)
+            );
+        }
         return true;
     }
     let label = report.crate_label(krate);

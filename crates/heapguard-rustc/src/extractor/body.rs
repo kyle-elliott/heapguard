@@ -20,8 +20,8 @@ use crate::rules::RuleCallee;
 use crate::rustc_util::{instantiate_ty, is_concrete_monomorphic, operand_plain_local};
 use crate::span::{project_to_user_span, to_source_span};
 use heapguard_analysis::{
-    CallTarget, EdgeId, FrameName, NameId, NodeId, RefinedCallEffect, SourceSpan,
-    capacity_refinement, interpret_cfg,
+    CallTarget, EdgeId, NameId, NodeId, RefinedCallEffect, SourceSpan, capacity_refinement,
+    interpret_cfg,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, CollectionOp, EffectSummary, ExtendedEffects,
@@ -245,7 +245,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         match target {
             CallTarget::Direct(node) => self.graph.node(*node).is_cold,
             CallTarget::Indirect(nodes) => nodes.iter().all(|node| self.graph.node(*node).is_cold),
-            CallTarget::Unresolved(_) | CallTarget::Condition(_) => false,
+            CallTarget::Unresolved(_) | CallTarget::Condition(_) | CallTarget::Contract(..) => {
+                false
+            }
         }
     }
 
@@ -260,12 +262,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         name: NameId,
         flags: EdgeFlags,
     ) -> EdgeId {
-        let callee_name = match target {
-            CallTarget::Unresolved(reason) => FrameName::Unresolved(name, reason),
-            CallTarget::Direct(_) | CallTarget::Indirect(_) | CallTarget::Condition(_) => {
-                FrameName::Fn(name)
-            }
-        };
+        let callee_name = target.frame(name);
         let edge_id = self.graph.add_edge(
             walk.item.node_id,
             target,
@@ -618,7 +615,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let mut callees: SmallVec<[RuleCallee<'tcx>; 2]> = SmallVec::new();
         let target_name = match &resolved.target {
             CallTarget::Direct(node) => Some(self.graph.node(*node).name),
-            CallTarget::Indirect(_) | CallTarget::Unresolved(_) | CallTarget::Condition(_) => None,
+            CallTarget::Indirect(_)
+            | CallTarget::Unresolved(_)
+            | CallTarget::Condition(_)
+            | CallTarget::Contract(..) => None,
         };
         for name in target_name.into_iter().chain(resolved.name) {
             let callee = match self.name_source(name) {

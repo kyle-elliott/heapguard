@@ -13,6 +13,7 @@ only when the user asks.
 | `--assert-alloc-free-prefix <path>` / `assert_alloc_free_prefix = [...]` | Every function at and below a path (whole `::` segments): a module or a type |
 | `/// @heapguard:alloc_free` or `#[doc(alias = "heapguard::alloc_free")]` on a function | That function, on every `check` |
 | `--deny-alloc` / `deny_alloc = true` | Any allocation or unknown diagnostic of the analyzed crates |
+| `--contract <method>=alloc-free` / `[contracts]` | Every impl of the trait method in the workspace (the `dyn` calls of the method assume it) |
 
 ## Names
 
@@ -49,6 +50,22 @@ Primary allocation witness:
 The first frame's location is the call to change. An incomplete function also prints the path to
 its unknown call. The exit code is 1 when any gate fails; the run checks every gate before it
 exits.
+
+A function that is allocation-free under a trait contract passes and names it
+(``heapguard: `app::log_it` is allocation-free under the trait contract `log::Log::log`
+(alloc-free)``). A trait contract fails at the impl that breaks it, with the witness of its
+allocation:
+
+```text
+heapguard: FAILED contract in `app`: `<Loud as log::Log>::log` (app/src/lib.rs:21:5) breaks the contract `log::Log::log` (alloc-free): it may allocate
+    <Loud as log::Log>::log()  at app/src/lib.rs:22:20
+      └─ std::fmt::format()  at .../fmt.rs:652:1
+```
+
+Fix the impl or drop the contract; a contract that the code does not keep makes every result that
+rests on it wrong. An impl of a dependency only warns (`heapguard: warning: in the dependency
+...`): the program may install another impl, but a `dyn` call that reaches that one breaks the
+assumption.
 
 ## Generic functions
 
@@ -92,5 +109,6 @@ Read from `--config <file>`, else from `heapguard.toml` beside `--manifest-path`
 directory. Unknown keys are errors. Keys: `mode`, `closed_world`, `open_traits`, `profile`,
 `target`, `features`, `all_features`, `no_default_features`, `include_derives`, `include_unwind`,
 `max_recursion`, `max_fn_targets`, `max_conditions`, `custom_allocators`, `assume_alloc_free`,
-`assert_alloc_free`, `assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`, `ignore_cold`.
-Command-line flags add to the lists of the file.
+`contracts` (a table: `"log::Log::log" = "alloc-free"`), `assert_alloc_free`,
+`assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`, `ignore_cold`. Command-line flags add to
+the lists of the file.

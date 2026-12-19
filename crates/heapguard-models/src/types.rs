@@ -177,6 +177,9 @@ pub enum AbstractPredicate {
     RecursionLimit,
     /// Inline assembly block whose heap effects cannot be analyzed statically.
     InlineAsm,
+    /// Depends on the impl that a `dyn` call reaches, which a trait contract states may
+    /// allocate.
+    TraitContract,
     /// Generic or custom predicate text.
     Custom(String),
     /// Unknown condition.
@@ -206,6 +209,7 @@ impl AbstractPredicate {
             Self::MissingMir => UnresolvedReason::MissingMir.label(),
             Self::RecursionLimit => UnresolvedReason::RecursionLimit.label(),
             Self::InlineAsm => UnresolvedReason::InlineAsm.label(),
+            Self::TraitContract => "trait contract",
             Self::Custom(s) => s.as_str(),
             Self::Unknown => "unknown condition",
         }

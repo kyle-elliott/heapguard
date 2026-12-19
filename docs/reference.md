@@ -52,7 +52,8 @@ only on a cold path and reaches an unknown effect on a hot one is a cold allocat
 
 A call whose effects HeapGuard cannot resolve is a `heap_unknown_effect`, and the function that
 makes it has `effects.incomplete`: a `dyn` call that neither the local code, the privacy of the
-trait nor `--closed-world` resolves, a function pointer that no immutable static table holds,
+trait, `--closed-world` nor a [trait contract](#trait-contracts) resolves, a function pointer that
+no immutable static table holds,
 foreign code other than the [foreign functions that use no heap](#the-analysis) (condition
 `FFI boundary`), a function of a dependency without MIR in `--mode fast` (condition
 `opaque external call`; `--mode cached` reads the summary of the dependency), a call past the
@@ -168,6 +169,7 @@ shows its first 32, and `call_edges` counts all of its calls.
 | `--assert-alloc-free-prefix <path>`, `assert_alloc_free_prefix` | The functions at and below a path (whole `::` segments): a module or a type |
 | `/// @heapguard:alloc_free` or `#[doc(alias = "heapguard::alloc_free")]` on a function | That function, on every `check` |
 | `--deny-alloc`, `deny_alloc` | Every allocation and unknown diagnostic of the analyzed crates |
+| `--contract <method>=<effect>`, `[contracts]` | Every impl of the trait method in the workspace ([Trait contracts](#trait-contracts)) |
 
 `--assert-alloc-free` names one function by its whole path as the report's `key` shows it
 (`parser::Frame::decode`, `<Heap as Source>::size`), optionally after its crate name
@@ -243,8 +245,8 @@ Keys, witnesses and diagnostics name functions and types by their canonical path
   impl comes first, otherwise the impl defined first (`<fn(&u8) as Name>::name` and
   `<fn(&u8) as Name>::name#1` for the impls for `fn(&u8)` and `for<'a> fn(&'a u8)`).
 
-A rule (`--assume-alloc-free`, `--custom-allocator`, `--open-trait`) names an item of the analyzed
-crate with or without the name of the crate in front (`decode::table` or
+A rule (`--assume-alloc-free`, `--custom-allocator`, `--open-trait`, `--contract`) names an item of
+the analyzed crate with or without the name of the crate in front (`decode::table` or
 `my_crate::decode::table`).
 
 `check` evaluates every gate, prints the effect card and the witness of each failure, and exits
@@ -273,8 +275,10 @@ with any whitespace and lifetimes: an item of the standard library by its path i
 where a dependency re-exports it (`std::sync::Condvar::notify_one`, not
 `wasm_sync::Condvar::notify_one`), an item of the analyzed crate with or without the name of the
 crate (`decode::table`, `my_crate::decode::table`). An item that its crate re-exports matches its
-definition path too (`dep::inner::Foo::make` of `pub use inner::Foo;`), and a method of a trait
-impl matches the trait method (`Read::read`) and its self type (`File::read`). A rule with generic
+definition path too (`dep::inner::Foo::make` of `pub use inner::Foo;`), also in the analysis of
+that crate, where it matches its public path as well (`dep::Foo::make`, as the crates that use it
+name it), and a method of a trait impl matches the trait method (`Read::read`) and its self type
+(`File::read`). A rule with generic
 arguments names the instance with exactly those arguments. A rule after `@` trusts only those
 calls of the callee: the callee keeps its effects everywhere else. A rule without `@` also replaces
 the effects of the function itself, so `inspect` of a trusted function shows none; analyze with a
@@ -302,6 +306,77 @@ warning.
 cargo heapguard check --closed-world --workspace
 cargo heapguard check --closed-world --open-trait Plugin --workspace
 ```
+
+### Trait contracts
+
+A contract states the effect of every impl of a trait method, and a `dyn` call of the method that
+nothing else resolves takes that effect instead of an unknown:
+
+```toml
+[contracts]
+"log::Log::log" = "alloc-free"
+"tracing_core::Subscriber" = "alloc-free" # every method of the trait
+"std::io::Write::write" = "may-allocate"
+```
+
+```bash
+cargo heapguard check --contract log::Log::log=alloc-free
+```
+
+A key names a trait method by its canonical path or the end of it after `::`, as a rule of
+`--assume-alloc-free` names a function, or a trait, which stands for each of its methods; the
+contract of a method comes before that of its trait, and the command line before
+`heapguard.toml`. The effect is one of:
+
+- `alloc-free`: every impl is allocation-free: it neither allocates nor reallocates and has no
+  unknown effect (it may deallocate). A `dyn` call of the method may deallocate, nothing else.
+- `may-allocate`: an impl may allocate, reallocate and deallocate. A `dyn` call of the method is a
+  known allocation (`Potential allocation · trait contract`), not an unknown, and no impl breaks
+  the contract.
+
+The assumption stays visible: the witness of such a call ends in the contract
+(`log::Log::log (contract: alloc-free)`), and the function that makes it, and each function that
+reaches it, also through the summary of another crate, lists the contracts that its effects rest
+on: `contracts` in the JSON report, ``Assumes the trait contract `log::Log::log` (alloc-free).``
+in its effect card, and in the line of an allocation-free assertion that it passes:
+
+```text
+heapguard: `dynlog::log_it` is allocation-free under the trait contract `log::Log::log` (alloc-free)
+```
+
+The run checks against its contract each impl of a contracted method that it analyzes: the
+methods of the workspace crates and of the dependencies whose summaries `--mode cached` reads,
+the provided method of the trait, and the instances of generic impls that the walk reaches (in
+`--mode deep`, also the methods of dependencies that it reaches). An impl that breaks the
+contract (a generic one under its conditions) is a `heap_contract_violation` (deny) at the method
+and an entry of `contract_violations` in the report of the crate. One of the workspace fails
+`check`:
+
+```text
+heapguard: FAILED contract in `app`: `<Loud as log::Log>::log` (app/src/lib.rs:21:5) breaks the contract `log::Log::log` (alloc-free): it may allocate
+```
+
+One of a dependency prints a warning (``heapguard: warning: in the dependency `noisy`, ...``) and
+fails no gate, as the program may install another impl; the warning says that a `dyn` call that
+reaches that impl breaks the assumption. Under `--ignore-cold`, an impl that allocates only on
+cold paths keeps the contract.
+
+A contract stands only for an unknown:
+
+- A call that HeapGuard resolves takes the effects of the impls that it reaches: a receiver of a
+  known type, a trait that its privacy closes, or `--closed-world`, which closes the traits of the
+  workspace first; the contract applies to the calls that stay open, such as those of the traits
+  of dependencies or of `--open-trait`.
+- `--assume-alloc-free` comes first: a trusted call site needs no contract, and a trusted impl
+  keeps the contract unchecked.
+- A condition of a generic function (`<L as log::Log>::log` in `fn emit<L: log::Log>`) stays a
+  condition: each instance resolves it to its impl, which the run checks against the contract. An
+  unknown that a condition becomes (`generic target of an indirect call`) stays unknown.
+
+A contract that matches no `dyn` call and no impl in any analyzed crate prints a warning
+(``heapguard: warning: --contract `nope::Trait` matched no `dyn` call or impl of a trait method in
+any analyzed crate``), and `rule_matches` counts the calls and impls of each (`"flag":
+"contract"`).
 
 ## Outputs
 
@@ -358,7 +433,8 @@ target_kind, is_bin, function}`.
 `check --format json -o <file>` writes `{"schema_version", "crates": [...]}` (`schema_version` 3
 since HeapGuard 0.3, which lists the `conditions` of generic functions; 2 since HeapGuard 0.2),
 one report per crate with its `functions`, its `instances` of the generic functions of other
-workspace crates, its `diagnostics`, and the matches of the rules of the run (`rule_matches`). The
+workspace crates, its `diagnostics`, the matches of the rules of the run (`rule_matches`), and the
+impls that break a trait contract (`contract_violations`). The
 fields, with jq recipes, are listed in
 [`skills/heapguard/references/report-json.md`](../skills/heapguard/references/report-json.md).
 
@@ -554,9 +630,10 @@ summarizes each function bottom-up over the strongly connected components of tha
   to its first two frames. Summaries hold nothing that a later build of HeapGuard reads: Cargo
   builds a dependency again for a new build of HeapGuard, another toolchain, and other options
   that change a summary (`--max-recursion`, `--max-fn-targets`, `--max-conditions`,
-  `--include-unwind`, `--custom-allocator`, `--assume-alloc-free`). A rule of the user
-  that matches in the analysis of a dependency counts once in `rule_matches` of each workspace
-  crate that reads its summaries, directly or through those of another dependency.
+  `--include-unwind`, `--custom-allocator`, `--assume-alloc-free`, `--contract`). A rule of the
+  user that matches in the analysis of a dependency counts once in `rule_matches` of each
+  workspace crate that reads its summaries, directly or through those of another dependency, and
+  an impl of a dependency that breaks a contract is in `contract_violations` of each such crate.
 - **Crates that share a name**: two versions of one crate (`syn` 1 and 2) name their items by
   their crate and the end of the path of its root file that tells the crates apart
   (`foo@foo1::make` for `foo1/src/lib.rs`), so a name does not change with the build of
@@ -689,8 +766,9 @@ has the standard library of the host only: `rustup target add --toolchain nightl
 sets the options of every command; unknown keys are errors. Its keys: `mode`, `closed_world`,
 `open_traits`, `profile`, `target`, `features`, `all_features`, `no_default_features`,
 `include_derives`, `include_unwind`, `max_recursion`, `max_fn_targets`, `max_conditions`,
-`custom_allocators`, `assume_alloc_free`, `assert_alloc_free`, `assert_alloc_free_prefix`,
-`deny_alloc`, `no_unknown`, `ignore_cold`. Command-line options add to its lists.
+`custom_allocators`, `assume_alloc_free`, `contracts` (a table), `assert_alloc_free`,
+`assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`, `ignore_cold`. Command-line options add to
+its lists.
 
 When the lint runs through `cargo dylint` rather than `cargo heapguard`, it reads `[heapguard_lint]`
 of `dylint.toml`:

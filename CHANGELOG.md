@@ -24,6 +24,21 @@
   (`<&mut String as std::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt#1`). The keys that
   held such a constant change once: in a corpus of 497 crates, the 490 report entries that shared
   a key have keys of their own (#100).
+- Trait contracts (#90): `[contracts]` in `heapguard.toml` (`"log::Log::log" = "alloc-free"`, or
+  a trait such as `"tracing_core::Subscriber"` for each of its methods) and `--contract
+  METHOD=EFFECT` state the effect, `alloc-free` or `may-allocate`, of every impl of a trait
+  method. A `dyn` call of the method that neither its receiver, the privacy of the trait nor
+  `--closed-world` resolves takes that effect instead of `unresolved dynamic dispatch`, so
+  `log_it(logger: &dyn log::Log, ..)` is allocation-free under `log::Log::log = "alloc-free"`. Each
+  impl that the run analyzes is checked against the contract: one that breaks it is a
+  `heap_contract_violation` (deny) at the method and an entry of `contract_violations` in the
+  report; one of the workspace fails `check`, one of a dependency prints a warning. A function
+  lists the contracts that its effects rest on (`contracts` in the report,
+  ``Assumes the trait contract `log::Log::log` (alloc-free).`` in its effect card, and in the line
+  of an allocation-free assertion that it passes), and a contract that matches nothing prints a
+  warning. A contract, and a rule of `--assume-alloc-free` or `--custom-allocator`, names an item
+  of a crate by its public path in the analysis of that crate too (`tracing_core::Subscriber`,
+  defined as `tracing_core::subscriber::Subscriber`), so the summaries of a dependency follow it.
 
 ## 0.3.0 (2026-12-19)
 

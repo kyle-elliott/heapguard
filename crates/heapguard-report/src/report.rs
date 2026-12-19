@@ -2,11 +2,12 @@
 //! index of trait implementations.
 
 use crate::config::SCHEMA_VERSION;
+use crate::contract::{Contract, ContractViolation};
 use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::{ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
-    AllocationSite, AnalysisResult, CallEdge, CallGraph, ConditionKind, ConditionSite,
+    AllocationSite, AnalysisResult, CallEdge, CallGraph, ConditionKind, ConditionSite, ContractId,
     FunctionNode, FunctionSummary, ItemId, NameRenderer, NodeId, SourceSpan, UnknownSite,
     WitnessFrame, site_priority,
 };
@@ -101,6 +102,10 @@ pub struct FunctionReportEntry {
     /// false while it has one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<ReportCondition>,
+    /// The trait contracts that `effects` rest on: the contracts of the `dyn` calls on the paths
+    /// of the function that take the effect of a contract in place of an unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contracts: Vec<Contract>,
     /// The id of the generic function in the run that wrote the report, on its polymorphic body
     /// when that has conditions and on the monomorphic instances of that body:
     /// [`WorkspaceReport::instances_of`] links them for `--assert-alloc-free`.
@@ -218,6 +223,8 @@ pub struct ReportNodes<'a> {
     /// The monomorphic instances of other crates' generic functions with conditions that the
     /// crate analyzed.
     pub conditional_instances: &'a [NodeId],
+    /// The trait contracts of the run, by their [`ContractId`].
+    pub contracts: &'a [Contract],
 }
 
 /// The effects of a local function as its report entry and its allocation-free assertions see
@@ -240,6 +247,9 @@ pub struct FunctionEffects<'a> {
     /// The conditions of the function and of its coroutine body, each with the node whose site
     /// it is.
     pub conditions: Vec<(NodeId, ConditionSite)>,
+    /// The trait contracts that the effects of the coroutine body rest on; those of the
+    /// function itself are in `summary`.
+    pub body_contracts: &'a [ContractId],
 }
 
 impl<'a> FunctionEffects<'a> {
@@ -264,6 +274,7 @@ impl<'a> FunctionEffects<'a> {
                 .iter()
                 .map(|site| (node, *site))
                 .collect(),
+            body_contracts: &[],
         };
         if let Some((&body_node, body)) = async_bodies
             .get(&node)
@@ -273,6 +284,7 @@ impl<'a> FunctionEffects<'a> {
             function.effects = function.effects.seq_conditional(body.effects);
             function.hot_effects = function.hot_effects.seq_conditional(body.hot_effects);
             function.extended_effects |= body.extended_effects;
+            function.body_contracts = &body.contracts;
             if let Some(site) = &body.primary_site
                 && function
                     .primary_site
@@ -354,10 +366,14 @@ pub struct CrateReport {
     pub instances: Vec<FunctionReportEntry>,
     /// The expression-level diagnostics.
     pub diagnostics: Vec<ExprReportEntry>,
-    /// How often each rule of `--assume-alloc-free` and `--custom-allocator` of the run matched in
-    /// this crate.
+    /// How often each rule of `--assume-alloc-free`, `--custom-allocator` and `--contract` of the
+    /// run matched in this crate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_matches: Vec<RuleMatches>,
+    /// The impls of trait methods with a contract that break it: those that the crate analyzed,
+    /// and those of the dependencies whose summaries it read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contract_violations: Vec<ContractViolation>,
 }
 
 /// The option of a rule of the user.
@@ -370,6 +386,9 @@ pub enum RuleFlag {
     Allocator,
     /// `--open-trait`.
     OpenTrait,
+    /// `--contract`: the `dyn` calls that take the contract and the impls that the analysis
+    /// checks against it.
+    Contract,
 }
 
 impl RuleFlag {
@@ -380,6 +399,7 @@ impl RuleFlag {
             Self::AssumeAllocFree => "--assume-alloc-free",
             Self::Allocator => "--custom-allocator",
             Self::OpenTrait => "--open-trait",
+            Self::Contract => "--contract",
         }
     }
 }
@@ -424,6 +444,7 @@ impl CrateReport {
             asserted_alloc_free: asserted_alloc_free_nodes,
             async_bodies,
             conditional_instances,
+            contracts,
         } = nodes;
         let local = || {
             graph
@@ -445,6 +466,7 @@ impl CrateReport {
             result,
             names,
             keys,
+            contracts,
         };
         let functions: Vec<FunctionReportEntry> = local()
             .map(|(node, function)| {
@@ -496,6 +518,7 @@ impl CrateReport {
             instances,
             diagnostics,
             rule_matches: Vec::new(),
+            contract_violations: Vec::new(),
         }
     }
 
@@ -528,6 +551,7 @@ struct Entries<'a> {
     result: &'a AnalysisResult,
     names: &'a NameRenderer<'a>,
     keys: &'a dyn ReportKeys,
+    contracts: &'a [Contract],
 }
 
 impl Entries<'_> {
@@ -576,8 +600,27 @@ impl Entries<'_> {
             primary_witness_locations,
             unknown_witness,
             conditions: self.conditions(&function.conditions),
+            contracts: self.contracts(function),
             generic_item: if generic { node.item } else { None },
         }
+    }
+
+    /// The contracts that the effects of `function` and of its coroutine body rest on, each once.
+    fn contracts(&self, function: &FunctionEffects<'_>) -> Vec<Contract> {
+        let mut contracts = Vec::new();
+        for id in function
+            .summary
+            .contracts
+            .iter()
+            .chain(function.body_contracts)
+        {
+            if let Some(contract) = self.contracts.get(id.index())
+                && !contracts.contains(contract)
+            {
+                contracts.push(contract.clone());
+            }
+        }
+        contracts
     }
 
     /// The report entries of the conditions `sites`, each a site of its node: hot before cold,
@@ -628,7 +671,7 @@ fn has_unique_keys(entries: &[FunctionReportEntry]) -> bool {
 }
 
 /// The frame names of a witness and the location of each, `file:line:col`.
-fn witness_entries(
+pub(crate) fn witness_entries(
     witness: &heapguard_analysis::Witness,
     names: &NameRenderer<'_>,
 ) -> (Vec<String>, Vec<Option<String>>) {

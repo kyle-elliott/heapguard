@@ -7,6 +7,7 @@
 //! that crate ([`write_resolved_marks`]), so a frame of the summary reads as the reader's own
 //! paths do (`bytes::BytesMut::shallow_clone`, `::dep::make`, `foo@foo1::Thing`).
 
+use crate::contract::ContractEffect;
 use heapguard_models::UnresolvedReason;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,8 @@ pub enum FrameName {
     Unresolved(NameId, UnresolvedReason),
     /// A foreign function without a rule: `{name} (FFI)`.
     Foreign(NameId),
+    /// A `dyn` call of a trait method that a contract describes: `{name} (contract: {effect})`.
+    Contract(NameId, ContractEffect),
 }
 
 impl FrameName {
@@ -113,7 +116,10 @@ impl FrameName {
     #[must_use]
     pub const fn name(self) -> NameId {
         match self {
-            Self::Fn(name) | Self::Unresolved(name, _) | Self::Foreign(name) => name,
+            Self::Fn(name)
+            | Self::Unresolved(name, _)
+            | Self::Foreign(name)
+            | Self::Contract(name, _) => name,
         }
     }
 }
@@ -260,6 +266,7 @@ impl<'a> NameRenderer<'a> {
             FrameName::Fn(_) => name.as_ref().to_owned(),
             FrameName::Unresolved(_, reason) => format!("{name} ({reason})"),
             FrameName::Foreign(_) => format!("{name} (FFI)"),
+            FrameName::Contract(_, effect) => format!("{name} (contract: {effect})"),
         }
     }
 }

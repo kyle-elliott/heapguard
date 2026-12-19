@@ -1,6 +1,7 @@
 //! The instance-sensitive call graph: one node per function instance, one edge per call site.
 
 use crate::condition::{ConditionId, ConditionStore};
+use crate::contract::{ContractEffect, ContractId};
 use crate::identity::{InstanceId, ItemId};
 use crate::names::{FrameName, NameId, NameStore};
 use crate::witness::WitnessFrame;
@@ -95,17 +96,30 @@ pub enum CallTarget {
     /// A call through the type parameters of a generic function that only an instance resolves:
     /// a condition of the caller.
     Condition(ConditionId),
+    /// A `dyn` call that nothing resolves, whose trait method has a contract: the call has the
+    /// effect of the contract.
+    Contract(ContractId, ContractEffect),
 }
 
 impl CallTarget {
-    /// Slice of resolved callee [`NodeId`]s (empty for [`Self::Unresolved`] and
-    /// [`Self::Condition`]).
+    /// Slice of resolved callee [`NodeId`]s (empty for [`Self::Unresolved`],
+    /// [`Self::Condition`] and [`Self::Contract`]).
     #[must_use]
     pub fn targets(&self) -> &[NodeId] {
         match self {
             Self::Direct(target) => std::slice::from_ref(target),
             Self::Indirect(targets) => targets.as_slice(),
-            Self::Unresolved(_) | Self::Condition(_) => &[],
+            Self::Unresolved(_) | Self::Condition(_) | Self::Contract(..) => &[],
+        }
+    }
+
+    /// The frame that witnesses show for a call of this target named `name`.
+    #[must_use]
+    pub const fn frame(&self, name: NameId) -> FrameName {
+        match *self {
+            Self::Unresolved(reason) => FrameName::Unresolved(name, reason),
+            Self::Contract(_, effect) => FrameName::Contract(name, effect),
+            Self::Direct(_) | Self::Indirect(_) | Self::Condition(_) => FrameName::Fn(name),
         }
     }
 }
@@ -252,6 +266,10 @@ pub struct FunctionNode {
     /// another crate that allocates and is incomplete.
     #[serde(default)]
     pub local_unknown: Option<LocalUnknownFact>,
+    /// The trait contracts that the effects of the function itself rest on: those of the summary
+    /// of another crate that gives them.
+    #[serde(default)]
+    pub contracts: Box<[ContractId]>,
     /// The location of the definition.
     pub span: SourceSpan,
 }
@@ -377,6 +395,7 @@ impl CallGraph {
             local_extended: ExtendedEffects::empty(),
             local_fact: None,
             local_unknown: None,
+            contracts: Box::default(),
             span: SourceSpan::default(),
         });
         self.outgoing.push(Vec::new());

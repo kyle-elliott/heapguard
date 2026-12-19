@@ -16,9 +16,11 @@ extern crate rustc_lint;
 extern crate rustc_session;
 extern crate rustc_span;
 
+mod contracts;
 mod crate_id;
 mod dependency;
 
+use contracts::LocalViolation;
 use crate_id::{local_package, local_target_kind};
 use dependency::DependencyPass;
 use heapguard_analysis::{ConditionKind, NameRenderer, NodeId};
@@ -89,6 +91,15 @@ dylint_linting::declare_lint! {
     "function marked allocation-free may allocate or has unknown heap effects"
 }
 
+dylint_linting::declare_lint! {
+    /// Method of a trait impl that breaks the contract of its trait method (`--contract`,
+    /// `[contracts]` of `heapguard.toml`): under `alloc-free`, it may allocate or has unresolved
+    /// heap effects. A `dyn` call of the method assumes the contract.
+    pub HEAP_CONTRACT_VIOLATION,
+    Deny,
+    "method breaks the allocation contract of its trait method"
+}
+
 dylint_linting::impl_lint_pass!(HeapGuardPass => [
     HEAP_ALLOCATION,
     HEAP_REALLOCATION,
@@ -97,6 +108,7 @@ dylint_linting::impl_lint_pass!(HeapGuardPass => [
     HEAP_TRANSITIVE_ALLOCATION,
     HEAP_UNKNOWN_EFFECT,
     HEAP_ALLOC_FREE_VIOLATION,
+    HEAP_CONTRACT_VIOLATION,
 ]);
 
 /// Registers the lints and the pass; Dylint's driver finds the library through this symbol.
@@ -177,6 +189,9 @@ struct HeapGuardPass {
     /// Violations of in-source `alloc_free` markers to emit in `check_crate_post`, each with the
     /// note of the conditions of a generic function ([`conditions_note`]).
     alloc_free_violations: Vec<(LocalDefId, Span, ProjectedDiagnostic, Option<String>)>,
+    /// Violations of trait contracts by the impl methods of the crate, to emit in
+    /// `check_crate_post`.
+    contract_violations: Vec<LocalViolation>,
     /// Structured JSON report prepared in `check_crate` and written to its file in
     /// `check_crate_post`.
     report: Option<(PathBuf, CrateReport)>,
@@ -197,6 +212,7 @@ impl HeapGuardPass {
             pending: Vec::new(),
             pending_at: FxHashMap::default(),
             alloc_free_violations: Vec::new(),
+            contract_violations: Vec::new(),
             report: None,
             summary_cache: None,
             self_check: std::env::var_os(SELF_CHECK_ENV).map(PathBuf::from),
@@ -220,6 +236,7 @@ fn extractor_config(config: &LintRunConfig, dependency: bool) -> ExtractorConfig
         include_drops: config.include_drops,
         custom_allocators: config.custom_allocators.clone(),
         assume_alloc_free: config.assume_alloc_free.clone(),
+        contracts: config.contracts.clone(),
         summaries: SummarySources {
             cache_dir: config.cache_dir.clone(),
             files: config.summary_cache_paths.clone(),
@@ -393,6 +410,15 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
             }
         }
 
+        let (local_violations, contract_violations) = if self.config.contracts.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            contracts::checked_violations(&analysis, &names, filter)
+        };
+        if !self.config.quiet {
+            self.contract_violations = local_violations;
+        }
+
         if let Some(path) = report_path {
             let mut report = CrateReport::build(
                 crate_id,
@@ -404,12 +430,14 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     asserted_alloc_free: &alloc_free_nodes,
                     async_bodies: &analysis.async_bodies,
                     conditional_instances: &analysis.conditional_instances,
+                    contracts: &self.config.contracts,
                 },
                 &diagnostic_sites,
                 &names,
                 &analysis,
             );
             report.rule_matches.clone_from(&analysis.rule_matches);
+            report.contract_violations = contract_violations;
             self.report = Some((path, report));
         }
         if let Some(path) = cache_path {
@@ -471,6 +499,14 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     owner_hir_id,
                     *span,
                     HeapGuardDiag(projected, note.as_deref()),
+                );
+            }
+            for violation in &self.contract_violations {
+                cx.tcx.emit_node_span_lint(
+                    HEAP_CONTRACT_VIOLATION,
+                    cx.tcx.local_def_id_to_hir_id(violation.owner),
+                    cx.tcx.def_span(violation.owner),
+                    HeapGuardDiag(&violation.projected, None),
                 );
             }
         }
