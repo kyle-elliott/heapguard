@@ -97,7 +97,7 @@ pub(super) fn offer_conditions(
             must: edge.always_executed,
             drop_glue: edge.drop_glue,
         }),
-        CallTarget::Unresolved(_) => {}
+        CallTarget::Unresolved(_) | CallTarget::Contract(..) => {}
         CallTarget::Direct(_) | CallTarget::Indirect(_) => {
             let several = matches!(edge.callee, CallTarget::Indirect(_));
             for &target in edge.callee.targets() {
@@ -202,7 +202,9 @@ fn condition_frames(
                 Some(target) => target,
                 None => break,
             },
-            CallTarget::Condition(_) | CallTarget::Unresolved(_) => break,
+            CallTarget::Condition(_) | CallTarget::Unresolved(_) | CallTarget::Contract(..) => {
+                break;
+            }
         };
         let Some(next_site) = summaries
             .get(&next)

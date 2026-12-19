@@ -81,6 +81,9 @@ nightly-2026-12-07 <triple>` installs its standard library for HeapGuard's toolc
 
 - An **unknown** effect is neither allocation-free nor allocating. `--closed-world` resolves the
   `dyn` calls of the traits that your workspace defines through the workspace's implementations.
+  A **trait contract** (`--contract log::Log::log=alloc-free`) gives the `dyn` calls of a trait
+  method the effect that it states, checks every implementation that the run analyzes against
+  it, and lists the contracts that each result rests on.
 - A generic function is **allocation-free if** its conditions are: the calls through its type
   parameters (`<T as Clone>::clone`, `drop(T)`) that each instance resolves. Each instance has its
   own verdict (`first_clone::<u32>` allocation-free, `first_clone::<String>` allocating), and a gate
@@ -138,6 +141,10 @@ ignore_cold = true
 assert_alloc_free = ["parser::parse_frame"]
 # Trusted as allocation-free without a check, such as a foreign hash function
 assume_alloc_free = ["fast_c_hash"]
+
+# The `dyn` calls of these trait methods take their effect; their implementations are checked
+[contracts]
+"log::Log::log" = "alloc-free"
 ```
 
 ## With a coding agent

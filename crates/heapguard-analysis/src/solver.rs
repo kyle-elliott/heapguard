@@ -2,6 +2,8 @@
 //! strongly connected components, and the allocation site of each call edge.
 
 mod conditions;
+mod contracts;
+mod leaf;
 
 pub use conditions::ConditionSite;
 
@@ -9,7 +11,10 @@ use conditions::{
     condition_limit_site, generic_target_witness, give_up_conditions, merge_condition_sites,
     offer_conditions,
 };
+use contracts::RoundContracts;
+use leaf::{contract_site, unresolved_site};
 
+use crate::contract::ContractId;
 use crate::graph::{
     CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, NodeId, RefinedCallEffect, SourceSpan,
 };
@@ -110,6 +115,10 @@ pub struct FunctionSummary {
     /// empty unless the function is polymorphic. `effects.incomplete` is for real unknowns only.
     #[serde(default)]
     pub conditions: Box<[ConditionSite]>,
+    /// The trait contracts that `effects` rest on: those of the `dyn` calls that a contract
+    /// describes on the paths of the function, sorted.
+    #[serde(default)]
+    pub contracts: Box<[ContractId]>,
     /// A model, a cached summary or an assumption gives the effects.
     pub is_model_derived: bool,
     /// True when hydrated from a cross-crate summary cache rather than a Layer 1/2 model.
@@ -186,6 +195,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
     let mut hot_unknown_sites: FxHashMap<EdgeId, AllocationSite> = FxHashMap::default();
     // The condition sites of one function in one round, before their merge.
     let mut conditions: Vec<ConditionSite> = Vec::new();
+    let mut contracts = RoundContracts::new(graph);
 
     // 1. Initialize every node with its local facts (allocator terminals / stdlib models / caches).
     for node in graph.nodes() {
@@ -215,6 +225,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     summaries[&node_id].primary_site.clone();
                 let mut best_unknown = summaries[&node_id].unknown_site.clone();
                 conditions.clear();
+                contracts.start(node);
 
                 for &edge_id in graph.outgoing_edges(node_id) {
                     let edge = graph.edge(edge_id);
@@ -238,6 +249,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     ) {
                         continue;
                     }
+                    contracts.offer(edge, &summaries);
 
                     // A polymorphic caller takes the conditions of the call as its own: the walk
                     // instantiated the callee with the caller's arguments, so they are over the
@@ -340,6 +352,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 }
 
                 let cur = summaries.get_mut(&node_id).unwrap();
+                changed |= contracts.finish(cur);
                 if *cur.conditions != *conditions {
                     cur.conditions = conditions.as_slice().into();
                     changed = true;
@@ -462,6 +475,7 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
         primary_site,
         unknown_site,
         conditions: Box::default(),
+        contracts: node.contracts.clone(),
         is_model_derived: node.is_model_derived,
         is_cached_summary: node.cached_call_edges.is_some(),
     }
@@ -701,38 +715,6 @@ fn call_frames(caller_name: NameId, edge: &CallEdge) -> impl Iterator<Item = Wit
     )
 }
 
-/// The site of a call without a known callee, named `target`, unknown for `reason`.
-fn unresolved_site(
-    edge: &CallEdge,
-    caller_name: NameId,
-    target: NameId,
-    reason: UnresolvedReason,
-    witnesses: &mut WitnessStore,
-) -> AllocationSite {
-    let w_id = witnesses.insert(
-        call_frames(caller_name, edge)
-            .chain(std::iter::once(WitnessFrame::named(FrameName::Unresolved(
-                target, reason,
-            ))))
-            .collect(),
-        1,
-    );
-    AllocationSite {
-        kind: AllocationKind::Unknown,
-        effects: EffectSummary::unknown(),
-        size: AbstractSize::Unknown,
-        condition: reason.to_predicate(),
-        witness: w_id,
-        span: edge.span.clone(),
-        target,
-        call_edges: 1,
-        is_unwind_path: edge.is_unwind_path,
-        detail: Some(reason.label().to_owned()),
-        hot_effects: EffectSummary::unknown(),
-        cold: false,
-    }
-}
-
 fn evaluate_callee(
     edge: &CallEdge,
     caller_name: NameId,
@@ -760,6 +742,9 @@ fn evaluate_callee(
             UnresolvedReason::GenericIndirectTarget,
             witnesses,
         )),
+        CallTarget::Contract(_, effect) => {
+            Some(contract_site(edge, caller_name, *effect, witnesses))
+        }
         CallTarget::Direct(callee_id) => evaluate_direct_callee(
             edge,
             *callee_id,

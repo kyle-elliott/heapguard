@@ -178,14 +178,33 @@ pub(crate) fn execute_analysis(
         .with_context(|| format!("failed to load reports from `{}`", report_dir.display()))?;
     check_every_package_reported(common, &selected, &crates, target_dir)?;
     warn_of_unmatched_rules(common, &crates, &cache_dir);
-    Ok(WorkspaceReport::from_crates(crates))
+    let report = WorkspaceReport::from_crates(crates);
+    warn_of_dependency_contract_violations(&report);
+    Ok(report)
 }
 
-/// Warns of each rule of `--assume-alloc-free` and `--custom-allocator` that matched no function in any
-/// crate of the run (`CrateReport::rule_matches`), and under `--closed-world` of each pattern of
-/// `--open-trait` that names no trait method of an unresolved call in the summary caches of the
-/// run. A warning, not a failure: a rule may name a function that the selected targets do not
-/// build.
+/// Warns of the impls of dependencies that break a contract of the run, a line each (the report
+/// holds their witnesses): the gates do not fail on them, as the program may install another
+/// impl, but a `dyn` call that reaches one breaks the assumption of the contract.
+fn warn_of_dependency_contract_violations(report: &WorkspaceReport) {
+    for (violation, _) in report
+        .contract_violations()
+        .into_iter()
+        .filter(|(_, in_workspace)| !in_workspace)
+    {
+        eprintln!(
+            "heapguard: warning: in the dependency `{}`, {}",
+            violation.crate_name,
+            violation.headline()
+        );
+    }
+}
+
+/// Warns of each rule of `--assume-alloc-free`, `--custom-allocator` and `--contract` that
+/// matched no function, `dyn` call or impl in any crate of the run (`CrateReport::rule_matches`),
+/// and under `--closed-world` of each pattern of `--open-trait` that names no trait method of an
+/// unresolved call in the summary caches of the run. A warning, not a failure: a rule may name a
+/// function that the selected targets do not build.
 fn warn_of_unmatched_rules(common: &CommonArgs, crates: &[CrateReport], cache_dir: &Path) {
     let mut matches: FxHashMap<(RuleFlag, &str), u64> = FxHashMap::default();
     for rule in crates.iter().flat_map(|krate| &krate.rule_matches) {
@@ -207,6 +226,21 @@ fn warn_of_unmatched_rules(common: &CommonArgs, crates: &[CrateReport], cache_di
                     flag.option()
                 );
             }
+        }
+    }
+    for contract in &common.contracts {
+        let method = contract.method.as_str();
+        if matches
+            .get(&(RuleFlag::Contract, method))
+            .copied()
+            .unwrap_or(0)
+            == 0
+        {
+            eprintln!(
+                "heapguard: warning: {} `{method}` matched no `dyn` call or impl of a trait \
+                 method in any analyzed crate",
+                RuleFlag::Contract.option()
+            );
         }
     }
     if common.closed_world && !common.open_traits.is_empty() {
@@ -491,6 +525,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         quiet: output == CompilerOutput::Quiet,
         custom_allocators: common.custom_allocators.clone(),
         assume_alloc_free: common.assume_alloc_free.clone(),
+        contracts: common.contracts.clone(),
         report_dir: Some(report_dir.to_path_buf()),
         cache_dir: cache_dir.map(Path::to_path_buf),
         cha_index_path: cha_index_path.map(Path::to_path_buf),
@@ -587,6 +622,7 @@ mod tests {
             target_kind: TargetKind::Lib,
             is_bin: false,
             rule_matches: Vec::new(),
+            contract_violations: Vec::new(),
             functions: Vec::new(),
             instances: Vec::new(),
             diagnostics: Vec::new(),

@@ -4,7 +4,7 @@ use crate::config::HeapGuardFileConfig;
 use crate::{AnalysisMode, DiffFormat, HotspotsFormat, OutputFormat};
 use clap::{Args, ValueEnum};
 use heapguard_analysis::DEFAULT_MAX_CONDITIONS;
-use heapguard_report::{DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter};
+use heapguard_report::{Contract, DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter};
 use std::fmt::Display;
 use std::mem;
 use std::path::PathBuf;
@@ -142,6 +142,14 @@ pub(crate) struct CommonArgs {
     #[arg(long = "assume-alloc-free")]
     pub(crate) assume_alloc_free: Vec<String>,
 
+    /// Trait contract(s): every impl of the trait method, or of each method of a trait, has the
+    /// effect, `alloc-free` or `may-allocate`, and a `dyn` call of the method that nothing else
+    /// resolves takes it in place of an unknown (`log::Log::log=alloc-free`,
+    /// `tracing_core::Subscriber=alloc-free`). The impls that the run analyzes are checked
+    /// against it.
+    #[arg(long = "contract", value_name = "METHOD=EFFECT", value_parser = Contract::parse)]
+    pub(crate) contracts: Vec<Contract>,
+
     /// Enable opt-in workspace closed-world Class Hierarchy Analysis (CHA) to resolve
     /// cross-crate `dyn Trait` calls across all concrete implementations in the workspace. Only
     /// the traits that a workspace member defines are closed; the traits of dependencies stay
@@ -226,6 +234,15 @@ impl CommonArgs {
         extend_unique(&mut self.custom_allocators, cfg.custom_allocators);
         extend_unique(&mut self.assume_alloc_free, cfg.assume_alloc_free);
         extend_unique(&mut self.open_traits, cfg.open_traits);
+        for contract in cfg.contracts {
+            if !self
+                .contracts
+                .iter()
+                .any(|own| own.method == contract.method)
+            {
+                self.contracts.push(contract);
+            }
+        }
     }
 }
 

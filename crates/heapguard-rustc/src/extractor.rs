@@ -12,6 +12,7 @@ mod body;
 mod callee;
 mod chain;
 mod conditions;
+mod contracts;
 mod drops;
 mod facts;
 mod formatting;
@@ -34,20 +35,22 @@ use crate::rustc_util::{
 use crate::summaries::{CrateSummaries, SummarySources};
 use callee::{Bodyless, Summaries};
 use chain::CallChain;
+pub use contracts::ContractBreach;
+use contracts::Contracts;
 use facts::has_alloc_free_marker;
 pub(crate) use facts::safe_layout_of;
 use heapguard_analysis::{
-    AnalysisResult, CallGraph, CompilerNames, DEFAULT_MAX_CONDITIONS, EdgeId, FrameName,
-    InstanceId, ItemId, LocalEffectFact, NameId, NameRenderer, NameText, NodeId, SolverConfig,
-    WitnessFrame, has_crate_marks, solve, write_resolved_marks,
+    AnalysisResult, CallGraph, CompilerNames, ContractId, DEFAULT_MAX_CONDITIONS, EdgeId,
+    FrameName, InstanceId, ItemId, LocalEffectFact, NameId, NameRenderer, NameText, NodeId,
+    SolverConfig, WitnessFrame, has_crate_marks, solve, write_resolved_marks,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
     EffectSummary, MAX_COMPANIONS, ModelLookup,
 };
 use heapguard_report::{
-    CachedCondition, CachedFunctionSummary, DEFAULT_MAX_FN_TARGETS, ReportKeys, RuleMatches,
-    TraitImplSummary, UnresolvedTraitMethod, WorkspaceChaIndex,
+    CachedCondition, CachedFunctionSummary, Contract, ContractViolation, DEFAULT_MAX_FN_TARGETS,
+    ReportKeys, RuleMatches, TraitImplSummary, UnresolvedTraitMethod, WorkspaceChaIndex,
 };
 use in_place::InPlaceItems;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -84,6 +87,8 @@ pub struct ExtractorConfig {
     /// The rules of `--assume-alloc-free`: functions, instances and call sites that the user
     /// trusts not to allocate.
     pub assume_alloc_free: Vec<String>,
+    /// The trait contracts of the run, in the order that their [`ContractId`]s number them.
+    pub contracts: Vec<Contract>,
     /// Where the summaries of other crates are.
     pub summaries: SummarySources,
     /// The crate is a dependency of the workspace, analyzed for its summaries alone: the walk
@@ -105,6 +110,7 @@ impl Default for ExtractorConfig {
             include_drops: true,
             custom_allocators: Vec::new(),
             assume_alloc_free: Vec::new(),
+            contracts: Vec::new(),
             summaries: SummarySources::default(),
             dependency: false,
             cha_index: None,
@@ -154,9 +160,18 @@ pub struct CrateAnalysis<'tcx> {
     /// of the crate and in those that the summaries it read rest on, by the stable crate id of each
     /// analyzed crate: what the summaries of the crate as a dependency carry.
     pub rule_matches_by_crate: BTreeMap<u64, Vec<RuleMatches>>,
-    /// How often each rule of `--assume-alloc-free` and `--custom-allocator` matched in the crate
-    /// and in the analyses that the summaries it read rest on, each analyzed crate once.
+    /// How often each rule of `--assume-alloc-free`, `--custom-allocator` and `--contract`
+    /// matched in the crate and in the analyses that the summaries it read rest on, each analyzed
+    /// crate once.
     pub rule_matches: Vec<RuleMatches>,
+    /// The contracts of the run, by their [`ContractId`].
+    contracts: Vec<Contract>,
+    /// The nodes of the impl methods of contracted trait methods that the analysis checks, with
+    /// the contract and the method of each ([`CrateAnalysis::contract_violations`]).
+    contract_impls: Vec<(NodeId, ContractId, DefId)>,
+    /// The impls of trait methods with a contract that break it in the analyses that the
+    /// summaries that the crate read rest on, by the stable crate id of each analyzed crate.
+    pub dependency_contract_violations: BTreeMap<u64, Vec<ContractViolation>>,
 }
 
 impl fmt::Debug for CrateAnalysis<'_> {
@@ -289,6 +304,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
             .assume
             .match_counts()
             .chain(extractor.allocators.match_counts())
+            .chain(extractor.contracts.match_counts())
             .collect();
         let mut rule_matches = own_matches.clone();
         let mut rule_matches_by_crate: BTreeMap<u64, Vec<RuleMatches>> = BTreeMap::new();
@@ -306,6 +322,11 @@ impl<'tcx> CrateAnalysis<'tcx> {
         if !own_matches.is_empty() {
             rule_matches_by_crate.insert(tcx.stable_crate_id(LOCAL_CRATE).as_u64(), own_matches);
         }
+        let dependency_contract_violations = summaries
+            .dependency_contract_violations()
+            .into_iter()
+            .map(|(crate_id, violations)| (crate_id, violations.to_vec()))
+            .collect();
 
         Self {
             tcx,
@@ -325,6 +346,9 @@ impl<'tcx> CrateAnalysis<'tcx> {
             report_specs: extractor.report_specs,
             rule_matches,
             rule_matches_by_crate,
+            contracts: extractor.contracts.into_contracts(),
+            contract_impls: extractor.contract_impls,
+            dependency_contract_violations,
         }
     }
 }
@@ -363,6 +387,11 @@ struct MirExtractor<'cfg, 'tcx> {
     allocators: UserAllocators,
     /// The functions, instances and call sites that the user trusts not to allocate.
     assume: AssumeRules,
+    /// The trait contracts of the run.
+    contracts: Contracts,
+    /// The nodes of the impl methods of contracted trait methods, with the contract and the
+    /// method of each ([`CrateAnalysis::contract_violations`]).
+    contract_impls: Vec<(NodeId, ContractId, DefId)>,
     /// The summaries of other crates, by the crate and the node of each function: an instance by
     /// its own id, a function by its polymorphic body ([`InstanceId::of_item`]). A summary
     /// stands only for a function of its own crate, not for one at the same path in another
@@ -426,6 +455,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             printer: CanonicalPrinter::new(tcx),
             name_table: NameTable::default(),
             assume: AssumeRules::new(config.assume_alloc_free.iter().map(String::as_str)),
+            contracts: Contracts::new(&config.contracts),
+            contract_impls: Vec::new(),
             summaries,
             generic_instances: Vec::new(),
             cha_index: config.cha_index.as_ref(),
@@ -787,6 +818,11 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let node_id = self.insert_callee_node(&callee, is_root);
         if !specialized {
             self.instance_nodes.insert((instance, env), node_id);
+        }
+        // The definition of a method or a monomorphic instance of one, not a polymorphic one of
+        // a caller, whose conditions are the caller's.
+        if is_root || (!specialized && !instance.args.has_non_region_param()) {
+            self.note_contract_impl(node_id, instance);
         }
         if listed_generic {
             self.generic_instances.push(node_id);

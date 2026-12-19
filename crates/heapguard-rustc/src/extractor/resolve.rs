@@ -381,7 +381,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
     /// A `dyn Trait` call: devirtualized when the receiver came from one or more known types
     /// (`&Concrete as &dyn Trait`, `Box<Concrete>`, a closed private field), else closed by class
-    /// hierarchy analysis, else unresolved.
+    /// hierarchy analysis, else of the effect of the contract of its trait method, else
+    /// unresolved.
     fn resolve_virtual(
         &mut self,
         site: &CallSite<'_, 'tcx>,
@@ -415,7 +416,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             return resolved_cha;
         }
 
+        // Unresolved for `--closed-world`, whose index may close it in a later round.
         self.unresolved_virtual_methods.insert(callee_def_id);
+        if let Some(resolved) = self.contract_call(callee_def_id, name, ExtendedEffects::empty()) {
+            return resolved;
+        }
         Resolved::unresolved(
             UnresolvedReason::DynamicDispatch,
             name,
@@ -516,7 +521,10 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
         self.unresolved_virtual_methods.insert(callee_def_id);
         if is_dyn {
-            Resolved::unresolved(UnresolvedReason::DynamicDispatch, item_name, ext)
+            self.contract_call(callee_def_id, item_name, ext)
+                .unwrap_or_else(|| {
+                    Resolved::unresolved(UnresolvedReason::DynamicDispatch, item_name, ext)
+                })
         } else {
             self.condition_of_trait_method(callee_def_id, callee_args, name_with_args, ext)
         }

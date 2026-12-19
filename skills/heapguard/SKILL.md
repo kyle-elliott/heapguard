@@ -87,6 +87,10 @@ Options that change the answer:
 - `--closed-world` resolves `dyn` calls of traits that the workspace defines through the workspace's
   implementations. It assumes no crate outside implements them: right for an application, wrong
   for a library that others extend (`--open-trait <Trait>` keeps a trait open).
+- `--contract <trait method or trait>=alloc-free` (`[contracts]`) gives the `dyn` calls of a trait
+  of a dependency (`log::Log`, `tracing_core::Subscriber`) the stated effect and checks every
+  impl that the run analyzes against it. Use one only when the user states it; results that rest
+  on it list it under `contracts`.
 - `--ignore-cold` leaves out effects that run only on the way to a panic or an `Err`. Use it to rank
   hot paths; a gate uses it only when the repository's gate does.
 

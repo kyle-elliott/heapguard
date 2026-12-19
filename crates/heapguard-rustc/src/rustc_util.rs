@@ -458,6 +458,7 @@ pub(crate) fn apply_cached_summary(
     node.local_hot_effects = cached.hot_effects;
     node.cached_call_edges = Some(cached.call_edges);
     node.local_extended |= cached.extended_effects;
+    node.contracts = cached.contracts.as_slice().into();
     if let Some((head_span, witness_tail)) = tail {
         node.local_fact = Some(LocalEffectFact {
             kind: cached.effects.classify(cached.call_edges > 0),

@@ -2,6 +2,7 @@
 //! reporting, terminal summary tables, and cross-crate summary caching for HeapGuard.
 
 mod config;
+mod contract;
 mod crate_id;
 mod diagnostic;
 mod diff;
@@ -17,6 +18,8 @@ pub use config::{
     CONFIG_PATH_ENV, DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter,
     LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION, SELF_CHECK_ENV, SUMMARY_OPTIONS_ENV,
 };
+#[doc(inline)]
+pub use contract::{Contract, ContractError, ContractViolation};
 #[doc(inline)]
 pub use crate_id::{CrateId, TargetKind};
 #[doc(inline)]
@@ -46,7 +49,7 @@ pub use sarif::to_sarif;
 pub use self_check::{SelfCheck, SelfCheckReport};
 #[doc(inline)]
 pub use summary::{
-    Hotspot, conditions_phrase, hotspots, render_effect_card, render_hotspots,
+    Hotspot, conditions_phrase, contracts_phrase, hotspots, render_effect_card, render_hotspots,
     render_workspace_summary,
 };
 
@@ -176,9 +179,16 @@ decode_instruction()
             ]),
             unknown_witness: None,
             conditions: Vec::new(),
+            contracts: ["log::Log::log=alloc-free", "std::io::Write=may-allocate"]
+                .map(|text| Contract::parse(text).unwrap())
+                .into(),
             generic_item: None,
         };
         let card = render_effect_card("decoder", &func);
+        assert!(card.contains(
+            "Assumes the trait contracts `log::Log::log` (alloc-free) and `std::io::Write` \
+             (may-allocate).\n"
+        ));
         assert!(card.contains("Heap allocation:   May"));
         assert!(card.contains("Heap reallocation: May"));
         assert!(card.contains("Panic:             May"));
@@ -192,6 +202,7 @@ decode_instruction()
             target_kind: TargetKind::Lib,
             is_bin: false,
             rule_matches: Vec::new(),
+            contract_violations: Vec::new(),
             functions: vec![func],
             instances: Vec::new(),
             diagnostics: vec![ExprReportEntry {
@@ -244,6 +255,7 @@ decode_instruction()
                 condition("<T as std::clone::Clone>::clone", false),
                 condition("drop(T)", true),
             ],
+            contracts: Vec::new(),
             ..ws.crates[0].functions[0].clone()
         };
         let card = render_effect_card("decoder", &generic);
@@ -324,6 +336,7 @@ decode_instruction()
                 };
                 conditions
             ],
+            contracts: Vec::new(),
             generic_item: None,
         };
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
@@ -333,6 +346,7 @@ decode_instruction()
             target_kind: TargetKind::Lib,
             is_bin: false,
             rule_matches: Vec::new(),
+            contract_violations: Vec::new(),
             functions: vec![
                 function(EffectSummary::bottom(), 0),
                 function(EffectSummary::bottom(), 1),
@@ -428,6 +442,7 @@ decode_instruction()
                 predicate: AbstractPredicate::Never,
                 conditions: Vec::new(),
                 condition_paths: Vec::new(),
+                contracts: Vec::new(),
                 unknown: None,
             },
         };
@@ -459,6 +474,7 @@ decode_instruction()
                     predicate: AbstractPredicate::Unknown,
                     conditions: Vec::new(),
                     condition_paths: Vec::new(),
+                    contracts: Vec::new(),
                     unknown: None,
                 },
             }],
@@ -558,6 +574,7 @@ decode_instruction()
             primary_witness_locations: None,
             unknown_witness: None,
             conditions: Vec::new(),
+            contracts: Vec::new(),
             generic_item: None,
         };
         let mk_diag = |func: &str| ExprReportEntry {
@@ -583,6 +600,7 @@ decode_instruction()
             target_kind: TargetKind::Lib,
             is_bin: false,
             rule_matches: Vec::new(),
+            contract_violations: Vec::new(),
             functions: vec![
                 mk_fn("hot_path", true, false),
                 mk_fn("old_alloc", false, true),
@@ -597,6 +615,7 @@ decode_instruction()
             target_kind: TargetKind::Lib,
             is_bin: false,
             rule_matches: Vec::new(),
+            contract_violations: Vec::new(),
             functions: vec![
                 mk_fn("hot_path", false, true),
                 mk_fn("old_alloc", true, false),
@@ -640,6 +659,7 @@ decode_instruction()
             primary_witness_locations: None,
             unknown_witness: None,
             conditions: Vec::new(),
+            contracts: Vec::new(),
             generic_item: None,
         };
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
@@ -657,6 +677,7 @@ decode_instruction()
             instances: Vec::new(),
             diagnostics: Vec::new(),
             rule_matches: Vec::new(),
+            contract_violations: Vec::new(),
         }]);
         let names = |query: &str, mode: FunctionMatch| -> Vec<&str> {
             ws.find_functions(query, mode)
@@ -802,6 +823,7 @@ decode_instruction()
             primary_witness_locations: None,
             unknown_witness: None,
             conditions: Vec::new(),
+            contracts: Vec::new(),
             generic_item: None,
         };
         let mk_crate = |package: &str, target_kind, is_bin, function| CrateReport {
@@ -814,6 +836,7 @@ decode_instruction()
             instances: Vec::new(),
             diagnostics: Vec::new(),
             rule_matches: Vec::new(),
+            contract_violations: Vec::new(),
         };
         let after = WorkspaceReport::from_crates(vec![
             mk_crate(

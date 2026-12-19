@@ -3,11 +3,12 @@
 
 use super::{RuleMatches, normalize_path_text, parse_location, witness_entries};
 use crate::config::SCHEMA_VERSION;
+use crate::contract::ContractViolation;
 use crate::crate_id::{CrateId, cache_file_crate_id};
 use crate::json;
 use heapguard_analysis::{
-    AnalysisResult, CallGraph, ConditionExpr, ConditionId, FrameName, FunctionSummary, InstanceId,
-    ItemId, NameRenderer, NameStore, NodeId, SourceSpan, WitnessFrame,
+    AnalysisResult, CallGraph, ConditionExpr, ConditionId, ContractId, FrameName, FunctionSummary,
+    InstanceId, ItemId, NameRenderer, NameStore, NodeId, SourceSpan, WitnessFrame,
 };
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects, UnresolvedReason};
 use rustc_hash::FxHashMap;
@@ -64,6 +65,11 @@ pub struct CrateSummaryCache {
     /// report of a workspace member counts its own matches).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rule_matches: BTreeMap<u64, Vec<RuleMatches>>,
+    /// The impls of trait methods with a contract that break it in the analyses that the
+    /// summaries of a dependency rest on, by the stable crate id of each analyzed crate, as
+    /// [`Self::rule_matches`] holds the matches of the rules.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contract_violations: BTreeMap<u64, Vec<ContractViolation>>,
 }
 
 /// A trait method of a call that a crate leaves unresolved, with the path that the patterns of
@@ -281,6 +287,10 @@ pub struct CachedFunctionSummary {
     /// a few calls ([`CachedConditionSite::path`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub condition_paths: Vec<CachedConditionPath>,
+    /// The trait contracts that `effects` rest on, by their index in the contracts of the run,
+    /// which the options of the summaries hold ([`FunctionSummary::contracts`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contracts: Vec<ContractId>,
 }
 
 /// A condition that the summaries of a crate refer to ([`CrateSummaryCache::conditions`]).
@@ -452,6 +462,7 @@ impl CachedFunctionSummary {
             unknown,
             conditions: Vec::new(),
             condition_paths: Vec::new(),
+            contracts: sum.contracts.to_vec(),
         };
         match conditions {
             Some(table) => cached.add_conditions(node, graph, result, sum, names, table),
@@ -663,6 +674,7 @@ impl CrateSummaryCache {
             trait_impls: BTreeMap::new(),
             unresolved_virtual_methods: Vec::new(),
             rule_matches: BTreeMap::new(),
+            contract_violations: BTreeMap::new(),
         }
     }
 

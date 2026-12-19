@@ -32,6 +32,7 @@ fn function(key: &str, effects: EffectSummary, conditions: &[&str]) -> FunctionR
                 cold: false,
             })
             .collect(),
+        contracts: Vec::new(),
         generic_item: None,
     }
 }
@@ -71,6 +72,7 @@ fn report(crates: &[(&str, Vec<(FunctionReportEntry, usize)>)]) -> WorkspaceRepo
                     target_kind: TargetKind::Lib,
                     is_bin: false,
                     rule_matches: Vec::new(),
+                    contract_violations: Vec::new(),
                     functions: functions.iter().map(|(f, _)| f.clone()).collect(),
                     instances: Vec::new(),
                     diagnostics,

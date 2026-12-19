@@ -24,7 +24,8 @@
 | `functions[]` | The local functions (below) |
 | `instances[]` | The monomorphic instances that this crate analyzed of the generic functions of other workspace crates with conditions, as entries of `functions[]` (their `key` names their crate) |
 | `diagnostics[]` | One entry per allocating, unknown or deallocating expression of each function (below): a macro that expands into several functions gives each an entry at its invocation |
-| `rule_matches[]` | How often each rule of `--assume-alloc-free` and `--custom-allocator` matched in this crate and, with `--mode cached`, in the dependencies whose summaries it read: `{"flag", "rule", "matches"}`, `flag` being `assume_alloc_free` or `allocator`; absent without rules |
+| `rule_matches[]` | How often each rule of `--assume-alloc-free`, `--custom-allocator` and `--contract` matched in this crate and, with `--mode cached`, in the dependencies whose summaries it read: `{"flag", "rule", "matches"}`, `flag` being `assume_alloc_free`, `allocator` or `contract` (the `dyn` calls that took the contract and the impls checked against it); absent without rules |
+| `contract_violations[]` | The impls of contracted trait methods that break their contract: those that this crate analyzed and, with `--mode cached`, those of the dependencies whose summaries it read. Each is `{"contract": {"method", "effect"}, "function", "crate_name", "location", "unknown", "witness", "witness_locations", "cold"}`: the impl method (its `key` for one of this crate), its crate, its definition, whether it breaks the contract through an unknown effect rather than an allocation, and the path to that effect. Absent when none |
 
 ### `functions[]`
 
@@ -43,6 +44,7 @@
 | `unknown_witness` | When incomplete: `frames`, `locations` and `condition` of the shortest path to an unknown call, hot before cold |
 | `conditions[]` | A generic function only, absent when empty: the calls through its type parameters that each instance resolves, hot before cold, trait methods before drops, shorter paths first. Each is `{"text", "trait_method", "on", "witness", "locations", "cold"}`: the call as witnesses name it (`<T as std::clone::Clone>::clone`, `drop(T)`), the trait method (absent for a drop), the type that it is on (`T`, `<I as std::iter::IntoIterator>::IntoIter`), the frames and `file:line:col` from the function to the call, and whether only cold paths reach it. The function is allocation-free under its conditions when `effects` neither allocates, reallocates nor is incomplete (`hot_effects` under `--ignore-cold`) |
 | `generic_item` | The id of the generic function, on a generic function with conditions and on its monomorphic instances in `functions[]` and `instances[]`, which links them for the gates; compare it only within one report |
+| `contracts[]` | The trait contracts that `effects` rest on, `{"method", "effect"}`: a `dyn` call on a path of the function took the effect of the contract instead of an unknown. Absent when none |
 
 ### `diagnostics[]`
 

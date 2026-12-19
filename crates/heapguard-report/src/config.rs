@@ -1,5 +1,6 @@
 //! Shared run configuration, filtering options, and CLI ↔ lint IPC protocol.
 
+use crate::contract::Contract;
 use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::LintCategory;
 use crate::json;
@@ -218,6 +219,9 @@ pub struct LintRunConfig {
     pub custom_allocators: Vec<String>,
     /// The rules of `--assume-alloc-free`.
     pub assume_alloc_free: Vec<String>,
+    /// The trait contracts (`[contracts]` of `heapguard.toml`, `--contract`), in the order that
+    /// their [`ContractId`](heapguard_analysis::ContractId)s number them.
+    pub contracts: Vec<Contract>,
     /// Explicit JSON report output file.
     pub report_path: Option<PathBuf>,
     /// Directory receiving per-crate JSON reports.
@@ -255,6 +259,7 @@ impl Default for LintRunConfig {
             quiet: false,
             custom_allocators: Vec::new(),
             assume_alloc_free: Vec::new(),
+            contracts: Vec::new(),
             report_path: None,
             report_dir: None,
             cache_out_path: None,
@@ -302,7 +307,7 @@ impl LintRunConfig {
 
     /// The options that a summary depends on besides the code, as the text of
     /// [`SUMMARY_OPTIONS_ENV`]: the recursion, target and condition limits, the unwind and drop
-    /// paths, and the rules of the user.
+    /// paths, and the rules and the contracts of the user.
     #[must_use]
     pub fn summary_options(&self) -> String {
         serde_json::json!({
@@ -313,6 +318,7 @@ impl LintRunConfig {
             "include_drops": self.include_drops,
             "custom_allocators": self.custom_allocators,
             "assume_alloc_free": self.assume_alloc_free,
+            "contracts": self.contracts,
         })
         .to_string()
     }

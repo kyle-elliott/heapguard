@@ -2,7 +2,10 @@
 
 use crate::AnalysisMode;
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use heapguard_analysis::ContractEffect;
+use heapguard_report::Contract;
+use serde::{Deserialize, Deserializer};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -48,6 +51,10 @@ pub struct HeapGuardFileConfig {
     pub assume_alloc_free: Vec<String>,
     /// Traits to keep open under `--closed-world`, matched as `--open-trait` matches them.
     pub open_traits: Vec<String>,
+    /// The trait contracts (`--contract`): the table `[contracts]`, which gives each trait method
+    /// or trait its effect (`"log::Log::log" = "alloc-free"`), in the order of the keys.
+    #[serde(deserialize_with = "contracts_table")]
+    pub contracts: Vec<Contract>,
     /// Function paths enforced as allocation-free on every `check` (`--assert-alloc-free`).
     pub assert_alloc_free: Vec<String>,
     /// Path prefixes whose functions are enforced as allocation-free
@@ -59,6 +66,14 @@ pub struct HeapGuardFileConfig {
     pub no_unknown: bool,
     /// Leave cold effects out of reports and gates (`--ignore-cold`).
     pub ignore_cold: bool,
+}
+
+/// The contracts of the table `[contracts]`, each a trait method and its effect.
+fn contracts_table<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Contract>, D::Error> {
+    BTreeMap::<String, ContractEffect>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(method, effect)| Contract::new(&method, effect).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 impl HeapGuardFileConfig {

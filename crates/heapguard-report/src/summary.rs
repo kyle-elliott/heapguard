@@ -1,6 +1,7 @@
 //! The terminal tables of a workspace report: the summary, the hotspots and the effect card, and
 //! the counts that they and the diff share.
 
+use crate::contract::Contract;
 use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::{COLD_PATH_NOTE, CategoryBucket, LintCategory, write_witness_tree_lines};
 use crate::report::{CrateReport, FunctionReportEntry, ReportCondition, WorkspaceReport};
@@ -132,6 +133,26 @@ pub fn conditions_phrase<'a>(
     phrase
 }
 
+/// The trait contracts `contracts` that a result rests on, as a phrase: ``"the trait contract
+/// `A` (alloc-free)"``, ``"the trait contracts `A` (alloc-free) and `B` (may-allocate)"``. The
+/// effect card ([`render_effect_card`]) and a passing allocation-free assertion print it.
+#[must_use]
+pub fn contracts_phrase(contracts: &[Contract]) -> String {
+    let mut phrase = String::from("the trait contract");
+    if contracts.len() > 1 {
+        phrase.push('s');
+    }
+    for (index, contract) in contracts.iter().enumerate() {
+        let separator = match index {
+            0 => " ",
+            _ if index + 1 == contracts.len() => " and ",
+            _ => ", ",
+        };
+        let _ = write!(phrase, "{separator}{contract}");
+    }
+    phrase
+}
+
 /// Render the full per-function effect summary card of `func`, a function of the crate that
 /// `crate_label` names ([`WorkspaceReport::crate_label`]):
 ///
@@ -183,6 +204,10 @@ pub fn render_effect_card(crate_label: &str, func: &FunctionReportEntry) -> Stri
             "Allocation-free if {}.",
             conditions_phrase(func.conditions.iter())
         );
+        let _ = writeln!(out);
+    }
+    if !func.contracts.is_empty() {
+        let _ = writeln!(out, "Assumes {}.", contracts_phrase(&func.contracts));
         let _ = writeln!(out);
     }
     let _ = writeln!(out, "Effects:");

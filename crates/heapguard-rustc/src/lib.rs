@@ -41,7 +41,7 @@ mod span;
 mod summaries;
 
 #[doc(inline)]
-pub use extractor::{CrateAnalysis, ExportedNames, ExtractorConfig};
+pub use extractor::{ContractBreach, CrateAnalysis, ExportedNames, ExtractorConfig};
 #[doc(inline)]
 pub use self_check::self_check;
 #[doc(inline)]

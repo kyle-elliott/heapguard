@@ -7,6 +7,7 @@
 //! - Interprocedural fixed-point solver (`solver`)
 
 mod condition;
+mod contract;
 mod domain;
 mod graph;
 mod identity;
@@ -19,6 +20,8 @@ pub use condition::{
     ArgExpr, Condition, ConditionExpr, ConditionId, ConditionKind, ConditionStore, ConstExpr,
     FloatWidth, IntWidth, TyExpr, UintWidth,
 };
+#[doc(inline)]
+pub use contract::{ContractEffect, ContractId, UnknownContractEffect};
 #[doc(inline)]
 pub use domain::{
     AbstractEnv, AbstractValue, AbstractVec, BinArithOp, CfgInterpretOutput,
