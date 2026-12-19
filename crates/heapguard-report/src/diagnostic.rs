@@ -13,8 +13,10 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 
 /// Explanatory note attached to diagnostics that execute only on cold paths.
-pub const COLD_PATH_NOTE: &str =
-    "cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function";
+pub const COLD_PATH_NOTE: &str = concat!(
+    "cold path: runs only on the way to a panic or an `Err` return, ",
+    "or in a `#[cold]` function of the workspace"
+);
 
 /// The six Dylint lint categories proposed in Section 9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

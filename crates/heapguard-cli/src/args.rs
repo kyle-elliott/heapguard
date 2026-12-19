@@ -238,9 +238,9 @@ pub(crate) struct FilterArgs {
     pub(crate) no_unknown: bool,
 
     /// Leave out cold effects: those that run only on the way to a panic or an `Err` return
-    /// (`return Err(..)`, `?`, `map_err`/`ok_or_else` closures), or in a `#[cold]` function of a
-    /// non-standard crate. They drop out of the report, `--deny-alloc` and the allocation-free
-    /// assertions.
+    /// (`return Err(..)`, `?`, `map_err`/`ok_or_else` closures), or in a `#[cold]` function or a
+    /// `cold_path()` branch of the workspace. They drop out of the report, `--deny-alloc` and the
+    /// allocation-free assertions.
     #[arg(long)]
     pub(crate) ignore_cold: bool,
 }

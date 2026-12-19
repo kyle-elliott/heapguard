@@ -195,7 +195,7 @@ pub struct LocalUnknownFact {
     /// The call edges between the function and the unknown call.
     pub call_edges: usize,
     /// True if the path runs only on the way to a panic or an `Err` return, or in a `#[cold]`
-    /// function.
+    /// function of the workspace.
     pub cold: bool,
 }
 
@@ -223,7 +223,7 @@ pub struct FunctionNode {
     /// body.
     pub is_model_derived: bool,
     /// True if calls into this function and the calls of its body are cold: a `#[cold]`
-    /// function, or a cached summary whose allocations are all cold.
+    /// function of the workspace, or a cached summary whose allocations are all cold.
     #[serde(default)]
     pub is_cold: bool,
     /// The instance has type or const arguments: an instance of a generic function, or its

@@ -11,7 +11,7 @@ LL |         Err(format!("not a digit: {b}"))
                        └─ String::push_str()
                             └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
    = note: `#[warn(heap_conditional_allocation)]` on by default
 
 warning: Transitive allocation · 1 call edge
@@ -28,7 +28,7 @@ LL |     Ok(parse_digit(a)? * 10 + parse_digit(b)?)
                             └─ String::push_str()
                                  └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
 warning: Transitive allocation · 1 call edge
@@ -45,7 +45,7 @@ LL |     Ok(parse_digit(a)? * 10 + parse_digit(b)?)
                             └─ String::push_str()
                                  └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Transitive allocation · 2 call edges
   --> $DIR/cold_paths.rs:21:5
@@ -61,7 +61,7 @@ LL |     x.ok_or_else(|| String::from("missing"))
                             └─ Vec::clone()
                                  └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Potential allocation · input-dependent
   --> $DIR/cold_paths.rs:27:23
@@ -76,7 +76,7 @@ LL |         let message = format!("index {i} out of range");
                        └─ String::push_str()
                             └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Heap allocation · 1 byte
   --> $DIR/cold_paths.rs:36:5
@@ -90,7 +90,7 @@ LL |     Box::new(x)
                   └─ alloc::alloc::exchange_malloc()
                        └─ allocator::allocate()
    = note: allocation size: 1 byte
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
    = note: `#[warn(heap_allocation)]` on by default
 
 warning: Transitive allocation · 1 call edge
@@ -106,7 +106,7 @@ LL |     if x > 200 { *slow_fallback(x) } else { x }
                        └─ alloc::alloc::exchange_malloc()
                             └─ allocator::allocate()
    = note: allocation size: 1 byte
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Potential allocation · input-dependent
   --> $DIR/cold_paths.rs:47:20
@@ -120,7 +120,7 @@ LL |         return Err(String::from("zero"));
                   └─ Vec::clone()
                        └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Heap allocation · 1 byte
   --> $DIR/cold_paths.rs:49:8
@@ -150,7 +150,7 @@ LL |     r.map_err(|e| format!("bad {e}"))
                                  └─ String::push_str()
                                       └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Potential allocation · input-dependent
   --> $DIR/cold_paths.rs:78:36
@@ -165,7 +165,7 @@ LL |             return Poll::Ready(Err(format!("zero {}", self.0)));
                        └─ String::push_str()
                             └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Heap allocation · 4 bytes
   --> $DIR/cold_paths.rs:80:25
@@ -192,7 +192,7 @@ LL |     Vec::with_capacity(64)
                   └─ RawVec::with_capacity_in()
                        └─ allocator::allocate()
    = note: allocation size: 256 bytes
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Transitive allocation · 1 call edge
   --> $DIR/cold_paths.rs:97:15
@@ -207,7 +207,7 @@ LL |     if slow { slow_buffer().len() } else { 0 }
                        └─ RawVec::with_capacity_in()
                             └─ allocator::allocate()
    = note: allocation size: 256 bytes
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Transitive allocation · 2 call edges
   --> $DIR/cold_paths.rs:102:5
@@ -223,7 +223,38 @@ LL |     buffer_len(slow)
                             └─ RawVec::with_capacity_in()
                                  └─ allocator::allocate()
    = note: allocation size: 256 bytes
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
+
+warning: Transitive allocation · 4 call edges
+  --> $DIR/cold_paths.rs:111:6
+   |
+LL |     *m.entry(word).or_insert(0) += 1;
+   |      ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           count_word()
+             └─ std::collections::HashMap::<u64, u32>::entry()
+                  └─ hashbrown::HashMap::<u64, u32, std::hash::RandomState>::rustc_entry()
+                       └─ hashbrown::raw::RawTable::<(u64, u32)>::reserve::<{closure@hashbrown::map::make_hasher::<u64, u32, std::hash::RandomState>::{closure#0}}>()
+                            └─ hashbrown::raw::RawTable::<(u64, u32)>::reserve_rehash::<{closure@hashbrown::map::make_hasher::<u64, u32, std::hash::RandomState>::{closure#0}}>()
+                                 └─ hashbrown::raw::RawTableInner::reserve_rehash_inner::<std::alloc::Global>()
+                                      └─ hashbrown::raw::RawTableInner::prepare_resize()
+                                           └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/cold_paths.rs:116:5
+   |
+LL |     v.push(x);
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           push_vec()
+             └─ std::vec::Vec::<u32>::push()
+                  └─ RawVec::grow_one()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 4 bytes
 
 warning: Potential allocation · input-dependent
   --> $DIR/cold_paths.rs:21:21
@@ -237,7 +268,7 @@ LL |     x.ok_or_else(|| String::from("missing"))
                   └─ Vec::clone()
                        └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Potential allocation · input-dependent
   --> $DIR/cold_paths.rs:60:20
@@ -252,7 +283,7 @@ LL |         return Err(format!("bad {ok}"));
                        └─ String::push_str()
                             └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Potential allocation · input-dependent
   --> $DIR/cold_paths.rs:67:19
@@ -267,7 +298,7 @@ LL |     r.map_err(|e| format!("bad {e}"))
                        └─ String::push_str()
                             └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Heap deallocation · drop_in_place<std::vec::Vec<u32>>
   --> $DIR/cold_paths.rs:97:33
@@ -285,5 +316,5 @@ note: the lint level is defined here
 LL | #[warn(heap_deallocation)]
    |        ^^^^^^^^^^^^^^^^^
 
-warning: 19 warnings emitted
+warning: 21 warnings emitted
 

@@ -88,8 +88,8 @@ pub struct ExtractorConfig {
     pub summaries: SummarySources,
     /// The crate is a dependency of the workspace, analyzed for its summaries alone: the walk
     /// leaves out the inherited default methods that only the index of `--closed-world` reads,
-    /// and the models and rules that name its items describe them, as they do for the crates
-    /// that call them.
+    /// the models and rules that name its items describe them, as they do for the crates that
+    /// call them, and its `#[cold]` functions and `cold_path()` hints mark no cold paths.
     pub dependency: bool,
     /// The workspace index of trait implementations of `--closed-world`.
     pub cha_index: Option<WorkspaceChaIndex>,
@@ -375,6 +375,10 @@ struct MirExtractor<'cfg, 'tcx> {
     cha_index: Option<&'cfg WorkspaceChaIndex>,
     max_recursion: usize,
     include_drops: bool,
+    /// The local crate is a crate of the workspace, not a dependency analyzed for its summaries
+    /// ([`ExtractorConfig::dependency`]): its cold hints mark cold paths
+    /// ([`MirExtractor::honors_cold_hints`]).
+    local_in_workspace: bool,
     graph: CallGraph,
     /// Fast lookup from an unspecialized `Instance` and the environment of its caller (empty for
     /// a monomorphic one) to its `NodeId` (avoids hashing ids on repeated calls).
@@ -427,6 +431,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             cha_index: config.cha_index.as_ref(),
             max_recursion: config.max_recursion,
             include_drops: config.include_drops,
+            local_in_workspace: !config.dependency,
             graph: CallGraph::new(),
             instance_nodes: FxHashMap::default(),
             pending_settles: FxHashMap::default(),

@@ -172,7 +172,7 @@ LL |         *Box::new(99u64)
                   └─ alloc::alloc::exchange_malloc()
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Heap allocation · 8 bytes
   --> $DIR/arc_dyn_and_cold_hint.rs:109:5

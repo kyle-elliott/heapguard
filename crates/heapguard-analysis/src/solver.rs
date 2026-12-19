@@ -46,8 +46,8 @@ pub struct AllocationSite {
     /// The facts behind the condition, such as the capacity that the call exceeds.
     pub detail: Option<String>,
     /// The effects of the site on paths that are not cold: none when the call runs only on the
-    /// way to a panic or an `Err` return or in a `#[cold]` function, or reaches allocations only
-    /// through such paths.
+    /// way to a panic or an `Err` return or in a `#[cold]` function of the workspace, or reaches
+    /// allocations only through such paths.
     pub hot_effects: EffectSummary,
     /// True if the hot paths of the site hold none of the effects that its kind reports: no
     /// allocation or reallocation for an allocation, no unknown effect for an unknown, no

@@ -101,3 +101,17 @@ fn buffer_len(slow: bool) -> usize {
 pub fn through_wrapper(slow: bool) -> usize {
     buffer_len(slow)
 }
+
+// kyle-elliott/heapguard#99: the `#[cold]` functions of the standard library and its dependencies
+// weigh branches, they mark no failure. hashbrown's `#[cold]` `reserve_rehash` grows the table on
+// the path that succeeds, as `Vec::push` grows its buffer: both are hot.
+
+/// The entry of a new word grows the table.
+pub fn count_word(m: &mut std::collections::HashMap<u64, u32>, word: u64) {
+    *m.entry(word).or_insert(0) += 1;
+}
+
+/// The growth of a `Vec`.
+pub fn push_vec(v: &mut Vec<u32>, x: u32) {
+    v.push(x);
+}

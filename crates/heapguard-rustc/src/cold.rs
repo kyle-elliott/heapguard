@@ -1,18 +1,22 @@
-//! Cold call sites: calls that run only on the way to a panic or to returning `Err`.
+//! Cold call sites: calls that run only on the way to a panic, an abort or returning `Err`.
 //!
 //! A hot-path gate (`--ignore-cold`) is about the allocations of the path that succeeds; the
 //! `format!` of an error message, the `Box` of an error value or the formatting before a panic run
 //! only when the function fails. A call is cold when every normal path from it ends in a diverging
-//! call (a panic, an abort, `process::exit`) or returns with the return place last written as
-//! `Result::Err` (`return Err(..)`, the `?` operator's `FromResidual::from_residual`), also inside
+//! call (a panic, an abort, `process::exit`, `handle_alloc_error`) or returns with the return place
+//! last written as `Result::Err` (`return Err(..)`, the `?` operator's
+//! `FromResidual::from_residual`, the `TryReserveError` of a failed allocation), also inside
 //! `Poll::Ready(..)`: the error completion of a hand-written `Future::poll` or of an async body,
-//! whose return place the coroutine transform wraps in `Poll::Ready`.
+//! whose return place the coroutine transform wraps in `Poll::Ready`. That holds in every crate,
+//! the standard library and the dependencies included.
 //!
-//! A call that only a `core::hint::cold_path()` reaches is cold too, in the bodies of the crates
-//! outside the standard library: a crate that marks a branch so says it is rare. The standard
-//! library's own hints only weigh branches, as its `#[cold]` functions do: `likely(len <= 20)`
-//! in the stable sort sends every slice longer than 20 elements to the branch that allocates the
-//! sort's buffer, on the path that succeeds.
+//! The crates of the workspace can mark more paths cold: in their bodies a call that only a
+//! `core::hint::cold_path()` reaches is cold, and so is a call of one of their `#[cold]` functions
+//! (`MirExtractor::honors_cold_hints`). The hints of the dependencies and of the standard library
+//! are not: they weigh branches for the optimizer, not failures. hashbrown's `#[cold]`
+//! `reserve_rehash` grows every hash table, and `likely(len <= 20)` in the stable sort sends every
+//! slice longer than 20 elements to the branch that allocates the sort's buffer, both on the path
+//! that succeeds.
 
 use crate::rustc_util::{SysrootCrate, normal_predecessors};
 use heapguard_analysis::{CallGraph, NodeId};
@@ -111,9 +115,10 @@ impl Exit {
     }
 }
 
-/// The blocks whose terminator is a cold call, by block index.
+/// The blocks whose terminator is a cold call, by block index; with `cold_hints`, the branches
+/// that a `core::hint::cold_path()` of the body marks are cold too.
 #[must_use]
-pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<bool> {
+pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, cold_hints: bool) -> Vec<bool> {
     let blocks = &body.basic_blocks;
     // The greatest fixed point: a loop whose only exits are cold is cold.
     let mut entry = vec![Exit::Cold; blocks.len()];
@@ -136,7 +141,7 @@ pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<bool>
         }
     }
 
-    let cold_from_entry = forward_cold_blocks(tcx, body, &entry);
+    let cold_from_entry = forward_cold_blocks(tcx, body, &entry, cold_hints);
 
     blocks
         .iter_enumerated()
@@ -155,23 +160,23 @@ pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<bool>
         .collect()
 }
 
-/// Forward must-analysis for blocks reached exclusively through `core::hint::cold_path()` (in a
-/// body outside the standard library) or through a block whose entry is already `Exit::Cold`
-/// (e.g., drop chains after `_0 = Err(..)`).
+/// Forward must-analysis for blocks reached exclusively through `core::hint::cold_path()` (with
+/// `cold_hints`) or through a block whose entry is already `Exit::Cold` (e.g., drop chains after
+/// `_0 = Err(..)`).
 fn forward_cold_blocks<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     entry: &[Exit],
+    cold_hints: bool,
 ) -> Option<Vec<bool>> {
     let blocks = &body.basic_blocks;
-    let hints_are_cold = SysrootCrate::of(tcx, body.source.def_id().krate).is_none();
     let mut has_seed = false;
     let seeds_cold: Vec<bool> = blocks
         .iter_enumerated()
         .map(|(bb, data)| {
             let seed = !data.is_cleanup
                 && (entry[bb.as_usize()] == Exit::Cold
-                    || (hints_are_cold
+                    || (cold_hints
                         && matches!(
                             &data.terminator.kind,
                             TerminatorKind::Call { func, .. } if is_cold_path_hint(tcx, body, func)

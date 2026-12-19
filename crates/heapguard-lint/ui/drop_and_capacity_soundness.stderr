@@ -419,7 +419,7 @@ LL |     }
                        └─ alloc::alloc::exchange_malloc()
                             └─ allocator::allocate()
    = note: allocation size: 8 bytes
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Transitive allocation · 1 call edge
   --> $DIR/drop_and_capacity_soundness.rs:140:1

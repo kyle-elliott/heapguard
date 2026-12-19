@@ -134,7 +134,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             ),
             local_owner,
             must_exec_blocks: compute_must_execute_blocks(body),
-            cold_calls: cold_call_blocks(self.tcx, body),
+            cold_calls: cold_call_blocks(
+                self.tcx,
+                body,
+                self.honors_cold_hints(body.source.def_id().krate),
+            ),
             block_calls: FxHashMap::default(),
             assumed: Vec::new(),
             deferred_companions: Vec::new(),
