@@ -85,12 +85,14 @@ checking it.
   trait method (or of any method of a named trait) that nothing else resolves the stated effect:
   `alloc-free` (no allocation, no unknown) or `may-allocate` (a known allocation). The run checks
   every impl that it analyzes against the contract: those of the workspace fail `check`, those of
-  the dependencies whose summaries it reads only warn, and an impl that no crate of the run
-  analyzes (one that the program gets from elsewhere) is trusted. A result that rests on a
+  the dependencies whose summaries it reads only warn (`--mode cached` checks every impl of each
+  dependency; `--mode deep` only those that the walk reaches), and an impl that no crate of the
+  run analyzes (one that the program gets from elsewhere) is trusted. A result that rests on a
   contract lists it (`contracts` of the function, `Assumes the trait contract ...` in its card,
   `(contract: alloc-free)` at the end of its witness): state it when you report the result. A
   call that the receiver's type, the trait's privacy or `--closed-world` resolves ignores the
-  contract, and a condition of a generic function stays a condition.
+  contract, and a condition of a generic function stays a condition until an instance makes it
+  a `dyn` call (`emit::<dyn log::Log>`), which takes the contract.
 - **Cold paths.** A cold effect runs only on the way to a panic, an abort or an `Err` return
   (`return Err(..)`, `?`, `map_err`/`ok_or_else` closures, `Poll::Ready(Err(..))`, panic
   messages, a failed allocation), or in a `#[cold]` function or behind a `core::hint::cold_path()`

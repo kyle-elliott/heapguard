@@ -345,12 +345,15 @@ heapguard: `dynlog::log_it` is allocation-free under the trait contract `log::Lo
 ```
 
 The run checks against its contract each impl of a contracted method that it analyzes: the
-methods of the workspace crates and of the dependencies whose summaries `--mode cached` reads,
-the provided method of the trait, and the instances of generic impls that the walk reaches (in
-`--mode deep`, also the methods of dependencies that it reaches). An impl that breaks the
-contract (a generic one under its conditions) is a `heap_contract_violation` (deny) at the method
-and an entry of `contract_violations` in the report of the crate. One of the workspace fails
-`check`:
+methods of the workspace crates (a provided method of the trait too), and the instances of
+generic impls that the walk reaches. `--mode cached` analyzes each dependency on its own and
+checks every impl of it, and a workspace crate reports the violations of the dependencies whose
+summaries it reads, directly or through those of another dependency. `--mode deep` analyzes no
+dependency on its own: it checks an impl of a dependency only when the walk of a workspace crate
+reaches it (a call that its receiver devirtualizes, an instance of a generic impl). An impl that
+breaks the contract (a generic one under its conditions) is a `heap_contract_violation` (deny) at
+the method and an entry of `contract_violations` in the report of the crate. One of the workspace
+fails `check`:
 
 ```text
 heapguard: FAILED contract in `app`: `<Loud as log::Log>::log` (app/src/lib.rs:21:5) breaks the contract `log::Log::log` (alloc-free): it may allocate
@@ -369,8 +372,11 @@ A contract stands only for an unknown:
   of dependencies or of `--open-trait`.
 - `--assume-alloc-free` comes first: a trusted call site needs no contract, and a trusted impl
   keeps the contract unchecked.
-- A condition of a generic function (`<L as log::Log>::log` in `fn emit<L: log::Log>`) stays a
-  condition: each instance resolves it to its impl, which the run checks against the contract. An
+- A condition of a generic function (`<L as log::Log>::log` in `fn emit<L: log::Log + ?Sized>`)
+  stays a condition: each instance resolves it to its impl, which the run checks against the
+  contract. An instance that makes it a `dyn` call (`emit::<dyn log::Log>`, or
+  `emit::<&dyn log::Log>` through the impl for `&T`) takes the contract as a `dyn` call does, in
+  `--mode deep` and in `--mode cached`, where the summary of the generic function settles it. An
   unknown that a condition becomes (`generic target of an indirect call`) stays unknown.
 
 A contract that matches no `dyn` call and no impl in any analyzed crate prints a warning
