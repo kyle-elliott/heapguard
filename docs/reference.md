@@ -230,7 +230,16 @@ same package, name and kind; a report of HeapGuard 0.1.3 or earlier names no pac
 it the crates pair by crate name and `is_bin`. It pairs the functions of two paired crates by their
 `key`, which depends only on the code: a function keeps its key under another version of HeapGuard
 and another `-C metadata`. Produce both reports with one version of HeapGuard all the same, or the
-diff mixes changes of the analysis into changes of the code.
+diff mixes changes of the analysis into changes of the code. Since 0.1.3, a crate that loads `std`
+(a `no_std` crate with `extern crate std;`) names the items of `core` and `alloc` by their path in
+`std`: `<Builder as core::default::Default>::default` of an older report is
+`<Builder as std::default::Default>::default`. So the functions that no key pairs then pair by
+their keys with each path that starts with `core::` or `alloc::` read as starting with `std::`,
+where that pairs one key of each report. Only the first segment of a path counts: `my_core::x`
+and `x::core::y`, a module of the crate, stay. The functions that still have no partner, such as a
+renamed, removed or added function or those of a crate that only one report holds, are counted in
+`unpaired_before` and `unpaired_after` of the crate and of the totals, and the table shows them
+under the crate as `unpaired functions` when there are any: their changes are not listed.
 
 ### SARIF
 

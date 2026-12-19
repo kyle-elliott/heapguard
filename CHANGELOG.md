@@ -48,6 +48,15 @@
   extended effect. On a 32-bit target where `libc` links a function to its symbol for a 64-bit
   `time_t` (`__fstat64_time64` of glibc with `_TIME_BITS=64`, `__fstat_time64` of musl 1.2), a
   call of it is now unknown (#77).
+- `diff` dropped the changes of a function whose key names an item of `core` or `alloc` by its
+  path in `std` in one report and by its own in the other, as 0.1.3 does in a crate that loads
+  `std` (`<Builder as std::default::Default>::default` against
+  `<Builder as core::default::Default>::default` of 0.1.2): it paired the functions by exact key
+  and skipped the others silently. It now pairs the functions that are left by their keys with
+  each path that starts with `core::` or `alloc::` read as starting with `std::`, where that pairs
+  one key of each report, and counts the functions that stay without a partner per crate and in
+  the totals: `unpaired_before` and `unpaired_after` in `--format json`, an `unpaired functions`
+  line in the table when there are any (#78).
 
 ## 0.1.3 (2026-12-19)
 

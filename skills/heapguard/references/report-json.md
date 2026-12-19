@@ -68,11 +68,16 @@ An array in rank order (most allocation sites first):
 ## `diff --format json`
 
 `{"crates": [...], "totals": {...}, "regressions": [...], "improvements": [...]}`. Each entry of
-`regressions` and `improvements` is `{"crate_name", "function", "kind", "sites_before",
-"sites_after", "primary_witness"}`, where `crate_name` is the crate as the tables name it
-(`shared (a1)`, `p (bin)`). A function gets the first `kind` of this table that applies, so
-a regression wins over an improvement. `--fail-on-regression` exits 1 when `regressions` is not
-empty.
+`crates`, and `totals`, holds its `crate_name`, the counts before and after (`funcs_before`,
+`free_before`, `alloc_diags_before`, `direct_cond_before`, `unknown_before` and their `_after`),
+and `unpaired_before`/`unpaired_after`: the functions of that side that pair with no function of
+the other, by `key` or by `key` with each path that starts with `core::` or `alloc::` read as
+starting with `std::`. Their changes are in neither list; a crate that only one report holds has
+all of its functions unpaired. Each entry of `regressions` and `improvements` is `{"crate_name",
+"function", "kind", "sites_before", "sites_after", "primary_witness"}`, where `crate_name` is the
+crate as the tables name it (`shared (a1)`, `p (bin)`) and `function` the `display_name` of the
+newer report. A function gets the first `kind` of this table that applies, so a regression wins
+over an improvement. `--fail-on-regression` exits 1 when `regressions` is not empty.
 
 | `kind` | In | Terminal label | Change |
 | --- | --- | --- | --- |

@@ -5,8 +5,15 @@ use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
 use crate::summary::CrateCounts;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::ops::AddAssign;
+
+/// The first segments of the paths of the standard-library crates whose items a crate that loads
+/// `std` prints by their path in `std` (`core::fmt::Debug` as `std::fmt::Debug`).
+const STD_FACADE_PREFIXES: [&str; 2] = ["core::", "alloc::"];
 
 /// Per-crate before/after aggregate counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +24,10 @@ pub struct CrateDiff {
     pub funcs_before: usize,
     /// Local functions after.
     pub funcs_after: usize,
+    /// Functions before that pair with no function after: their changes are not listed.
+    pub unpaired_before: usize,
+    /// Functions after that pair with no function before: their changes are not listed.
+    pub unpaired_after: usize,
     /// Allocation-free functions before.
     pub free_before: usize,
     /// Allocation-free functions after.
@@ -36,12 +47,19 @@ pub struct CrateDiff {
 }
 
 impl CrateDiff {
-    /// The row of `crate_name` with its counts `before` and `after`.
-    fn new(crate_name: String, before: CrateCounts, after: CrateCounts) -> Self {
+    /// The row of `crate_name` with its counts `before` and `after` and its `unpaired` functions.
+    fn new(
+        crate_name: String,
+        before: CrateCounts,
+        after: CrateCounts,
+        unpaired: Unpaired,
+    ) -> Self {
         Self {
             crate_name,
             funcs_before: before.funcs,
             funcs_after: after.funcs,
+            unpaired_before: unpaired.before,
+            unpaired_after: unpaired.after,
             free_before: before.free,
             free_after: after.free,
             alloc_diags_before: before.diagnostics.allocations(),
@@ -195,6 +213,153 @@ fn fn_lookup_key(f: &FunctionReportEntry) -> &str {
     }
 }
 
+/// `key` with each path that starts in `core` or `alloc` starting in `std` instead
+/// (`<T as core::fmt::Debug>::fmt` as `<T as std::fmt::Debug>::fmt`): HeapGuard 0.1.3 and later
+/// print the items of `core` and `alloc` by their path in `std` in a crate that loads `std`, earlier
+/// versions by their own. A path starts at the start of `key` or after a character that is neither
+/// part of an identifier nor `:`, so a `core` that follows another segment (`x::core::y`, a module
+/// of the crate) and an identifier that ends in `core` (`my_core::x`) stay.
+fn std_spelling(key: &str) -> Cow<'_, str> {
+    let mut spelled = String::new();
+    // The length of the start of `key` that `spelled` holds, respelled.
+    let mut copied = 0;
+    let mut at_path_start = true;
+    for (i, c) in key.char_indices() {
+        if at_path_start
+            && let Some(prefix) = STD_FACADE_PREFIXES
+                .iter()
+                .find(|prefix| key[i..].starts_with(*prefix))
+        {
+            if copied == 0 {
+                spelled.reserve(key.len());
+            }
+            spelled.push_str(&key[copied..i]);
+            spelled.push_str("std::");
+            copied = i + prefix.len();
+        }
+        at_path_start = !(c.is_alphanumeric() || c == '_' || c == ':');
+    }
+    if copied == 0 {
+        Cow::Borrowed(key)
+    } else {
+        spelled.push_str(&key[copied..]);
+        Cow::Owned(spelled)
+    }
+}
+
+/// The functions of a crate pair that [`pair_functions`] leaves without a partner, by side.
+#[derive(Debug, Clone, Copy, Default)]
+struct Unpaired {
+    before: usize,
+    after: usize,
+}
+
+impl AddAssign for Unpaired {
+    fn add_assign(&mut self, other: Self) {
+        self.before += other.before;
+        self.after += other.after;
+    }
+}
+
+/// A function of the baseline crates of a pair, and whether a function of the candidate pairs with
+/// it.
+struct Baseline<'a> {
+    entry: &'a FunctionReportEntry,
+    paired: Cell<bool>,
+}
+
+/// The keys of one side of a crate pair, among the functions that the exact pass of
+/// [`pair_functions`] left, that read alike under [`std_spelling`]: none, one, or several, which
+/// pair with none.
+#[derive(Debug, Clone, Copy, Default)]
+enum Spelled<'a> {
+    #[default]
+    None,
+    One(&'a str),
+    Several,
+}
+
+impl<'a> Spelled<'a> {
+    /// Counts `key` among them.
+    fn add(&mut self, key: &'a str) {
+        *self = match *self {
+            Self::None => Self::One(key),
+            Self::One(one) if one == key => Self::One(one),
+            Self::One(_) | Self::Several => Self::Several,
+        };
+    }
+}
+
+/// Pairs the functions of the crates `after` with those of the crates `before`: by key, then,
+/// among the functions left, by [`std_spelling`] of their keys where it pairs one key of each
+/// side. Calls `pair` with each pair, the function of `before` first, and returns the counts of
+/// the functions left without a partner.
+fn pair_functions<'a>(
+    before: &[&'a CrateReport],
+    after: &[&'a CrateReport],
+    mut pair: impl FnMut(&'a FunctionReportEntry, &'a FunctionReportEntry),
+) -> Unpaired {
+    let b_fns: FxHashMap<&'a str, Baseline<'a>> = before
+        .iter()
+        .flat_map(|c| &c.functions)
+        .map(|entry| {
+            let paired = Cell::new(false);
+            (fn_lookup_key(entry), Baseline { entry, paired })
+        })
+        .collect();
+    let mut a_left = Vec::new();
+    for af in after.iter().flat_map(|c| &c.functions) {
+        if let Some(b) = b_fns.get(fn_lookup_key(af)) {
+            b.paired.set(true);
+            pair(b.entry, af);
+        } else {
+            a_left.push(af);
+        }
+    }
+    if b_fns.values().all(|b| b.paired.get()) {
+        return Unpaired {
+            before: 0,
+            after: a_left.len(),
+        };
+    }
+
+    let mut unpaired_after = a_left.len();
+    if !a_left.is_empty() {
+        let a_left: Vec<_> = a_left
+            .into_iter()
+            .map(|af| (std_spelling(fn_lookup_key(af)), af))
+            .collect();
+        let b_left: Vec<_> = b_fns
+            .iter()
+            .filter(|(_, b)| !b.paired.get())
+            .map(|(&key, _)| (std_spelling(key), key))
+            .collect();
+        let mut by_spelling: FxHashMap<&str, [Spelled<'a>; 2]> = FxHashMap::default();
+        for (spelling, key) in &b_left {
+            by_spelling.entry(spelling).or_default()[0].add(key);
+        }
+        for (spelling, af) in &a_left {
+            by_spelling.entry(spelling).or_default()[1].add(fn_lookup_key(af));
+        }
+        for (spelling, af) in &a_left {
+            if let [Spelled::One(key), Spelled::One(_)] = by_spelling[spelling.as_ref()] {
+                let b = &b_fns[key];
+                b.paired.set(true);
+                pair(b.entry, af);
+                unpaired_after -= 1;
+            }
+        }
+    }
+    Unpaired {
+        before: before
+            .iter()
+            .flat_map(|c| &c.functions)
+            .filter(|f| !b_fns[fn_lookup_key(f)].paired.get())
+            .count(),
+        after: unpaired_after,
+    }
+}
+
 /// The identity under which [`diff_reports`] pairs the crate `c` with its counterpart: its own,
 /// or, when one of the two reports comes from HeapGuard 0.1.3 or earlier (`legacy`), its crate
 /// name and whether it is a binary, which is all that such a report holds.
@@ -230,7 +395,10 @@ fn crates_by_id(
 
 /// Compare two `WorkspaceReport`s (`before` baseline vs. `after` candidate), crate by crate. When
 /// one of them comes from HeapGuard 0.1.3 or earlier, whose reports name no package, the crates
-/// pair by crate name and whether they are binaries.
+/// pair by crate name and whether they are binaries. The functions of two paired crates pair by
+/// key, then by their keys with the paths of `core` and `alloc` read as paths of `std` where that
+/// pairs one function with one; each crate counts the functions that pair with none, and so do
+/// those of a crate that only one report holds.
 #[must_use]
 pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> ReportDiff {
     let legacy = before
@@ -248,6 +416,7 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
     let mut crates = Vec::with_capacity(all_keys.len());
     let mut total_before = CrateCounts::default();
     let mut total_after = CrateCounts::default();
+    let mut total_unpaired = Unpaired::default();
     let mut regressions = Vec::new();
     let mut improvements = Vec::new();
 
@@ -259,26 +428,20 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
         total_before += cb;
         total_after += ca;
         let label = key.label(all_keys.iter().copied());
-        crates.push(CrateDiff::new(label.clone(), cb, ca));
 
-        if !b_crs.is_empty() && !a_crs.is_empty() {
-            let b_fns: FxHashMap<&str, &FunctionReportEntry> = b_crs
-                .iter()
-                .flat_map(|c| &c.functions)
-                .map(|f| (fn_lookup_key(f), f))
-                .collect();
+        let unpaired = if b_crs.is_empty() || a_crs.is_empty() {
+            Unpaired {
+                before: cb.funcs,
+                after: ca.funcs,
+            }
+        } else {
             let b_sites = diag_counts_by_fn(b_crs);
             let a_sites = diag_counts_by_fn(a_crs);
-
-            for af in a_crs.iter().flat_map(|c| &c.functions) {
-                let Some(bf) = b_fns.get(fn_lookup_key(af)).copied() else {
-                    continue;
-                };
-                let fn_name = af.display_name.as_str();
-                let sb = b_sites.get(fn_name).copied().unwrap_or(0);
-                let sa = a_sites.get(fn_name).copied().unwrap_or(0);
+            pair_functions(b_crs, a_crs, |bf, af| {
+                let sb = b_sites.get(bf.display_name.as_str()).copied().unwrap_or(0);
+                let sa = a_sites.get(af.display_name.as_str()).copied().unwrap_or(0);
                 let Some(kind) = FunctionDiffKind::of_change(bf, af, sb, sa) else {
-                    continue;
+                    return;
                 };
                 let entry = FunctionDiff {
                     crate_name: label.clone(),
@@ -293,8 +456,10 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
                 } else {
                     improvements.push(entry);
                 }
-            }
-        }
+            })
+        };
+        total_unpaired += unpaired;
+        crates.push(CrateDiff::new(label, cb, ca, unpaired));
     }
 
     regressions.sort_by(|a, b| {
@@ -313,9 +478,25 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
 
     ReportDiff {
         crates,
-        totals: CrateDiff::new("TOTAL".to_owned(), total_before, total_after),
+        totals: CrateDiff::new(
+            "TOTAL".to_owned(),
+            total_before,
+            total_after,
+            total_unpaired,
+        ),
         regressions,
         improvements,
+    }
+}
+
+/// Writes the line of the functions of the row `c` that pair with none, when it has any.
+fn write_unpaired(out: &mut String, c: &CrateDiff) {
+    if c.unpaired_before + c.unpaired_after > 0 {
+        let _ = writeln!(
+            out,
+            "{:<22} {} before, {} after (changes not listed)",
+            "  unpaired functions", c.unpaired_before, c.unpaired_after
+        );
     }
 }
 
@@ -355,6 +536,7 @@ pub fn render_diff(diff: &ReportDiff) -> String {
             fmt_delta(c.direct_cond_before, c.direct_cond_after),
             fmt_delta(c.unknown_before, c.unknown_after),
         );
+        write_unpaired(&mut out, c);
     }
     let _ = writeln!(
         out,
@@ -370,6 +552,7 @@ pub fn render_diff(diff: &ReportDiff) -> String {
         fmt_delta(t.direct_cond_before, t.direct_cond_after),
         fmt_delta(t.unknown_before, t.unknown_after),
     );
+    write_unpaired(&mut out, t);
 
     if !diff.regressions.is_empty() {
         let _ = writeln!(out);
@@ -412,4 +595,161 @@ pub fn render_diff(diff: &ReportDiff) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExprReportEntry, LintCategory, ProjectedDiagnostic, SCHEMA_VERSION};
+    use heapguard_analysis::SourceSpan;
+    use heapguard_models::{EffectSummary, ExtendedEffects, HeapEffects};
+
+    #[test]
+    fn std_spelling_reads_core_and_alloc_paths_as_std() {
+        let rows = [
+            ("path of core", "core::x", "std::x"),
+            (
+                "trait of core in a qualified path",
+                "<T as core::fmt::Debug>::fmt",
+                "<T as std::fmt::Debug>::fmt",
+            ),
+            (
+                "paths of alloc and core in generic arguments",
+                "alloc::vec::Vec<core::option::Option<u8>>",
+                "std::vec::Vec<std::option::Option<u8>>",
+            ),
+            (
+                "first segment only",
+                "alloc::alloc::alloc",
+                "std::alloc::alloc",
+            ),
+            ("identifier ending in core", "my_core::x", "my_core::x"),
+            ("module core under another", "x::core::y", "x::core::y"),
+        ];
+        for (name, key, spelled) in rows {
+            assert_eq!(std_spelling(key), spelled, "{name}");
+        }
+    }
+
+    #[test]
+    fn diff_reports_pairs_std_spellings_one_to_one_and_counts_the_rest() {
+        // A function of `key` that allocates at `sites` diagnostics, or is allocation-free at none.
+        let function = |key: &str, sites: usize| {
+            let effects = if sites == 0 {
+                EffectSummary::bottom()
+            } else {
+                EffectSummary::definite(HeapEffects::ALLOCATE)
+            };
+            let entry = FunctionReportEntry {
+                key: key.into(),
+                display_name: key.into(),
+                is_local: true,
+                effects,
+                hot_effects: None,
+                extended_effects: ExtendedEffects::empty(),
+                allocation_free: sites == 0,
+                hot_allocation_free: sites == 0,
+                asserted_alloc_free: false,
+                primary_witness: None,
+                primary_witness_locations: None,
+                unknown_witness: None,
+                incomplete_reason: None,
+                generic_def: None,
+            };
+            let diag = ExprReportEntry {
+                function: key.into(),
+                span: SourceSpan::default(),
+                diagnostic: ProjectedDiagnostic {
+                    category: LintCategory::HeapAllocation,
+                    headline: "Heap allocation".into(),
+                    witness_tree: String::new(),
+                    condition: None,
+                    size: None,
+                    call_edges: 1,
+                    cold: false,
+                },
+                witness: vec![key.into(), "Box::new".into()],
+                witness_locations: Vec::new(),
+            };
+            (entry, vec![diag; sites])
+        };
+        let report = |crates: &[(&str, &[(&str, usize)])]| {
+            WorkspaceReport::from_crates(
+                crates
+                    .iter()
+                    .map(|&(name, functions)| {
+                        let (functions, diagnostics): (Vec<_>, Vec<_>) = functions
+                            .iter()
+                            .map(|&(key, sites)| function(key, sites))
+                            .unzip();
+                        CrateReport {
+                            schema_version: SCHEMA_VERSION,
+                            crate_name: name.into(),
+                            package: name.into(),
+                            target_kind: TargetKind::Lib,
+                            is_bin: false,
+                            functions,
+                            instances: Vec::new(),
+                            diagnostics: diagnostics.concat(),
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        let before = report(&[(
+            "demo",
+            &[
+                // Regresses under its `std` spelling.
+                ("<T as core::default::Default>::default", 0),
+                // Keeps its site under its `std` spelling.
+                ("helper::<alloc::string::String>", 1),
+                // Two spellings of `wrap::<std::cell::Cell<u8>>`: neither pairs.
+                ("wrap::<core::cell::Cell<u8>>", 0),
+                ("wrap::<alloc::cell::Cell<u8>>", 0),
+                ("removed", 0),
+            ],
+        )]);
+        let after = report(&[
+            (
+                "demo",
+                &[
+                    ("<T as std::default::Default>::default", 1),
+                    ("helper::<std::string::String>", 1),
+                    ("wrap::<std::cell::Cell<u8>>", 1),
+                    ("added", 1),
+                ],
+            ),
+            ("fresh", &[("new_crate", 0)]),
+        ]);
+
+        let diff = diff_reports(&before, &after);
+        let regressions: Vec<_> = diff
+            .regressions
+            .iter()
+            .map(|r| (r.function.as_str(), r.kind, r.sites_before, r.sites_after))
+            .collect();
+        assert_eq!(
+            regressions,
+            [(
+                "<T as std::default::Default>::default",
+                FunctionDiffKind::BecameAllocating,
+                0,
+                1
+            )]
+        );
+        assert_eq!(diff.improvements, []);
+        let unpaired: Vec<_> = diff
+            .crates
+            .iter()
+            .chain([&diff.totals])
+            .map(|c| (c.crate_name.as_str(), c.unpaired_before, c.unpaired_after))
+            .collect();
+        assert_eq!(unpaired, [("demo", 3, 2), ("fresh", 0, 1), ("TOTAL", 3, 3)]);
+        let rendered = render_diff(&diff);
+        assert!(
+            rendered.contains("  unpaired functions   3 before, 3 after"),
+            "{rendered}"
+        );
+        assert!(!render_diff(&diff_reports(&after, &after)).contains("unpaired"));
+    }
 }
