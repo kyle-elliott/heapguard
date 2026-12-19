@@ -446,7 +446,8 @@ summarizes each function bottom-up over the strongly connected components of tha
   that names a function after the crate name (`shared::first`) checks it in each crate of that
   name, and `--closed-world` closes a call over the impls of each.
 - **Diagnostics at the source**: macro calls like `format!()` and `vec![]` give one diagnostic at
-  the macro invocation, and `#[derive(...)]` implementations are left out unless
+  the macro invocation for each function that they expand into (a derive that writes two methods
+  from one field gives each its own), and `#[derive(...)]` implementations are left out unless
   `--include-derives` asks for them. Panic and unwind cleanup paths are left out unless
   `--include-unwind` asks for them.
 

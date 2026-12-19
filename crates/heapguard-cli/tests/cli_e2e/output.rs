@@ -2,7 +2,7 @@
 //! each crate prints its final diagnostics once, the ones of the report; the source locations that
 //! the report gives, and the names of the items of the standard library, by their crate, and the
 //! I/O effects of its modules; the entries of the report, one for each function and instance, and
-//! the failures that the gates print for them.
+//! the failures that the gates print for them; its diagnostics, one for each function at a span.
 
 use super::cli_bin;
 use std::fs;
@@ -794,5 +794,45 @@ pub fn both<T>(x: T, sink: &dyn Sink) -> usize {
     assert!(
         !stderr.contains("FAILED allocation-free assertion"),
         "the only instance drops a `u32`, which needs no drop:\n{stderr}"
+    );
+}
+
+/// kyle-elliott/heapguard#88: functions that a macro writes from the same tokens, as clap's derive
+/// writes `from_arg_matches_mut` and `update_from_arg_matches_mut` from one field, allocate at one
+/// span; the report has a diagnostic for each of them there, not one for the span.
+#[test]
+fn cli_report_has_a_diagnostic_for_each_function_at_a_shared_span() {
+    let source = r#"macro_rules! twice {
+    ($first:ident, $second:ident, $value:expr) => {
+        pub fn $first() -> String {
+            $value
+        }
+
+        pub fn $second() -> String {
+            $value
+        }
+    };
+}
+
+twice!(make, remake, String::from("one"));
+"#;
+    let (report, stderr) = check_package("twice", source, &[]);
+    let mut diagnostics: Vec<(&str, String)> = report["crates"][0]["diagnostics"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no diagnostics in {report}\n{stderr}"))
+        .iter()
+        .map(|d| {
+            let span = &d["span"];
+            (
+                d["function"].as_str().expect("function"),
+                format!("{}:{}", span["line"], span["col"]),
+            )
+        })
+        .collect();
+    diagnostics.sort();
+    assert_eq!(
+        diagnostics,
+        [("make", "13:22".to_owned()), ("remake", "13:22".to_owned())],
+        "a diagnostic of each function at `String::from(\"one\")`: {report}"
     );
 }
