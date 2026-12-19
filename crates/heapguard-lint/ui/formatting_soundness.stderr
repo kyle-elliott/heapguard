@@ -204,5 +204,21 @@ LL |     fmt::write(out, format_args!("x = {x}"))
              └─ <W as std::fmt::Write>::write_str (trait method of a type parameter)
    = note: condition: trait method of a type parameter
 
-warning: 14 warnings emitted
+warning: Transitive allocation · 3 call edges
+  --> $DIR/formatting_soundness.rs:167:5
+   |
+LL |     fmt::Debug::fmt(value, f)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           debug_manually_drop()
+             └─ <std::mem::ManuallyDrop<BoxedDebug> as std::fmt::Debug>::fmt()
+                  └─ <&BoxedDebug as std::fmt::Debug>::fmt()
+                       └─ <BoxedDebug as std::fmt::Debug>::fmt()
+                            └─ std::boxed::Box::<u8>::new()
+                                 └─ alloc::alloc::exchange_malloc()
+                                      └─ allocator::allocate()
+   = note: allocation size: 1 byte
+
+warning: 15 warnings emitted
 

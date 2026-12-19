@@ -654,6 +654,7 @@ fn holds_on_target(tcx: TyCtxt<'_>, platform: Platform) -> bool {
         Platform::Windows => target.os == Os::Windows,
         Platform::Wasm => target.is_like_wasm,
         Platform::NotWasm => !target.is_like_wasm,
+        Platform::CLibrary => !(target.is_like_wasm && matches!(target.os, Os::Unknown | Os::None)),
     }
 }
 

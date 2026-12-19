@@ -158,3 +158,11 @@ pub fn print_to_file(file: &mut std::fs::File, x: u32) -> std::io::Result<()> {
     use std::io::Write as _;
     write!(file, "x = {x}")
 }
+
+/// The `Debug` of `ManuallyDrop`, a type of a leaf module of `core`, runs the `Debug` of its value.
+pub fn debug_manually_drop(
+    f: &mut fmt::Formatter<'_>,
+    value: &std::mem::ManuallyDrop<BoxedDebug>,
+) -> fmt::Result {
+    fmt::Debug::fmt(value, f)
+}

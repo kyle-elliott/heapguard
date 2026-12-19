@@ -305,42 +305,50 @@ pub(super) const TERMINAL_SPECS: &[ModelSpec] = &[
             name: "malloc",
         },
         LIBC_MALLOC,
-    ),
+    )
+    .on(Platform::CLibrary),
     ModelSpec::new(
         ModelTarget::Foreign {
             krate: "libc",
             name: "calloc",
         },
         LIBC_CALLOC,
-    ),
+    )
+    .on(Platform::CLibrary),
     ModelSpec::new(
         ModelTarget::Foreign {
             krate: "libc",
             name: "aligned_alloc",
         },
         LIBC_ALIGNED_ALLOC,
-    ),
+    )
+    .on(Platform::CLibrary)
+    .optional(),
     ModelSpec::new(
         ModelTarget::Foreign {
             krate: "libc",
             name: "posix_memalign",
         },
         LIBC_POSIX_MEMALIGN,
-    ),
+    )
+    .on(Platform::CLibrary)
+    .optional(),
     ModelSpec::new(
         ModelTarget::Foreign {
             krate: "libc",
             name: "realloc",
         },
         LIBC_REALLOC,
-    ),
+    )
+    .on(Platform::CLibrary),
     ModelSpec::new(
         ModelTarget::Foreign {
             krate: "libc",
             name: "free",
         },
         LIBC_FREE,
-    ),
+    )
+    .on(Platform::CLibrary),
     ModelSpec::new(ModelTarget::LinkSymbol("__rust_alloc"), RUST_ALLOC),
     ModelSpec::new(ModelTarget::LinkSymbol("__rdl_alloc"), RUST_ALLOC),
     item("alloc::alloc::__rust_alloc", RUST_ALLOC),

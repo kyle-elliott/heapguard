@@ -74,8 +74,8 @@ impl<'tcx> Definitions<'tcx> {
     }
 }
 
-/// The self-check of the specs of the target of `tcx`: each spec of the standard library
-/// ([`Checker::is_checked`]) resolves to items, no two specs of one kind of result describe one item, and no exact pure spec
+/// The self-check of the specs of the target of `tcx`: each spec of a loaded crate
+/// ([`Checker::is_checked`]) resolves to items unless it is optional, no two specs of one kind of result describe one item, and no exact pure spec
 /// describes a function whose signature takes a callback.
 pub(crate) fn check_specs(tcx: TyCtxt<'_>) -> SelfCheck {
     let crates = CrateNames::new(tcx);
@@ -95,14 +95,16 @@ pub(crate) fn check_specs(tcx: TyCtxt<'_>) -> SelfCheck {
         if !resolution.is_checked(spec.target) {
             continue;
         }
-        checked += 1;
         let items = match resolution.items(spec) {
             Ok(items) => items,
+            Err(_) if spec.optional => continue,
             Err(why) => {
+                checked += 1;
                 problems.push(format!("the spec of {:?} {why}", spec.target));
                 continue;
             }
         };
+        checked += 1;
         for item in items {
             if let Some(other) = described.insert((kind(spec.model), item), spec)
                 && !std::ptr::eq(other, spec)
@@ -187,10 +189,9 @@ struct Checker<'a, 'tcx> {
 }
 
 impl Checker<'_, '_> {
-    /// Whether the self-check covers `target`: a spec of the standard library (`core`, `alloc`,
-    /// `std`, `proc_macro`), whose crates the toolchain ships. A spec of another crate names items
-    /// of the versions of that crate that a user's crate loads, which the sysroot copies
-    /// (`hashbrown`, `libc`) are not.
+    /// Whether the self-check covers `target`: the crate of its first path is loaded, as the
+    /// crates of the standard library and those that `std` depends on (`hashbrown`, `libc`) are;
+    /// a spec of another crate (`parking_lot`) is left out.
     fn is_checked(&self, target: ModelTarget) -> bool {
         let path = match target {
             ModelTarget::Item(path)
@@ -210,8 +211,7 @@ impl Checker<'_, '_> {
             ModelTarget::TypeMethods { .. } | ModelTarget::LinkSymbol(_) => return true,
         };
         let first = path.split("::").next().unwrap_or(path);
-        matches!(first, "core" | "alloc" | "std" | "proc_macro")
-            && !self.resolver.crates_named(first).is_empty()
+        !self.resolver.crates_named(first).is_empty()
     }
 
     /// The items that `spec` describes and that the duplicate and guard checks read (the exact
