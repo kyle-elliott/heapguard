@@ -97,6 +97,10 @@ Changes:
   which `--mode cached` settles as `--mode deep` walks it. A model took it for the allocation of
   a `String` whatever the type, so in cached mode the unknowns, reallocations and panics of the
   `Display` impl were missing (`dep::raw::<Dyn>`, whose `Display` calls a `dyn Fn`, was complete).
+- The drop of a slice or an array of a type parameter is the condition of its element,
+  `drop(T)`, as for the drop of a `Vec<T>` and the calls that drop elements of a collection: the
+  `drop_in_place::<[T]>` of an inlined `Vec::clear` was `drop([T])` in `--mode deep` and
+  `drop(T)` in `--mode cached`, so `diff` and the gates spelled one condition two ways.
 
 ## 0.2.1 (2026-12-19)
 

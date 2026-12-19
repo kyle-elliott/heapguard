@@ -19,7 +19,9 @@ use heapguard_analysis::{
 use heapguard_models::{ExtendedEffects, UnresolvedReason};
 use heapguard_report::{CachedCondition, CachedConditionSite, CachedFunctionSummary};
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArg, GenericArgs, Instance, Ty, Unnormalized};
+use rustc_middle::ty::{
+    GenericArg, GenericArgs, Instance, Ty, TyKind, TypeVisitableExt, Unnormalized,
+};
 use rustc_span::DUMMY_SP;
 
 /// Where a call of a node without MIR is: a condition settled in the summary that has it, or a
@@ -76,8 +78,15 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
     /// The drop of a value of `ty`, whose destructor a type parameter decides (`drop(T)`): a
     /// condition of the caller, or an unknown (`condition limit reached`) when `ty` is too large
-    /// for one.
-    pub(super) fn condition_of_drop(&mut self, ty: Ty<'tcx>) -> Resolved<'tcx> {
+    /// for one. The drop of an array or a slice is the drop of each element, so its condition is
+    /// that of an element of a type parameter: `drop_in_place::<[T]>` of an inlined `Vec::clear`
+    /// and the `Drop` of a `Vec<T>` both oblige an instance to `drop(T)`.
+    pub(super) fn condition_of_drop(&mut self, mut ty: Ty<'tcx>) -> Resolved<'tcx> {
+        while let TyKind::Array(elem, _) | TyKind::Slice(elem) = *ty.kind()
+            && elem.has_non_region_param()
+        {
+            ty = elem;
+        }
         let id = ids::drop_glue(self.tcx, ty);
         let name = self.intern(NameSource::DropOf(ty));
         let extended = ExtendedEffects::empty();
