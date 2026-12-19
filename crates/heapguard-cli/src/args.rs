@@ -3,7 +3,7 @@
 use crate::config::HeapGuardFileConfig;
 use crate::{AnalysisMode, DiffFormat, HotspotsFormat, OutputFormat};
 use clap::{Args, ValueEnum};
-use heapguard_report::{DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_FN_TARGETS, DiagnosticFilter};
+use heapguard_report::{DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter};
 use std::fmt::Display;
 use std::mem;
 use std::path::PathBuf;
@@ -111,10 +111,12 @@ pub(crate) struct CommonArgs {
     pub(crate) include_unwind: bool,
 
     #[arg(long, help = help_with_default(
-        "Maximum interprocedural call depth",
-        DEFAULT_MAX_CALL_DEPTH,
+        "The most times that one function may recur on a call chain with larger generic \
+         arguments (a polymorphic recursion, `f::<T>` calling `f::<Vec<T>>`): a call past it \
+         stays unknown",
+        DEFAULT_MAX_RECURSION,
     ))]
-    pub(crate) max_depth: Option<usize>,
+    pub(crate) max_recursion: Option<usize>,
 
     #[arg(long, help = help_with_default(
         "The number of functions that one value may point to: a call through a function pointer \
@@ -164,8 +166,8 @@ impl CommonArgs {
         self.mode.unwrap_or(AnalysisMode::DEFAULT)
     }
 
-    pub(crate) fn resolved_max_depth(&self) -> usize {
-        self.max_depth.unwrap_or(DEFAULT_MAX_CALL_DEPTH)
+    pub(crate) fn resolved_max_recursion(&self) -> usize {
+        self.max_recursion.unwrap_or(DEFAULT_MAX_RECURSION)
     }
 
     pub(crate) fn resolved_max_fn_targets(&self) -> usize {
@@ -188,8 +190,8 @@ impl CommonArgs {
         if self.mode.is_none() {
             self.mode = cfg.mode;
         }
-        if self.max_depth.is_none() {
-            self.max_depth = cfg.max_depth;
+        if self.max_recursion.is_none() {
+            self.max_recursion = cfg.max_recursion;
         }
         if self.max_fn_targets.is_none() {
             self.max_fn_targets = cfg.max_fn_targets;

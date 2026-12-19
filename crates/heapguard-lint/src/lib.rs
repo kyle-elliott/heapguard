@@ -197,7 +197,7 @@ impl HeapGuardPass {
             .as_ref()
             .and_then(|p| WorkspaceChaIndex::load_json(p).ok());
         ExtractorConfig {
-            max_call_depth: self.config.max_call_depth,
+            max_recursion: self.config.max_recursion,
             max_fn_targets: self.config.max_fn_targets,
             include_unwind_paths: self.config.include_unwind_paths,
             include_drops: self.config.include_drops,

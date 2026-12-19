@@ -11,8 +11,13 @@ use std::path::{Path, PathBuf};
 /// Current JSON schema version for reports, caches, and workspace CHA indices: 2 since the keys
 /// are canonical paths (HeapGuard 0.2).
 pub const SCHEMA_VERSION: u32 = 2;
-/// Default maximum interprocedural call depth shared across CLI, lint, and extractor.
-pub const DEFAULT_MAX_CALL_DEPTH: usize = 32;
+/// Default of the recursion limit of the walk ([`LintRunConfig::max_recursion`]), shared across
+/// CLI, lint, and extractor: the most times that one function recurs on a call chain with larger
+/// generic arguments than each time before. Only a polymorphic recursion (`f::<T>` calling
+/// `f::<Vec<T>>`) reaches it, which `cargo check` compiles and a build would reject. 32 is ten
+/// times the most that a finite chain of the measured crates (`serde_json`, `tokio`, `rayon`,
+/// `axum`, `cargo_metadata` and others) recurs: 3 times.
+pub const DEFAULT_MAX_RECURSION: usize = 32;
 /// Default maximum function-pointer targets per indirect site.
 pub const DEFAULT_MAX_FN_TARGETS: usize = 64;
 /// Environment variable pointing the lint pass to a serialized [`LintRunConfig`] JSON file.
@@ -34,10 +39,10 @@ struct EnvVar {
 /// `1`; a list adds to the configured one.
 const ENV_VARS: [EnvVar; 14] = [
     EnvVar {
-        name: "HEAPGUARD_MAX_DEPTH",
+        name: "HEAPGUARD_MAX_RECURSION",
         apply: |config, value| {
             if let Some(n) = parse_count(&value) {
-                config.max_call_depth = n;
+                config.max_recursion = n;
             }
         },
     },
@@ -172,8 +177,10 @@ impl DiagnosticFilter {
     reason = "each bool is an independent analysis or output flag shared between CLI and lint"
 )]
 pub struct LintRunConfig {
-    /// The deepest call chain that the walk enters.
-    pub max_call_depth: usize,
+    /// The recursion limit of the walk: the most times that one function may recur on a call
+    /// chain with larger generic arguments than each time before (a polymorphic recursion). A
+    /// call past it stays unknown; any other call chain is walked to its end.
+    pub max_recursion: usize,
     /// The number of functions that one value may point to.
     pub max_fn_targets: usize,
     /// Count the calls that run only while unwinding.
@@ -213,7 +220,7 @@ pub struct LintRunConfig {
 impl Default for LintRunConfig {
     fn default() -> Self {
         Self {
-            max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            max_recursion: DEFAULT_MAX_RECURSION,
             max_fn_targets: DEFAULT_MAX_FN_TARGETS,
             include_unwind_paths: false,
             include_drops: true,
