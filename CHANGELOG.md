@@ -7,6 +7,13 @@
   recursive call and then at the clone, where it read as if the recursive call were the clone. A
   witness also names each call of a cycle of functions once, also through the summary of another
   crate: it starts at a call that the path of the callee runs through again (#55).
+- Soundness: two crates of one name, such as two versions of a dependency (`syn` 1 and 2) or the
+  `hashbrown` of crates.io beside the one of the standard library, print their functions by the
+  same path (`foo::make`), and the first one that the analysis reached stood for the other: a
+  function that allocated through one version could be reported allocation-free, depending on
+  the order of the source. Each function now keeps its own effects, witnesses still name it by its
+  path, and the summary of a workspace member and the `--closed-world` index of its traits no
+  longer stand for another crate of the same name (#66).
 
 ## 0.1.2 (2026-12-18)
 

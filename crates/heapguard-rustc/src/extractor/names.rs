@@ -11,8 +11,12 @@
 //! The compiler prints a local closure by its span, which does not tell apart its instances in
 //! the instances of a generic function; [`Names::instance_key`] names such a closure by its path
 //! with the arguments of its parent (kyle-elliott/heapguard#38).
+//!
+//! The compiler prints the items of two crates of one name (two versions of a crate) by the same
+//! paths; [`Names::instance_key`] adds the identity of their crates to the key, not to the name
+//! (kyle-elliott/heapguard#66).
 
-use crate::rustc_util::{SysrootCrate, push_identity_hash, unprinted_identity};
+use crate::rustc_util::{SharedCrates, SysrootCrate, push_identity_hash, unprinted_identity};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
 use rustc_middle::ty::{GenericArgs, Instance, List, Ty, TyCtxt, TyKind};
@@ -21,8 +25,8 @@ use rustc_middle::ty::{GenericArgs, Instance, List, Ty, TyCtxt, TyKind};
 #[derive(Debug)]
 pub(crate) struct InstanceKey {
     /// The path of the instance with its generic arguments, then `#` and a hash of the
-    /// arguments whose identity the printed path leaves out, when it leaves out any: each
-    /// instance has a key of its own. The path names such arguments by their paths
+    /// arguments and crates whose identity the printed path leaves out, when it leaves out any:
+    /// each instance has a key of its own. The path names such arguments by their paths
     /// ([`Names::instance_key`]). The key of a polymorphic instance that a caller walks knowing
     /// more of its type parameters to need no drop goes on with those
     /// ([`InstanceKey::push_drop_free`]), and that of a 1-CFA specialization with the suffix of
@@ -64,6 +68,8 @@ pub(crate) struct Names<'tcx> {
     /// for it with a trailing `::` (`block::alloc::`, `dep::alloc::`), and the name of the crate
     /// with a trailing `::` (`alloc::`). The longest paths come first.
     aliases: Vec<(String, String)>,
+    /// The crates whose items print like those of another crate of the same name.
+    shared: SharedCrates,
 }
 
 impl<'tcx> Names<'tcx> {
@@ -96,7 +102,16 @@ impl<'tcx> Names<'tcx> {
         let mut aliases: Vec<(String, String)> = local.chain(sysroot).collect();
         aliases.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         aliases.dedup();
-        Self { tcx, aliases }
+        Self {
+            tcx,
+            aliases,
+            shared: SharedCrates::new(tcx),
+        }
+    }
+
+    /// The crates whose items print like those of another crate of the same name.
+    pub(crate) fn shared_crates(&self) -> &SharedCrates {
+        &self.shared
     }
 
     /// The path of `def_id`.
@@ -114,9 +129,9 @@ impl<'tcx> Names<'tcx> {
     }
 
     /// The key of an instance in the call graph: its path with its generic arguments, and a hash
-    /// of the arguments that the printed path does not tell apart. The path names each closure
-    /// of those arguments by its own path ([`Names::name_by_path`]), so their instances differ
-    /// by name too.
+    /// of the arguments and crates that the printed path does not tell apart. The path names each
+    /// closure of those arguments by its own path ([`Names::name_by_path`]), so their instances
+    /// differ by name too; two crates of one name differ by the hash alone.
     pub(crate) fn instance_key(&self, instance: Instance<'tcx>) -> InstanceKey {
         let mut key = self.with_args(instance.def_id(), instance.args);
         let hash = self.name_unprinted(&mut key, instance.def_id(), instance.args);
@@ -137,7 +152,14 @@ impl<'tcx> Names<'tcx> {
         args: GenericArgs<'tcx>,
     ) -> Option<u64> {
         let mut unprinted = Vec::new();
-        let hash = unprinted_identity(self.tcx, name, def_id, args, Some(&mut unprinted));
+        let hash = unprinted_identity(
+            self.tcx,
+            &self.shared,
+            name,
+            def_id,
+            args,
+            Some(&mut unprinted),
+        );
         self.name_by_path(name, &unprinted);
         hash
     }

@@ -58,7 +58,8 @@ trusts the drop of every owner without checking it.
 ## Assumptions that the result trusts
 
 - **`--assume-alloc-free` / `assume_alloc_free`** replaces the effects of the named callee with
-  none, without checking: in every caller, and in `inspect` of the callee itself. To audit an
+  none, without checking: in every caller, and in `inspect` of the callee itself. A path names the
+  callee in every crate of that name, such as each version of a dependency. To audit an
   assumption, analyze again with a configuration without it (`--config <copy without the
   entry>`) and read the callee's source.
 - **`--closed-world` / `closed_world`** resolves `dyn` calls of the traits that workspace members

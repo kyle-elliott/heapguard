@@ -534,7 +534,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
         let index = self.cha_index?;
         let trait_method_key = canonical_def_key(self.tcx, callee_def_id);
-        let cha_entries = index.closes(&trait_method_key, virt_path)?;
+        let trait_crate = self.tcx.stable_crate_id(callee_def_id.krate).as_u64();
+        let cha_entries = index.closes(trait_crate, &trait_method_key, virt_path)?;
 
         let (live, visible_crates) = match resolve_visible_cha_targets(
             self.tcx,
@@ -723,8 +724,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let mut key = self.names.instance_key(callee_inst);
         key.push_drop_free(caller_drop_free_params(self.tcx, callee_inst, callee_env));
         let base_len = key.key.len();
-        key.key
-            .push_str(&format_spec_suffix(self.tcx, &candidate_spec));
+        key.key.push_str(&format_spec_suffix(
+            self.tcx,
+            self.names.shared_crates(),
+            &candidate_spec,
+        ));
         if self.graph.get_node_by_key(&key.key).is_none() {
             let base_key = &key.key[..base_len];
             match self.spec_counts.get_mut(base_key) {

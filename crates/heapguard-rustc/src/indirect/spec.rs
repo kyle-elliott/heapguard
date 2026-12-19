@@ -6,8 +6,8 @@ use super::{
     operand_const_fns, operand_unsize_ty,
 };
 use crate::rustc_util::{
-    append_unprinted_identity, append_unprinted_ty_identity, instantiate_ty, is_formatter_adt,
-    operand_plain_local,
+    SharedCrates, append_unprinted_identity, append_unprinted_ty_identity, instantiate_ty,
+    is_formatter_adt, operand_plain_local,
 };
 use rustc_hash::FxHashSet;
 use rustc_middle::mir::{self, Body, Operand};
@@ -126,9 +126,11 @@ fn maybe_push_param_spec<'tcx>(
     }
 }
 
-/// Format a deterministic suffix for a `SpecContext` so specialized graph nodes have unique keys.
+/// Format a deterministic suffix for a `SpecContext` so specialized graph nodes have unique keys;
+/// `shared` holds the crates whose items print like those of another crate of the same name.
 pub(crate) fn format_spec_suffix<'tcx>(
     tcx: TyCtxt<'tcx>,
+    shared: &SharedCrates,
     spec_ctx: &[(usize, ParamSpec<'tcx>)],
 ) -> String {
     use std::fmt::Write;
@@ -144,7 +146,7 @@ pub(crate) fn format_spec_suffix<'tcx>(
         match spec {
             ParamSpec::UnsizeConcrete(ty) => {
                 let _ = write!(out, "p{idx}=dyn:{ty}");
-                append_unprinted_ty_identity(tcx, &mut out, *ty);
+                append_unprinted_ty_identity(tcx, shared, &mut out, *ty);
             }
             ParamSpec::ConstFns(fns) => {
                 // Every function, in one order: two sets that print alike share one node, and
@@ -153,7 +155,7 @@ pub(crate) fn format_spec_suffix<'tcx>(
                     .iter()
                     .map(|inst| {
                         let mut name = tcx.def_path_str_with_args(inst.def_id(), inst.args);
-                        append_unprinted_identity(tcx, &mut name, inst.def_id(), inst.args);
+                        append_unprinted_identity(tcx, shared, &mut name, inst.def_id(), inst.args);
                         name
                     })
                     .collect();
