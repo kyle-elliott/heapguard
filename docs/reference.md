@@ -484,7 +484,7 @@ summarizes each function bottom-up over the strongly connected components of tha
   and a `&dyn Display` argument is `heap_unknown_effect`. The writes of a `Formatter` count where
   it is built over its writer: `x.to_string()` grows the `String` that it returns, and a
   `Display::fmt` that only writes text and numbers to its `Formatter` stays allocation-free, also
-  in a dependency built with `opt-level = 3` that inlines the methods of the `Formatter`.
+  in a dependency built with `opt-level = 3`.
   `write!` into a writer (`fmt::write`, which `fmt::Write::write_fmt` and `io::Write::write_fmt`
   call) has the effects of the `write_str` and `write_char` of the writer's type: a writer that
   counts bytes or writes to a `File` or a socket stays allocation-free, one that grows a `Vec`
@@ -585,6 +585,12 @@ unstable `thread::add_spawn_hook` run (libtest registers one).
 | `fast` | The MIR of each crate, the MIR that its dependencies happen to export, and the models of the standard library, in one pass |
 | `cached` (default) | Every crate in dependency order, each with the summaries of the crates it calls: each dependency when Cargo builds it, the workspace crates in each run |
 | `deep` | The workspace crates in dependency order, each with the summaries of the workspace crates it calls, after a rebuild with `-Zalways-encode-mir`, so the MIR of every dependency |
+
+Every mode reads the MIR of the crates outside the standard library without MIR inlining: the
+Dylint driver compiles the crates that it analyzes at `-Zmir-opt-level=0`, as Clippy does, and
+`fast` and `deep` build the dependencies whose MIR they read with `-Zinline-mir=no`, so the
+`opt-level` of a profile erases no call that a model describes (`LazyLock::force` in a dependency
+built with `opt-level = 3`). The standard library ships its MIR optimized.
 
 Each mode checks the selected packages in one `cargo check`, with the features that Cargo unifies
 across them, so the analysis sees the code that `cargo check` of those packages builds. Cargo

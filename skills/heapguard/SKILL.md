@@ -76,9 +76,9 @@ Options that change the answer:
   reads summaries of the dependencies, whose generic functions each instance completes with its
   own types (a condition that it cannot rebuild stays unknown); `fast` sees only the MIR that the
   dependencies export. Both report more unknown effects.
-- `--profile release` analyzes the code that ships, without `cfg(debug_assertions)` code. Inlining
-  follows the profile, including `[profile.*.package."*"] opt-level`, so analyze the profile of the
-  product.
+- `--profile release` analyzes the code that ships, without `cfg(debug_assertions)` code, so
+  analyze the profile of the product. Its `opt-level` inlines nothing into the MIR that heapguard
+  reads, outside the standard library.
 - Features select the code: features that only tests enable (dev-dependency unification) bring
   test-support code into the analysis. Pass `-F`/`--no-default-features` to match the product.
 - `--target <triple>` selects the `cfg` code of that target (`cfg(target_os = "windows")`, wasm,

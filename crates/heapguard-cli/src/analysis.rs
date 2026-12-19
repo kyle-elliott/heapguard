@@ -39,6 +39,12 @@ const MAX_CHA_ROUNDS: usize = 2;
 /// are `--deny-alloc` and `--assert-alloc-free`.
 const CAP_LINTS_WARN: &str = "--cap-lints=warn";
 
+/// The flag that turns off the MIR inliner, which the Dylint driver never runs (it analyzes the
+/// crates that it compiles at `-Zmir-opt-level=0`, as Clippy does): the dependencies whose MIR
+/// the walk reads build with it, so their MIR keeps the calls that the models describe. Their
+/// other MIR optimizations stay, which leave the MIR of an unoptimized profile as it was.
+const NO_MIR_INLINING: &str = "-Zinline-mir=no";
+
 pub(crate) fn execute_analysis(
     common: &CommonArgs,
     filter: DiagnosticFilter,
@@ -462,6 +468,10 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     rustflags.push_str(CAP_LINTS_WARN);
     if mode.encodes_all_mir() {
         rustflags.push_str(" -Zalways-encode-mir");
+    }
+    if mode.reads_dependency_mir() {
+        rustflags.push(' ');
+        rustflags.push_str(NO_MIR_INLINING);
     }
     // Cargo applies `RUSTFLAGS` only to the crates of the target when it builds for another one
     // (`--target`, a `build.target`): the driver adds the cap to each workspace crate that it

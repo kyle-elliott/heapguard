@@ -100,6 +100,14 @@ impl AnalysisMode {
         matches!(self, Self::Cached)
     }
 
+    /// True if the walk reads MIR that Cargo compiles outside the Dylint driver: that of the
+    /// dependencies in `fast` and `deep`. The driver compiles the crates that it analyzes without
+    /// MIR inlining, so the runs build those dependencies without it too: the MIR inliner of an
+    /// optimized profile would erase the calls that the models describe (`LazyLock::force`).
+    pub(crate) const fn reads_dependency_mir(self) -> bool {
+        !self.summarizes_dependencies()
+    }
+
     /// The subdirectory of HeapGuard's target directory that the runs build in, one per mode:
     /// `-Zalways-encode-mir` changes the fingerprint of every crate, and the dependencies that
     /// `cached` builds hold their summaries, which a build of another mode would not write but
