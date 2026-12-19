@@ -92,6 +92,11 @@ Changes:
   comparison closure that a lookup (`get`, `contains_key`, `remove`, `entry`) passes as a
   `&mut dyn FnMut` resolves under the bounds of a generic caller, so such a lookup has the
   conditions of its key instead of the unknown `unresolved dynamic dispatch` (#98).
+- The `to_string` of a type that a type parameter decides runs the `Display` impl of each
+  instance: in a generic function it is the condition `<M as std::string::ToString>::to_string`,
+  which `--mode cached` settles as `--mode deep` walks it. A model took it for the allocation of
+  a `String` whatever the type, so in cached mode the unknowns, reallocations and panics of the
+  `Display` impl were missing (`dep::raw::<Dyn>`, whose `Display` calls a `dyn Fn`, was complete).
 
 ## 0.2.1 (2026-12-19)
 
