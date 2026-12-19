@@ -1,7 +1,7 @@
 //! The models of `String`, `str`, formatting, the allocating calls of the I/O, path, environment
 //! and process modules, and the compiler bridge of `proc_macro`.
 
-use super::{Call, CollectionOp, ContextNeeds, SemanticModelSummary};
+use super::{Call, CollectionOp, CompanionKind, ContextNeeds, SemanticModelSummary};
 use crate::effects::{EffectSummary, HeapEffects};
 use crate::types::{AbstractPredicate, AbstractSize};
 
@@ -19,10 +19,12 @@ pub enum TextModel {
     StringPush,
     /// `String::push_str`: grows by the input length.
     StringPushStr,
-    /// `reserve`, `reserve_exact`, `try_reserve` and `try_reserve_exact` of a `String`: grow when
-    /// the spare capacity is short.
+    /// `reserve` and `reserve_exact` of a `String`: grow when the spare capacity is short.
     StringReserve,
-    /// `str::repeat` and `str::replace`: allocate the new string.
+    /// `try_reserve` and `try_reserve_exact` of a `String`: grow like
+    /// [`TextModel::StringReserve`], and return the failure of the growth instead of panicking.
+    StringTryReserve,
+    /// `str::repeat`: allocates the new string at its length.
     Repeat,
     /// A copy of a string: `<String as Clone>::clone` and `clone_from`, `<str as
     /// ToOwned>::to_owned`.
@@ -30,7 +32,7 @@ pub enum TextModel {
     /// `<String as From<_>>::from`: a copy of the input, or none when it moves the buffer of a
     /// `String` or a `Box<str>`.
     StringFrom,
-    /// `alloc::fmt::format`: allocates the output string.
+    /// `alloc::fmt::format`: allocates the output string and grows it.
     Format,
     /// `ToString::to_string` of a `str`: allocates the string. The `to_string` of another type
     /// formats it through its `Display` impl, which the walk enters.
@@ -40,6 +42,10 @@ pub enum TextModel {
     Transform,
     /// An I/O, path, environment or process call that allocates its result.
     IoAlloc,
+    /// An I/O, path or environment call that allocates its result, generic over the argument
+    /// that it takes by value and drops (`fs::read(path)`, `Path::join(path)`, `env::var(key)`):
+    /// a `PathBuf` or a `String` frees its bytes.
+    IoAllocArg,
     /// `std::io::stdin` and `std::io::stdout` build their buffered handle in a `OnceLock` on the
     /// first call (a `BufReader` and a `LineWriter`); `stderr()` is unbuffered.
     StdioBuffer,
@@ -70,6 +76,12 @@ impl TextModel {
                 CollectionOp::StringReserve,
                 &["Vec::reserve", "allocator::allocate"],
             ),
+            Self::StringTryReserve => call
+                .reserve(
+                    CollectionOp::StringReserve,
+                    &["Vec::try_reserve", "allocator::allocate"],
+                )
+                .fallible(),
             Self::Repeat => SemanticModelSummary::conditional_alloc(
                 CollectionOp::StringRepeat,
                 AbstractSize::Unknown,
@@ -85,7 +97,10 @@ impl TextModel {
                 AbstractPredicate::NonEmptyInput,
             )
             .via(&["Vec::clone", "allocator::allocate"]),
-            Self::Format => SemanticModelSummary::conditional_alloc(
+            // The output starts at an estimate of its length and grows by each piece and
+            // argument. The walk refines a literal without arguments at the call, which the
+            // standard library copies.
+            Self::Format => SemanticModelSummary::conditional_grow(
                 CollectionOp::Format,
                 AbstractSize::Unknown,
                 AbstractPredicate::InputDependent,
@@ -107,12 +122,8 @@ impl TextModel {
                 AbstractPredicate::InputDependent,
             )
             .via(&["String::with_capacity", "allocator::allocate"]),
-            Self::IoAlloc => SemanticModelSummary::conditional_grow(
-                CollectionOp::IoAlloc,
-                AbstractSize::Unknown,
-                AbstractPredicate::InputDependent,
-            )
-            .via(&["allocator::allocate"]),
+            Self::IoAlloc => io_alloc(),
+            Self::IoAllocArg => io_alloc().with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             Self::StdioBuffer => SemanticModelSummary::conditional_alloc(
                 CollectionOp::IoAlloc,
                 AbstractSize::Unknown,
@@ -150,6 +161,7 @@ impl TextModel {
             | Self::StringPush
             | Self::StringPushStr
             | Self::StringReserve
+            | Self::StringTryReserve
             | Self::ToString
             | Self::ProcMacroValue
             | Self::ProcMacroDrop
@@ -160,10 +172,21 @@ impl TextModel {
             | Self::Format
             | Self::Transform
             | Self::IoAlloc
+            | Self::IoAllocArg
             | Self::StdioBuffer
             | Self::EmptyOwned => ContextNeeds::ELEM_LAYOUT,
         }
     }
+}
+
+/// An I/O, path, environment or process call that allocates its result.
+fn io_alloc() -> SemanticModelSummary {
+    SemanticModelSummary::conditional_grow(
+        CollectionOp::IoAlloc,
+        AbstractSize::Unknown,
+        AbstractPredicate::InputDependent,
+    )
+    .via(&["allocator::allocate"])
 }
 
 /// `String::push` or `push_str`, `op`: grows when the capacity is exhausted.

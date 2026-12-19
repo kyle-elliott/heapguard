@@ -735,6 +735,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 let node = self.graph.node_mut(node_id);
                 node.is_model_derived = true;
                 node.local_effects = sem.effects;
+                node.local_extended |= sem.extended;
                 if !sem.effects.is_allocation_free() {
                     node.local_fact = Some(LocalEffectFact {
                         kind: sem.allocation_kind(),

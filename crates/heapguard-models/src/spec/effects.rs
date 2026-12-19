@@ -15,10 +15,23 @@ const LOCK_BLOCKING: Model =
     Model::Extended(ExtendedEffects::LOCK.union(ExtendedEffects::BLOCKING));
 /// A call that can block the thread.
 const BLOCKING: Model = Model::Extended(ExtendedEffects::BLOCKING);
-/// A call that panics on the error value.
+/// A call that panics: on the error value (`unwrap`), an index out of bounds, a failed growth.
 const PANIC: Model = Model::Extended(ExtendedEffects::PANIC);
+/// An atomic operation on a state that panics once poisoned (`Once::call_once`).
+const ATOMIC_PANIC: Model = Model::Extended(ExtendedEffects::ATOMIC.union(ExtendedEffects::PANIC));
 /// An I/O operation, which can block the thread.
 const IO_BLOCKING: Model = Model::Extended(ExtendedEffects::IO.union(ExtendedEffects::BLOCKING));
+/// An I/O operation that panics when a formatting trait fails without an I/O error
+/// (`Write::write_fmt`).
+const IO_BLOCKING_PANIC: Model = Model::Extended(
+    ExtendedEffects::IO
+        .union(ExtendedEffects::BLOCKING)
+        .union(ExtendedEffects::PANIC),
+);
+/// The `RandomState` that a hash table builds: its first use on a thread reads the random keys
+/// of the system, from `/dev/urandom` without the system call, and the access to the thread
+/// local of the keys panics once it is destroyed.
+const RANDOM_STATE: Model = IO_BLOCKING_PANIC;
 /// The trait impls of the I/O modules and types that do I/O: those of the I/O traits (`File` and
 /// `&File`), not `Clone`, `Debug` or `PartialEq`.
 const IO_TRAITS: TraitImpls = TraitImpls::Only(&[
@@ -47,17 +60,45 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
     ),
     // The models of these functions stand for their atomic operations: the counts of an `Arc`,
     // the state of a `Once`.
+    // Allocation-free functions that read or write atomics: the parker of a thread, the
+    // primitives of the platform layer under the locks and `Once`, and the cache of the CPU
+    // features of `is_x86_feature_detected!`.
+    item("std::thread::Thread::unpark", ATOMIC),
+    ModelSpec::new(
+        ModelTarget::Module {
+            path: "std::sys::sync",
+            except: &[],
+            trait_impls: TraitImpls::All,
+        },
+        ATOMIC,
+    ),
+    ModelSpec::new(ModelTarget::Crate("std_detect"), ATOMIC),
     impl_of("std::clone::Clone", "clone", Adt("std::sync::Arc"), ATOMIC),
     item("std::sync::Arc::make_mut", ATOMIC),
-    item("std::sync::Once::call_once", ATOMIC),
+    // A poisoned `Once` or `LazyLock` panics; `call_once_force` ignores the poison.
+    item("std::sync::Once::call_once", ATOMIC_PANIC),
     item("std::sync::Once::call_once_force", ATOMIC),
-    item("std::sync::LazyLock::force", ATOMIC),
+    item("std::sync::LazyLock::force", ATOMIC_PANIC),
     impl_of(
         "std::ops::Deref",
         "deref",
         Adt("std::sync::LazyLock"),
-        ATOMIC,
+        ATOMIC_PANIC,
     ),
+    // The models of these functions stand for their checks too: the index of `Vec::insert`,
+    // `remove` and `swap_remove`, the char boundary of `String::truncate`, and the failed growth
+    // of hashbrown's table, which panics or calls `handle_alloc_error` unless it returns the
+    // error.
+    item("std::vec::Vec::insert", PANIC),
+    item("std::vec::Vec::remove", PANIC),
+    item("std::vec::Vec::swap_remove", PANIC),
+    item("std::string::String::truncate", PANIC),
+    item("hashbrown::raw::Fallibility::capacity_overflow", PANIC),
+    item("hashbrown::raw::Fallibility::alloc_err", PANIC),
+    item("std::collections::HashMap::new", RANDOM_STATE),
+    item("std::collections::HashMap::with_capacity", RANDOM_STATE),
+    item("std::collections::HashSet::new", RANDOM_STATE),
+    item("std::collections::HashSet::with_capacity", RANDOM_STATE),
     item("std::sync::Mutex::lock", LOCK_BLOCKING),
     item("std::sync::Mutex::try_lock", LOCK),
     item("std::sync::RwLock::read", LOCK_BLOCKING),
@@ -127,7 +168,13 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
     item("std::io::Write::write_vectored", IO_BLOCKING),
     item("std::io::Write::write_all", IO_BLOCKING),
     item("std::io::Write::write_all_vectored", IO_BLOCKING),
-    item("std::io::Write::write_fmt", IO_BLOCKING),
+    item("std::io::Write::write_fmt", IO_BLOCKING_PANIC),
+    // The metadata queries of a path, whose models stand for the call of `fs::metadata`.
+    item("std::path::Path::exists", IO_BLOCKING),
+    item("std::path::Path::try_exists", IO_BLOCKING),
+    item("std::path::Path::metadata", IO_BLOCKING),
+    item("std::path::Path::is_file", IO_BLOCKING),
+    item("std::path::Path::is_dir", IO_BLOCKING),
     item("std::io::Read::read", IO_BLOCKING),
     item("std::io::Read::read_vectored", IO_BLOCKING),
     item("std::io::Read::read_to_end", IO_BLOCKING),

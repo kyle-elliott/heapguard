@@ -43,8 +43,11 @@ pub(crate) fn call_type_context<'tcx>(
                 }
                 return ctx;
             }
-            TyKind::Adt(adt, _) if is_other_modeled_collect_target(tcx, adt.did()) => {
-                ctx.collect_target = Some(CollectTarget::OtherModeled);
+            TyKind::Adt(adt, _) if is_string_adt(tcx, adt.did()) => {
+                ctx.collect_target = Some(CollectTarget::String);
+            }
+            TyKind::Adt(adt, _) if tcx.is_diagnostic_item(sym::HashMap, adt.did()) => {
+                ctx.collect_target = Some(CollectTarget::HashMap);
             }
             _ => ctx.collect_target = Some(CollectTarget::Unmodeled),
         }
@@ -102,11 +105,6 @@ fn is_string_adt(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
         return true;
     }
     is_alloc_or_std_crate(tcx, adt_did) && tcx.opt_item_name(adt_did) == Some(sym::String)
-}
-
-/// Whether a `collect` into `adt_did` has a model of its own (`String`, `HashMap`).
-fn is_other_modeled_collect_target(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
-    is_string_adt(tcx, adt_did) || tcx.is_diagnostic_item(sym::HashMap, adt_did)
 }
 
 /// Whether `instance` is `<String as From<Box<str>>>::from` or `<String as From<String>>::from`,

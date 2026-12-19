@@ -447,6 +447,99 @@ pub fn write_file(f: &mut std::fs::File, b: &[u8]) -> bool {
     }
 }
 
+/// A model reports every effect of the code that it stands for: `format!` grows its string
+/// like the same code written by hand, a growth panics on capacity overflow unless it returns
+/// the error (`try_reserve`), `Vec::remove` checks its index, `HashMap::new` reads the random
+/// keys of the system, and `HashMap::insert` frees the old table when it grows.
+#[test]
+fn cli_models_report_every_effect_of_their_code() {
+    let (report, stderr) = check_package(
+        "modelflags",
+        r#"use std::collections::HashMap;
+
+pub fn dll(name: &str) -> String {
+    format!("{name}.dll")
+}
+
+pub fn grow_twice(name: &str) -> String {
+    let mut s = String::new();
+    s.push_str(name);
+    s.push_str(".dll");
+    s
+}
+
+pub fn literal() -> String {
+    format!("literal")
+}
+
+pub fn push(v: &mut Vec<u8>) {
+    v.push(1);
+}
+
+pub fn try_reserve(s: &mut String) -> bool {
+    s.try_reserve(8).is_ok()
+}
+
+pub fn remove(v: &mut Vec<u8>) -> u8 {
+    v.remove(0)
+}
+
+pub fn new_map() -> HashMap<u32, u32> {
+    HashMap::new()
+}
+
+pub fn insert(m: &mut HashMap<u32, u32>) {
+    m.insert(1, 2);
+}
+"#,
+        &[],
+    );
+    let functions = functions(&report);
+    let flags = |name: &str, field: &str| -> Vec<String> {
+        let entry = functions
+            .iter()
+            .find(|f| f["key"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {report}\n{stderr}"));
+        let value = match field {
+            "may" => &entry["effects"]["may"],
+            _ => &entry["extended_effects"],
+        };
+        value
+            .as_str()
+            .unwrap_or_default()
+            .split(" | ")
+            .filter(|flag| !flag.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let has = |name: &str, field: &str, flag: &str| flags(name, field).iter().any(|f| f == flag);
+    assert_eq!(
+        flags("dll", "may"),
+        flags("grow_twice", "may"),
+        "`format!` reallocates like the same code by hand: {report}"
+    );
+    assert!(has("dll", "may", "REALLOCATE"), "{report}");
+    assert!(
+        has("literal", "may", "ALLOCATE") && !has("literal", "may", "REALLOCATE"),
+        "`format!` of a literal copies it: {report}"
+    );
+    for (name, field, flag, expected) in [
+        ("push", "ext", "PANIC", true),
+        ("dll", "ext", "PANIC", true),
+        ("try_reserve", "ext", "PANIC", false),
+        ("remove", "ext", "PANIC", true),
+        ("new_map", "ext", "IO", true),
+        ("new_map", "ext", "PANIC", true),
+        ("insert", "may", "DEALLOCATE", true),
+    ] {
+        assert_eq!(
+            has(name, field, flag),
+            expected,
+            "`{name}` has {flag}: {expected}: {report}"
+        );
+    }
+}
+
 /// Runs `check --mode deep --format json` with `args` on a package `name` whose `src/lib.rs` is
 /// `source`: the JSON report on stdout, and the terminal output.
 pub(super) fn check_package(

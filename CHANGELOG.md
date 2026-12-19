@@ -73,6 +73,24 @@
   of the data can require such a symbol of the declaring crate (`requires-declared`).
   `cargo heapguard doctor` checks the data against the specs and the crates that bind the libraries
   (#92).
+- The models report every effect of the code that they stand for, as a walk of that code does
+  (#103). `format!` reallocates (`format!("{name}.dll")` grows its string like the same code
+  written by hand) unless its format string is a literal without arguments, which it copies:
+  `format!("literal")` is one allocation of 7 bytes and `format!("")` allocates nothing. A model
+  that allocates or reallocates panics on a capacity overflow or a failed allocation (`PANIC`),
+  except `try_reserve`, `try_reserve_exact`, `Box::try_new` and `Box::try_new_uninit_in`, which
+  return the error; `Vec::insert`, `remove`, `swap_remove`, `String::truncate`,
+  `Once::call_once`, `LazyLock::force` and `deref`, and `Write::write_fmt` panic too.
+  `str::replace` reallocates. The growth of a hash table frees its old table (`HashMap::insert`
+  and `reserve`, `collect` and `from_iter` into a `HashMap`, `hashbrown`'s rehash),
+  `Arc::make_mut` may release the last `Arc`, which drops the value and frees the block, and
+  `fs::read`, `read_to_string`, `read_dir`, `canonicalize`, `path::absolute`, `Path::join`,
+  `PathBuf::push`, `OsString::push`, `env::var` and `var_os` drop the argument that they take (a
+  `PathBuf` frees its bytes). `HashMap::new`, `HashSet::new` and their `with_capacity` build a
+  `RandomState` (`IO`, `BLOCKING`, `PANIC`); `Path::exists`, `try_exists`, `metadata`, `is_file`
+  and `is_dir` do I/O; `Thread::unpark`, the locks of the platform layer and the CPU feature
+  detection are atomic. No allocation verdict of ten crates of the corpus changes; their effects
+  gain these flags.
 
 ## 0.3.0 (2026-12-19)
 

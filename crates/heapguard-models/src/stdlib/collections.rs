@@ -29,11 +29,12 @@ pub enum CollectionModel {
     /// `with_capacity` and `with_capacity_and_hasher` of `HashMap` and `HashSet`: allocate
     /// unless the capacity is zero.
     HashMapWithCapacity,
-    /// `HashMap::reserve` and `HashSet::reserve`: grow when the spare capacity is short, and hash
-    /// the keys again into the new table.
+    /// `HashMap::reserve` and `HashSet::reserve`: grow when the spare capacity is short, hash
+    /// the keys again into the new table, and free the old one.
     HashMapReserve,
     /// `HashMap::insert` and `HashSet::insert`: hash the key and compare it with the keys of its
-    /// bucket, grow when the table is full, and drop the key that they get for a key of the table.
+    /// bucket, grow when the table is full (freeing the old table), and drop the key that they
+    /// get for a key of the table.
     HashMapInsert,
     /// `HashMap::clear`: keeps the table and drops the entries.
     HashMapClear,
@@ -52,7 +53,7 @@ pub enum CollectionModel {
     /// the hasher at the call site, where its closure is known.
     HashTableReserveRehash,
     /// `resize_inner(&mut self, alloc, capacity, hasher, fallibility, layout)`: moves the
-    /// elements into a new table (larger, or smaller from `shrink_to`).
+    /// elements into a new table (larger, or smaller from `shrink_to`) and frees the old one.
     HashTableResize,
     /// `rehash_in_place(&mut self, hasher, size_of, drop)`: moves the elements within the table.
     HashTableRehashInPlace,
@@ -61,8 +62,10 @@ pub enum CollectionModel {
     IterCollect,
     /// `<Vec<T> as FromIterator<T>>::from_iter`.
     VecFromIter,
-    /// `FromIterator::from_iter` of `String` and `HashMap`.
-    FromIter,
+    /// `FromIterator::from_iter` of `String`.
+    StringFromIter,
+    /// `FromIterator::from_iter` of `HashMap`.
+    HashMapFromIter,
     /// `<[T]>::to_vec` and `to_owned`: allocate a copy and clone the elements.
     SliceToVec,
 }
@@ -134,6 +137,7 @@ impl CollectionModel {
                     CollectionOp::HashMapReserve,
                     &["hashbrown::RawTable::reserve_rehash", "allocator::allocate"],
                 )
+                .frees_old_buffer()
                 .with_companion(CompanionKind::HashKey { eq: false }),
             Self::HashMapInsert => SemanticModelSummary::conditional_grow(
                 CollectionOp::HashMapInsert,
@@ -141,6 +145,7 @@ impl CollectionModel {
                 AbstractPredicate::CapacityExhausted,
             )
             .via(&["hashbrown::RawTable::reserve_rehash", "allocator::allocate"])
+            .frees_old_buffer()
             .with_companion(CompanionKind::HashKey { eq: true })
             .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             // The entries `(K, V)` of a `HashMap<K, V, S>`.
@@ -159,18 +164,28 @@ impl CollectionModel {
                     .with_companion(rehash(1, Some(3)))
             }
             Self::IterCollect => {
-                let target = call.ctx.collect_target;
-                if target == Some(CollectTarget::Unmodeled) {
+                // A target that the compiler does not tell may be a table.
+                let target = call.ctx.collect_target.unwrap_or(CollectTarget::HashMap);
+                if target == CollectTarget::Unmodeled {
                     return None;
                 }
-                collect(
-                    call,
-                    target == Some(CollectTarget::Vec),
-                    CompanionKind::IteratorNext,
-                )
+                collect(call, target, CompanionKind::IteratorNext)
             }
-            Self::VecFromIter => collect(call, true, CompanionKind::IntoIterNext { arg_idx: 0 }),
-            Self::FromIter => collect(call, false, CompanionKind::IntoIterNext { arg_idx: 0 }),
+            Self::VecFromIter => collect(
+                call,
+                CollectTarget::Vec,
+                CompanionKind::IntoIterNext { arg_idx: 0 },
+            ),
+            Self::StringFromIter => collect(
+                call,
+                CollectTarget::String,
+                CompanionKind::IntoIterNext { arg_idx: 0 },
+            ),
+            Self::HashMapFromIter => collect(
+                call,
+                CollectTarget::HashMap,
+                CompanionKind::IntoIterNext { arg_idx: 0 },
+            ),
             Self::SliceToVec => {
                 let companion = CompanionKind::ElemClone {
                     source: ElemCloneSource::FirstTypeArg,
@@ -213,7 +228,7 @@ impl CollectionModel {
             Self::IterCollect => ContextNeeds::ELEM_LAYOUT
                 .union(ContextNeeds::COLLECT_TARGET)
                 .union(ContextNeeds::IN_PLACE),
-            Self::VecFromIter | Self::FromIter => {
+            Self::VecFromIter | Self::StringFromIter | Self::HashMapFromIter => {
                 ContextNeeds::ELEM_LAYOUT.union(ContextNeeds::IN_PLACE)
             }
             Self::DequeNew
@@ -247,26 +262,33 @@ fn rehash_grow(companion: CompanionKind) -> SemanticModelSummary {
         "hashbrown::raw::RawTableInner::prepare_resize",
         "allocator::allocate",
     ])
+    .frees_old_buffer()
     .with_companion(companion)
 }
 
-/// A `collect` or `from_iter` with `companion`, the steps of its iterator, into a `Vec` when
-/// `into_vec`, otherwise into a `String` or a `HashMap`. It drops the iterator, its argument 0,
-/// after the last step. A `Vec` keeps the items; a `String` keeps their bytes and drops them; a
-/// `HashMap` hashes and compares their keys, and drops the key and the old value of a key that
-/// it has.
-fn collect(call: &Call<'_>, into_vec: bool, companion: CompanionKind) -> SemanticModelSummary {
+/// A `collect` or `from_iter` into `target` (a `Vec`, a `String` or a `HashMap`) with
+/// `companion`, the steps of its iterator. It drops the iterator, its argument 0, after the last
+/// step. A `Vec` keeps the items; a `String` keeps their bytes and drops them; a `HashMap`
+/// hashes and compares their keys, drops the key and the old value of a key that it has, and
+/// frees its old table when it grows.
+fn collect(
+    call: &Call<'_>,
+    target: CollectTarget,
+    companion: CompanionKind,
+) -> SemanticModelSummary {
+    let into_vec = target == CollectTarget::Vec;
     let summary = collect_buffer(call, into_vec)
         .with_companion(companion)
         .with_companion(CompanionKind::IterDrop {
             arg_idx: 0,
             items: !into_vec,
         });
-    if into_vec {
+    if target != CollectTarget::HashMap {
         return summary;
     }
-    // The return type is the table; a `String` has none.
-    summary.with_companion(CompanionKind::HashKey { eq: true })
+    summary
+        .frees_old_buffer()
+        .with_companion(CompanionKind::HashKey { eq: true })
 }
 
 /// The buffer of a `collect` or `from_iter` into a `Vec` when `into_vec`, otherwise into a
