@@ -1,6 +1,6 @@
 //! Shared compiler-query and MIR helpers internal to `heapguard-rustc`.
 
-use heapguard_analysis::{CallGraph, LocalEffectFact, NodeId};
+use heapguard_analysis::{CallGraph, LocalEffectFact, LocalUnknownFact, NodeId};
 use heapguard_models::AbstractSize;
 use heapguard_report::CachedFunctionSummary;
 use rustc_hir::def::DefKind;
@@ -411,7 +411,8 @@ pub(crate) fn const_array_len<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<u
 }
 
 /// Hydrates a `CallGraph` `FunctionNode` from a cross-crate or workspace-CHA cached summary,
-/// preserving exact hot/cold effects, transitive call-edge depth, and `AllocationKind::Unknown`.
+/// preserving exact hot/cold effects, transitive call-edge depth, `AllocationKind::Unknown`, and
+/// the path to its unknown when the primary witness leads to an allocation.
 pub(crate) fn apply_cached_summary(
     graph: &mut CallGraph,
     node_id: NodeId,
@@ -419,7 +420,18 @@ pub(crate) fn apply_cached_summary(
 ) {
     let tail =
         (!cached.effects.is_allocation_free()).then(|| cached.witness_tail(&mut graph.names));
+    let unknown = cached.unknown.as_ref().map(|unknown| {
+        let (head_span, witness_tail) = unknown.witness_tail(&mut graph.names);
+        LocalUnknownFact {
+            condition: unknown.condition.clone(),
+            head_span,
+            witness_tail,
+            call_edges: unknown.call_edges,
+            cold: unknown.cold,
+        }
+    });
     let node = graph.node_mut(node_id);
+    node.local_unknown = unknown;
     node.is_model_derived = true;
     node.local_effects = cached.effects;
     node.local_hot_effects = cached.hot_effects;

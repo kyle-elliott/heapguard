@@ -28,6 +28,12 @@
   below it, an allocation or another unknown (such as `unresolved dynamic dispatch`), and the
   report lists the local instances that the deeper walk reaches. A witness shows at most 32 calls
   whatever the setting, the first 32 of a longer path (#87).
+- A function that calls a function of another crate whose summary allocates and is also
+  incomplete names the unknown call of that summary in its `unknown_witness`, with its condition
+  (`use_workers > a::workers > ... > std::ops::FnMut::call_mut`, `unresolved dynamic dispatch`),
+  as does the hot unknown that `--ignore-cold` reports at a call whose allocation is cold, instead
+  of stopping at the function of the other crate with the condition
+  `unknown in the summary of another crate` (#86).
 
 ## 0.2.0 (2026-12-19)
 

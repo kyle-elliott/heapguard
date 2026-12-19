@@ -174,6 +174,23 @@ pub struct LocalEffectFact {
     pub witness_tail: Vec<WitnessFrame>,
 }
 
+/// The shortest path to a call whose effects are unknown, of a function whose summary of another
+/// crate holds it apart from its allocation ([`FunctionNode::local_fact`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalUnknownFact {
+    /// Why the effects of the call are unknown, such as unresolved dynamic dispatch.
+    pub condition: AbstractPredicate,
+    /// The location in the function where the path continues.
+    pub head_span: Option<SourceSpan>,
+    /// The frames of the path below the function.
+    pub witness_tail: Vec<WitnessFrame>,
+    /// The call edges between the function and the unknown call.
+    pub call_edges: usize,
+    /// True if the path runs only on the way to a panic or an `Err` return, or in a `#[cold]`
+    /// function.
+    pub cold: bool,
+}
+
 /// A node in the instance-sensitive call graph representing one concrete `Instance<'tcx>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
@@ -227,6 +244,10 @@ pub struct FunctionNode {
     pub local_extended: ExtendedEffects,
     /// The allocation of the function itself, when it has one.
     pub local_fact: Option<LocalEffectFact>,
+    /// The unknown of the function itself when `local_fact` is a known allocation: a summary of
+    /// another crate that allocates and is incomplete.
+    #[serde(default)]
+    pub local_unknown: Option<LocalUnknownFact>,
     /// The location of the definition.
     pub span: SourceSpan,
 }
@@ -350,6 +371,7 @@ impl CallGraph {
             cached_call_edges: None,
             local_extended: ExtendedEffects::empty(),
             local_fact: None,
+            local_unknown: None,
             span: SourceSpan::default(),
         });
         self.outgoing.push(Vec::new());

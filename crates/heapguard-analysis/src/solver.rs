@@ -84,11 +84,6 @@ impl UnknownSite {
     }
 }
 
-/// The condition of an unknown that the summary of another crate holds below a known
-/// allocation: the cache keeps only the primary witness, so the report of that crate names the
-/// unknown call.
-const CACHED_UNKNOWN: &str = "unknown in the summary of another crate";
-
 /// Per-function interprocedural allocation effect summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionSummary {
@@ -400,15 +395,11 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
             cold: node_cold,
         });
     }
-    let unknown_site = node.local_effects.incomplete.then(|| {
-        local_unknown_site(
-            node.name,
-            &node.span,
-            primary_site.as_ref(),
-            !node_hot.incomplete,
-            witnesses,
-        )
-    });
+    let unknown_site = if node.local_effects.incomplete {
+        local_unknown_site(node, primary_site.as_ref(), witnesses)
+    } else {
+        None
+    };
 
     FunctionSummary {
         node_id: node.id,
@@ -469,34 +460,36 @@ fn edge_unknowns_unresolved(
     }
 }
 
-/// The unknown site of a function's own unknown effects: its primary site when that is unknown,
-/// else the frame of the function (a summary of another crate that also allocates), cold when
-/// `cold`.
+/// The unknown site of a function's own unknown effects: the unknown that its summary of another
+/// crate holds apart from a known allocation ([`FunctionNode::local_unknown`]), else its primary
+/// site, which is the unknown, cold when its hot paths have no unknown effect.
 fn local_unknown_site(
-    name: NameId,
-    span: &SourceSpan,
+    node: &FunctionNode,
     primary_site: Option<&AllocationSite>,
-    cold: bool,
     witnesses: &mut WitnessStore,
-) -> UnknownSite {
-    if let Some(site) = primary_site.filter(|site| site.kind == AllocationKind::Unknown) {
-        return UnknownSite {
+) -> Option<UnknownSite> {
+    let Some(unknown) = &node.local_unknown else {
+        return primary_site.map(|site| UnknownSite {
             witness: site.witness,
             condition: site.condition.clone(),
             call_edges: site.call_edges,
-            cold: site.cold,
-        };
+            cold: !site.hot_effects.incomplete,
+        });
+    };
+    let mut frames = Vec::with_capacity(1 + unknown.witness_tail.len());
+    frames.push(WitnessFrame::with_span(
+        FrameName::Fn(node.name),
+        unknown.head_span.as_ref().unwrap_or(&node.span).clone(),
+    ));
+    for tail in &unknown.witness_tail {
+        WitnessStore::push_frame_dedup(&mut frames, tail.clone());
     }
-    let witness = witnesses.insert(
-        vec![WitnessFrame::with_span(FrameName::Fn(name), span.clone())],
-        0,
-    );
-    UnknownSite {
-        witness,
-        condition: AbstractPredicate::Custom(CACHED_UNKNOWN.to_owned()),
-        call_edges: 0,
-        cold,
-    }
+    Some(UnknownSite {
+        witness: witnesses.insert(frames, unknown.call_edges),
+        condition: unknown.condition.clone(),
+        call_edges: unknown.call_edges,
+        cold: unknown.cold,
+    })
 }
 
 /// The unknown site of a caller through `edge`, whose site `site` is incomplete, when it comes

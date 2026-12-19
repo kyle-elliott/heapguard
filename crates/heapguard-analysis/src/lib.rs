@@ -23,7 +23,7 @@ pub use domain::{
 #[doc(inline)]
 pub use graph::{
     CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, IncompleteReason, LocalEffectFact,
-    NodeId, RefinedCallEffect, SourceSpan, WitnessId,
+    LocalUnknownFact, NodeId, RefinedCallEffect, SourceSpan, WitnessId,
 };
 #[doc(inline)]
 pub use identity::{InstanceId, ItemId};
