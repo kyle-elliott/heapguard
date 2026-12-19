@@ -36,9 +36,9 @@ pub(super) struct Callee<'tcx> {
     key: InstanceKey,
     /// The name of the callee in witnesses: the path of `key` without the global allocator.
     pub(super) display: String,
-    /// The path that the models and `--assume-alloc-free` read ([`Names::model_path`]).
+    /// The path that the models and `--assume-alloc-free` read ([`Names::def_path`]).
     ///
-    /// [`Names::model_path`]: super::names::Names::model_path
+    /// [`Names::def_path`]: super::names::Names::def_path
     pub(super) def_path: String,
     /// The key of the function in the summary caches ([`canonical_def_key`]).
     pub(super) cache_key: String,
@@ -105,7 +105,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         key: InstanceKey,
     ) -> Callee<'tcx> {
         let def_id = instance.def_id();
-        let def_path = self.names.model_path(def_id);
+        let def_path = self.names.def_path(def_id);
         let is_foreign = self.tcx.is_foreign_item(def_id);
         Callee {
             instance,
