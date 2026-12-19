@@ -416,6 +416,24 @@ Primary allocation witness:
                 └─ allocator::allocate()
 ```
 
+`Panic` (`PANIC` in the JSON report) is `May` when some path of the function, a cold one too, may
+panic or abort:
+
+- a call of a function that panics or aborts: `panic!`, `unwrap`, `expect`, `handle_alloc_error`,
+  a function of the standard library that checks its arguments or its state (`chunks(0)`,
+  `split_at`, `RefCell::borrow_mut`, a growth of a `Vec` on capacity overflow, `try_reserve`
+  excepted), the index of a slice, a string, a `Vec` or a `String` through `Index` (`&s[a..b]`,
+  `v[i]` on a `Vec`, not `&s[..]`), an atomic operation whose ordering is not a constant that it
+  takes;
+- a runtime check of the compiler that may fail: a bounds check (`v[i]` on a slice or an array), an
+  arithmetic overflow when the profile checks overflow (`overflow-checks`, on in the `dev`
+  profile; the arithmetic of the standard library, such as `<u32 as Add>::add` or `pow`, follows
+  the profile of the analyzed crate), a division or a remainder by zero, a misaligned or null
+  pointer dereference; except the resume checks of `async` bodies, which only a broken executor
+  triggers. A check whose condition the MIR folds to its expected value (`a / 2`, `[0u8; 4][2]`)
+  cannot fail. A function of the standard library that the walk does not enter has the checks of
+  its own body (`<[T]>::swap`), not those of the functions that it calls.
+
 The card of a generic function with conditions says after its name whether it is allocation-free
 under them, and lists each condition, with `(cold paths only)` for a cold one, and its witness
 after the effects:

@@ -108,13 +108,22 @@
   borrows of a `RefCell` (`borrow_mut`, `replace`, `==`, `clone`), `step_by(0)` and
   `align_offset`. The call decides the panics of its arguments: an atomic `load`, `store`,
   `compare_exchange`, `fetch_update` or `fence` panics unless its ordering is a constant that it
-  takes, and the index of a slice, an array, a `str`, a `Vec` or a `String` by a range (`&s[a..b]`)
-  panics, not the full range `&s[..]`. A generic function of `core` instantiated with a `RefCell`,
-  a `Duration` or an atomic shows the effects of its impls (`iter.sum::<Duration>()`, the `Debug`
-  of an atomic). Bounds checks and arithmetic overflow stay assertions of the MIR, without
-  `PANIC`.
+  takes, and the index of a slice, an array, a `str`, a `Vec` or a `String` through `Index`
+  (`&s[a..b]`, `v[i]` on a `Vec`) panics, not the full range `&s[..]`. A generic function of `core`
+  instantiated with a `RefCell`, a `Duration` or an atomic shows the effects of its impls
+  (`iter.sum::<Duration>()`, the `Debug` of an atomic).
+- `PANIC` covers the runtime checks of the compiler, as it covers the calls of panicking functions
+  (#103): a bounds check (`v[i]` on a slice), an arithmetic overflow when the profile checks
+  overflow (`overflow-checks`, on in `dev`), a division or a remainder by zero, a misaligned or null
+  pointer dereference; not the resume checks of `async` bodies, which only a broken executor
+  triggers. A check whose condition folds to its expected value (`a / 2`, `a[2]` of a `[u8; 4]`)
+  cannot fail. A function of the standard library that the walk does not enter has the checks of
+  its own body (`<[T]>::swap`), and its arithmetic (`<u32 as Add>::add` in a generic function,
+  `pow`) checks overflow when the profile of the analyzed crate does. `--mode cached` takes the
+  checks of a dependency from its summaries, as `--mode deep` walks them.
 - No allocation verdict of ten crates of the corpus changes, nor any `incomplete` or condition;
-  their effects gain these flags.
+  their effects gain these flags (with the runtime checks, 13,109 of 21,239 functions have `PANIC`,
+  2,067 more than without them).
 - A `match` on a local, and the `?` of it, take the arm of the variant that the local holds, so an
   error that a local holds until a `match` or `?` returns it is cold: serde_json's
   `let value = match peek { .. _ => Err(self.peek_invalid_type(..)) }; match value { Ok(value) =>

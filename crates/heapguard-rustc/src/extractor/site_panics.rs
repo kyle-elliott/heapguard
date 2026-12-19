@@ -1,15 +1,16 @@
 //! The panics that a call of a pure function of `core` decides by its arguments, which the
 //! function's model cannot tell: an atomic operation with an ordering that it rejects
-//! (`load(Release)`), and the index of a slice or a string by a range (`&s[a..b]`), which panics
-//! out of bounds or off a char boundary. The lint `invalid_atomic_ordering` rejects a constant
-//! ordering that panics, so a constant ordering decides at the call and another one may panic.
-//! The index by a `usize` is a bounds check of the MIR, which is no call, and the full range
-//! `..` cannot fail.
+//! (`load(Release)`), and the index of a slice, a string, a `Vec` or a `String` through `Index`
+//! (`&s[a..b]`, `v[i]`), which panics out of bounds or off a char boundary in a function of
+//! `core` that the index forwards to (`SliceIndex::index`). The lint `invalid_atomic_ordering`
+//! rejects a constant ordering that panics, so a constant ordering decides at the call and
+//! another one may panic. The full range `..` cannot fail.
 
+use super::runtime_checks::single_assignment;
 use crate::rustc_util::{instantiate_ty, is_alloc_or_std_crate};
 use rustc_attr_ir::LangItem;
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::{self, AggregateKind, Body, Operand, Rvalue, StatementKind};
+use rustc_middle::mir::{self, AggregateKind, Body, Operand, Rvalue};
 use rustc_middle::ty::{self, AdtDef, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::{Spanned, Symbol, sym};
 
@@ -30,7 +31,7 @@ const PANICKING_ORDERINGS: [(&str, &[&str]); 9] = [
 
 /// Whether the call of `func` with `args` in `body` of `caller` under `typing_env` may panic by
 /// its arguments: an atomic operation whose ordering is not a constant that it accepts, or the
-/// index of a slice or a string by a range.
+/// index of a slice, a string, a `Vec` or a `String` by anything but `..`.
 pub(super) fn call_site_panics<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -46,7 +47,7 @@ pub(super) fn call_site_panics<'tcx>(
         return false;
     }
     ordering_panics(tcx, typing_env, body, def_id, args)
-        || range_index_panics(tcx, typing_env, caller, def_id, fn_args.skip_binder())
+        || index_panics(tcx, typing_env, caller, def_id, fn_args.skip_binder())
 }
 
 /// Whether `def_id` is an atomic operation whose ordering argument of `args` may be one that it
@@ -114,18 +115,7 @@ fn ordering_variant<'tcx>(
         Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => place.local,
         _ => return None,
     };
-    let mut assigned = body
-        .basic_blocks
-        .iter()
-        .flat_map(|data| &data.statements)
-        .filter_map(|stmt| match &stmt.kind {
-            StatementKind::Assign(assign) if assign.0.local == local => Some(&assign.1),
-            _ => None,
-        });
-    let (Some(rvalue), None) = (assigned.next(), assigned.next()) else {
-        return None;
-    };
-    match rvalue {
+    match single_assignment(body, local)? {
         Rvalue::Use(Operand::Constant(constant), _) => {
             constant_variant(tcx, typing_env, constant.const_, adt)
         }
@@ -155,9 +145,9 @@ fn constant_variant<'tcx>(
 }
 
 /// Whether `def_id` with `fn_args` is the `index` or `index_mut` of a slice, an array, a string, a
-/// `Vec` or a `String` by an index other than a `usize` or the full range `..`: a range, which
+/// `Vec` or a `String` by an index other than the full range `..`: a position or a range, which
 /// may be out of bounds or off a char boundary.
-fn range_index_panics<'tcx>(
+fn index_panics<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     caller: Instance<'tcx>,
@@ -190,9 +180,5 @@ fn range_index_panics<'tcx>(
     if !indexes_buffer {
         return false;
     }
-    match index.kind() {
-        TyKind::Uint(ty::UintTy::Usize) => false,
-        TyKind::Adt(adt, _) => !tcx.is_lang_item(adt.did(), LangItem::RangeFull),
-        _ => true,
-    }
+    !matches!(index.kind(), TyKind::Adt(adt, _) if tcx.is_lang_item(adt.did(), LangItem::RangeFull))
 }

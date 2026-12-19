@@ -36,7 +36,7 @@
 | `effects.must` | Effects of every path |
 | `effects.incomplete` | Some call has unknown effects; `may` can miss effects |
 | `hot_effects` | `may`, `must` and `incomplete` outside cold paths; only when they differ from `effects` |
-| `extended_effects` | `HEAP_*`, `ATOMIC`, `LOCK`, `BLOCKING`, `PANIC`, `IO`, `FFI`, and `FOREIGN_ALLOC`: an allocation from a foreign allocator that is not the heap (Python's, through its C API), which `allocation_free` does not count; `--deny-foreign-alloc` makes the assertions fail on it |
+| `extended_effects` | `HEAP_*`, `ATOMIC`, `LOCK`, `BLOCKING`, `PANIC`, `IO`, `FFI`, and `FOREIGN_ALLOC`. `PANIC`: some path may panic or abort, through a call (`panic!`, `unwrap`, a checked function of the standard library, `&s[a..b]`) or a runtime check of the compiler that may fail (a bounds check, an overflow when the profile checks overflow, a division or remainder by zero, a misaligned or null pointer), except the resume checks of `async` bodies, which only a broken executor triggers; see the effect card in `docs/reference.md`. `FOREIGN_ALLOC`: an allocation from a foreign allocator that is not the heap (Python's, through its C API), which `allocation_free` does not count; `--deny-foreign-alloc` makes the assertions fail on it |
 | `allocation_free` | Neither allocates nor reallocates on any path, cold ones included, nothing unknown, and no `conditions`. A deallocation does not count |
 | `hot_allocation_free` | The same, leaving out cold paths and cold conditions (what `--ignore-cold` gates check) |
 | `asserted_alloc_free` | An in-source marker asserts it; `--assert-alloc-free` does not set it |
