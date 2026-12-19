@@ -1,7 +1,8 @@
-//! The public path of an item of a loaded crate in that crate's own module tree, the crate name
+//! The public path of an item of a crate in that crate's own module tree, the crate name
 //! excluded: the walk of the public modules, enums and traits of the crate from its root, level by
 //! level and only as deep as a lookup needs. A re-export by another crate never counts, so a
-//! dependency's `pub use std::sync::Condvar;` leaves `std::sync::Condvar` as it is.
+//! dependency's `pub use std::sync::Condvar;` leaves `std::sync::Condvar` as it is. The analyzed
+//! crate asks for its own items only for the summaries that other crates read.
 
 use rustc_hash::FxHashMap;
 use rustc_hir::def::{DefKind, Res};
@@ -96,7 +97,7 @@ impl<'tcx> PublicPaths<'tcx> {
     fn look_up(&self, item: DefId) -> Option<(Segments, bool)> {
         let tcx = self.tcx;
         // A `pub use` cannot export an item that is not `pub`.
-        if item.is_local() || !tcx.visibility(item).is_public() {
+        if !tcx.visibility(item).is_public() {
             return None;
         }
         let mut bound = self.definition_length(item);
@@ -176,7 +177,11 @@ impl CrateWalk {
                 krate,
                 index: module,
             };
-            for child in tcx.module_children(module_id) {
+            let children = match module_id.as_local() {
+                Some(local) => tcx.module_children_local(local),
+                None => tcx.module_children(module_id),
+            };
+            for child in children {
                 if !child.vis.is_public() {
                     continue;
                 }

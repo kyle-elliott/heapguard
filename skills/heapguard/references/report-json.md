@@ -24,7 +24,7 @@
 | `functions[]` | The local functions (below) |
 | `instances[]` | Instances of other crates' generic functions that this crate analyzed |
 | `diagnostics[]` | One entry per allocating, unknown or deallocating expression of each function (below): a macro that expands into several functions gives each an entry at its invocation |
-| `rule_matches[]` | How often each rule of `--assume-alloc-free` and `--custom-allocator` matched in this crate: `{"flag", "rule", "matches"}`, `flag` being `assume_alloc_free` or `allocator`; absent without rules |
+| `rule_matches[]` | How often each rule of `--assume-alloc-free` and `--custom-allocator` matched in this crate and, with `--mode cached`, in the dependencies whose summaries it read: `{"flag", "rule", "matches"}`, `flag` being `assume_alloc_free` or `allocator`; absent without rules |
 
 ### `functions[]`
 

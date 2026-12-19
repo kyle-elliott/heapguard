@@ -8,6 +8,7 @@ use std::sync::Once;
 mod closed_world;
 mod cold;
 mod crate_names;
+mod dependencies;
 mod doctor;
 mod foreign;
 mod formatting;

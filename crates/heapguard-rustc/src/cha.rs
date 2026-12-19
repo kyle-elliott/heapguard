@@ -491,7 +491,6 @@ pub(crate) fn collect_local_trait_impl_summaries<'tcx>(
                             name: impl_disp.clone(),
                             is_open_blanket: true,
                             summary: CachedFunctionSummary {
-                                name: impl_disp.clone(),
                                 effects: EffectSummary::unknown(),
                                 hot_effects: None,
                                 extended_effects: ExtendedEffects::empty(),
@@ -522,7 +521,8 @@ pub(crate) fn collect_local_trait_impl_summaries<'tcx>(
                 let Some(&node_id) = local_nodes.get(&method_local_id) else {
                     continue;
                 };
-                let Some(cached) = build_cached_summary(graph, result, node_id, names) else {
+                let Some((name, summary)) = build_cached_summary(graph, result, node_id, names)
+                else {
                     continue;
                 };
                 map.entry(item_id(tcx, trait_item_did))
@@ -530,9 +530,9 @@ pub(crate) fn collect_local_trait_impl_summaries<'tcx>(
                     .push(TraitImplSummary {
                         impl_block,
                         method: InstanceId::of_item(item_id(tcx, assoc.def_id)),
-                        name: cached.name.clone(),
+                        name,
                         is_open_blanket: false,
-                        summary: cached,
+                        summary,
                     });
             }
         }
@@ -540,15 +540,15 @@ pub(crate) fn collect_local_trait_impl_summaries<'tcx>(
 
     // Export inherited default method instantiations
     for &(trait_method, impl_def_id, node_id) in inherited_default_nodes {
-        if let Some(cached) = build_cached_summary(graph, result, node_id, names) {
+        if let Some((name, summary)) = build_cached_summary(graph, result, node_id, names) {
             map.entry(item_id(tcx, trait_method))
                 .or_default()
                 .push(TraitImplSummary {
                     impl_block: item_id(tcx, impl_def_id),
                     method: ids::inherited(tcx, trait_method, impl_def_id),
-                    name: cached.name.clone(),
+                    name,
                     is_open_blanket: false,
-                    summary: cached,
+                    summary,
                 });
         }
     }
@@ -562,17 +562,17 @@ fn method_requires_sized_self(tcx: TyCtxt<'_>, method_def_id: DefId) -> bool {
         .is_some_and(|sized_did| has_param_trait_bound(tcx, method_def_id, sized_did, 0))
 }
 
+/// The name of the node `node_id` in witnesses and its summary for the index of trait
+/// implementations.
 fn build_cached_summary(
     graph: &CallGraph,
     result: &AnalysisResult,
     node_id: NodeId,
     names: &NameRenderer<'_>,
-) -> Option<CachedFunctionSummary> {
+) -> Option<(String, CachedFunctionSummary)> {
     let sum = result.summaries.get(&node_id)?;
-    Some(CachedFunctionSummary::from_node_summary(
+    Some((
         names.name(graph.node(node_id).name).as_ref().to_owned(),
-        sum,
-        &result.witnesses,
-        names,
+        CachedFunctionSummary::from_node_summary(sum, &result.witnesses, names),
     ))
 }

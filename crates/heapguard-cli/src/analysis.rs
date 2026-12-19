@@ -10,12 +10,12 @@ use crate::packages::{
     SelectedPkg, example_and_bench_kinds, invalidate_package_fingerprints, select_packages,
     workspace_members,
 };
-use crate::runtime::{RuntimeEnv, discover_runtime, target_spec_name};
+use crate::runtime::{LintedCrates, RuntimeEnv, discover_runtime, target_spec_name};
 use anyhow::{Context, Result, bail};
 use cargo_metadata::{Metadata, MetadataCommand};
 use heapguard_report::{
     CONFIG_PATH_ENV, CrateReport, CrateSummaryCache, DiagnosticFilter, LintRunConfig, RuleFlag,
-    TargetKind, WorkspaceChaIndex, WorkspaceReport, open_trait_matches,
+    SUMMARY_OPTIONS_ENV, TargetKind, WorkspaceChaIndex, WorkspaceReport, open_trait_matches,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::env;
@@ -399,7 +399,12 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         packages,
         output,
     } = *pass;
-    let mut cmd = rt.cargo_with_lint()?;
+    let linted = if mode.summarizes_dependencies() {
+        LintedCrates::All
+    } else {
+        LintedCrates::Members
+    };
+    let mut cmd = rt.cargo_with_lint(linted)?;
     cmd.arg("check");
     if let Some(mp) = &common.manifest_path {
         cmd.arg("--manifest-path").arg(mp);
@@ -479,10 +484,23 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         cache_dir: cache_dir.map(Path::to_path_buf),
         cha_index_path: cha_index_path.map(Path::to_path_buf),
         target_kinds: target_kinds.clone(),
+        workspace_members: if linted == LintedCrates::All {
+            metadata
+                .workspace_packages()
+                .into_iter()
+                .filter_map(|pkg| pkg.manifest_path.parent())
+                .map(|dir| dir.as_std_path().to_path_buf())
+                .collect()
+        } else {
+            Vec::new()
+        },
         ..LintRunConfig::default()
     };
     let run_config_path = run_dir.join("run_config.json");
     run_config.save_json(&run_config_path)?;
+    if linted == LintedCrates::All {
+        cmd.env(SUMMARY_OPTIONS_ENV, run_config.summary_options());
+    }
 
     cmd.env("DYLINT_RUSTFLAGS", driver_rustflags.trim_start())
         .env(CONFIG_PATH_ENV, &run_config_path);

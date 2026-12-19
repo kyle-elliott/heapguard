@@ -28,6 +28,24 @@
   below it, an allocation or another unknown (such as `unresolved dynamic dispatch`), and the
   report lists the local instances that the deeper walk reaches. A witness shows at most 32 calls
   whatever the setting, the first 32 of a longer path (#87).
+- `--mode cached` reads the summaries of the dependencies: Cargo runs the lint on every crate that
+  it compiles, and each dependency writes the summaries of its functions beside its build
+  artifacts when Cargo builds it, so a call into a crates.io crate or a path dependency outside
+  the workspace gets the effects of the function instead of `opaque external call`. Later runs read
+  them while Cargo keeps the build of the dependency; a new build of HeapGuard, another toolchain,
+  and other `--max-recursion`, `--max-fn-targets`, `--include-unwind`, `--custom-allocator` or
+  `--assume-alloc-free` options summarize the dependencies again. A generic function of a
+  dependency has the summary of its body, whose calls through its type parameters stay unknown;
+  `--mode deep` reads its MIR. Cached mode builds in `cached/` of HeapGuard's target directory
+  (`std/` is that of `--mode fast` alone), and a rule that matches in a dependency counts in the
+  `rule_matches` of the crates that read its summaries, once per dependency. The frames that the
+  summary of another crate (a dependency or a workspace crate) brings into a witness name its items
+  as the reading crate does, with the label of their crate and their public path in it
+  (`bytes::BytesMut::shallow_clone`, `a::walk`), instead of the paths inside that crate
+  (`bytes_mut::BytesMut::shallow_clone`, `walk`). On a workspace of about 55,000 functions, 37% of
+  the functions are incomplete instead of 55% (`deep`: 24%), and 37 calls are opaque instead of
+  49,171; the first run analyzes about 350 dependencies (10% more time; up to 4.7 GB for the
+  largest), later runs take as long as before (#85).
 - A function that calls a function of another crate whose summary allocates and is also
   incomplete names the unknown call of that summary in its `unknown_witness`, with its condition
   (`use_workers > a::workers > ... > std::ops::FnMut::call_mut`, `unresolved dynamic dispatch`),

@@ -6,7 +6,7 @@
 use crate::VERSION;
 use crate::args::DoctorArgs;
 use crate::runtime::{
-    RuntimeEnv, ToolchainSource, find_driver, find_lint_library, find_target_std,
+    LintedCrates, RuntimeEnv, ToolchainSource, find_driver, find_lint_library, find_target_std,
     requested_toolchain, resolve_toolchain,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -110,7 +110,7 @@ fn run_self_check(rt: &RuntimeEnv, target: Option<&str>) -> Result<SelfCheckRepo
     let target_dir = root.join("target");
     // A configured `build.build-dir` would keep the build outside the directory of the crate.
     let build_dir = toml::Value::String(target_dir.to_string_lossy().into_owned());
-    let mut cmd = rt.cargo_with_lint()?;
+    let mut cmd = rt.cargo_with_lint(LintedCrates::Members)?;
     cmd.args(["check", "--quiet", "--manifest-path"])
         .arg(&manifest)
         .arg("--target-dir")

@@ -73,7 +73,9 @@ repository, since it changes `Cargo.lock`.
 Options that change the answer:
 
 - `--mode deep` reads the MIR of the dependencies; gates and audits use it. `cached` (the default)
-  and `fast` see less and report more unknown effects.
+  reads summaries of the dependencies, in which a generic function stays unknown through its type
+  parameters; `fast` sees only the MIR that the dependencies export. Both report more unknown
+  effects.
 - `--profile release` analyzes the code that ships, without `cfg(debug_assertions)` code. Inlining
   follows the profile, including `[profile.*.package."*"] opt-level`, so analyze the profile of the
   product.

@@ -22,7 +22,7 @@ use heapguard_report::{
     checks_through_instances, diff_reports, holds_through_instances, hotspots, render_diff,
     render_effect_card, render_hotspots, render_workspace_summary, to_sarif,
 };
-use packages::{DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR};
+use packages::{CACHED_TARGET_SUBDIR, DEEP_TARGET_SUBDIR, STD_TARGET_SUBDIR};
 use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use std::env;
@@ -70,7 +70,8 @@ enum SubCmd {
 pub(crate) enum AnalysisMode {
     /// Local MIR + available upstream MIR + stdlib semantic models.
     Fast,
-    /// Cross-crate summary caching in dependency order across the workspace.
+    /// Summaries of every crate in dependency order: the workspace crates in each run, each
+    /// dependency once per build of it.
     Cached,
     /// Rebuild with `-Zalways-encode-mir` for deep interprocedural coverage across dependencies.
     Deep,
@@ -93,14 +94,21 @@ impl AnalysisMode {
         matches!(self, Self::Deep)
     }
 
-    /// The subdirectory of HeapGuard's target directory that the runs build in:
-    /// `-Zalways-encode-mir` changes the fingerprint of every crate, and a directory shared with
-    /// the other modes would rebuild everything at each change of mode.
+    /// True if the driver compiles every crate and each dependency writes its summaries beside
+    /// its build artifacts, which the crates that use it read.
+    pub(crate) const fn summarizes_dependencies(self) -> bool {
+        matches!(self, Self::Cached)
+    }
+
+    /// The subdirectory of HeapGuard's target directory that the runs build in, one per mode:
+    /// `-Zalways-encode-mir` changes the fingerprint of every crate, and the dependencies that
+    /// `cached` builds hold their summaries, which a build of another mode would not write but
+    /// keep as fresh.
     pub(crate) const fn target_subdir(self) -> &'static str {
-        if self.encodes_all_mir() {
-            DEEP_TARGET_SUBDIR
-        } else {
-            STD_TARGET_SUBDIR
+        match self {
+            Self::Fast => STD_TARGET_SUBDIR,
+            Self::Cached => CACHED_TARGET_SUBDIR,
+            Self::Deep => DEEP_TARGET_SUBDIR,
         }
     }
 }

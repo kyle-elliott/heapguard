@@ -15,7 +15,7 @@ mod summary;
 #[doc(inline)]
 pub use config::{
     CONFIG_PATH_ENV, DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter,
-    LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION, SELF_CHECK_ENV,
+    LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION, SELF_CHECK_ENV, SUMMARY_OPTIONS_ENV,
 };
 #[doc(inline)]
 pub use crate_id::{CrateId, TargetKind};
@@ -325,7 +325,6 @@ decode_instruction()
             name: "<FastCodec as Codec>::encode".into(),
             is_open_blanket: false,
             summary: CachedFunctionSummary {
-                name: "<FastCodec as Codec>::encode".into(),
                 effects: EffectSummary::bottom(),
                 hot_effects: None,
                 extended_effects: ExtendedEffects::empty(),
@@ -356,7 +355,6 @@ decode_instruction()
                 name: "impl<T> BlanketTrait for T".into(),
                 is_open_blanket: true,
                 summary: CachedFunctionSummary {
-                    name: "blanket".into(),
                     effects: EffectSummary::unknown(),
                     hot_effects: None,
                     extended_effects: ExtendedEffects::empty(),
