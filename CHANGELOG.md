@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The witness of a recursive call has a frame for that call: `return index(&next);` in `index`
+  shows `index`, `index`, `<String as Clone>::clone`, ..., with `witness_locations` at the
+  recursive call and then at the clone, where it read as if the recursive call were the clone. A
+  witness also names each call of a cycle of functions once, also through the summary of another
+  crate: it starts at a call that the path of the callee runs through again (#55).
+
 ## 0.1.2 (2026-12-18)
 
 Fewer false unknowns from C library calls, standard-library functions and `write!`, an

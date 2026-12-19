@@ -1,0 +1,163 @@
+warning: Potential allocation · input-dependent
+  --> $DIR/recursion_witness.rs:15:22
+   |
+LL |             command: stream.command.clone(),
+   |                      ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           index()
+             └─ <std::string::String as std::clone::Clone>::clone()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/recursion_witness.rs:18:16
+   |
+LL |         return index(&next);
+   |                ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           index()
+             └─ index()
+                  └─ <std::string::String as std::clone::Clone>::clone()
+                       └─ Vec::clone()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/recursion_witness.rs:28:5
+   |
+LL |     odd(name, depth - 1)
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           even()
+             └─ odd()
+                  └─ std::str::<impl std::borrow::ToOwned for str>::to_owned()
+                       └─ Vec::clone()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Potential allocation · input-dependent
+  --> $DIR/recursion_witness.rs:32:17
+   |
+LL |     let owned = name.to_owned();
+   |                 ^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           odd()
+             └─ std::str::<impl std::borrow::ToOwned for str>::to_owned()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/recursion_witness.rs:33:5
+   |
+LL |     even(&owned, depth)
+   |     ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           odd()
+             └─ even()
+                  └─ odd()
+                       └─ std::str::<impl std::borrow::ToOwned for str>::to_owned()
+                            └─ Vec::clone()
+                                 └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Unknown · unresolved dynamic dispatch
+  --> $DIR/recursion_witness.rs:45:5
+   |
+LL |     visit(node.value);
+   |     ^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           walk()
+             └─ std::ops::Fn::call (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Potential allocation · input-dependent
+  --> $DIR/recursion_witness.rs:47:20
+   |
+LL |         return Err(format!("bad {}", node.value));
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           walk()
+             └─ std::fmt::format()
+                  └─ alloc::fmt::format()
+                       └─ String::push_str()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/recursion_witness.rs:50:9
+   |
+LL |         walk(child, visit)?;
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           walk()
+             └─ walk()
+                  └─ std::ops::Fn::call (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+
+warning: Unknown · unresolved dynamic dispatch
+  --> $DIR/recursion_witness.rs:57:5
+   |
+LL |     visit(node.value);
+   |     ^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           walk_tree()
+             └─ std::ops::Fn::call (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/recursion_witness.rs:58:5
+   |
+LL |     walk_children(node, visit)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           walk_tree()
+             └─ walk_children()
+                  └─ walk_tree()
+                       └─ std::ops::Fn::call (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+
+warning: Potential allocation · input-dependent
+  --> $DIR/recursion_witness.rs:63:20
+   |
+LL |         return Err(format!("bad {}", node.value));
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           walk_children()
+             └─ std::fmt::format()
+                  └─ alloc::fmt::format()
+                       └─ String::push_str()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/recursion_witness.rs:66:9
+   |
+LL |         walk_tree(child, visit)?;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           walk_children()
+             └─ walk_tree()
+                  └─ std::ops::Fn::call (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+
+warning: 12 warnings emitted
+

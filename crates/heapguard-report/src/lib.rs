@@ -60,6 +60,7 @@ mod tests {
                 WitnessFrame::named("RawVec::grow_one"),
                 WitnessFrame::named("allocator::allocate"),
             ],
+            rest: None,
         };
         let rendered = render_witness_tree(&w);
         assert_eq!(

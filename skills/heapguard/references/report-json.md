@@ -53,7 +53,7 @@
 | `size` | `allocation size: 8 bytes` when known |
 | `call_edges` | Calls between the expression and the allocation |
 | `cold` | Allocates, reallocates or reaches an unknown effect only on the way to a panic or an `Err` return, or in a `#[cold]` function (a deallocation: runs only there). Every allocation and unknown diagnostic of a `hot_allocation_free` function is cold |
-| `witness`, `witness_locations` | Frames and locations from the function to the allocation |
+| `witness`, `witness_locations` | Frames and locations from the function to the allocation: a frame for each call, a recursive one too (`index` at the recursive call, then `index` at the clone), and no call twice |
 
 ## `hotspots --format json`
 
