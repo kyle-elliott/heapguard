@@ -169,7 +169,7 @@ impl TextModel {
 fn string_push(call: &Call<'_>, op: CollectionOp) -> SemanticModelSummary {
     SemanticModelSummary::conditional_grow(
         op,
-        call.op_elem_size(op),
+        call.ctx.op_elem_size(op),
         AbstractPredicate::CapacityExhausted,
     )
     .via(&["Vec::reserve", "RawVec::grow_one", "allocator::allocate"])

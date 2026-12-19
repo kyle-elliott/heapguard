@@ -589,11 +589,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             }
             ModelLookup::Semantic(sem) => {
                 let op = sem.op;
-                let elem_size = op.fixed_elem_size().unwrap_or_else(|| {
-                    type_ctx
-                        .elem_size
-                        .map_or_else(|| sem.size.clone(), AbstractSize::from_bytes)
-                });
+                // The element size comes from the type of the call, not from the size of the
+                // allocation of the model: the one of a free model (`Vec::new`) is zero.
+                let elem_size = type_ctx.op_elem_size(op);
                 let witness_tail = if sem.effects.is_allocation_free() {
                     Vec::new()
                 } else {

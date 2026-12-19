@@ -473,6 +473,27 @@ pub struct CallTypeContext {
     pub cow_borrowed_is_unmodeled: bool,
 }
 
+impl CallTypeContext {
+    /// The size of one element type: zero, its bytes, or `sizeof(T)` by name. An element type
+    /// whose layout is unknown (a type parameter) may take bytes, so its size is never zero.
+    #[must_use]
+    pub fn elem_type_size(&self) -> AbstractSize {
+        match (self.elem_size, &self.elem_type_name) {
+            (Some(bytes), _) => AbstractSize::from_bytes(bytes),
+            (None, Some(ty)) => AbstractSize::Symbolic(format!("sizeof({ty})")),
+            (None, None) => AbstractSize::Unknown,
+        }
+    }
+
+    /// The size of one element of the buffer of `op`: the one that `op` fixes
+    /// ([`CollectionOp::fixed_elem_size`]), else the one of the element type.
+    #[must_use]
+    pub fn op_elem_size(&self, op: CollectionOp) -> AbstractSize {
+        op.fixed_elem_size()
+            .unwrap_or_else(|| self.elem_type_size())
+    }
+}
+
 /// The target container family of an `Iterator::collect::<B>()` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CollectTarget {
@@ -576,7 +597,8 @@ bitflags! {
         const IN_PLACE = 1 << 2;
         /// The move of a buffer into a `String`: [`CallTypeContext::zero_alloc_buffer_move`].
         const BUFFER_MOVE = 1 << 3;
-        /// The borrowed type of a `Cow`: [`CallTypeContext::cow_borrowed_is_unmodeled`].
+        /// The borrowed type of a `Cow`: [`CallTypeContext::cow_borrowed_is_unmodeled`], and
+        /// the layout of the element of a borrowed slice, as [`ContextNeeds::ELEM_LAYOUT`].
         const COW_BORROWED = 1 << 4;
     }
 }
@@ -633,21 +655,6 @@ impl<'a> Call<'a> {
         }
     }
 
-    /// The size of one element type: zero, its bytes, or `sizeof(T)` by name.
-    fn elem_size(&self) -> AbstractSize {
-        match (self.ctx.elem_size, &self.ctx.elem_type_name) {
-            (Some(bytes), _) => AbstractSize::from_bytes(bytes),
-            (None, Some(ty)) => AbstractSize::Symbolic(format!("sizeof({ty})")),
-            (None, None) => AbstractSize::Unknown,
-        }
-    }
-
-    /// The size of one element of the buffer of `op`: the one that `op` fixes
-    /// ([`CollectionOp::fixed_elem_size`]), else the one of the element type.
-    fn op_elem_size(&self, op: CollectionOp) -> AbstractSize {
-        op.fixed_elem_size().unwrap_or_else(|| self.elem_size())
-    }
-
     /// Unified `with_capacity` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`:
     /// free for zero-sized elements. The walk refines a constant capacity at the call.
     fn with_capacity(
@@ -655,7 +662,7 @@ impl<'a> Call<'a> {
         op: CollectionOp,
         via: &'static [&'static str],
     ) -> SemanticModelSummary {
-        let elem_size = self.op_elem_size(op);
+        let elem_size = self.ctx.op_elem_size(op);
         if elem_size == AbstractSize::Zero {
             return SemanticModelSummary::free(op);
         }
@@ -666,7 +673,7 @@ impl<'a> Call<'a> {
     /// Unified `reserve` model for `Vec`, `String`, `VecDeque`, and `HashMap`/`HashSet`: free
     /// for zero-sized elements.
     fn reserve(&self, op: CollectionOp, via: &'static [&'static str]) -> SemanticModelSummary {
-        let elem_size = self.op_elem_size(op);
+        let elem_size = self.ctx.op_elem_size(op);
         if elem_size == AbstractSize::Zero {
             return SemanticModelSummary::free(op);
         }
@@ -682,7 +689,7 @@ impl<'a> Call<'a> {
         }
         SemanticModelSummary::conditional_grow(
             op,
-            self.elem_size(),
+            self.ctx.elem_type_size(),
             AbstractPredicate::CapacityExhausted,
         )
         .via(via)
