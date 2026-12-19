@@ -55,9 +55,11 @@ only on a cold path and reaches an unknown effect on a hot one is a cold allocat
 
 A call whose effects HeapGuard cannot resolve is a `heap_unknown_effect`, and the function that
 makes it has `effects.incomplete`: a `dyn` call that neither the local code, the privacy of the
-trait, `--closed-world` nor a [trait contract](#trait-contracts) resolves, a function pointer
-whose functions the analysis does not see (the vtable of a `Waker` that a caller passes, a table
-of more than `--max-fn-targets` functions), foreign code other than the
+trait (a trait that only its crate can implement: one that it does not export, or one sealed by
+such a supertrait, `pub trait Sealed` in a private module too, also in a dependency),
+`--closed-world` nor a [trait contract](#trait-contracts) resolves, a function pointer whose
+functions the analysis does not see (the vtable of a `Waker` that a caller passes, a table of
+more than `--max-fn-targets` functions), foreign code other than the
 [functions of C libraries that HeapGuard describes](#the-analysis) (condition `FFI boundary`), a
 function of a dependency without MIR in `--mode fast` (condition
 `opaque external call`; `--mode cached` reads the summary of the dependency), a call past the

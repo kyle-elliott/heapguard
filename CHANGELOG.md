@@ -165,6 +165,11 @@
   function pointer to the method of a type parameter that a generic function passes on
   (`T::Token::peek` in `syn`'s `Lookahead1::peek`) resolves as a call of the method, a condition
   of the generic function that each instance settles, in every mode (#91).
+- A trait of a dependency that a public supertrait in a private module seals (`pub trait Sealed`
+  in `mod private`) is closed: `--mode deep` resolves a `dyn` call of it in the dependency's code
+  through the impls of that crate, as `--mode cached` does in the analysis of the dependency.
+  HeapGuard 0.3.0 took the declared `pub` of the supertrait for an open trait (11 functions of
+  `regex-automata` were unknown through `aho-corasick`'s `Automaton`).
 
 ## 0.3.0 (2026-12-19)
 

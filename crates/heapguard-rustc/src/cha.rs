@@ -34,15 +34,15 @@ pub const MAX_LOCAL_CHA_TARGETS: usize = 64;
 /// 1. Local trait in a binary crate (`entry_fn().is_some()`), OR
 /// 2. Local trait that is not publicly exported (`!effective_visibilities.is_exported`), or has a
 ///    transitive non-exported local supertrait (sealed-trait pattern), OR
-/// 3. External non-stdlib trait that is non-public (`!tcx.visibility(did).is_public()`), or has a
-///    transitive non-public supertrait in its defining crate (sealed external trait).
+/// 3. External non-stdlib trait that no other crate can name ([`is_unnameable_trait`]), or has a
+///    transitive such supertrait in its defining crate (sealed external trait).
 #[must_use]
 pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
     if is_sysroot_crate(tcx, trait_def_id.krate) {
         return false;
     }
     let def_krate = trait_def_id.krate;
-    if is_private_in_defining_crate(tcx, trait_def_id) {
+    if is_unnameable_trait(tcx, trait_def_id) {
         return true;
     }
     // Check sealed-trait pattern transitively within the trait's defining crate: any reachable
@@ -58,7 +58,7 @@ pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
             if let Some(trait_pred) = clause.as_trait_clause() {
                 let super_did = trait_pred.skip_binder().def_id();
                 if super_did.krate == def_krate {
-                    if is_private_in_defining_crate(tcx, super_did) {
+                    if is_unnameable_trait(tcx, super_did) {
                         return true;
                     }
                     stack.push(super_did);
@@ -67,6 +67,19 @@ pub fn is_closed_local_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
         }
     }
     false
+}
+
+/// Whether no crate other than its own can name the trait `def_id`, so none can implement it: a
+/// local trait that the crate does not export ([`is_private_in_defining_crate`]), or a trait of
+/// another crate that is not public or, for a crate that the local crate depends on directly,
+/// that no public path from its root reaches (`pub trait Sealed` in a private module, which its
+/// declared visibility alone calls public). The compiler finds those paths
+/// ([`TyCtxt::visible_parent_map`]) from the roots of the direct dependencies only.
+fn is_unnameable_trait(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    is_private_in_defining_crate(tcx, def_id)
+        || (!def_id.is_local()
+            && !tcx.missing_extern_crate_item(def_id.krate)
+            && !tcx.visible_parent_map(()).contains_key(&def_id))
 }
 
 /// Returns true if `item_did`'s `clauses_of` requires `Param(param_idx): required_trait`.
