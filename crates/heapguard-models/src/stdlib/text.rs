@@ -32,7 +32,8 @@ pub enum TextModel {
     StringFrom,
     /// `alloc::fmt::format`: allocates the output string.
     Format,
-    /// `ToString::to_string` of a `str`, or through the trait: allocates the string.
+    /// `ToString::to_string` of a `str`: allocates the string. The `to_string` of another type
+    /// formats it through its `Display` impl, which the walk enters.
     ToString,
     /// The allocating `str`, `String`, `Wtf8`, `CStr` and `OsStr` transformations
     /// (`to_lowercase`, `from_utf8_lossy`, `to_string_lossy`).

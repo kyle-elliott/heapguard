@@ -191,7 +191,6 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
     ),
     item("std::fmt::format", text(T::Format)),
     item("std::fmt::format::format_inner", text(T::Format)),
-    item("std::string::ToString::to_string", text(T::ToString)),
     impl_of("std::string::ToString", "to_string", Str, text(T::ToString)),
     impl_of(
         "std::clone::Clone",

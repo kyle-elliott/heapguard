@@ -145,9 +145,11 @@ fn cli_cached_mode_summarizes_dependencies_outside_the_workspace() {
 /// that clones (a step) or a type whose `Drop` allocates allocates. So do the closure of a generic
 /// function that another generic function calls (`FnOnce::call_once` of a `Fn` closure) and the
 /// clone of a tuple of type parameters, whose shims the compiler builds only for an instance, as
-/// they are allocation-free when their instances are. A condition whose type holds a `dyn` type
-/// does not instantiate from the summary. `--max-conditions` makes a generic function with more
-/// conditions unknown, and summarizes the dependencies again.
+/// they are allocation-free when their instances are. The `to_string` of a type parameter runs the
+/// `Display` impl of each instance: its effects, here the unknown call of a `dyn Fn`, are those
+/// that deep finds. A condition whose type holds a `dyn` type does not instantiate from the
+/// summary. `--max-conditions` makes a generic function with more conditions unknown, and
+/// summarizes the dependencies again.
 #[test]
 fn cli_cached_mode_settles_the_conditions_of_dependency_summaries() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -196,12 +198,14 @@ pub fn solve_u8(n: usize) -> usize { gdep::solve::<u8>(n) }
 pub fn pick_u32(x: u32) -> u32 { gdep::pick(x) }
 pub fn pair_u32(p: &(u32, u8)) -> (u32, u8) { gdep::pair_clone(p) }
 pub fn pair_string(p: &(u32, String)) -> (u32, String) { gdep::pair_clone(p) }
+pub fn show_u32(x: u32) -> String { gdep::show(x) }
+pub fn show_dyn(d: gdep::Dyn) -> String { gdep::show(d) }
 ",
         ),
         (
             "gdep",
             package("gdep"),
-            r"pub fn first_clone<T: Clone>(x: &T) -> T { x.clone() }
+            r#"pub fn first_clone<T: Clone>(x: &T) -> T { x.clone() }
 pub fn first_clone_via<T: Clone>(x: &T) -> T { first_clone(x) }
 pub fn count_items<I: IntoIterator>(i: I) -> usize { i.into_iter().count() }
 pub fn drop_it<T>(x: T) { drop(x) }
@@ -211,7 +215,12 @@ fn call<T>(f: impl FnOnce() -> T) -> T { f() }
 pub fn solve<T: Clone + Default>(n: usize) -> usize { call(|| vec![T::default(); n]).len() }
 pub fn pick<T: Copy>(x: T) -> T { call(|| x) }
 pub fn pair_clone<K: Clone, V: Clone>(p: &(K, V)) -> (K, V) { p.clone() }
-",
+pub fn show<M: std::fmt::Display>(m: M) -> String { m.to_string() }
+pub struct Dyn(pub Box<dyn Fn() -> u32>);
+impl std::fmt::Display for Dyn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", (self.0)()) }
+}
+"#,
         ),
     ] {
         fs::create_dir_all(root.join(dir).join("src")).unwrap();
@@ -244,6 +253,7 @@ pub fn pair_clone<K: Clone, V: Clone>(p: &(K, V)) -> (K, V) { p.clone() }
             .unwrap_or_else(|| panic!("no `{key}` in {functions:?}"))
     };
 
+    let mut shown = Vec::new();
     for mode in ["cached", "deep"] {
         let functions = check(mode, &[]);
         for (key, allocation_free) in [
@@ -257,6 +267,7 @@ pub fn pair_clone<K: Clone, V: Clone>(p: &(K, V)) -> (K, V) { p.clone() }
             ("pick_u32", true),
             ("pair_u32", true),
             ("pair_string", false),
+            ("show_u32", false),
         ] {
             let f = entry(&functions, key);
             assert!(
@@ -297,7 +308,20 @@ pub fn pair_clone<K: Clone, V: Clone>(p: &(K, V)) -> (K, V) { p.clone() }
                 "deep walks the instance: {put_logger}"
             );
         }
+        let show_dyn = entry(&functions, "show_dyn");
+        assert_eq!(
+            show_dyn["unknown_witness"]["condition"], "unresolved dynamic dispatch",
+            "{mode}: the `Display` impl of `Dyn` calls a `dyn Fn`: {show_dyn}"
+        );
+        shown.push(["show_u32", "show_dyn"].map(|key| {
+            let f = entry(&functions, key);
+            (f["effects"].clone(), f["extended_effects"].clone())
+        }));
     }
+    assert_eq!(
+        shown[0], shown[1],
+        "cached settles `to_string` with the effects that deep finds"
+    );
 
     // `count_items` has two conditions: past the limit it is unknown, so its summary changes.
     let functions = check("cached", &["--max-conditions", "1"]);
