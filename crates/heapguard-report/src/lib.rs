@@ -15,8 +15,9 @@ mod summary;
 
 #[doc(inline)]
 pub use config::{
-    CONFIG_PATH_ENV, DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter,
-    LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION, SELF_CHECK_ENV, SUMMARY_OPTIONS_ENV,
+    CONFIG_PATH_ENV, DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DEFAULT_MAX_SPECIALIZATIONS,
+    DiagnosticFilter, LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION, SELF_CHECK_ENV,
+    SUMMARY_OPTIONS_ENV,
 };
 #[doc(inline)]
 pub use contract::ContractViolation;

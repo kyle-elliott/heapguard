@@ -10,10 +10,9 @@ use crate::cha::{VisibleChaTargets, resolve_local_cha_targets, resolve_visible_c
 use crate::identity::NameSource;
 use crate::identity::ids::{self, item_id};
 use crate::indirect::{
-    LocalIndirectFacts, MAX_SPEC_DEPTH, MAX_SPECS_PER_NODE, ParamSpec, SpecCall, SpecContext,
-    argument_fns, build_call_spec_context, extract_const_provenance_facts,
-    filter_compatible_fn_targets, is_type_parameter_method, lazy_static_init_fns,
-    placeholder_argument,
+    LocalIndirectFacts, MAX_SPEC_DEPTH, ParamSpec, SpecCall, SpecContext, argument_fns,
+    build_call_spec_context, extract_const_provenance_facts, filter_compatible_fn_targets,
+    is_type_parameter_method, lazy_static_init_fns, placeholder_argument,
 };
 use crate::rustc_util::{
     apply_cached_summary, fold_cached_conditions, identity_instance_env, instantiate_ty,
@@ -867,7 +866,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let id = ids::specialized(self.tcx, base, &candidate_spec);
         if self.graph.node_of(id).is_none() {
             let count = self.spec_counts.entry((base, polymorphic)).or_default();
-            if *count >= MAX_SPECS_PER_NODE {
+            if *count >= self.max_specializations {
                 return none;
             }
             *count += 1;

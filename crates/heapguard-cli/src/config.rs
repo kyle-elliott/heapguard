@@ -33,6 +33,9 @@ pub struct HeapGuardFileConfig {
     /// The most conditions of one generic function (the calls through its type parameters that
     /// each instance resolves): a function with more is unknown.
     pub max_conditions: Option<usize>,
+    /// The most specializations of one function for the function pointers and `dyn` types that
+    /// its callers pass: a call past it walks the function without them.
+    pub max_specializations: Option<usize>,
     /// Default Cargo features to activate.
     pub features: Vec<String>,
     /// Activate all Cargo features by default.

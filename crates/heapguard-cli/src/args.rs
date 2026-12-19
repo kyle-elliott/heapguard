@@ -4,7 +4,9 @@ use crate::config::HeapGuardFileConfig;
 use crate::{AnalysisMode, DiffFormat, HotspotsFormat, OutputFormat};
 use clap::{Args, ValueEnum};
 use heapguard_analysis::{Contract, DEFAULT_MAX_CONDITIONS};
-use heapguard_report::{DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter};
+use heapguard_report::{
+    DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DEFAULT_MAX_SPECIALIZATIONS, DiagnosticFilter,
+};
 use std::fmt::Display;
 use std::mem;
 use std::path::PathBuf;
@@ -133,6 +135,13 @@ pub(crate) struct CommonArgs {
     ))]
     pub(crate) max_conditions: Option<usize>,
 
+    #[arg(long, help = help_with_default(
+        "The most specializations of one function for the function pointers and `dyn` types \
+         that its callers pass: a call past it walks the function without them",
+        DEFAULT_MAX_SPECIALIZATIONS,
+    ))]
+    pub(crate) max_specializations: Option<usize>,
+
     /// Additional custom allocator function path(s) to treat as Layer 1 terminals.
     #[arg(long = "custom-allocator")]
     pub(crate) custom_allocators: Vec<String>,
@@ -194,6 +203,11 @@ impl CommonArgs {
         self.max_conditions.unwrap_or(DEFAULT_MAX_CONDITIONS)
     }
 
+    pub(crate) fn resolved_max_specializations(&self) -> usize {
+        self.max_specializations
+            .unwrap_or(DEFAULT_MAX_SPECIALIZATIONS)
+    }
+
     /// The directory of the analyzed profile under a target directory, as Cargo names it:
     /// `debug` for `dev` and `test`, `release` for `release` and `bench`, else the profile name.
     pub(crate) fn profile_dir(&self) -> &str {
@@ -218,6 +232,9 @@ impl CommonArgs {
         }
         if self.max_conditions.is_none() {
             self.max_conditions = cfg.max_conditions;
+        }
+        if self.max_specializations.is_none() {
+            self.max_specializations = cfg.max_specializations;
         }
         if self.profile.is_none() {
             self.profile = cfg.profile;

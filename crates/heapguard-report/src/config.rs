@@ -23,6 +23,15 @@ pub const SCHEMA_VERSION: u32 = 3;
 pub const DEFAULT_MAX_RECURSION: usize = 32;
 /// Default maximum function-pointer targets per indirect site.
 pub const DEFAULT_MAX_FN_TARGETS: usize = 64;
+/// Default of the specializations of one function ([`LintRunConfig::max_specializations`]): the
+/// most 1-CFA specializations of a function for the function pointers and `dyn` types that its
+/// callers pass. A call past it walks the function without them, so a pointer of an argument
+/// stays unknown. Specializations with the same values share one. Measured on 24 crates of the
+/// 500 most downloaded in `--mode deep`: `syn` calls the private `peek_impl` with the `peek` and
+/// `display` of more than 32 token types, which 32 left unknown (258 functions with an
+/// `unresolved function pointer` in `syn`, 8 with 64); 64 resolves every specialization that 256
+/// does, for 0.18% more instructions (1.1% in `rayon`), and 256 costs 4.5% more in `rayon`.
+pub const DEFAULT_MAX_SPECIALIZATIONS: usize = 64;
 /// Environment variable pointing the lint pass to a serialized [`LintRunConfig`] JSON file.
 pub const CONFIG_PATH_ENV: &str = "HEAPGUARD_CONFIG_PATH";
 /// Environment variable that turns the lint pass into the self-check of `cargo heapguard doctor`:
@@ -47,7 +56,7 @@ struct EnvVar {
 /// them. A number or a path replaces the configured one, except that `HEAPGUARD_REPORT_PATH` and
 /// `HEAPGUARD_CACHE_OUT` only fill a file that the configuration leaves unset; a flag is on for
 /// `1`; a list adds to the configured one.
-const ENV_VARS: [EnvVar; 15] = [
+const ENV_VARS: [EnvVar; 16] = [
     EnvVar {
         name: "HEAPGUARD_MAX_RECURSION",
         apply: |config, value| {
@@ -69,6 +78,14 @@ const ENV_VARS: [EnvVar; 15] = [
         apply: |config, value| {
             if let Some(n) = parse_count(&value) {
                 config.max_conditions = n;
+            }
+        },
+    },
+    EnvVar {
+        name: "HEAPGUARD_MAX_SPECIALIZATIONS",
+        apply: |config, value| {
+            if let Some(n) = parse_count(&value) {
+                config.max_specializations = n;
             }
         },
     },
@@ -216,6 +233,9 @@ pub struct LintRunConfig {
     /// The most conditions of one generic function (the calls through its type parameters that
     /// each instance resolves): a function with more is unknown.
     pub max_conditions: usize,
+    /// The most 1-CFA specializations of one function for the function pointers and `dyn` types
+    /// that its callers pass: a call past it walks the function without them.
+    pub max_specializations: usize,
     /// Count the calls that run only while unwinding.
     pub include_unwind_paths: bool,
     /// Count heap-owning drop glue.
@@ -267,6 +287,7 @@ impl Default for LintRunConfig {
             max_recursion: DEFAULT_MAX_RECURSION,
             max_fn_targets: DEFAULT_MAX_FN_TARGETS,
             max_conditions: heapguard_analysis::DEFAULT_MAX_CONDITIONS,
+            max_specializations: DEFAULT_MAX_SPECIALIZATIONS,
             include_unwind_paths: false,
             include_drops: true,
             skip_derive_macros: true,
@@ -323,14 +344,15 @@ impl LintRunConfig {
     }
 
     /// The options that a summary depends on besides the code, as the text of
-    /// [`SUMMARY_OPTIONS_ENV`]: the recursion, target and condition limits, the unwind and drop
-    /// paths, and the rules and the contracts of the user.
+    /// [`SUMMARY_OPTIONS_ENV`]: the recursion, target, condition and specialization limits, the
+    /// unwind and drop paths, and the rules and the contracts of the user.
     #[must_use]
     pub fn summary_options(&self) -> String {
         serde_json::json!({
             "max_recursion": self.max_recursion,
             "max_fn_targets": self.max_fn_targets,
             "max_conditions": self.max_conditions,
+            "max_specializations": self.max_specializations,
             "include_unwind_paths": self.include_unwind_paths,
             "include_drops": self.include_drops,
             "custom_allocators": self.custom_allocators,

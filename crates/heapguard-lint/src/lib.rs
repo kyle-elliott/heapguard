@@ -237,6 +237,7 @@ fn extractor_config(
         max_recursion: config.max_recursion,
         max_fn_targets: config.max_fn_targets,
         max_conditions: config.max_conditions,
+        max_specializations: config.max_specializations,
         include_unwind_paths: config.include_unwind_paths,
         include_drops: config.include_drops,
         custom_allocators: config.custom_allocators.clone(),

@@ -1,3 +1,4 @@
+// rustc-env:DYLINT_TOML=heapguard_lint = { max_specializations = 32 }
 //! Precision of non-`Vec` `Iterator::collect`, zero-alloc buffer moves, empty string literals,
 //! `Vec::resize` within capacity, and cold `Err` returns via temporary locals with drop glue.
 #![crate_type = "lib"]
@@ -57,7 +58,7 @@ pub fn err_through_temp_with_drop(b: u8) -> Result<u8, String> {
 /// One module for each key type, so that each `HashMap` lookup compares its keys in a closure
 /// of its own, which hashbrown's `RawTableInner::find_inner` calls through
 /// `&mut dyn FnMut(usize) -> bool`. The crate has more of these closures than the 1-CFA
-/// specializations of one function (`MAX_SPECS_PER_NODE`, 32), and each lookup stays
+/// specializations of one function (`max_specializations = 32` above), and each lookup stays
 /// allocation-free.
 macro_rules! key_lookups {
     ($($key:ident)*) => {

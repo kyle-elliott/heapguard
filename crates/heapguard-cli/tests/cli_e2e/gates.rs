@@ -198,7 +198,7 @@ pub fn checked_heap(n: usize) -> Result<usize, usize> { checked(&Heap, n) }
 }
 
 /// The hash map key types of `cli_companions_of_allocating_models`: more hasher closures than one
-/// callee has 1-CFA specializations (`MAX_SPECS_PER_NODE` of `heapguard-rustc`, 32).
+/// callee has 1-CFA specializations under the `--max-specializations 32` of the test.
 const HASHER_CLOSURES: usize = 40;
 
 /// kyle-elliott/heapguard#29: the element clones of `Vec::clone` and the steps of the iterator of
@@ -257,7 +257,7 @@ counts!({});
     let out = Command::new(cli_bin())
         .args(["check", "--mode", "deep", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
-        .args(["--format", "json"])
+        .args(["--format", "json", "--max-specializations", "32"])
         .output()
         .expect("run cargo-heapguard check");
     assert!(
