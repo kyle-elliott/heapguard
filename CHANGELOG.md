@@ -1,12 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 (2026-12-19)
 
-- The witness of a recursive call has a frame for that call: `return index(&next);` in `index`
-  shows `index`, `index`, `<String as Clone>::clone`, ..., with `witness_locations` at the
-  recursive call and then at the clone, where it read as if the recursive call were the clone. A
-  witness also names each call of a cycle of functions once, also through the summary of another
-  crate: it starts at a call that the path of the callee runs through again (#55).
+A soundness fix for two crates that share a name, the models of standard-library items that a
+dependency re-exports, and the frame of a recursive call in its witness.
+
 - Soundness: two crates of one name, such as two versions of a dependency (`syn` 1 and 2) or the
   `hashbrown` of crates.io beside the one of the standard library, print their functions by the
   same path (`foo::make`), and the first one that the analysis reached stood for the other: a
@@ -14,6 +12,11 @@
   the order of the source. Each function now keeps its own effects, witnesses still name it by its
   path, and the summary of a workspace member and the `--closed-world` index of its traits no
   longer stand for another crate of the same name (#66).
+- The witness of a recursive call has a frame for that call: `return index(&next);` in `index`
+  shows `index`, `index`, `<String as Clone>::clone`, ..., with `witness_locations` at the
+  recursive call and then at the clone, where it read as if the recursive call were the clone. A
+  witness also names each call of a cycle of functions once, also through the summary of another
+  crate: it starts at a call that the path of the callee runs through again (#55).
 - An item of the standard library that a dependency re-exports (`pub use std::sync::Condvar;`, as
   `wasm_sync` does) keeps its model, also where the code names it by its path in `std`:
   `Condvar::notify_one` is allocation-free instead of an opaque `wasm_sync::Condvar::notify_one`.
