@@ -371,6 +371,66 @@ impl<'tcx> IndexBuilder<'tcx> {
         adt_did.krate == self.target_crate && is_closed_adt_field(self.tcx, adt_did, field_idx)
     }
 
+    /// The declared type of the field `field_idx` of the struct `adt_did` when no crate outside
+    /// `self.target_crate` can write it. The index tracks a field by its declared type: a field of
+    /// a type parameter (`f: P`), which a generic body writes with values that the scan does not
+    /// see, has no entry, whatever type an instance gives it.
+    pub(super) fn closed_field_ty(&self, adt_did: DefId, field_idx: usize) -> Option<Ty<'tcx>> {
+        if !self.is_closed_adt_field(adt_did, field_idx) {
+            return None;
+        }
+        let field = self
+            .tcx
+            .adt_def(adt_did)
+            .non_enum_variant()
+            .fields
+            .iter()
+            .nth(field_idx)?;
+        Some(
+            self.tcx
+                .type_of(field.did)
+                .instantiate_identity()
+                .skip_normalization(),
+        )
+    }
+
+    /// Makes unknown the closed fields that a mutable borrow of `borrowed` reaches: the code that
+    /// gets `&mut self.cb` (`mem::replace`) may write any value there. A borrow of the memory that
+    /// a field points to (`&mut *self.handler`) leaves the field as it is.
+    fn poison_borrowed_fields(&mut self, body: &Body<'tcx>, borrowed: &Place<'tcx>) {
+        let tcx = self.tcx;
+        let last_deref = borrowed
+            .projection
+            .iter()
+            .rposition(|elem| matches!(elem, mir::ProjectionElem::Deref));
+        for (pos, (base, elem)) in borrowed.iter_projections().enumerate() {
+            let mir::ProjectionElem::Field(field_idx, _) = elem else {
+                continue;
+            };
+            if last_deref.is_some_and(|deref| pos < deref) {
+                continue;
+            }
+            let ty::TyKind::Adt(adt, _) = base.ty(body, tcx).ty.kind() else {
+                continue;
+            };
+            if !adt.is_struct() {
+                continue;
+            }
+            let field = (adt.did(), field_idx.as_usize());
+            let Some(declared) = self.closed_field_ty(field.0, field.1) else {
+                continue;
+            };
+            if is_direct_fn_ptr_ty(tcx, declared) {
+                self.tables.field_fns.insert(field, FnPtrLattice::Unknown);
+            }
+            if is_dyn_value_ty(tcx, declared) {
+                self.tables
+                    .field_unsize
+                    .insert(field, UnsizeLattice::Unknown);
+            }
+        }
+    }
+
     /// Nothing is known of the functions of the closed static `def_id` when the program can write
     /// it (`static mut`, thread-local, or interior mutability): for a use of it whose writes the
     /// scan does not record.
@@ -528,19 +588,24 @@ impl<'tcx> IndexBuilder<'tcx> {
         span: Span,
     ) {
         let tcx = self.tcx;
+        match rvalue {
+            Rvalue::Ref(_, kind, borrowed) if kind.mutability().is_mut() => {
+                self.poison_borrowed_fields(scanned.body, borrowed);
+            }
+            Rvalue::RawPtr(kind, borrowed) if kind.to_mutbl_lossy().is_mut() => {
+                self.poison_borrowed_fields(scanned.body, borrowed);
+            }
+            _ => {}
+        }
         // Aggregate construction: `MyStruct { cb: my_fn, handler: Box::new(x) }`
         if let Rvalue::Aggregate(kind, fields) = rvalue
             && let AggregateKind::Adt(adt_did, _vidx, _, _, _) = **kind
             && tcx.adt_def(adt_did).is_struct()
         {
             for (fidx, field_op) in fields.iter().enumerate() {
-                if !self.is_closed_adt_field(adt_did, fidx) {
-                    continue;
+                if let Some(declared) = self.closed_field_ty(adt_did, fidx) {
+                    self.record_field_write(scanned, (adt_did, fidx), declared, field_op, span);
                 }
-                let fty = field_op.ty(scanned.body, tcx);
-                let fty =
-                    instantiate_ty(tcx, scanned.instance, scanned.typing_env, fty).unwrap_or(fty);
-                self.record_field_write(scanned, (adt_did, fidx), fty, field_op, span);
             }
         }
 
@@ -554,16 +619,16 @@ impl<'tcx> IndexBuilder<'tcx> {
         ) else {
             return;
         };
-        if !self.is_closed_adt_field(adt_did, fidx) {
+        let Some(declared) = self.closed_field_ty(adt_did, fidx) else {
             return;
-        }
+        };
         let field = (adt_did, fidx);
         let source_ty = |op: &Operand<'tcx>| {
             let raw_ty = op.ty(scanned.body, tcx);
             instantiate_ty(tcx, scanned.instance, scanned.typing_env, raw_ty).unwrap_or(raw_ty)
         };
         match rvalue {
-            Rvalue::Use(op, _) => self.record_field_write(scanned, field, fty, op, span),
+            Rvalue::Use(op, _) => self.record_field_write(scanned, field, declared, op, span),
             Rvalue::Cast(
                 mir::CastKind::PointerCoercion(
                     ty::adjustment::PointerCoercion::ReifyFnPointer(_)
@@ -572,7 +637,7 @@ impl<'tcx> IndexBuilder<'tcx> {
                 ),
                 op,
                 _,
-            ) => {
+            ) if is_direct_fn_ptr_ty(tcx, declared) => {
                 if let Some(fns) = reified_fns(tcx, scanned.typing_env, source_ty(op)) {
                     Self::join_table_fns(
                         tcx,
@@ -591,15 +656,15 @@ impl<'tcx> IndexBuilder<'tcx> {
                 _,
             ) => {
                 // The coercion makes the value of the field: its type is the target.
-                if is_dyn_value_ty(tcx, fty) {
+                if is_dyn_value_ty(tcx, declared) {
                     join_unsize_coercion(&mut self.tables.field_unsize, field, source_ty(op), fty);
                 }
             }
             _ => {
-                if is_direct_fn_ptr_ty(tcx, fty) {
+                if is_direct_fn_ptr_ty(tcx, declared) {
                     self.tables.field_fns.insert(field, FnPtrLattice::Unknown);
                 }
-                if is_dyn_value_ty(tcx, fty) {
+                if is_dyn_value_ty(tcx, declared) {
                     self.tables
                         .field_unsize
                         .insert(field, UnsizeLattice::Unknown);
@@ -608,7 +673,7 @@ impl<'tcx> IndexBuilder<'tcx> {
         }
     }
 
-    /// The write of `op` into the closed field `field` of type `fty`.
+    /// The write of `op` into the closed field `field` of the declared type `fty`.
     fn record_field_write(
         &mut self,
         scanned: &ScannedBody<'_, 'tcx>,
