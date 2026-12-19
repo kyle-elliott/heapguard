@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-19)
+
+Functions are told apart by their identity in the compiler and named by canonical paths that do
+not change with the build or the dependency graph; the models of the standard library match
+items instead of printed paths. The names of functions and the JSON report change once.
 
 Breaking: the names of functions and the JSON report change once. A report of HeapGuard 0.1 and
 one of this version pair in `diff` where both spell a key alike; rules of the user may need to be
@@ -89,9 +93,10 @@ Other changes:
   paths of those items: they hold for an item that `std` re-exports from `core` or `alloc` (a
   `#![no_std]` crate's `core::iter::Iterator::collect`, `std::rt::begin_panic`), for a method that a
   type takes from its trait (`write_all` and `read_exact` of `File`, which do not allocate), and
-  for the inherent methods of `dyn Any`. A rule of a leaf module of `core` (`mem`, `ptr`) no longer covers the
-  trait impls of the module, which run the code of their type arguments (`Debug`, `Hash`), and the
-  rules of `core::simd` and `core::arch` cover the items that those modules re-export.
+  for the inherent methods of `dyn Any`. A rule of a leaf module of `core` (`mem`, `ptr`) no
+  longer covers the trait impls of the module, which run the code of their type arguments
+  (`Debug`, `Hash`), and the rules of `core::simd` and `core::arch` cover the items that those
+  modules re-export.
 - The extended effects (`LOCK`, `BLOCKING`, `PANIC`, `IO`, `ATOMIC`) come from the items of the
   standard library and of the `parking_lot` crate: a function of another crate no longer gets them
   because its path contains `parking_lot::`, `::unwrap`, `::panic_` or `::sync::atomic::`; it still
