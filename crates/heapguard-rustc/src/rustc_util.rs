@@ -356,6 +356,23 @@ pub(crate) fn normalize_projection<'tcx>(
         .filter(|normalized| !matches!(normalized.kind(), TyKind::Alias(..)))
 }
 
+/// Normalizes the associated-type projection `<self_ty>::item` as [`normalize_projection`] does,
+/// but keeps a projection that a type parameter decides (`<I as IntoIterator>::IntoIter`), which
+/// each instance resolves.
+pub(crate) fn normalize_projection_of_params<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    assoc_item: DefId,
+    self_ty: Ty<'tcx>,
+) -> Option<Ty<'tcx>> {
+    let proj = Ty::new_projection(tcx, IsRigid::No, assoc_item, [self_ty]);
+    tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new(proj))
+        .ok()
+        .filter(|normalized| {
+            !matches!(normalized.kind(), TyKind::Alias(..)) || normalized.has_non_region_param()
+        })
+}
+
 /// Returns the `DefId` of a direct `FnDef` call operand.
 pub(crate) fn call_fn_def_id(func: &Operand<'_>) -> Option<DefId> {
     if let Operand::Constant(c) = func

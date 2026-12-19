@@ -31,7 +31,7 @@ pub enum VecModel {
     Pop,
     /// `Vec::extend_from_slice`: grows by the slice and clones its elements.
     ExtendFromSlice,
-    /// `Vec::extend`: grows by an iterator, whose `next` it calls.
+    /// `Vec::extend`: grows by an iterator, whose `next` it calls, and drops the iterator.
     Extend,
     /// `Vec::append`: grows by the other vector.
     Append,
@@ -101,7 +101,11 @@ impl VecModel {
                     CollectionOp::VecExtend,
                     &["RawVec::reserve", "allocator::allocate"],
                 )
-                .with_companion(CompanionKind::IntoIterNext { arg_idx: 1 }),
+                .with_companion(CompanionKind::IntoIterNext { arg_idx: 1 })
+                .with_companion(CompanionKind::IterDrop {
+                    arg_idx: 1,
+                    items: false,
+                }),
             Self::Append => call.grow(
                 CollectionOp::VecExtend,
                 &["RawVec::reserve", "allocator::allocate"],
