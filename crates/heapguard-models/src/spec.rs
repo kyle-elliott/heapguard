@@ -24,6 +24,10 @@ pub struct ModelSpec {
     pub model: Model,
     /// The targets where the items exist and the model holds.
     pub platform: Platform,
+    /// The items exist in some versions or on some targets of their crate only (a function of an
+    /// older `hashbrown`, a POSIX function of `libc`): the self-check of `doctor` leaves the spec
+    /// out when its path resolves to nothing in the crate that the toolchain loads.
+    pub optional: bool,
 }
 
 /// The items of a model, by path. An [`Item`](ModelTarget::Item), an
@@ -200,6 +204,9 @@ pub enum Platform {
     Wasm,
     /// Every target but WebAssembly.
     NotWasm,
+    /// The targets with a C library: every target but WebAssembly without an operating system
+    /// (`wasm32-unknown-unknown`, `wasm32v1-none`).
+    CLibrary,
 }
 
 impl Model {
@@ -219,12 +226,21 @@ impl ModelSpec {
             target,
             model,
             platform: Platform::Any,
+            optional: false,
         }
     }
 
     /// This spec on `platform` only.
     pub(crate) const fn on(self, platform: Platform) -> Self {
         Self { platform, ..self }
+    }
+
+    /// This spec, whose items only some versions of their crate have.
+    pub(crate) const fn optional(self) -> Self {
+        Self {
+            optional: true,
+            ..self
+        }
     }
 }
 

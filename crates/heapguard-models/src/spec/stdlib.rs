@@ -364,10 +364,12 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
         "hashbrown::raw::RawTableInner::find_or_find_insert_index_inner",
         collection(C::HashTableProbe),
     ),
+    // `hashbrown` before 0.15.
     item(
         "hashbrown::raw::RawTableInner::find_or_find_insert_slot_inner",
         collection(C::HashTableProbe),
-    ),
+    )
+    .optional(),
     item(
         "hashbrown::raw::Fallibility::capacity_overflow",
         collection(C::HashTableError),
