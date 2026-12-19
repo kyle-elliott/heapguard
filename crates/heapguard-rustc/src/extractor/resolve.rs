@@ -621,7 +621,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     /// `&mut dyn FnMut`, `fn(..)` and `&'static LocalKey<T>` arguments when the callee has MIR;
     /// the walk enters it unless a rule gives its effects without its body. A node that the walk
     /// has yet to enter past the recursion limit leaves the call unresolved.
-    fn finalize_resolved_instance(
+    pub(super) fn finalize_resolved_instance(
         &mut self,
         site: &CallSite<'_, 'tcx>,
         callee_inst: Instance<'tcx>,

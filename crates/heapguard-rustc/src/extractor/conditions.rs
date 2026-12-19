@@ -2,7 +2,8 @@
 //! instance resolves, which the walk makes [`CallTarget::Condition`]s of the caller; and their
 //! settlement in an instance of another crate's function whose summary has them
 //! ([`MirExtractor::settle_conditions`]): each condition, instantiated with the arguments of the
-//! instance, becomes a call of the instance.
+//! instance, becomes a call of the instance, which [`MirExtractor::record_bodyless_call`] records
+//! as the calls of the polymorphic shims are ([`super::shims`]).
 
 use super::facts::CompanionCallee;
 use super::resolve::{CallSite, CompanionJoin, Resolved};
@@ -17,21 +18,21 @@ use heapguard_analysis::{
 };
 use heapguard_models::{ExtendedEffects, UnresolvedReason};
 use heapguard_report::{CachedCondition, CachedConditionSite, CachedFunctionSummary};
-use rustc_hash::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{GenericArg, GenericArgs, Instance, Ty, Unnormalized};
 use rustc_span::DUMMY_SP;
 
-/// Where a settled condition is in the summary that has it: the edge of its call.
-struct SettleSite {
-    /// The location of the first call of the path of the summary to the condition.
-    span: SourceSpan,
+/// Where a call of a node without MIR is: a condition settled in the summary that has it, or a
+/// call of a shim.
+pub(super) struct BodylessSite {
+    /// The location of the call: of the first call of the path of the summary to the condition.
+    pub(super) span: SourceSpan,
     /// The frames of the summary between the instance and the call.
-    frames: Option<Box<[WitnessFrame]>>,
-    /// Only cold paths of the summary reach the condition.
-    cold: bool,
-    /// Every normal execution of the summary reaches the condition.
-    must: bool,
+    pub(super) frames: Option<Box<[WitnessFrame]>>,
+    /// Only cold paths reach the call.
+    pub(super) cold: bool,
+    /// Every normal execution of the node reaches the call.
+    pub(super) must: bool,
 }
 
 impl<'tcx> MirExtractor<'_, 'tcx> {
@@ -116,13 +117,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         conditions: &[CachedCondition],
     ) {
         let node = item.node_id;
-        let facts = LocalIndirectFacts {
-            fn_targets: FxHashMap::default(),
-            unsize_types: FxHashMap::default(),
-            static_refs: FxHashMap::default(),
-            tuple_args: FxHashMap::default(),
-            max_fn_targets: 0,
-        };
+        let facts = LocalIndirectFacts::none();
         let site = CallSite {
             caller: item.instance,
             typing_env: item.typing_env,
@@ -156,11 +151,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             match instantiated {
                 Some(Instantiated::TraitMethod(method, args)) => {
                     let resolved = self.resolve_fn_def(&site, method, args);
-                    self.settle_call(node, &site, resolved, &at, true, false);
+                    self.record_bodyless_call(node, &site, resolved, &at, true, false);
                 }
                 Some(Instantiated::Drop(ty)) => {
                     for target in self.drop_targets(&site, ty) {
-                        self.settle_call(
+                        self.record_bodyless_call(
                             node,
                             &site,
                             target.resolved,
@@ -180,7 +175,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                         name,
                         ExtendedEffects::empty(),
                     );
-                    self.settle_call(node, &site, resolved, &at, true, false);
+                    self.record_bodyless_call(node, &site, resolved, &at, true, false);
                 }
             }
         }
@@ -194,9 +189,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         node: NodeId,
         summary: &CachedFunctionSummary,
         cached: &CachedConditionSite,
-    ) -> SettleSite {
+    ) -> BodylessSite {
         let (head_span, frames) = summary.condition_witness_tail(cached, &mut self.graph.names);
-        SettleSite {
+        BodylessSite {
             span: head_span.unwrap_or_else(|| self.graph.node(node).span.clone()),
             frames: (!frames.is_empty()).then(|| frames.into_boxed_slice()),
             cold: cached.cold,
@@ -204,15 +199,16 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
     }
 
-    /// Records the settled call `resolved` of `node` at `at`, which runs on every path to the
-    /// condition when `definite` and is the drop glue of a value when `glue`, with the companion
-    /// calls of its model; a call that the graph leaves out has only its auxiliary effects.
-    fn settle_call(
+    /// Records the call `resolved` of `node`, a node without MIR, at `at`, which runs whenever
+    /// the site does when `definite` and is the drop glue of a value when `glue`, with the
+    /// companion calls of its model; a call that the graph leaves out has only its auxiliary
+    /// effects.
+    pub(super) fn record_bodyless_call(
         &mut self,
         node: NodeId,
         site: &CallSite<'_, 'tcx>,
         resolved: Resolved<'tcx>,
-        at: &SettleSite,
+        at: &BodylessSite,
         definite: bool,
         glue: bool,
     ) {
@@ -221,12 +217,12 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             return;
         };
         let is_cold = at.cold || self.target_is_cold(&resolved.target);
-        self.add_settle_edge(
+        self.add_bodyless_edge(
             node,
             resolved.target,
             name,
             at,
-            SettleEdge {
+            BodylessEdge {
                 always_executed: definite && at.must,
                 is_cold,
                 is_drop: glue,
@@ -261,12 +257,12 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 continue;
             };
             let is_cold = is_cold || self.target_is_cold(&companion_resolved.target);
-            self.add_settle_edge(
+            self.add_bodyless_edge(
                 node,
                 companion_resolved.target,
                 companion_name,
                 at,
-                SettleEdge {
+                BodylessEdge {
                     always_executed: false,
                     is_cold,
                     is_drop: false,
@@ -279,14 +275,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
     }
 
-    /// Adds the edge of a settled call of `node` to `target`, named `name`, at `at`.
-    fn add_settle_edge(
+    /// Adds the edge of a call of `node`, a node without MIR, to `target`, named `name`, at `at`.
+    fn add_bodyless_edge(
         &mut self,
         node: NodeId,
         target: CallTarget,
         name: NameId,
-        at: &SettleSite,
-        flags: SettleEdge,
+        at: &BodylessSite,
+        flags: BodylessEdge,
     ) {
         let callee_name = match target {
             CallTarget::Unresolved(reason) => FrameName::Unresolved(name, reason),
@@ -326,13 +322,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     }
 }
 
-/// The flags of the edge of a settled call.
+/// The flags of the edge of a call of a node without MIR.
 #[derive(Clone, Copy)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "mirrors the independent boolean flags stored on `CallEdge`"
 )]
-struct SettleEdge {
+struct BodylessEdge {
     always_executed: bool,
     is_cold: bool,
     is_drop: bool,
