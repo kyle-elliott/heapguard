@@ -1,10 +1,10 @@
 //! The terminal tables of a workspace report: the summary, the hotspots and the effect card, and
 //! the counts that they and the diff share.
 
-use crate::contract::Contract;
 use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::{COLD_PATH_NOTE, CategoryBucket, LintCategory, write_witness_tree_lines};
 use crate::report::{CrateReport, FunctionReportEntry, ReportCondition, WorkspaceReport};
+use heapguard_analysis::Contract;
 use heapguard_models::ExtendedEffects;
 use rustc_hash::FxHashMap;
 use serde::Serialize;

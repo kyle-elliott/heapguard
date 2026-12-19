@@ -1,7 +1,7 @@
 //! The instance-sensitive call graph: one node per function instance, one edge per call site.
 
 use crate::condition::{ConditionId, ConditionStore};
-use crate::contract::{ContractEffect, ContractId};
+use crate::contract::{ContractEffect, ContractId, ContractTable};
 use crate::identity::{InstanceId, ItemId};
 use crate::names::{FrameName, NameId, NameStore};
 use crate::witness::WitnessFrame;
@@ -300,6 +300,8 @@ pub struct CallGraph {
     pub names: NameStore,
     /// The conditions that the calls of the graph through type parameters are.
     pub conditions: ConditionStore,
+    /// The trait contracts that the calls and the summaries of the graph rest on.
+    pub contracts: ContractTable,
     key_to_node: FxHashMap<InstanceId, NodeId>,
     nodes: Vec<FunctionNode>,
     edges: Vec<CallEdge>,
@@ -312,6 +314,15 @@ impl CallGraph {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty graph whose calls and summaries rest on the contracts of `contracts` first.
+    #[must_use]
+    pub fn with_contracts(contracts: ContractTable) -> Self {
+        Self {
+            contracts,
+            ..Self::default()
+        }
     }
 
     /// The node of an instance.

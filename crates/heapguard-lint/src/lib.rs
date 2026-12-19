@@ -430,7 +430,6 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     asserted_alloc_free: &alloc_free_nodes,
                     async_bodies: &analysis.async_bodies,
                     conditional_instances: &analysis.conditional_instances,
-                    contracts: &self.config.contracts,
                 },
                 &diagnostic_sites,
                 &names,

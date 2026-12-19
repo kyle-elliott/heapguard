@@ -634,6 +634,8 @@ summarizes each function bottom-up over the strongly connected components of tha
   user that matches in the analysis of a dependency counts once in `rule_matches` of each
   workspace crate that reads its summaries, directly or through those of another dependency, and
   an impl of a dependency that breaks a contract is in `contract_violations` of each such crate.
+  A summary names the contracts that it rests on by their key and effect, so a crate that reads
+  it under other contracts (a summary cache of another run) still names them right.
 - **Crates that share a name**: two versions of one crate (`syn` 1 and 2) name their items by
   their crate and the end of the path of its root file that tells the crates apart
   (`foo@foo1::make` for `foo1/src/lib.rs`), so a name does not change with the build of

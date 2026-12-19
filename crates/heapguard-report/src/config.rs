@@ -1,9 +1,9 @@
 //! Shared run configuration, filtering options, and CLI ↔ lint IPC protocol.
 
-use crate::contract::Contract;
 use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::LintCategory;
 use crate::json;
+use heapguard_analysis::Contract;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
@@ -219,8 +219,8 @@ pub struct LintRunConfig {
     pub custom_allocators: Vec<String>,
     /// The rules of `--assume-alloc-free`.
     pub assume_alloc_free: Vec<String>,
-    /// The trait contracts (`[contracts]` of `heapguard.toml`, `--contract`), in the order that
-    /// their [`ContractId`](heapguard_analysis::ContractId)s number them.
+    /// The trait contracts (`[contracts]` of `heapguard.toml`, `--contract`): of two that name
+    /// one trait method, or two that name its trait, the first applies.
     pub contracts: Vec<Contract>,
     /// Explicit JSON report output file.
     pub report_path: Option<PathBuf>,
