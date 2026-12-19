@@ -61,6 +61,11 @@ Other changes:
   it verifies the rules of HeapGuard that depend on the toolchain, first which items of `core` and
   `alloc` `std` re-exports at the same path. The JSON report holds `self_check` (each check with the
   items it covered and its problems); a problem fails `doctor`.
+- Writes to standard error (`write`, `write_all`, `write_vectored`, `flush` and `write!` or
+  `writeln!` into `Stderr`, `&Stderr` and `StderrLock`) were reported to allocate, or to be
+  unknown: standard error is unbuffered, so they are allocation-free and keep `IO`. The values that
+  `writeln!` formats keep their own effects. `eprintln!` may still allocate: a test captures its
+  output into a buffer.
 - Soundness: the clone of a `Box<str>` was reported allocation-free, as the model of the clone of
   a box took the allocator for the boxed value. The model now describes the clones of a box of a
   sized value or of a slice only; the clone of a box of a string or a path allocates through its

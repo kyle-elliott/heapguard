@@ -673,27 +673,9 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
         Adt("std::io::Stdout"),
         text(T::IoAlloc),
     ),
-    impl_of(
-        "std::io::Write",
-        "write_fmt",
-        Adt("std::io::Stderr"),
-        text(T::IoAlloc),
-    ),
-    impl_of(
-        "std::io::Write",
-        "write",
-        Adt("std::io::Stderr"),
-        text(T::IoAlloc),
-    ),
-    impl_of(
-        "std::io::Write",
-        "write_all",
-        Adt("std::io::Stderr"),
-        text(T::IoAlloc),
-    ),
-    // The locks of the standard streams and the writers of `sys::stdio::windows` take
-    // `write_fmt` (and the latter `write_all`) from the trait: the walk reads its body, which
-    // writes through the methods below.
+    // The lock of standard output and the writers of `sys::stdio::windows` take `write_fmt` (and
+    // the latter `write_all`) from the trait: the walk reads its body, which writes through the
+    // methods below. Standard error is unbuffered: its writes are pure specs.
     impl_of(
         "std::io::Write",
         "write",
@@ -704,18 +686,6 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
         "std::io::Write",
         "write_all",
         Adt("std::io::StdoutLock"),
-        text(T::IoAlloc),
-    ),
-    impl_of(
-        "std::io::Write",
-        "write",
-        Adt("std::io::StderrLock"),
-        text(T::IoAlloc),
-    ),
-    impl_of(
-        "std::io::Write",
-        "write_all",
-        Adt("std::io::StderrLock"),
         text(T::IoAlloc),
     ),
     impl_of(

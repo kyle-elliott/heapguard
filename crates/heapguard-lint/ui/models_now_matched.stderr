@@ -1,16 +1,32 @@
-warning: Transitive allocation · 1 call edge
-  --> $DIR/models_now_matched.rs:22:13
+warning: Heap allocation · 1 byte
+  --> $DIR/models_now_matched.rs:39:25
    |
-LL |     let _ = writeln!(lock, "x = {x}");
-   |             ^^^^^^^^^^^^^^^^^^^^^^^^^
+LL |         f.write_str(if *Box::new(1u8) == 1 { "1" } else { "0" })
+   |                         ^^^^^^^^^^^^^
    |
    = note: allocation witness:
-           write_line_to_stderr()
-             └─ <std::io::StderrLock<'_> as std::io::Write>::write_fmt()
-                  └─ <std::io::StderrLock<'_> as std::io::Write>::write_all()
+           <BoxedDisplay as std::fmt::Display>::fmt()
+             └─ std::boxed::Box::<u8>::new()
+                  └─ alloc::alloc::exchange_malloc()
                        └─ allocator::allocate()
-   = note: condition: input-dependent
+   = note: allocation size: 1 byte
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/models_now_matched.rs:45:13
+   |
+LL |     let _ = writeln!(lock, "{}", BoxedDisplay);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           write_boxed_to_stderr_lock()
+             └─ core::fmt::rt::Argument::new_display::<BoxedDisplay>()
+                  └─ <BoxedDisplay as std::fmt::Display>::fmt()
+                       └─ std::boxed::Box::<u8>::new()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 1 byte
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
-warning: 1 warning emitted
+warning: 2 warnings emitted
 
