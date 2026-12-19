@@ -3,11 +3,11 @@
 //! types that may hold a function pointer.
 
 use super::{
-    FnPtrLattice, LocalIndirectFacts, ParamSpec, SpecContext, StaticCellOp, UnsizeLattice,
-    const_static_def_id, extract_const_provenance_facts, is_direct_fn_ptr_ty, is_dyn_value_ty,
-    is_null_or_none_constant, join_fn_known, join_unsize_coercion, join_unsize_known_slice,
-    operand_const_fns, operand_static_def_id, place_field_target, reified_fns,
-    resolve_fn_def_instance, spec,
+    FnPtrLattice, LocalIndirectFacts, OperandStatics, ParamSpec, Refers, SpecContext, StaticCellOp,
+    StaticRefs, UnsizeLattice, const_static_def_id, extract_const_provenance_facts,
+    is_direct_fn_ptr_ty, is_dyn_value_ty, is_null_or_none_constant, join_fn_known,
+    join_unsize_coercion, join_unsize_known_slice, operand_const_fns, operand_statics,
+    place_field_target, reified_fns, resolve_fn_def_instance, spec,
 };
 use crate::rustc_util::{
     call_fn_def_id, instantiate_ty, is_analyzable_body_kind, is_analyzable_body_owner,
@@ -23,6 +23,7 @@ use rustc_middle::mir::{
 };
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_span::{ExpnKind, MacroKind, Span, sym};
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 /// Mutable flow tables populated for `LOCAL_CRATE` at startup and extended lazily for upstream
@@ -754,65 +755,70 @@ impl<'tcx> IndexBuilder<'tcx> {
             return;
         };
         let span = bb_data.terminator.source_info.span;
-        let Some(static_did) = operand_static_def_id(
+        // A write through a local that may point to several statics may write any of them.
+        let Some(statics) = operand_statics(
             tcx,
-            scanned.instance,
-            scanned.typing_env,
+            (scanned.instance, scanned.typing_env),
             &target_arg.node,
             &scanned.facts.static_refs,
             span,
-        )
-        .filter(|&static_did| self.is_closed_static(static_did)) else {
+            Refers::May,
+        ) else {
             return;
         };
         let Some(op) = StaticCellOp::of(tcx, callee_did, || target_arg.node.ty(scanned.body, tcx))
         else {
             return;
         };
-
-        if let StaticCellOp::Store { value_arg, .. } = op {
-            if let Some(val_arg) = args.get(value_arg) {
-                if let Some(fns) = operand_const_fns(
+        // The functions that the call writes, none when they are unknown.
+        let written = match op {
+            StaticCellOp::Store { value_arg, .. } => {
+                let Some(val_arg) = args.get(value_arg) else {
+                    return;
+                };
+                let fns = operand_const_fns(
                     tcx,
                     scanned.instance,
                     scanned.typing_env,
                     &val_arg.node,
                     &scanned.facts,
                     span,
-                ) {
-                    Self::join_table_fns(
-                        tcx,
-                        &mut self.tables.static_fns,
-                        static_did,
-                        &fns,
-                        self.max_fn_targets,
-                    );
-                } else if !is_null_or_none_constant(&val_arg.node) {
+                );
+                if fns.is_none() && is_null_or_none_constant(&val_arg.node) {
+                    return;
+                }
+                fns
+            }
+            StaticCellOp::Init => {
+                let Some(init_arg) = args.get(1) else {
+                    return;
+                };
+                let init_ty = init_arg.node.ty(scanned.body, tcx);
+                let init_ty = instantiate_ty(tcx, scanned.instance, scanned.typing_env, init_ty)
+                    .unwrap_or(init_ty);
+                resolve_fn_def_instance(tcx, scanned.typing_env, init_ty)
+                    .and_then(|init_inst| self.return_fn_targets(init_inst, scanned.typing_env))
+                    .map(Cow::Owned)
+            }
+            StaticCellOp::Load => return,
+        };
+        for &static_did in statics.as_slice() {
+            if !self.is_closed_static(static_did) {
+                continue;
+            }
+            match &written {
+                Some(fns) => Self::join_table_fns(
+                    tcx,
+                    &mut self.tables.static_fns,
+                    static_did,
+                    fns,
+                    self.max_fn_targets,
+                ),
+                None => {
                     self.tables
                         .static_fns
                         .insert(static_did, FnPtrLattice::Unknown);
                 }
-            }
-        } else if op == StaticCellOp::Init
-            && let Some(init_arg) = args.get(1)
-        {
-            let init_ty = init_arg.node.ty(scanned.body, tcx);
-            let init_ty = instantiate_ty(tcx, scanned.instance, scanned.typing_env, init_ty)
-                .unwrap_or(init_ty);
-            let ret_fns = resolve_fn_def_instance(tcx, scanned.typing_env, init_ty)
-                .and_then(|init_inst| self.return_fn_targets(init_inst, scanned.typing_env));
-            if let Some(ret_fns) = ret_fns {
-                Self::join_table_fns(
-                    tcx,
-                    &mut self.tables.static_fns,
-                    static_did,
-                    &ret_fns,
-                    self.max_fn_targets,
-                );
-            } else {
-                self.tables
-                    .static_fns
-                    .insert(static_did, FnPtrLattice::Unknown);
             }
         }
     }
@@ -826,34 +832,42 @@ impl<'tcx> IndexBuilder<'tcx> {
 struct StaticEscapes<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'a Body<'tcx>,
-    /// The static that each local refers to.
-    static_refs: &'a FxHashMap<Local, DefId>,
+    /// The statics that each local may refer to.
+    static_refs: &'a FxHashMap<Local, StaticRefs>,
     /// The statics found.
     escaped: Vec<DefId>,
 }
 
-impl<'tcx> StaticEscapes<'_, 'tcx> {
-    /// The static that the local or constant `op` refers to.
-    fn operand_static(&self, op: &Operand<'tcx>) -> Option<DefId> {
+impl<'a, 'tcx> StaticEscapes<'a, 'tcx> {
+    /// The statics that the local `local` may refer to.
+    fn local_statics(&self, local: Local) -> Option<OperandStatics<'a>> {
+        let statics = self.static_refs.get(&local)?.may();
+        (!statics.is_empty()).then_some(OperandStatics::Several(statics))
+    }
+
+    /// The statics that the local or constant `op` may refer to.
+    fn operand_statics(&self, op: &Operand<'tcx>) -> Option<OperandStatics<'a>> {
         match op {
-            Operand::Copy(src) | Operand::Move(src) => self.static_refs.get(&src.local).copied(),
-            Operand::Constant(c) => const_static_def_id(self.tcx, c.const_),
+            Operand::Copy(src) | Operand::Move(src) => self.local_statics(src.local),
+            Operand::Constant(c) => {
+                const_static_def_id(self.tcx, c.const_).map(OperandStatics::One)
+            }
             Operand::RuntimeChecks(_) => None,
         }
     }
 
-    /// The static that the place or constant that `rvalue` copies, borrows or casts refers to,
-    /// when `rvalue` keeps its pointer.
-    fn copied_static(&self, rvalue: &Rvalue<'tcx>) -> Option<DefId> {
+    /// The statics that the place or constant that `rvalue` copies, borrows or casts may refer
+    /// to, when `rvalue` keeps its pointer.
+    fn copied_statics(&self, rvalue: &Rvalue<'tcx>) -> Option<OperandStatics<'a>> {
         match rvalue {
             Rvalue::Use(op, _)
             | Rvalue::Cast(
                 mir::CastKind::PtrToPtr | mir::CastKind::FnPtrToPtr | mir::CastKind::Transmute,
                 op,
                 _,
-            ) => self.operand_static(op),
+            ) => self.operand_statics(op),
             Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) | Rvalue::CopyForDeref(src) => {
-                self.static_refs.get(&src.local).copied()
+                self.local_statics(src.local)
             }
             _ => None,
         }
@@ -862,11 +876,16 @@ impl<'tcx> StaticEscapes<'_, 'tcx> {
 
 impl<'tcx> Visitor<'tcx> for StaticEscapes<'_, 'tcx> {
     fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
-        // The copy of a reference into a local that the facts of the body tie to the same static.
+        // The copy of a reference into a local that the facts of the body tie to the same
+        // statics, whose uses this checks in turn.
         if place.projection.is_empty()
             && place.local != mir::RETURN_PLACE
-            && let Some(static_did) = self.copied_static(rvalue)
-            && self.static_refs.get(&place.local) == Some(&static_did)
+            && let Some(copied) = self.copied_statics(rvalue)
+            && let Some(kept) = self.local_statics(place.local)
+            && copied
+                .as_slice()
+                .iter()
+                .all(|static_did| kept.as_slice().contains(static_did))
         {
             return;
         }
@@ -882,7 +901,7 @@ impl<'tcx> Visitor<'tcx> for StaticEscapes<'_, 'tcx> {
                 ..
             } if let Some(callee_did) = call_fn_def_id(func)
                 && let Some(receiver) = args.first()
-                && self.operand_static(&receiver.node).is_some()
+                && self.operand_statics(&receiver.node).is_some()
                 && StaticCellOp::of(self.tcx, callee_did, || {
                     receiver.node.ty(self.body, self.tcx)
                 })
@@ -922,9 +941,9 @@ impl<'tcx> Visitor<'tcx> for StaticEscapes<'_, 'tcx> {
         );
         if context.is_use()
             && !overwrites
-            && let Some(&static_did) = self.static_refs.get(&local)
+            && let Some(statics) = self.local_statics(local)
         {
-            self.escaped.push(static_did);
+            self.escaped.extend_from_slice(statics.as_slice());
         }
     }
 
