@@ -51,13 +51,18 @@ the scope of an `x: T`, an `Option<T>` or a `(T, u8)`, the elements of a `Vec<T>
 that `ptr::drop_in_place` runs on `[T]` in the `Drop` of a buffer; condition
 `drop of a type parameter`), a function pointer that no immutable static table holds, foreign
 code other than the [foreign functions that use no heap](#the-analysis) (condition
-`FFI boundary`), a dependency without MIR (`--mode fast` or `cached`), or a call past
-`--max-depth`. A local instance that only such calls reach (`b::<String>` calling `c::<String>` at
-the limit) is not walked: its own entry is unknown too, with the condition
-`call depth limit reached`. A drop of a type that needs none under the bounds of the generic body
-or of its caller (`T` or `[T]` with `T: Copy`) has no effect, and a value that only borrows,
-guards or weakly points to a `T` (`&T`, `MutexGuard<'_, T>`, `Weak<T>`, `PhantomData<T>`) drops
-none. An incomplete function also carries
+`FFI boundary`), a dependency without MIR (`--mode fast` or `cached`), or a call past the
+recursion limit. The walk follows each call chain to its end, however deep, except a polymorphic
+recursion: a function that recurs with ever larger generic arguments (`f::<T>` calling
+`f::<Vec<T>>`), which `cargo check` accepts and a build rejects. It enters no instance of a
+function that recurs on the chain with larger generic arguments than at each instance before more
+often than `--max-recursion` (32 by default; `max_recursion` in `heapguard.toml`); a recursion
+down a type (`<Wrap<T> as Walk>::walk` calling `T::walk`) never reaches it. A local instance that
+only such calls reach (`f::<Vec<Vec<u8>>>` past the limit) is not walked: its own entry is unknown
+too, with the condition `polymorphic recursion limit reached`. A drop of a type that needs none
+under the bounds of the generic body or of its caller (`T` or `[T]` with `T: Copy`) has no effect,
+and a value that only borrows, guards or weakly points to a `T` (`&T`, `MutexGuard<'_, T>`,
+`Weak<T>`, `PhantomData<T>`) drops none. An incomplete function also carries
 `unknown_witness` in the JSON report: the frames and locations of the shortest path to a call whose
 effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`): a hot unknown
 before a cold one, and a drop of a type parameter after every other unknown that is as hot, however
@@ -110,7 +115,8 @@ starts with two `index` frames, the recursive call and then the call in `index` 
 (`stream.command.clone()`), and the same holds for a call of another function of a cycle. A
 witness names a call once: when the path of the callee runs through the same call again, also
 through the summary of another crate, the witness starts at that call, and `call_edges` counts the
-calls of that shorter path.
+calls of that shorter path. A witness shows at most 32 calls below its first frame: a longer path
+shows its first 32, and `call_edges` counts all of its calls.
 
 ## Gates
 
@@ -557,7 +563,7 @@ has the standard library of the host only: `rustup target add --toolchain nightl
 `heapguard.toml` (beside `--manifest-path`, else in the current directory, or `--config <file>`)
 sets the options of every command; unknown keys are errors. Its keys: `mode`, `closed_world`,
 `open_traits`, `profile`, `target`, `features`, `all_features`, `no_default_features`,
-`include_derives`, `include_unwind`, `max_depth`, `max_fn_targets`, `custom_allocators`,
+`include_derives`, `include_unwind`, `max_recursion`, `max_fn_targets`, `custom_allocators`,
 `assume_alloc_free`, `assert_alloc_free`, `assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`,
 `ignore_cold`. Command-line options add to its lists.
 
@@ -566,7 +572,7 @@ of `dylint.toml`:
 
 ```toml
 [heapguard_lint]
-max_call_depth = 32
+max_recursion = 32
 max_fn_targets = 64
 include_unwind_paths = false
 include_drops = true

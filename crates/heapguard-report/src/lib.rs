@@ -14,7 +14,7 @@ mod summary;
 
 #[doc(inline)]
 pub use config::{
-    CONFIG_PATH_ENV, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_FN_TARGETS, DiagnosticFilter,
+    CONFIG_PATH_ENV, DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter,
     LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION, SELF_CHECK_ENV,
 };
 #[doc(inline)]

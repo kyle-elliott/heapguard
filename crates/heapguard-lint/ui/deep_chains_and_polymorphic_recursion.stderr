@@ -1,0 +1,113 @@
+warning: Unknown · trait method of a type parameter
+  --> $DIR/deep_chains_and_polymorphic_recursion.rs:15:9
+   |
+LL |         self.0.walk()
+   |         ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <N<T> as Walk>::walk()
+             └─ <T as Walk>::walk (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/deep_chains_and_polymorphic_recursion.rs:22:9
+   |
+LL |         vec![*self; 4].len()
+   |         ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <u8 as Walk>::walk()
+             └─ std::vec::from_elem_global::<u8>()
+                  └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                       └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 43 call edges
+  --> $DIR/deep_chains_and_polymorphic_recursion.rs:34:5
+   |
+LL |     value.walk()
+   |     ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           deep()
+             └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                  └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                       └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                            └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                 └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                      └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                           └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                     └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                          └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                               └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                    └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                         └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                              └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                   └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                        └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                             └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                  └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                       └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                            └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                                 └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                                      └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                                           └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                                                └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                                                     └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                                                          └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                                                               └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                                                                    └─ <N<N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>>> as Walk>::walk()
+                                                                                                                                                         └─ <N<N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>>> as Walk>::walk()
+                                                                                                                                                              └─ <N<N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>>> as Walk>::walk()
+                                                                                                                                                                   └─ <N<N<N<N<N<N<N<N<N<N<u8>>>>>>>>>> as Walk>::walk()
+                                                                                                                                                                        └─ <N<N<N<N<N<N<N<N<N<u8>>>>>>>>> as Walk>::walk()
+   = note: condition: capacity exhausted
+
+warning: Unknown · polymorphic recursion limit reached
+  --> $DIR/deep_chains_and_polymorphic_recursion.rs:52:5
+   |
+LL |     grow(1u8, depth)
+   |     ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           grow_root()
+             └─ grow::<u8>()
+                  └─ grow::<(u8,)>()
+                       └─ grow::<((u8,),)>()
+                            └─ grow::<(((u8,),),)>()
+                                 └─ grow::<((((u8,),),),)>()
+                                      └─ grow::<(((((u8,),),),),)>()
+                                           └─ grow::<((((((u8,),),),),),)>()
+                                                └─ grow::<(((((((u8,),),),),),),)>()
+                                                     └─ grow::<((((((((u8,),),),),),),),)>()
+                                                          └─ grow::<(((((((((u8,),),),),),),),),)>()
+                                                               └─ grow::<((((((((((u8,),),),),),),),),),)>()
+                                                                    └─ grow::<(((((((((((u8,),),),),),),),),),),)>()
+                                                                         └─ grow::<((((((((((((u8,),),),),),),),),),),),)>()
+                                                                              └─ grow::<(((((((((((((u8,),),),),),),),),),),),),)>()
+                                                                                   └─ grow::<((((((((((((((u8,),),),),),),),),),),),),),)>()
+                                                                                        └─ grow::<(((((((((((((((u8,),),),),),),),),),),),),),),)>()
+                                                                                             └─ grow::<((((((((((((((((u8,),),),),),),),),),),),),),),),)>()
+                                                                                                  └─ grow::<(((((((((((((((((u8,),),),),),),),),),),),),),),),),)>()
+                                                                                                       └─ grow::<((((((((((((((((((u8,),),),),),),),),),),),),),),),),),)>()
+                                                                                                            └─ grow::<(((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                 └─ grow::<((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                      └─ grow::<(((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                           └─ grow::<((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                                └─ grow::<(((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                                     └─ grow::<((((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                                          └─ grow::<(((((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                                               └─ grow::<((((((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                                                    └─ grow::<(((((((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                                                         └─ grow::<((((((((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                                                              └─ grow::<(((((((((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                                                                   └─ grow::<((((((((((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),),),),),),),),)>()
+                                                                                                                                                                        └─ grow::<(((((((((((((((((((((((((((((((u8,),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),)>()
+   = note: condition: polymorphic recursion limit reached
+
+warning: 4 warnings emitted
+

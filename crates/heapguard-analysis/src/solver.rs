@@ -116,6 +116,12 @@ pub struct FunctionSummary {
     pub is_cached_summary: bool,
 }
 
+/// The most calls that a witness follows below its first frame, by default: a witness of a deeper
+/// path shows its first calls only. A witness copies the frames of the witness of its callee, so
+/// the bound keeps the memory of the witnesses in proportion to the number of calls, however deep
+/// the walk runs; 32 calls are more than a person follows.
+const DEFAULT_MAX_WITNESS_DEPTH: usize = 32;
+
 /// Configuration for the interprocedural fixed-point solver.
 #[derive(Debug, Clone)]
 pub struct SolverConfig {
@@ -134,7 +140,7 @@ impl Default for SolverConfig {
         Self {
             include_unwind_paths: false,
             include_drops: true,
-            max_witness_depth: 16,
+            max_witness_depth: DEFAULT_MAX_WITNESS_DEPTH,
             max_scc_iterations: 64,
         }
     }

@@ -323,7 +323,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             args,
             facts: &walk.facts,
             span: raw_span,
-            depth: item.depth,
+            chain: &item.chain,
             spec_depth: item.spec_depth,
         };
         let resolved = self.resolve_call_target(&site, walk.body, func);
@@ -498,7 +498,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 args: comp_args,
                 facts: &walk.facts,
                 span: raw_span,
-                depth: item.depth + 1,
+                chain: &item.chain,
                 spec_depth: item.spec_depth,
             };
             let resolved = match comp.callee {
@@ -668,7 +668,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             args: &[],
             facts: &walk.facts,
             span: raw_span,
-            depth: item.depth,
+            chain: &item.chain,
             spec_depth: item.spec_depth,
         };
         for (dtor_def_id, dtor_args, definite) in dtors {

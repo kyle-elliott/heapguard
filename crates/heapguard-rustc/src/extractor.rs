@@ -3,12 +3,14 @@
 //!
 //! [`MirExtractor`] registers each function instance as a node ([`register_instance`]) whose
 //! effects come from a rule that needs no body ([`callee`]: a model, a cached summary or an
-//! assumption), or from its body ([`body`]); [`resolve`] finds the callee of each call.
+//! assumption), or from its body ([`body`]); [`resolve`] finds the callee of each call, and
+//! [`chain`] bounds the walk of a polymorphic recursion.
 //!
 //! [`register_instance`]: MirExtractor::register_instance
 
 mod body;
 mod callee;
+mod chain;
 mod drops;
 mod facts;
 mod formatting;
@@ -28,6 +30,7 @@ use crate::rustc_util::{
     instantiate_ty, is_analyzable_body_owner, is_definition_up_to_regions, polymorphic_instance,
 };
 use callee::Summaries;
+use chain::CallChain;
 use facts::has_alloc_free_marker;
 pub(crate) use facts::safe_layout_of;
 use heapguard_analysis::{
@@ -61,8 +64,9 @@ use std::rc::Rc;
 /// Configuration for the rustc MIR extractor & analyzer.
 #[derive(Debug, Clone)]
 pub struct ExtractorConfig {
-    /// The deepest call chain that the walk enters.
-    pub max_call_depth: usize,
+    /// The most times that one function may recur on a call chain with larger generic arguments
+    /// than each time before (a polymorphic recursion): the walk enters no instance past it.
+    pub max_recursion: usize,
     /// The number of functions that one value may point to: a call through a function pointer
     /// that may reach more stays unresolved.
     pub max_fn_targets: usize,
@@ -84,7 +88,7 @@ pub struct ExtractorConfig {
 impl Default for ExtractorConfig {
     fn default() -> Self {
         Self {
-            max_call_depth: heapguard_report::DEFAULT_MAX_CALL_DEPTH,
+            max_recursion: heapguard_report::DEFAULT_MAX_RECURSION,
             max_fn_targets: DEFAULT_MAX_FN_TARGETS,
             include_unwind_paths: false,
             include_drops: true,
@@ -211,7 +215,6 @@ impl<'tcx> CrateAnalysis<'tcx> {
         let solver_config = SolverConfig {
             include_unwind_paths: config.include_unwind_paths,
             include_drops: config.include_drops,
-            max_witness_depth: config.max_call_depth,
             ..SolverConfig::default()
         };
         let result = solve(&extractor.graph, &solver_config);
@@ -257,7 +260,8 @@ struct WorkItem<'tcx> {
     node_id: NodeId,
     instance: Instance<'tcx>,
     typing_env: TypingEnv<'tcx>,
-    depth: usize,
+    /// The call chain on which the walk first reached the instance.
+    chain: Rc<CallChain<'tcx>>,
     spec_ctx: SpecContext<'tcx>,
     spec_depth: usize,
 }
@@ -295,7 +299,7 @@ struct MirExtractor<'cfg, 'tcx> {
     /// are [`MirExtractor::polymorphic_body_instances`].
     generic_instances: Vec<NodeId>,
     cha_index: Option<&'cfg WorkspaceChaIndex>,
-    max_call_depth: usize,
+    max_recursion: usize,
     include_drops: bool,
     graph: CallGraph,
     /// Fast lookup from an unspecialized `Instance` and the type parameters that its caller knows
@@ -349,7 +353,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             cached_summaries,
             generic_instances: Vec::new(),
             cha_index: config.cha_index.as_ref(),
-            max_call_depth: config.max_call_depth,
+            max_recursion: config.max_recursion,
             include_drops: config.include_drops,
             graph: CallGraph::new(),
             instance_nodes: FxHashMap::default(),
@@ -389,7 +393,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             let (instance, typing_env) = polymorphic_instance(self.tcx, def_id);
             let node_id = self.register_instance(instance, typing_env, true, None);
             self.local_nodes.insert(local_def_id, node_id);
-            self.enqueue(node_id, instance, typing_env, 0, SpecContext::new(), 0);
+            self.enqueue(
+                node_id,
+                instance,
+                typing_env,
+                CallChain::root(instance),
+                SpecContext::new(),
+                0,
+            );
         }
         for (&body, &body_node) in &self.local_nodes {
             if self.tcx.def_kind(body) == DefKind::Closure
@@ -411,7 +422,14 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             self.inherited_default_nodes
                 .push((trait_method, impl_def_id, node_id));
             if !self.graph.node(node_id).is_model_derived {
-                self.enqueue(node_id, inst, env, 0, SpecContext::new(), 0);
+                self.enqueue(
+                    node_id,
+                    inst,
+                    env,
+                    CallChain::root(inst),
+                    SpecContext::new(),
+                    0,
+                );
             }
         }
     }
@@ -486,12 +504,12 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
     }
 
-    /// Gives each local node that the walk registered but never entered unknown effects (`call
-    /// depth limit reached`): an instance that calls first reached at the call depth limit, whose
-    /// body nobody read. Its entry is a function of the report, so it must not claim to have no
-    /// effects (kyle-elliott/heapguard#49); its callers are unknown through the call already.
-    /// Walking such an instance instead could go on without end: a polymorphic recursion
-    /// (`f::<T>` calling `f::<Vec<T>>`) compiles under `cargo check`, which never monomorphizes.
+    /// Gives each local node that the walk registered but never entered unknown effects
+    /// (`polymorphic recursion limit reached`): an instance that calls reached only past the
+    /// recursion limit, whose body nobody read. Its entry is a function of the report, so it must
+    /// not claim to have no effects (kyle-elliott/heapguard#49); its callers are unknown through
+    /// the call already. Walking such an instance instead could go on without end
+    /// ([`chain`]).
     fn mark_unwalked_local_nodes(&mut self) {
         let unwalked: Vec<NodeId> = self
             .graph
@@ -508,7 +526,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             node.local_fact = Some(LocalEffectFact {
                 kind: AllocationKind::Unknown,
                 size: AbstractSize::Unknown,
-                predicate: AbstractPredicate::RecursionDepthLimit,
+                predicate: AbstractPredicate::RecursionLimit,
                 head_span: None,
                 witness_tail: Vec::new(),
             });
@@ -529,7 +547,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         node_id: NodeId,
         instance: Instance<'tcx>,
         typing_env: TypingEnv<'tcx>,
-        depth: usize,
+        chain: Rc<CallChain<'tcx>>,
         spec_ctx: SpecContext<'tcx>,
         spec_depth: usize,
     ) {
@@ -538,7 +556,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 node_id,
                 instance,
                 typing_env,
-                depth,
+                chain,
                 spec_ctx,
                 spec_depth,
             });
@@ -743,16 +761,17 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
 
     /// Gives `item_node`, the node of `item` under `typing_env`, the node of its coroutine body
     /// in `async_bodies` when `item` is an instance of a local `async fn` or `gen fn` with a report
-    /// entry of its own (`fetch::<u32>`), and walks that body at `depth` and the specialization
-    /// depth `spec_depth`: the entry holds the effects of the body, as that of the item does
-    /// (kyle-elliott/heapguard#34). An instance of another crate's `async fn` needs none: the
-    /// summary of the item only builds the future, so its instances are not listed.
+    /// entry of its own (`fetch::<u32>`), and walks that body below the call chain `item_chain`
+    /// of the item at the specialization depth `spec_depth`: the entry holds the effects of the
+    /// body, as that of the item does (kyle-elliott/heapguard#34). An instance of another crate's
+    /// `async fn` needs none: the summary of the item only builds the future, so its instances
+    /// are not listed.
     fn link_fn_body(
         &mut self,
         item_node: NodeId,
         item: Instance<'tcx>,
         typing_env: TypingEnv<'tcx>,
-        depth: usize,
+        item_chain: &Rc<CallChain<'tcx>>,
         spec_depth: usize,
     ) {
         if !self.graph.node(item_node).is_local || self.async_bodies.contains_key(&item_node) {
@@ -786,7 +805,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             body_node,
             body,
             typing_env,
-            depth,
+            CallChain::call(item_chain, body),
             SpecContext::new(),
             spec_depth,
         );

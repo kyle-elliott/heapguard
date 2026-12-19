@@ -22,8 +22,9 @@ pub struct HeapGuardFileConfig {
     pub include_derives: bool,
     /// Include panic/unwind cleanup paths.
     pub include_unwind: bool,
-    /// Maximum interprocedural call depth.
-    pub max_depth: Option<usize>,
+    /// The most times that one function may recur on a call chain with larger generic arguments
+    /// (a polymorphic recursion).
+    pub max_recursion: Option<usize>,
     /// The number of functions that one value may point to: a call through a function pointer
     /// that may reach more stays unknown.
     pub max_fn_targets: Option<usize>,

@@ -17,6 +17,17 @@
   that makes it and the `unknown_witness` of its callers, and with `--ignore-cold` the call
   reports it, as does a failed in-source marker. The `primary_witness` of a function shows an
   allocation before an unknown call, as documented (#84).
+- The walk follows each call chain to its end, however deep, so the deep generic chains of serde's
+  derived deserializers resolve instead of stopping at `call depth limit reached`. Only a
+  polymorphic recursion (`f::<T>` calling `f::<Vec<T>>`, which `cargo check` accepts) is bounded:
+  `--max-recursion` (32 by default; `max_recursion` in `heapguard.toml` and `dylint.toml`,
+  `HEAPGUARD_MAX_RECURSION`) replaces `--max-depth` (`max_depth`, `max_call_depth`,
+  `HEAPGUARD_MAX_DEPTH`) and counts how often a function recurs on a call chain with larger generic
+  arguments than before; a call past it is unknown with the condition
+  `polymorphic recursion limit reached`. A function that stopped at the limit now shows what lies
+  below it, an allocation or another unknown (such as `unresolved dynamic dispatch`), and the
+  report lists the local instances that the deeper walk reaches. A witness shows at most 32 calls
+  whatever the setting, the first 32 of a longer path (#87).
 
 ## 0.2.0 (2026-12-19)
 

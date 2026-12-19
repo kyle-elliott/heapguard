@@ -169,8 +169,9 @@ pub enum AbstractPredicate {
     ForeignFunction,
     /// Upstream MIR was unavailable (fast mode).
     MissingMir,
-    /// Analysis call depth limit was reached.
-    RecursionDepthLimit,
+    /// A function recurs on the call chain with larger generic arguments more often than the
+    /// recursion limit of the walk (a polymorphic recursion).
+    RecursionLimit,
     /// Inline assembly block whose heap effects cannot be analyzed statically.
     InlineAsm,
     /// Generic or custom predicate text.
@@ -206,7 +207,7 @@ impl AbstractPredicate {
             Self::OpaqueExternal => UnresolvedReason::OpaqueExternal.label(),
             Self::ForeignFunction => UnresolvedReason::ForeignFunction.label(),
             Self::MissingMir => UnresolvedReason::MissingMir.label(),
-            Self::RecursionDepthLimit => UnresolvedReason::RecursionDepthLimit.label(),
+            Self::RecursionLimit => UnresolvedReason::RecursionLimit.label(),
             Self::InlineAsm => UnresolvedReason::InlineAsm.label(),
             Self::Custom(s) => s.as_str(),
             Self::Unknown => "unknown condition",
@@ -237,8 +238,9 @@ pub enum UnresolvedReason {
     OpaqueExternal,
     /// An upstream function whose MIR is not available.
     MissingMir,
-    /// The call lies beyond the depth limit of the walk.
-    RecursionDepthLimit,
+    /// The callee is an instance of a function that recurs on the call chain with larger generic
+    /// arguments more often than the recursion limit of the walk (a polymorphic recursion).
+    RecursionLimit,
     /// Inline assembly.
     InlineAsm,
 }
@@ -255,7 +257,7 @@ impl UnresolvedReason {
             Self::ForeignFunction => AbstractPredicate::ForeignFunction,
             Self::OpaqueExternal => AbstractPredicate::OpaqueExternal,
             Self::MissingMir => AbstractPredicate::MissingMir,
-            Self::RecursionDepthLimit => AbstractPredicate::RecursionDepthLimit,
+            Self::RecursionLimit => AbstractPredicate::RecursionLimit,
             Self::InlineAsm => AbstractPredicate::InlineAsm,
         }
     }
@@ -271,7 +273,7 @@ impl UnresolvedReason {
             Self::ForeignFunction => "FFI boundary",
             Self::OpaqueExternal => "opaque external call",
             Self::MissingMir => "upstream MIR unavailable",
-            Self::RecursionDepthLimit => "call depth limit reached",
+            Self::RecursionLimit => "polymorphic recursion limit reached",
             Self::InlineAsm => "inline assembly",
         }
     }

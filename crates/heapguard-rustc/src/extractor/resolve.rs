@@ -4,6 +4,7 @@
 
 use super::MirExtractor;
 use super::callee::{Bodyless, Callee, Summaries};
+use super::chain::CallChain;
 use super::drops::caller_drop_free_params;
 use super::facts::{CompanionCall, modeled_companion_callees};
 use crate::cha::{VisibleChaTargets, resolve_local_cha_targets, resolve_visible_cha_targets};
@@ -30,6 +31,7 @@ use rustc_middle::ty::{
     self, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
 };
 use rustc_span::{Span, Spanned, sym};
+use std::rc::Rc;
 
 /// One call terminator of a body that the walk resolves.
 pub(super) struct CallSite<'a, 'tcx> {
@@ -43,8 +45,8 @@ pub(super) struct CallSite<'a, 'tcx> {
     pub(super) facts: &'a LocalIndirectFacts<'tcx>,
     /// The span of the call.
     pub(super) span: Span,
-    /// The call depth of the caller.
-    pub(super) depth: usize,
+    /// The call chain on which the walk first reached the caller.
+    pub(super) chain: &'a Rc<CallChain<'tcx>>,
     /// The specialization depth of the caller.
     pub(super) spec_depth: usize,
 }
@@ -483,7 +485,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     }
 
     /// Resolves each instance at `site`: the distinct nodes and the joined auxiliary effects. An
-    /// instance that stays unresolved (one past the call depth limit, which the walk does not
+    /// instance that stays unresolved (one past the recursion limit, which the walk does not
     /// enter) leaves the whole call, named `name`, unknown: `Err` holds that call. An instance
     /// that the graph leaves out cannot allocate and gives no node.
     fn resolve_each(
@@ -579,7 +581,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
     /// The node of `callee_inst`, with a bounded 1-CFA specialization for `&dyn Trait`,
     /// `&mut dyn FnMut`, `fn(..)` and `&'static LocalKey<T>` arguments when the callee has MIR;
-    /// the walk enters it unless a rule gives its effects without its body.
+    /// the walk enters it unless a rule gives its effects without its body. A node that the walk
+    /// has yet to enter past the recursion limit leaves the call unresolved.
     fn finalize_resolved_instance(
         &mut self,
         site: &CallSite<'_, 'tcx>,
@@ -623,27 +626,33 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
         let name = node.name;
         let ext = node.local_extended;
-        let target = if site.depth < self.max_call_depth {
-            self.enqueue(
-                callee_node,
-                callee_inst,
-                callee_env,
-                site.depth + 1,
-                spec_ctx,
-                next_spec_depth,
+        if self.visited.contains(&callee_node) {
+            return Resolved::new(CallTarget::Direct(callee_node), Some(name), ext);
+        }
+        let chain = CallChain::call(site.chain, callee_inst);
+        if chain.recursion() > self.max_recursion {
+            return Resolved::new(
+                CallTarget::Unresolved(UnresolvedReason::RecursionLimit),
+                Some(name),
+                ext,
             );
-            self.link_fn_body(
-                callee_node,
-                callee_inst,
-                callee_env,
-                site.depth + 1,
-                next_spec_depth,
-            );
-            CallTarget::Direct(callee_node)
-        } else {
-            CallTarget::Unresolved(UnresolvedReason::RecursionDepthLimit)
-        };
-        Resolved::new(target, Some(name), ext)
+        }
+        self.enqueue(
+            callee_node,
+            callee_inst,
+            callee_env,
+            Rc::clone(&chain),
+            spec_ctx,
+            next_spec_depth,
+        );
+        self.link_fn_body(
+            callee_node,
+            callee_inst,
+            callee_env,
+            &chain,
+            next_spec_depth,
+        );
+        Resolved::new(CallTarget::Direct(callee_node), Some(name), ext)
     }
 
     /// The call of the node `callee_node`, whose effects a rule gives without its body, as
@@ -685,7 +694,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
     }
 
     /// The 1-CFA specialization of the call of `callee_inst` at `site` with the id of its node,
-    /// and the specialization depth of the callee; none past the depth limits or the
+    /// and the specialization depth of the callee; none past the specialization depth or the
     /// specializations of one node.
     fn specialize(
         &mut self,
@@ -694,7 +703,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         callee_env: TypingEnv<'tcx>,
     ) -> (Option<(SpecContext<'tcx>, InstanceId)>, usize) {
         let none = (None, site.spec_depth);
-        if site.spec_depth >= MAX_SPEC_DEPTH || site.depth >= self.max_call_depth {
+        if site.spec_depth >= MAX_SPEC_DEPTH {
             return none;
         }
         let InstanceKind::Item(did) = callee_inst.def else {

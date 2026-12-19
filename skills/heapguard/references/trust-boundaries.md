@@ -23,10 +23,12 @@ destructor depends on a type parameter of a generic body (`drop(x)` or the end o
 `x: T`, an `Option<T>`, the elements of a `Vec<T>`, `ptr::drop_in_place::<[T]>`; condition
 `drop of a type parameter`; none when the bounds make `T: Copy`), a function pointer that no
 immutable static table holds (or a table of more than `--max-fn-targets` functions), foreign code,
-a dependency without MIR (use `--mode deep`), or a call past `--max-depth` (a local instance that
-only such calls reach has an unknown entry of its own: `call depth limit reached`). An unknown
-effect is neither allocation-free nor allocating. Gates fail on it. `--no-unknown` hides unknown
-diagnostics from the report and from `--deny-alloc`; it removes no unknown from a function.
+a dependency without MIR (use `--mode deep`), or a call past `--max-recursion` (only a polymorphic
+recursion, `f::<T>` calling `f::<Vec<T>>`, reaches it: the walk follows every other call chain to
+its end; a local instance that only such calls reach has an unknown entry of its own:
+`polymorphic recursion limit reached`). An unknown effect is neither allocation-free nor
+allocating. Gates fail on it. `--no-unknown` hides unknown diagnostics from the report and from
+`--deny-alloc`; it removes no unknown from a function.
 
 Foreign code is an unknown (`FFI boundary`), except the functions that heapguard knows to use no
 heap: the SIMD kernels of `blake3`, the stack pointer read of `psm` (`stacker`), and on Linux

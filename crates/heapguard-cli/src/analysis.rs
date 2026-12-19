@@ -466,7 +466,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
     driver_rustflags.push_str(CAP_LINTS_WARN);
 
     let run_config = LintRunConfig {
-        max_call_depth: common.resolved_max_depth(),
+        max_recursion: common.resolved_max_recursion(),
         max_fn_targets: common.resolved_max_fn_targets(),
         include_unwind_paths: common.include_unwind,
         skip_derive_macros: !common.include_derives,

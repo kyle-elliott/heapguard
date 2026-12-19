@@ -427,7 +427,7 @@ mod tests {
         );
 
         // 4. A hot pure Deallocation must never beat a cold Unknown as a function's primary_site,
-        //    and RecursionDepthLimit maps to a descriptive predicate label.
+        //    and RecursionLimit maps to a descriptive predicate label.
         let mut g2 = CallGraph::new();
         let outer = add_node(&mut g2, "outer", true);
         let inner = add_node(&mut g2, "inner", true);
@@ -458,7 +458,7 @@ mod tests {
         let cold_unk = add_edge(
             &mut g2,
             inner,
-            CallTarget::Unresolved(UnresolvedReason::RecursionDepthLimit),
+            CallTarget::Unresolved(UnresolvedReason::RecursionLimit),
             SourceSpan::default(),
             "deep_call",
         );
@@ -475,12 +475,12 @@ mod tests {
         assert_eq!(outer_site.kind, AllocationKind::Unknown);
         assert_eq!(
             outer_site.condition,
-            AbstractPredicate::RecursionDepthLimit,
+            AbstractPredicate::RecursionLimit,
             "primary_site must carry the Unknown predicate, not the hot Deallocation's Always"
         );
         assert_eq!(
             outer_site.condition.short_label(),
-            "call depth limit reached"
+            "polymorphic recursion limit reached"
         );
     }
 }

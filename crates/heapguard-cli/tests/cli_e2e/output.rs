@@ -647,40 +647,35 @@ pub fn make_unit() -> Box<()> {
     );
 }
 
-/// kyle-elliott/heapguard#49: a local instance that calls first reach at `--max-depth` is not
-/// walked, so its entry is unknown (`call depth limit reached`), not allocation-free, and the
-/// assertion on its generic body does not hold through it.
+/// kyle-elliott/heapguard#49: a local instance that calls reach only past `--max-recursion` is
+/// not walked, so its entry is unknown (`polymorphic recursion limit reached`), not
+/// allocation-free: `nest::<(String,)>` recurs on `nest::<String>` with a larger type argument.
 #[test]
-fn cli_instance_at_the_depth_limit_is_unknown() {
-    let (report, stderr) = check_package(
-        "depth",
-        r"pub fn c<T: Clone>(x: &T) -> T {
-    x.clone()
+fn cli_instance_past_the_recursion_limit_is_unknown() {
+    let (report, _) = check_package(
+        "recursion",
+        r"pub fn nest<T: Clone>(x: &T, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    nest(&(x.clone(),), n - 1)
 }
 
-pub fn b<T: Clone>(x: &T) -> T {
-    c(x)
-}
-
-pub fn a(s: &String) -> String {
-    b(s)
+pub fn a(s: &String) -> usize {
+    nest(s, 2)
 }
 ",
-        &["--max-depth", "1", "--assert-alloc-free", "c"],
+        &["--max-recursion", "0"],
     );
     let instance = functions(&report)
         .iter()
-        .find(|f| f["key"] == "c::<std::string::String>")
-        .unwrap_or_else(|| panic!("no `c::<std::string::String>` in {report}"));
+        .find(|f| f["key"] == "nest::<(std::string::String,)>")
+        .unwrap_or_else(|| panic!("no `nest::<(std::string::String,)>` in {report}"));
     assert!(
         instance["allocation_free"] == false
             && instance["effects"]["incomplete"] == true
-            && instance["unknown_witness"]["condition"] == "call depth limit reached",
+            && instance["unknown_witness"]["condition"] == "polymorphic recursion limit reached",
         "the body of the instance was not read: {instance}"
-    );
-    assert!(
-        stderr.contains("FAILED allocation-free assertion for `depth::c::<T>`"),
-        "`c::<T>` does not hold through an instance that is unknown:\n{stderr}"
     );
 }
 
