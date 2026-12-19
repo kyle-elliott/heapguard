@@ -645,8 +645,10 @@ summarizes each function bottom-up over the strongly connected components of tha
   target where `libc` links it to its symbol for a 64-bit `time_t` (`__fstat64_time64` of glibc
   with `_TIME_BITS=64`, `__fstat_time64` of musl 1.2). The functions of the C library hold on
   Linux with glibc or musl; on other targets (Windows, macOS, the BSDs) every C library function
-  stays unknown. The other libraries hold on every target. Python's functions are CPython's, which
-  `pyo3-ffi` links by these names (it links PyPy's by others, which stay unknown). Every function
+  stays unknown. The other libraries hold on every target. Python's functions were reviewed in
+  CPython 3.9 to 3.14, whose symbols `pyo3-ffi` links. GraalPy and PyPy 3.12 and later export the
+  same names and were not reviewed: their calls match CPython's entries. `pyo3-ffi` links an older
+  PyPy by other symbols (`PyPyTuple_New`), which stay unknown. Every function
   without an entry stays unknown, among them those that may allocate or run code that the data
   does not see: in the C library `sysconf` (in glibc, `_SC_TZNAME_MAX` may load the time zone),
   `dlsym`, `localtime_r`, `strerror_r`, `getcwd`, `getaddrinfo`, `strdup`, `opendir`, `closedir`,
