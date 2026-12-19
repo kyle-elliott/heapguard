@@ -48,7 +48,7 @@ LL |     o.map(|x| f(x))
    |
    = note: allocation witness:
            apply::<F>()
-             └─ std::option::Option::<u32>::map::<u32, {closure@$DIR/generic_trait_parameter.rs:43:11: 43:14}>()
+             └─ std::option::Option::<u32>::map::<u32, {closure@apply::<F>::{closure#0}}>()
                   └─ apply::<F>::{closure#0}()
                        └─ <F as std::ops::Fn<(u32,)>>::call (trait method of a type parameter)
    = note: condition: trait method of a type parameter
@@ -61,9 +61,9 @@ LL |     apply(o, |x| *Box::new(x))
    |
    = note: allocation witness:
            apply_alloc()
-             └─ apply::<{closure@$DIR/generic_trait_parameter.rs:53:14: 53:17}>()
-                  └─ std::option::Option::<u32>::map::<u32, {closure@apply::<{closure@$DIR/generic_trait_parameter.rs:53:14: 53:17}>::{closure#0}}>()
-                       └─ apply::<{closure@$DIR/generic_trait_parameter.rs:53:14: 53:17}>::{closure#0}()
+             └─ apply::<{closure@apply_alloc::{closure#0}}>()
+                  └─ std::option::Option::<u32>::map::<u32, {closure@apply::<{closure@apply_alloc::{closure#0}}>::{closure#0}}>()
+                       └─ apply::<{closure@apply_alloc::{closure#0}}>::{closure#0}()
                             └─ apply_alloc::{closure#0}()
                                  └─ std::boxed::Box::<u32>::new()
                                       └─ alloc::alloc::exchange_malloc()

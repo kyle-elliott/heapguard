@@ -32,7 +32,7 @@ LL |         std::hint::black_box(vec![1u8; 8]);
    = note: allocation witness:
            <Noisy as std::ops::Drop>::drop()
              └─ std::vec::from_elem_global::<u8>()
-                  └─ <u8 as std::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                  └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
                        └─ alloc::raw_vec::RawVecInner::with_capacity_in()
                             └─ allocator::allocate()
    = note: condition: capacity exhausted
@@ -50,7 +50,7 @@ LL |     drop_it(Noisy)
                   └─ std::mem::drop::<Noisy>()
                        └─ <Noisy as std::ops::Drop>::drop()
                             └─ std::vec::from_elem_global::<u8>()
-                                 └─ <u8 as std::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                                 └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
                                       └─ alloc::raw_vec::RawVecInner::with_capacity_in()
                                            └─ allocator::allocate()
    = note: condition: capacity exhausted

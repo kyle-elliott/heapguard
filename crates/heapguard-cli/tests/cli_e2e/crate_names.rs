@@ -46,7 +46,7 @@ fn app_allocation_free(manifest: &Path, mode: &str) -> (Vec<(String, bool)>, ser
         .flat_map(|krate| krate["functions"].as_array().unwrap())
         .map(|f| {
             (
-                f["display_name"].as_str().unwrap().to_owned(),
+                f["key"].as_str().unwrap().to_owned(),
                 f["allocation_free"] == true,
             )
         })
@@ -103,14 +103,14 @@ fn cli_two_versions_of_a_crate_keep_their_own_effects() {
             .unwrap()
             .iter()
             .flat_map(|krate| krate["functions"].as_array().unwrap())
-            .filter(|f| f["display_name"] == "through_v1")
+            .filter(|f| f["key"] == "through_v1")
             .flat_map(|f| f["primary_witness"].as_array().into_iter().flatten())
             .take(3)
             .filter_map(serde_json::Value::as_str)
             .collect();
         assert_eq!(
             witness,
-            ["through_v1", "w1::call", "foo::make"],
+            ["through_v1", "w1::call", "foo@foo1::make"],
             "`through_v{}` first: {report}",
             order[0]
         );
@@ -147,9 +147,9 @@ fn app_keys(manifest: &Path, rustflags: &str) -> Vec<String> {
 
 /// kyle-elliott/heapguard#71: the keys of a report depend only on the code, not on the
 /// `-C metadata` of the crates, which changes with the build of HeapGuard: the keys of the
-/// instances of `hold` over the `Thing` of two versions of `foo`, which print alike and differ by
-/// the hash of their crates, and those of the instances of `helper` over the closure of two
-/// instances of `each`.
+/// instances of `hold` over the `Thing` of two versions of `foo`, which name each `foo` by the end
+/// of the path of its root file, and those of the instances of `helper` over the closure of two
+/// instances of `each`, which name the closure by its path.
 #[test]
 fn cli_keys_stay_under_another_crate_metadata() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -188,20 +188,13 @@ fn cli_keys_stay_under_another_crate_metadata() {
     );
     let manifest = root.join("app/Cargo.toml");
     let keys = app_keys(&manifest, "-C metadata=x");
-    let things = keys
-        .iter()
-        .filter(|key| key.starts_with("hold::<foo::Thing>#"))
-        .count();
-    assert_eq!(
-        things, 2,
-        "an instance of `hold` for each `Thing`: {keys:#?}"
-    );
-    for each in ["u8", "u16"] {
-        let helper = format!("helper::<{each}, {{closure@each::<{each}>::{{closure#0}}}}>");
-        assert!(
-            keys.iter().any(|key| key.starts_with(&helper)),
-            "an instance `{helper}`: {keys:#?}"
-        );
+    for key in [
+        "hold::<foo@foo1::Thing>",
+        "hold::<foo@foo2::Thing>",
+        "helper::<u8, {closure@each::<u8>::{closure#0}}>",
+        "helper::<u16, {closure@each::<u16>::{closure#0}}>",
+    ] {
+        assert!(keys.iter().any(|k| k == key), "a key `{key}`: {keys:#?}");
     }
     assert_eq!(
         app_keys(&manifest, "-C metadata=y"),
@@ -215,8 +208,8 @@ fn cli_keys_stay_under_another_crate_metadata() {
 /// trait of `app` for both prints alike too. Each keeps its own effects in either order of the
 /// callers: those of the dependency allocate, those of the module do not, also as the second of
 /// two arguments of a generic function that prints alike whichever `Thing` comes first. The items
-/// of `app` keep the keys that 0.1.3 gives them; the `size` of the impl for the `Thing` of `dep`
-/// ends in a hash.
+/// of `app` keep the keys that 0.1.3 gives them; the items of the crate `dep` start with `::`
+/// (`::dep::make`, `<::dep::Thing as Size>::size`).
 #[test]
 fn cli_module_named_like_a_dependency_keeps_its_own_effects() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -266,12 +259,12 @@ fn cli_module_named_like_a_dependency_keeps_its_own_effects() {
         assert_eq!(
             functions,
             [
-                ("<dep::Thing as Size>::size".to_owned(), false),
+                ("<::dep::Thing as Size>::size".to_owned(), false),
                 ("<dep::Thing as Size>::size".to_owned(), true),
                 ("dep::make".to_owned(), true),
+                ("second::<::dep::Thing, dep::Thing>".to_owned(), true),
                 ("second::<A, B>".to_owned(), false),
-                ("second::<dep::Thing, dep::Thing>".to_owned(), false),
-                ("second::<dep::Thing, dep::Thing>".to_owned(), true),
+                ("second::<dep::Thing, ::dep::Thing>".to_owned(), false),
                 ("second_dep".to_owned(), false),
                 ("second_local".to_owned(), true),
                 ("size_dep".to_owned(), false),
@@ -282,36 +275,20 @@ fn cli_module_named_like_a_dependency_keeps_its_own_effects() {
             "the callers through the crate `dep` allocate, `{}` first: {report}",
             first[0].0
         );
-        let mut keys: Vec<&str> = report["crates"]
+        let witness: Vec<&str> = report["crates"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|krate| krate["crate_name"] == "app")
             .flat_map(|krate| krate["functions"].as_array().unwrap())
-            .map(|f| {
-                let key = f["key"].as_str().unwrap();
-                // The hash itself, without its value.
-                key.find('#').map_or(key, |hash| &key[..=hash])
-            })
+            .filter(|f| f["key"] == "through_dep")
+            .flat_map(|f| f["primary_witness"].as_array().into_iter().flatten())
+            .take(2)
+            .filter_map(serde_json::Value::as_str)
             .collect();
-        keys.sort_unstable();
         assert_eq!(
-            keys,
-            [
-                "<dep::Thing as Size>::size",
-                "<dep::Thing as Size>::size#",
-                "dep::make",
-                "second::<A, B>",
-                "second::<dep::Thing, dep::Thing>#",
-                "second::<dep::Thing, dep::Thing>#",
-                "second_dep",
-                "second_local",
-                "size_dep",
-                "size_local",
-                "through_dep",
-                "through_local"
-            ],
-            "only the items that name `Thing` of `dep` have a hash, `{}` first: {report}",
+            witness,
+            ["through_dep", "::dep::make"],
+            "the witness names the `make` of the crate `dep`, `{}` first: {report}",
             first[0].0
         );
     }
@@ -547,8 +524,8 @@ fn cli_crates_that_share_a_name_keep_their_own_reports() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter_map(|f| f["display_name"].as_str())
-                .filter(|&name| name != "main")
+                .filter_map(|f| f["key"].as_str())
+                .filter(|&name| !matches!(name, "main" | "main#test"))
                 .collect();
             names.sort_unstable();
             let field = |name: &str| krate[name].as_str().unwrap();
@@ -595,7 +572,7 @@ fn cli_crates_that_share_a_name_keep_their_own_reports() {
         .flat_map(|krate| krate["functions"].as_array().unwrap())
         .map(|f| {
             (
-                f["display_name"].as_str().unwrap(),
+                f["key"].as_str().unwrap(),
                 f["allocation_free"] == true,
                 f["effects"]["incomplete"] == true,
             )
@@ -701,7 +678,7 @@ fn cli_closed_world_closes_over_the_impls_of_members_that_share_a_name() {
         .iter()
         .filter(|krate| krate["crate_name"] == "app")
         .flat_map(|krate| krate["functions"].as_array().unwrap())
-        .find(|f| f["display_name"] == "run")
+        .find(|f| f["key"] == "run")
         .unwrap_or_else(|| panic!("no `run`: {report}"));
     let has = |field: &serde_json::Value, flag: &str| {
         field
@@ -711,5 +688,205 @@ fn cli_closed_world_closes_over_the_impls_of_members_that_share_a_name() {
     assert!(
         has(&run["effects"]["may"], "ALLOCATE") && has(&run["extended_effects"], "ATOMIC"),
         "`run` allocates through `a1` and changes an atomic through `a2`: {run}"
+    );
+}
+
+/// The primary witness of the function `key` of the crate `app` in `report`.
+fn app_witness<'a>(report: &'a serde_json::Value, key: &str) -> Vec<&'a str> {
+    report["crates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|krate| krate["crate_name"] == "app")
+        .flat_map(|krate| krate["functions"].as_array().unwrap())
+        .filter(|f| f["key"] == key)
+        .flat_map(|f| f["primary_witness"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_str)
+        .collect()
+}
+
+/// An item of a dependency prints by its public path in its own crate, never through the
+/// re-export of another crate (`pub use other::Thing as T;`, `pub use std::sync::Condvar;`), in
+/// keys and in witnesses.
+#[test]
+fn cli_reexported_items_keep_the_paths_of_their_crates() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    write_lib(
+        &root.join("other"),
+        "other",
+        "0.1.0",
+        "",
+        "pub struct Thing;\n\nimpl Thing {\n    pub fn make() -> Vec<u8> {\n        vec![1, 2, 3]\n    }\n}\n",
+    );
+    write_lib(
+        &root.join("reexp"),
+        "reexp",
+        "0.1.0",
+        "[dependencies]\nother = { path = \"../other\" }",
+        "pub use other::Thing as T;\npub use std::sync::Condvar;\n",
+    );
+    write_lib(
+        &root.join("app"),
+        "app",
+        "0.1.0",
+        "[dependencies]\nreexp = { path = \"../reexp\" }\n\n[workspace]",
+        "fn hold<X>(x: X) -> usize {\n    drop(x);\n    0\n}\n\n\
+         pub fn hold_thing() -> usize {\n    hold(reexp::T)\n}\n\n\
+         pub fn hold_condvar(c: &reexp::Condvar) -> usize {\n    hold(c)\n}\n\n\
+         pub fn make_thing() -> usize {\n    reexp::T::make().len()\n}\n",
+    );
+    let (functions, report) = app_allocation_free(&root.join("app/Cargo.toml"), "deep");
+    let keys: Vec<&str> = functions.iter().map(|(key, _)| key.as_str()).collect();
+    for key in ["hold::<other::Thing>", "hold::<&std::sync::Condvar>"] {
+        assert!(keys.contains(&key), "a key `{key}`: {report}");
+    }
+    assert_eq!(
+        app_witness(&report, "make_thing")[..2],
+        ["make_thing", "other::Thing::make"],
+        "{report}"
+    );
+}
+
+/// A `no_std` crate names the items of `core` and `alloc` by their paths in `std`, as a crate
+/// that loads `std` does, whether or not a dependency loads `std`: its keys and witnesses stay the
+/// same.
+#[test]
+fn cli_no_std_crate_keeps_its_names_whether_or_not_std_is_loaded() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    write_lib(
+        &root.join("withstd"),
+        "withstd",
+        "0.1.0",
+        "",
+        "pub fn len(v: &[u8]) -> usize {\n    v.len()\n}\n",
+    );
+    let lib = "extern crate alloc;\n\nuse alloc::string::String;\nuse alloc::vec::Vec;\n\
+               use core::fmt::Write;\n\n\
+               pub fn push(v: &mut Vec<u8>) {\n    v.push(1);\n}\n\n\
+               fn hold<T>(t: T) -> usize {\n    drop(t);\n    0\n}\n\n\
+               pub fn hold_vec() -> usize {\n    hold(Vec::<u8>::new())\n}\n\n\
+               pub fn format(out: &mut String, n: u8) -> core::fmt::Result {\n    \
+               write!(out, \"{n}\")\n}\n\n\
+               pub fn index(v: &[u8], i: usize) -> u8 {\n    v[i]\n}\n";
+    let mut entries = Vec::new();
+    for (dir, dependency, extra) in [
+        ("alone", "", ""),
+        (
+            "beside_std",
+            "withstd = { path = \"../withstd\" }",
+            "extern crate withstd;\n",
+        ),
+    ] {
+        write_lib(
+            &root.join(dir),
+            "app",
+            "0.1.0",
+            &format!("[dependencies]\n{dependency}\n\n[workspace]"),
+            &format!("#![no_std]\n{extra}{lib}"),
+        );
+        let (_, report) = app_allocation_free(&root.join(dir).join("Cargo.toml"), "deep");
+        assert!(
+            app_witness(&report, "push").contains(&"std::vec::Vec::<u8>::push"),
+            "`push` names `Vec` by its path in `std`, {dir}: {report}"
+        );
+        let mut functions: Vec<String> = report["crates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|krate| krate["crate_name"] == "app")
+            .flat_map(|krate| krate["functions"].as_array().unwrap())
+            .map(|f| {
+                format!(
+                    "{} {} {} {}",
+                    f["key"],
+                    f["allocation_free"],
+                    f["primary_witness"],
+                    f["unknown_witness"]["frames"]
+                )
+            })
+            .collect();
+        functions.sort();
+        entries.push(functions);
+    }
+    assert!(
+        entries[0]
+            .iter()
+            .any(|entry| entry.starts_with("\"hold::<std::vec::Vec<u8>>\"")),
+        "{entries:#?}"
+    );
+    assert_eq!(entries[0], entries[1], "the same names beside `std`");
+}
+
+/// The keys of a report are unique: the functions in the `const _` blocks that macros such as
+/// derives generate are `_::helper`, `_#1::helper` and `_#2::helper`, each with its own effects;
+/// the calls of a constructor from two generic functions, whose type parameters print alike
+/// (`Wrap::<X>`), add no entry.
+#[test]
+fn cli_each_function_of_a_crate_has_a_key_of_its_own() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let mut source = String::new();
+    for (index, body) in ["1", "vec![1u8].len()", "2"].into_iter().enumerate() {
+        write!(
+            source,
+            "pub struct Kind{index};\n\n\
+             const _: () = {{\n    fn helper() -> usize {{\n        {body}\n    }}\n\n    \
+             impl Kind{index} {{\n        pub fn run(&self) -> usize {{\n            helper()\n        \
+             }}\n    }}\n}};\n\n"
+        )
+        .unwrap();
+    }
+    source.push_str(
+        "pub struct Wrap<T>(pub T);\n\n\
+         pub fn wrap_one<X>(x: X) -> Wrap<X> {\n    Wrap(x)\n}\n\n\
+         pub fn wrap_second<Y, X>(_y: &Y, x: X) -> Wrap<X> {\n    Wrap(x)\n}\n",
+    );
+    write_lib(&root.join("app"), "app", "0.1.0", "[workspace]", &source);
+    let (functions, report) = app_allocation_free(&root.join("app/Cargo.toml"), "deep");
+    assert_eq!(
+        functions,
+        [
+            ("Kind0::run".to_owned(), true),
+            ("Kind1::run".to_owned(), false),
+            ("Kind2::run".to_owned(), true),
+            ("_#1::helper".to_owned(), false),
+            ("_#2::helper".to_owned(), true),
+            ("_::helper".to_owned(), true),
+            ("wrap_one::<X>".to_owned(), true),
+            ("wrap_second::<Y, X>".to_owned(), true),
+        ],
+        "{report}"
+    );
+}
+
+/// The methods of two impls of one trait for one type under specialization, whose headers print
+/// alike, have keys of their own: the most general impl's `fill`, and `fill#1` of the impl that
+/// specializes it, each with its own effects.
+#[test]
+fn cli_methods_of_specializing_impls_have_keys_of_their_own() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    write_lib(
+        &root.join("app"),
+        "app",
+        "0.1.0",
+        "[workspace]",
+        "#![feature(specialization)]\n#![allow(incomplete_features)]\n\n\
+         pub struct Wrap<T>(pub Vec<T>);\n\n\
+         pub trait Fill {\n    fn fill(&self) -> usize;\n}\n\n\
+         impl<T: Copy> Fill for Wrap<T> {\n    fn fill(&self) -> usize {\n        self.0.len()\n    }\n}\n\n\
+         impl<T: Clone> Fill for Wrap<T> {\n    default fn fill(&self) -> usize {\n        \
+         self.0.clone().len()\n    }\n}\n",
+    );
+    let (functions, report) = app_allocation_free(&root.join("app/Cargo.toml"), "deep");
+    assert_eq!(
+        functions,
+        [
+            ("<Wrap<T> as Fill>::fill".to_owned(), false),
+            ("<Wrap<T> as Fill>::fill#1".to_owned(), true),
+        ],
+        "{report}"
     );
 }

@@ -181,7 +181,7 @@ LL |     TRY_ONCE.get().map_or(0, |f| f(x))
    |
    = note: allocation witness:
            call_try_once()
-             └─ std::option::Option::<&fn(u64) -> u64>::map_or::<u64, {closure@$DIR/loops_cow_lazy_and_sealed.rs:123:30: 123:33}>()
+             └─ std::option::Option::<&fn(u64) -> u64>::map_or::<u64, {closure@call_try_once::{closure#0}}>()
                   └─ call_try_once::{closure#0}()
                        └─ fn_ptr (unresolved function pointer)
    = note: condition: unresolved function pointer
@@ -194,7 +194,7 @@ LL |     Cow::Borrowed(s).into_owned()
    |
    = note: allocation witness:
            cow_borrowed_string_allocates()
-             └─ std::borrow::Cow::<'_, std::string::String>::into_owned()
+             └─ std::borrow::Cow::<std::string::String>::into_owned()
                   └─ <std::string::String as std::borrow::ToOwned>::to_owned()
                        └─ <std::string::String as std::clone::Clone>::clone()
                             └─ Vec::clone()
@@ -209,11 +209,11 @@ LL |         **self.cell.get_or_init(|| Box::new(self.n))
    |
    = note: allocation witness:
            LazyBox::get()
-             └─ std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_init::<{closure@$DIR/loops_cow_lazy_and_sealed.rs:175:33: 175:35}>()
-                  └─ std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_try_init::<{closure@std::sync::OnceLock<std::boxed::Box<u64>>::get_or_init<{closure@$DIR/loops_cow_lazy_and_sealed.rs:175:33: 175:35}>::{closure#0}}, !>()
-                       └─ std::sync::OnceLock::<std::boxed::Box<u64>>::initialize::<{closure@std::sync::OnceLock<std::boxed::Box<u64>>::get_or_init<{closure@$DIR/loops_cow_lazy_and_sealed.rs:175:33: 175:35}>::{closure#0}}, !>()
-                            └─ std::sync::OnceLock::<std::boxed::Box<u64>>::initialize::<{closure@std::sync::OnceLock<std::boxed::Box<u64>>::get_or_init<{closure@$DIR/loops_cow_lazy_and_sealed.rs:175:33: 175:35}>::{closure#0}}, !>::{closure#0}()
-                                 └─ std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_init::<{closure@$DIR/loops_cow_lazy_and_sealed.rs:175:33: 175:35}>::{closure#0}()
+             └─ std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_init::<{closure@LazyBox::get::{closure#0}}>()
+                  └─ std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_try_init::<{closure@std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_init::<{closure@LazyBox::get::{closure#0}}>::{closure#0}}, !>()
+                       └─ std::sync::OnceLock::<std::boxed::Box<u64>>::initialize::<{closure@std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_init::<{closure@LazyBox::get::{closure#0}}>::{closure#0}}, !>()
+                            └─ std::sync::OnceLock::<std::boxed::Box<u64>>::initialize::<{closure@std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_init::<{closure@LazyBox::get::{closure#0}}>::{closure#0}}, !>::{closure#0}()
+                                 └─ std::sync::OnceLock::<std::boxed::Box<u64>>::get_or_init::<{closure@LazyBox::get::{closure#0}}>::{closure#0}()
                                       └─ LazyBox::get::{closure#0}()
                                            └─ std::boxed::Box::<u64>::new()
                                                 └─ alloc::alloc::exchange_malloc()
@@ -228,7 +228,7 @@ LL |     TABLE.len()
    |
    = note: allocation witness:
            lazy_table_len()
-             └─ <{closure@$DIR/loops_cow_lazy_and_sealed.rs:179:50: 179:52} as std::ops::FnOnce<()>>::call_once()
+             └─ <{closure@TABLE::{closure#0}} as std::ops::FnOnce<()>>::call_once()
                   └─ TABLE::{closure#0}()
                        └─ std::boxed::Box::<[u64; 3]>::new_uninit()
                             └─ alloc::alloc::exchange_malloc()

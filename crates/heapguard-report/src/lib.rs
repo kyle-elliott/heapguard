@@ -6,6 +6,7 @@ mod crate_id;
 mod diagnostic;
 mod diff;
 mod json;
+mod legacy_keys;
 mod report;
 mod sarif;
 mod self_check;
@@ -32,7 +33,7 @@ pub use report::{
     CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects,
     FunctionMatch, FunctionReportEntry, MAX_WORKSPACE_CHA_TARGETS, ReportKeys, ReportNodes,
     TraitImplSummary, UnknownWitness, UnresolvedTraitMethod, WorkspaceChaIndex, WorkspaceReport,
-    checks_through_instances, holds_through_instances,
+    checks_through_instances, holds_through_instances, normalize_path_text,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
@@ -146,7 +147,7 @@ decode_instruction()
     fn renders_effect_card_and_sarif() {
         let func = FunctionReportEntry {
             key: "decode_instruction".into(),
-            display_name: "decode_instruction".into(),
+            legacy_display_name: None,
             is_local: true,
             effects: EffectSummary::conditional(HeapEffects::ALLOCATE | HeapEffects::REALLOCATE),
             hot_effects: None,
@@ -168,7 +169,7 @@ decode_instruction()
             ]),
             unknown_witness: None,
             incomplete_reason: None,
-            generic_def: None,
+            generic_item: None,
         };
         let card = render_effect_card("decoder", &func);
         assert!(card.contains("Heap allocation:   May"));
@@ -454,7 +455,7 @@ decode_instruction()
     fn diff_reports_detects_regressions_and_improvements() {
         let mk_fn = |name: &str, free: bool, alloc: bool| FunctionReportEntry {
             key: name.into(),
-            display_name: name.into(),
+            legacy_display_name: None,
             is_local: true,
             effects: if free {
                 EffectSummary::bottom()
@@ -476,7 +477,7 @@ decode_instruction()
             primary_witness_locations: None,
             unknown_witness: None,
             incomplete_reason: None,
-            generic_def: None,
+            generic_item: None,
         };
         let mk_diag = |func: &str| ExprReportEntry {
             function: func.into(),
@@ -572,7 +573,7 @@ decode_instruction()
                 is_bin: false,
                 functions: vec![FunctionReportEntry {
                     key: "f".into(),
-                    display_name: "f".into(),
+                    legacy_display_name: None,
                     is_local: true,
                     effects,
                     hot_effects: None,
@@ -584,7 +585,7 @@ decode_instruction()
                     primary_witness_locations: None,
                     unknown_witness: None,
                     incomplete_reason: None,
-                    generic_def: None,
+                    generic_item: None,
                 }],
                 instances: Vec::new(),
                 diagnostics: vec![diag; sites],
@@ -654,7 +655,7 @@ decode_instruction()
     fn function_queries_match_whole_paths() {
         let mk_fn = |name: &str| FunctionReportEntry {
             key: name.into(),
-            display_name: name.into(),
+            legacy_display_name: None,
             is_local: true,
             effects: EffectSummary::bottom(),
             hot_effects: None,
@@ -666,7 +667,7 @@ decode_instruction()
             primary_witness_locations: None,
             unknown_witness: None,
             incomplete_reason: None,
-            generic_def: None,
+            generic_item: None,
         };
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
             schema_version: SCHEMA_VERSION,
@@ -686,7 +687,7 @@ decode_instruction()
         let names = |query: &str, mode: FunctionMatch| -> Vec<&str> {
             ws.find_functions(query, mode)
                 .into_iter()
-                .map(|(_, f)| f.display_name.as_str())
+                .map(|(_, f)| f.key.as_str())
                 .collect()
         };
 
@@ -816,7 +817,7 @@ decode_instruction()
         // no kind of target.
         let mk_entry = |name: &str, effects: EffectSummary| FunctionReportEntry {
             key: name.into(),
-            display_name: name.into(),
+            legacy_display_name: None,
             is_local: true,
             allocation_free: effects.is_alloc_and_realloc_free(),
             hot_allocation_free: effects.is_alloc_and_realloc_free(),
@@ -828,7 +829,7 @@ decode_instruction()
             primary_witness_locations: None,
             unknown_witness: None,
             incomplete_reason: None,
-            generic_def: None,
+            generic_item: None,
         };
         let mk_crate = |package: &str, target_kind, is_bin, function| CrateReport {
             schema_version: SCHEMA_VERSION,

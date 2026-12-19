@@ -6,7 +6,7 @@ LL |         names.push(name);
    |
    = note: allocation witness:
            block::push()
-             └─ alloc::vec::Vec::<alloc::string::String>::push()
+             └─ std::vec::Vec::<std::string::String>::push()
                   └─ RawVec::grow_one()
                        └─ allocator::allocate()
    = note: condition: capacity exhausted

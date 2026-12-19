@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-/// Current JSON schema version for reports, caches, and workspace CHA indices.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Current JSON schema version for reports, caches, and workspace CHA indices: 2 since the keys
+/// are canonical paths (HeapGuard 0.2).
+pub const SCHEMA_VERSION: u32 = 2;
 /// Default maximum interprocedural call depth shared across CLI, lint, and extractor.
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 32;
 /// Default maximum function-pointer targets per indirect site.

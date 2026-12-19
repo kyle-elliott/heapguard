@@ -26,7 +26,7 @@ fn app_functions(path: &Path) -> Vec<(String, bool)> {
         .iter()
         .map(|f| {
             (
-                f["display_name"].as_str().expect("display name").to_owned(),
+                f["key"].as_str().expect("key").to_owned(),
                 f["allocation_free"] == true,
             )
         })

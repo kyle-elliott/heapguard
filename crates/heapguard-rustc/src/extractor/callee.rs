@@ -38,10 +38,6 @@ pub(super) struct Callee<'tcx> {
     id: InstanceId,
     /// The name of the callee in witnesses.
     pub(super) name: NameId,
-    /// The path that the models and `--assume-alloc-free` read ([`Names::def_path`]).
-    ///
-    /// [`Names::def_path`]: super::names::Names::def_path
-    pub(super) def_path: String,
     /// The attributes of the function: its link symbol and `#[cold]`.
     attrs: &'tcx CodegenFnAttrs,
     /// The sysroot crate of the function.
@@ -108,7 +104,6 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         id: InstanceId,
     ) -> Callee<'tcx> {
         let def_id = instance.def_id();
-        let def_path = self.names.def_path(def_id);
         let is_foreign = self.tcx.is_foreign_item(def_id);
         let mut extended = self.models.extended(def_id);
         if is_foreign {
@@ -120,7 +115,6 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             id,
             name: self.intern(NameSource::Instance(instance)),
             extended,
-            def_path,
             attrs: self.tcx.codegen_fn_attrs(def_id),
             sysroot: SysrootCrate::of(self.tcx, def_id.krate),
             is_foreign,
@@ -138,7 +132,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let link_symbol = callee.link_symbol();
         if self.assume.has_callee_rules()
             && self.assume.trusts_callee(&CalleeNames {
-                def_path: &callee.def_path,
+                def_path: &self.item_path(callee.instance.def_id()),
                 cache_key: &canonical_def_key(self.tcx, callee.instance.def_id()),
                 display: &self.name_text(callee.name),
                 link_symbol,
@@ -176,7 +170,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             return Some(terminal(kind, name, effect));
         }
         if !self.custom_allocators.is_empty()
-            && let Some(custom) = self.custom_allocators.terminal(&callee.def_path)
+            && let Some(custom) = self
+                .custom_allocators
+                .terminal(&self.item_path(callee.instance.def_id()))
         {
             return Some(Bodyless::Modeled(
                 ModelLookup::Terminal(custom),
@@ -202,7 +198,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         }
         call_type_context(
             self.tcx,
-            &self.names,
+            &self.printer,
             callee.typing_env,
             callee.instance,
             model,

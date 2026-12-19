@@ -673,18 +673,21 @@ warning: 4 warnings emitted
             report
                 .functions
                 .iter()
-                .any(|f| f.display_name == "alloc_u64" && f.effects.may_allocate())
+                .any(|f| f.key == "alloc_u64" && f.effects.may_allocate())
         );
         assert!(
             report
                 .functions
                 .iter()
-                .any(|f| f.display_name == "free_fn" && f.allocation_free)
+                .any(|f| f.key == "free_fn" && f.allocation_free)
         );
         // A deallocation does not make a function allocating, as for `--deny-alloc`.
-        assert!(report.functions.iter().any(|f| f.display_name == "drop_vec"
-            && f.effects.may_deallocate()
-            && f.allocation_free));
+        assert!(
+            report
+                .functions
+                .iter()
+                .any(|f| f.key == "drop_vec" && f.effects.may_deallocate() && f.allocation_free)
+        );
         // The JSON diagnostics are the ones of the terminal: the body of `dup` reports its unknown
         // call, not the `String::clone` of its instance `dup::<String>` at the same span. The
         // terminal hides deallocations (`heap_deallocation` is allowed by default).

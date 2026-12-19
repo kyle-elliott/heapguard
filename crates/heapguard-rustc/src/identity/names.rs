@@ -2,7 +2,7 @@
 //! instance, an item, a drop), interned once per crate analysis, and printed only when a report,
 //! a cache or a diagnostic renders it ([`heapguard_analysis::NameRenderer`]).
 
-use crate::extractor::Names;
+use super::CanonicalPrinter;
 use heapguard_analysis::{CompilerNames, NameId, NameStore};
 use rustc_hash::FxHashMap;
 use rustc_hir::def_id::DefId;
@@ -52,18 +52,34 @@ impl<'tcx> NameTable<'tcx> {
 /// [`CompilerNames`] over the table and the printer of a crate analysis.
 pub(crate) struct PrintedNames<'a, 'tcx> {
     table: &'a NameTable<'tcx>,
-    printer: &'a Names<'tcx>,
+    printer: &'a CanonicalPrinter<'tcx>,
 }
 
 impl<'a, 'tcx> PrintedNames<'a, 'tcx> {
     /// The names of `table`, which `printer` prints.
-    pub(crate) fn new(table: &'a NameTable<'tcx>, printer: &'a Names<'tcx>) -> Self {
+    pub(crate) fn new(table: &'a NameTable<'tcx>, printer: &'a CanonicalPrinter<'tcx>) -> Self {
         Self { table, printer }
     }
 }
 
 impl CompilerNames for PrintedNames<'_, '_> {
     fn write_name(&self, index: u32, out: &mut String) {
-        self.printer.write_source(self.table.source(index), out);
+        match self.table.source(index) {
+            NameSource::Instance(instance) => {
+                self.printer
+                    .write_instance(instance.def_id(), instance.args, out);
+            }
+            NameSource::Item(def_id) => self.printer.write_item(def_id, out),
+            NameSource::DropInPlace(ty) => {
+                out.push_str("drop_in_place<");
+                self.printer.write_ty(ty, out);
+                out.push('>');
+            }
+            NameSource::DropOf(ty) => {
+                out.push_str("drop(");
+                self.printer.write_ty(ty, out);
+                out.push(')');
+            }
+        }
     }
 }

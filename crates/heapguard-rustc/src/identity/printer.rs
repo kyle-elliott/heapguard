@@ -1,0 +1,778 @@
+//! The canonical path of an item, an instance or a type: what keys, witnesses and diagnostics
+//! show. An item of the analyzed crate prints by its definition path without the crate; an item
+//! of another crate by the label of its crate ([`CrateNames`]) and its public path in that crate
+//! ([`PublicPaths`], `std::` for `core` and `alloc` per [`StdSpelling`]), else its definition
+//! path. Methods print by their self type (`<Ty as Trait>::m`, `Ty::<A>::m`, `<[T]>::m`), never by
+//! their impl; closures by the path of their parent instance (`f::<u8>::{closure#0}`), never by
+//! their span. Arguments are types and constants: lifetimes and trailing default arguments
+//! (`std::alloc::Global`) never print. Paths of values take their arguments in turbofish
+//! (`f::<u8>`), types in type syntax (`Vec<u8>`).
+//!
+//! A segment that shares its name with earlier items of its parent in its namespace ends in `#N`
+//! (`_#1`, the second `const _`). In a test target, the items that the test harness adds (the
+//! `static` of each `#[test]` and the harness `main`) end in `#test` instead and do not count, so
+//! the test function `t` and the `main` of a binary keep their names. The methods of impls of one
+//! trait for one type under specialization, whose headers print alike, end in `#N` too: the most
+//! general impl has no mark, the others `#1`, `#2` by their depth in the specialization graph.
+
+use super::std_spelling::StdSpelling;
+use super::{CrateNames, PublicPaths};
+use rustc_abi::ExternAbi;
+use rustc_hash::FxHashMap;
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::DefId;
+use rustc_hir::definitions::{DefPathData, DisambiguatedDefPathData};
+use rustc_middle::ty::{self, GenericArg, GenericArgKind, GenericArgs, Ty, TyCtxt, TyKind};
+use rustc_span::hygiene::{AstPass, ExpnKind, MacroKind};
+use rustc_span::sym;
+use smallvec::SmallVec;
+use std::cell::{OnceCell, RefCell};
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+/// The printer of the canonical paths of one crate analysis.
+pub(crate) struct CanonicalPrinter<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    /// The labels of the loaded crates.
+    crates: CrateNames,
+    /// The public paths of the items of the loaded crates.
+    paths: PublicPaths<'tcx>,
+    /// Which items of `core` and `alloc` print as `std::`.
+    spelling: StdSpelling,
+    /// The path of each item printed so far, without arguments.
+    items: RefCell<FxHashMap<DefId, Rc<str>>>,
+    /// In a test target, the disambiguators of the items of the test harness, by their parent and
+    /// their segment without its disambiguator; found on first need.
+    harness: OnceCell<HarnessItems>,
+    /// The mark of each trait impl that takes part in specialization and whose header prints
+    /// like that of another impl of its trait: its place among them (`#N`), none for the first.
+    specialization_marks: RefCell<FxHashMap<DefId, Option<usize>>>,
+}
+
+/// The disambiguators of the items of the test harness, by their parent and their segment.
+type HarnessItems = FxHashMap<(DefId, DefPathData), SmallVec<[u32; 2]>>;
+
+/// Where the path of an item comes from.
+enum Shape {
+    /// The crate root.
+    Root,
+    /// A closure, coroutine body, anonymous constant or opaque type: its parent, then
+    /// `{kind#N}`.
+    Anon {
+        parent: DefId,
+        kind: &'static str,
+        index: u32,
+    },
+    /// A constructor: the path of its struct or variant.
+    Ctor(DefId),
+    /// An associated item of an impl.
+    ImplItem { impl_id: DefId, of_trait: bool },
+    /// An associated item of a trait.
+    TraitItem(DefId),
+    /// Any other item: the path of its parent and its name.
+    Plain(DefId),
+}
+
+impl<'tcx> CanonicalPrinter<'tcx> {
+    /// The printer of the items that `tcx` sees.
+    pub(crate) fn new(tcx: TyCtxt<'tcx>) -> Self {
+        Self {
+            tcx,
+            crates: CrateNames::new(tcx),
+            paths: PublicPaths::new(tcx),
+            spelling: StdSpelling::new(tcx),
+            items: RefCell::default(),
+            harness: OnceCell::new(),
+            specialization_marks: RefCell::default(),
+        }
+    }
+
+    /// Appends the path of `def_id` without arguments (`std::ops::FnMut::call_mut`).
+    pub(crate) fn write_item(&self, def_id: DefId, out: &mut String) {
+        if let Some(path) = self.items.borrow().get(&def_id) {
+            out.push_str(path);
+            return;
+        }
+        let from = out.len();
+        match self.shape(def_id) {
+            Shape::Plain(parent) => self.print_plain(def_id, parent, out),
+            _ => self.print_path(def_id, None, out),
+        }
+        let path: Rc<str> = Rc::from(&out[from..]);
+        self.items.borrow_mut().insert(def_id, path);
+    }
+
+    /// Appends the path of the instance of `def_id` with `args` (`std::vec::Vec::<u8>::push`).
+    pub(crate) fn write_instance(&self, def_id: DefId, args: GenericArgs<'tcx>, out: &mut String) {
+        self.print_path(def_id, Some(args), out);
+    }
+
+    /// Appends `ty` (`std::vec::Vec<u8>`, `&[u8]`, `{closure@f::<u8>::{closure#0}}`).
+    pub(crate) fn write_ty(&self, ty: Ty<'tcx>, out: &mut String) {
+        let tcx = self.tcx;
+        match *ty.kind() {
+            TyKind::Bool => out.push_str("bool"),
+            TyKind::Char => out.push_str("char"),
+            TyKind::Str => out.push_str("str"),
+            TyKind::Never => out.push('!'),
+            TyKind::Int(int) => out.push_str(int.name_str()),
+            TyKind::Uint(uint) => out.push_str(uint.name_str()),
+            TyKind::Float(float) => out.push_str(float.name_str()),
+            TyKind::Adt(adt, args) => {
+                self.write_item(adt.did(), out);
+                self.write_args(adt.did(), args.as_slice(), false, out);
+            }
+            TyKind::Foreign(def_id) => self.write_item(def_id, out),
+            TyKind::Array(elem, len) => {
+                out.push('[');
+                self.write_ty(elem, out);
+                out.push_str("; ");
+                self.write_const(len, out);
+                out.push(']');
+            }
+            TyKind::Slice(elem) => {
+                out.push('[');
+                self.write_ty(elem, out);
+                out.push(']');
+            }
+            TyKind::RawPtr(inner, mutability) => {
+                out.push_str(if mutability.is_mut() {
+                    "*mut "
+                } else {
+                    "*const "
+                });
+                self.write_ty(inner, out);
+            }
+            TyKind::Ref(_, inner, mutability) => {
+                out.push_str(if mutability.is_mut() { "&mut " } else { "&" });
+                self.write_ty(inner, out);
+            }
+            TyKind::FnPtr(sig_tys, header) => {
+                let sig_tys = sig_tys.skip_binder();
+                self.write_fn_sig(
+                    header.safety().is_unsafe(),
+                    header.abi(),
+                    header.c_variadic(),
+                    sig_tys.inputs(),
+                    sig_tys.output(),
+                    out,
+                );
+            }
+            TyKind::FnDef(def_id, args) => {
+                let args = args.skip_binder();
+                let sig = tcx
+                    .fn_sig(def_id)
+                    .instantiate(tcx, args)
+                    .skip_normalization()
+                    .skip_binder();
+                self.write_fn_sig(
+                    sig.safety().is_unsafe(),
+                    sig.abi(),
+                    sig.c_variadic(),
+                    sig.inputs(),
+                    sig.output(),
+                    out,
+                );
+                out.push_str(" {");
+                self.print_path(def_id, Some(args), out);
+                out.push('}');
+            }
+            TyKind::Dynamic(predicates, _) => self.write_dyn(predicates, out),
+            TyKind::Closure(def_id, args) | TyKind::CoroutineClosure(def_id, args) => {
+                self.write_anon_ty("closure", def_id, args, out);
+            }
+            TyKind::Coroutine(def_id, args) => self.write_anon_ty("coroutine", def_id, args, out),
+            TyKind::CoroutineWitness(def_id, args) => {
+                self.write_anon_ty("witness", def_id, args, out);
+            }
+            TyKind::Tuple(types) => {
+                out.push('(');
+                for (index, ty) in types.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    self.write_ty(ty, out);
+                }
+                if types.len() == 1 {
+                    out.push(',');
+                }
+                out.push(')');
+            }
+            TyKind::Alias(_, alias) => match alias.kind {
+                ty::AliasTyKind::Projection { def_id } => {
+                    let trait_id = tcx.parent(def_id);
+                    out.push('<');
+                    self.write_ty(alias.args.type_at(0), out);
+                    out.push_str(" as ");
+                    self.write_item(trait_id, out);
+                    self.write_args(trait_id, alias.args.as_slice(), false, out);
+                    out.push_str(">::");
+                    self.write_segment(def_id, out);
+                    self.write_args(def_id, alias.args.as_slice(), false, out);
+                }
+                ty::AliasTyKind::Inherent { def_id } => {
+                    self.print_path(def_id, Some(alias.args), out);
+                }
+                ty::AliasTyKind::Opaque { def_id } => {
+                    out.push_str("{opaque@");
+                    self.print_path(def_id, None, out);
+                    out.push('}');
+                }
+                ty::AliasTyKind::Free { def_id } => {
+                    self.write_item(def_id, out);
+                    self.write_args(def_id, alias.args.as_slice(), false, out);
+                }
+            },
+            TyKind::Param(param) => out.push_str(param.name.as_str()),
+            TyKind::Pat(..)
+            | TyKind::View(..)
+            | TyKind::UnsafeBinder(_)
+            | TyKind::Bound(..)
+            | TyKind::Placeholder(_)
+            | TyKind::Infer(_)
+            | TyKind::Error(_) => {
+                let _ = write!(out, "{ty}");
+            }
+        }
+    }
+
+    /// Where the path of `def_id` comes from.
+    fn shape(&self, def_id: DefId) -> Shape {
+        let tcx = self.tcx;
+        let key = tcx.def_key(def_id);
+        let Some(index) = key.parent else {
+            return Shape::Root;
+        };
+        let parent = DefId {
+            krate: def_id.krate,
+            index,
+        };
+        let kind = match key.disambiguated_data.data {
+            DefPathData::Closure => "closure",
+            DefPathData::SyntheticCoroutineBody => "synthetic",
+            DefPathData::AnonConst => "constant",
+            DefPathData::OpaqueTy => "opaque",
+            DefPathData::Ctor => return Shape::Ctor(parent),
+            _ => {
+                return match tcx.def_kind(parent) {
+                    DefKind::Impl { of_trait } => Shape::ImplItem {
+                        impl_id: parent,
+                        of_trait,
+                    },
+                    DefKind::Trait => Shape::TraitItem(parent),
+                    _ => Shape::Plain(parent),
+                };
+            }
+        };
+        Shape::Anon {
+            parent,
+            kind,
+            index: key.disambiguated_data.disambiguator,
+        }
+    }
+
+    /// Appends the path of `def_id`, with `args` when they are known.
+    fn print_path(&self, def_id: DefId, args: Option<GenericArgs<'tcx>>, out: &mut String) {
+        match self.shape(def_id) {
+            Shape::Root => self.write_crate(def_id, out),
+            Shape::Anon {
+                parent,
+                kind,
+                index,
+            } => {
+                self.print_path(parent, args, out);
+                let _ = write!(out, "::{{{kind}#{index}}}");
+            }
+            Shape::Ctor(parent) if self.tcx.def_kind(parent) == DefKind::Variant => {
+                // The constructor of a variant takes the arguments of its enum.
+                let adt = self.tcx.parent(parent);
+                self.write_item(adt, out);
+                if let Some(args) = args {
+                    self.write_args(adt, args.as_slice(), true, out);
+                }
+                out.push_str("::");
+                self.write_segment(parent, out);
+            }
+            Shape::Ctor(parent) => self.print_path(parent, args, out),
+            Shape::ImplItem { impl_id, of_trait } => {
+                self.print_impl_item(def_id, impl_id, of_trait, args, out);
+            }
+            Shape::TraitItem(trait_id) => self.print_trait_item(def_id, trait_id, args, out),
+            Shape::Plain(_) => {
+                self.write_item(def_id, out);
+                if let Some(args) = args {
+                    self.write_args(def_id, args.as_slice(), true, out);
+                }
+            }
+        }
+    }
+
+    /// Appends the path of `def_id`, a child of `parent` that is no associated item: its public
+    /// path when it is an item of another crate that has one, else the path of its parent and its
+    /// name. The path of a module is its definition path.
+    fn print_plain(&self, def_id: DefId, mut parent: DefId, out: &mut String) {
+        let tcx = self.tcx;
+        if tcx.def_kind(parent) == DefKind::ForeignMod {
+            parent = tcx.parent(parent);
+        }
+        let in_module = tcx.def_kind(parent) == DefKind::Mod;
+        if in_module
+            && !def_id.is_local()
+            && let Some((segments, hidden)) = self.paths.path(def_id)
+        {
+            let label = if !hidden && self.spelling.spells_std(def_id.krate, &segments) {
+                self.crates.std_label()
+            } else {
+                self.crates.label(def_id.krate).unwrap_or_default()
+            };
+            out.push_str(label);
+            for segment in segments {
+                out.push_str("::");
+                out.push_str(segment.as_str());
+            }
+            return;
+        }
+        let from = out.len();
+        if in_module {
+            self.write_module(parent, out);
+        } else {
+            self.print_path(parent, None, out);
+        }
+        if out.len() > from {
+            out.push_str("::");
+        }
+        self.write_segment(def_id, out);
+    }
+
+    /// Appends the definition path of `module`: the label of its crate and the names of the
+    /// modules down to it.
+    fn write_module(&self, module: DefId, out: &mut String) {
+        let tcx = self.tcx;
+        let mut modules: SmallVec<[DefId; 8]> = SmallVec::new();
+        let mut current = module;
+        while let Some(parent) = tcx.opt_parent(current) {
+            modules.push(current);
+            current = parent;
+        }
+        let from = out.len();
+        self.write_crate(current, out);
+        for &module in modules.iter().rev() {
+            if out.len() > from {
+                out.push_str("::");
+            }
+            self.write_segment(module, out);
+        }
+    }
+
+    /// Appends the label of the crate of `root`, nothing for the local crate.
+    fn write_crate(&self, root: DefId, out: &mut String) {
+        if let Some(label) = self.crates.label(root.krate) {
+            out.push_str(label);
+        }
+    }
+
+    /// Appends the name of `def_id` in its parent, and `#N` for the `N`th item of that name there
+    /// (`#test` for an item of the test harness).
+    fn write_segment(&self, def_id: DefId, out: &mut String) {
+        let key = self.tcx.def_key(def_id);
+        let data = key.disambiguated_data;
+        match data.data.get_opt_name() {
+            Some(name) => out.push_str(name.as_str()),
+            None => {
+                let _ = write!(out, "{}", data.data);
+            }
+        }
+        let mut index = data.disambiguator;
+        if def_id.is_local()
+            && self.tcx.sess.is_test_crate()
+            && let Some(parent) = key.parent
+        {
+            let parent = DefId {
+                krate: def_id.krate,
+                index: parent,
+            };
+            if let Some(harness) = self.harness_items().get(&(parent, data.data)) {
+                if harness.contains(&index) {
+                    out.push_str("#test");
+                    return;
+                }
+                let earlier = harness.iter().filter(|&&other| other < index).count();
+                index -= u32::try_from(earlier).unwrap_or(index);
+            }
+        }
+        if index > 0 {
+            let _ = write!(out, "#{index}");
+        }
+    }
+
+    /// The items of the test harness of the local crate: the `static` of each test that
+    /// `#[test]`, `#[bench]` or `#[test_case]` adds, and the harness `main`.
+    fn harness_items(&self) -> &HarnessItems {
+        self.harness.get_or_init(|| {
+            let tcx = self.tcx;
+            let mut items = HarnessItems::default();
+            for local in tcx.hir_crate_items(()).definitions() {
+                let def_id = local.to_def_id();
+                if !matches!(tcx.def_kind(def_id), DefKind::Static { .. } | DefKind::Fn) {
+                    continue;
+                }
+                let is_harness = match tcx.def_span(def_id).ctxt().outer_expn_data().kind {
+                    ExpnKind::Macro(MacroKind::Attr, name) => {
+                        matches!(name, sym::test | sym::bench | sym::test_case)
+                    }
+                    ExpnKind::AstPass(AstPass::TestHarness) => true,
+                    _ => false,
+                };
+                let key = tcx.def_key(def_id);
+                if is_harness && let Some(parent) = key.parent {
+                    let DisambiguatedDefPathData {
+                        data,
+                        disambiguator,
+                    } = key.disambiguated_data;
+                    let parent = DefId {
+                        krate: def_id.krate,
+                        index: parent,
+                    };
+                    items.entry((parent, data)).or_default().push(disambiguator);
+                }
+            }
+            items
+        })
+    }
+
+    /// Appends the path of the associated item `def_id` of `impl_id`: `<Ty as Trait<A>>::m` for
+    /// a trait impl, `Ty::<A>::m`, `str::m` or `<[T]>::m` for an inherent one; with the arguments
+    /// of `def_id` itself when `args` are known.
+    fn print_impl_item(
+        &self,
+        def_id: DefId,
+        impl_id: DefId,
+        of_trait: bool,
+        args: Option<GenericArgs<'tcx>>,
+        out: &mut String,
+    ) {
+        let tcx = self.tcx;
+        let count = tcx.generics_of(impl_id).count();
+        let identity;
+        let impl_args = match &args {
+            Some(args) if args.len() >= count => &args.as_slice()[..count],
+            _ => {
+                identity = GenericArgs::identity_for_item(tcx, impl_id);
+                identity.as_slice()
+            }
+        };
+        let mut mark = None;
+        if of_trait {
+            let trait_ref = tcx
+                .impl_trait_ref(impl_id)
+                .instantiate(tcx, impl_args)
+                .skip_normalization();
+            self.write_trait_header(trait_ref, out);
+            mark = self.specialization_mark(impl_id, trait_ref.def_id);
+        } else {
+            let self_ty = tcx
+                .type_of(impl_id)
+                .instantiate(tcx, impl_args)
+                .skip_normalization();
+            self.write_self_ty(self_ty, out);
+        }
+        out.push_str("::");
+        self.write_segment(def_id, out);
+        if let Some(mark) = mark {
+            let _ = write!(out, "#{mark}");
+        }
+        if let Some(args) = args {
+            self.write_args(def_id, args.as_slice(), true, out);
+        }
+    }
+
+    /// Appends `<Ty as Trait<A>>`, the header of the trait impl of `trait_ref`.
+    fn write_trait_header(&self, trait_ref: ty::TraitRef<'tcx>, out: &mut String) {
+        out.push('<');
+        self.write_ty(trait_ref.self_ty(), out);
+        out.push_str(" as ");
+        self.write_item(trait_ref.def_id, out);
+        self.write_args(trait_ref.def_id, trait_ref.args.as_slice(), false, out);
+        out.push('>');
+    }
+
+    /// The mark of the methods of `impl_id`, an impl of `trait_id`, when it takes part in
+    /// specialization (it specializes an impl or an impl specializes it) and its header prints like
+    /// that of another such impl: its place among them by their depth in the specialization graph,
+    /// then by their definition; none for the first.
+    fn specialization_mark(&self, impl_id: DefId, trait_id: DefId) -> Option<usize> {
+        if let Some(&mark) = self.specialization_marks.borrow().get(&impl_id) {
+            return mark;
+        }
+        let tcx = self.tcx;
+        let graph = tcx.specialization_graph_of(trait_id).ok()?;
+        let takes_part = |impl_id: DefId| {
+            graph
+                .parent
+                .get(&impl_id)
+                .is_some_and(|&parent| parent != trait_id)
+                || graph.children.contains_key(&impl_id)
+        };
+        let mark = if takes_part(impl_id) {
+            let depth = |mut impl_id: DefId| {
+                let mut depth = 0usize;
+                while let Some(&parent) = graph.parent.get(&impl_id)
+                    && parent != trait_id
+                {
+                    depth += 1;
+                    impl_id = parent;
+                }
+                depth
+            };
+            let header = |impl_id: DefId| {
+                let mut header = String::new();
+                let trait_ref = tcx
+                    .impl_trait_ref(impl_id)
+                    .instantiate_identity()
+                    .skip_normalization();
+                self.write_trait_header(trait_ref, &mut header);
+                header
+            };
+            let own = header(impl_id);
+            let mut alike: Vec<(usize, DefId)> = tcx
+                .all_impls(trait_id)
+                .filter(|&other| takes_part(other) && header(other) == own)
+                .map(|other| (depth(other), other))
+                .collect();
+            alike.sort_unstable_by_key(|&(depth, other)| (depth, other.krate, other.index));
+            alike
+                .iter()
+                .position(|&(_, other)| other == impl_id)
+                .filter(|&place| place > 0)
+        } else {
+            None
+        };
+        self.specialization_marks.borrow_mut().insert(impl_id, mark);
+        mark
+    }
+
+    /// Appends the self type of an inherent impl as the start of a path: an ADT or a foreign type
+    /// by its path and its arguments in turbofish, a primitive by its name, any other type in
+    /// angle brackets.
+    fn write_self_ty(&self, self_ty: Ty<'tcx>, out: &mut String) {
+        match *self_ty.kind() {
+            TyKind::Adt(adt, args) => {
+                self.write_item(adt.did(), out);
+                self.write_args(adt.did(), args.as_slice(), true, out);
+            }
+            TyKind::Foreign(def_id) => self.write_item(def_id, out),
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Str
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_) => self.write_ty(self_ty, out),
+            _ => {
+                out.push('<');
+                self.write_ty(self_ty, out);
+                out.push('>');
+            }
+        }
+    }
+
+    /// Appends the path of the associated item `def_id` of `trait_id`: `Trait::m`, or with
+    /// `args` `<Self as Trait<A>>::m` and the arguments of `def_id` itself.
+    fn print_trait_item(
+        &self,
+        def_id: DefId,
+        trait_id: DefId,
+        args: Option<GenericArgs<'tcx>>,
+        out: &mut String,
+    ) {
+        let self_ty = args
+            .filter(|args| args.len() >= self.tcx.generics_of(trait_id).count())
+            .and_then(|args| Some((args, args.first()?.as_type()?)));
+        let Some((args, self_ty)) = self_ty else {
+            self.write_item(trait_id, out);
+            out.push_str("::");
+            self.write_segment(def_id, out);
+            return;
+        };
+        out.push('<');
+        self.write_ty(self_ty, out);
+        out.push_str(" as ");
+        self.write_item(trait_id, out);
+        self.write_args(trait_id, args.as_slice(), false, out);
+        out.push_str(">::");
+        self.write_segment(def_id, out);
+        self.write_args(def_id, args.as_slice(), true, out);
+    }
+
+    /// Appends the own arguments of `def_id` from `args` (those of its parents first), without
+    /// lifetimes and the trailing ones equal to their default, in turbofish (`::<A>`) or in type
+    /// syntax (`<A>`); nothing when none is left.
+    fn write_args(
+        &self,
+        def_id: DefId,
+        args: &[GenericArg<'tcx>],
+        turbofish: bool,
+        out: &mut String,
+    ) {
+        let tcx = self.tcx;
+        let generics = tcx.generics_of(def_id);
+        if args.len() < generics.count() {
+            return;
+        }
+        let mut open = false;
+        for arg in generics.own_args_no_defaults(tcx, args) {
+            if matches!(arg.kind(), GenericArgKind::Lifetime(_)) {
+                continue;
+            }
+            if open {
+                out.push_str(", ");
+            } else {
+                out.push_str(if turbofish { "::<" } else { "<" });
+                open = true;
+            }
+            self.write_arg(*arg, out);
+        }
+        if open {
+            out.push('>');
+        }
+    }
+
+    /// Appends a type or constant argument.
+    fn write_arg(&self, arg: GenericArg<'tcx>, out: &mut String) {
+        match arg.kind() {
+            GenericArgKind::Type(ty) => self.write_ty(ty, out),
+            GenericArgKind::Const(constant) => self.write_const(constant, out),
+            GenericArgKind::Lifetime(_) => {}
+        }
+    }
+
+    /// Appends a constant: a `usize` by its value, any other by the compiler's printing.
+    fn write_const(&self, constant: ty::Const<'tcx>, out: &mut String) {
+        match constant.try_to_target_usize(self.tcx) {
+            Some(value) => {
+                let _ = write!(out, "{value}");
+            }
+            None => {
+                let _ = write!(out, "{constant}");
+            }
+        }
+    }
+
+    /// Appends `{kind@path}` for the closure-like type of `def_id` with `args`.
+    fn write_anon_ty(&self, kind: &str, def_id: DefId, args: GenericArgs<'tcx>, out: &mut String) {
+        out.push('{');
+        out.push_str(kind);
+        out.push('@');
+        self.print_path(def_id, Some(args), out);
+        out.push('}');
+    }
+
+    /// Appends `unsafe extern "C" fn(A, B, ...) -> R`, with what applies.
+    fn write_fn_sig(
+        &self,
+        is_unsafe: bool,
+        abi: ExternAbi,
+        c_variadic: bool,
+        inputs: &[Ty<'tcx>],
+        output: Ty<'tcx>,
+        out: &mut String,
+    ) {
+        if is_unsafe {
+            out.push_str("unsafe ");
+        }
+        if abi != ExternAbi::Rust {
+            let _ = write!(out, "extern \"{}\" ", abi.as_str());
+        }
+        out.push_str("fn(");
+        for (index, input) in inputs.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            self.write_ty(*input, out);
+        }
+        if c_variadic {
+            out.push_str(if inputs.is_empty() { "..." } else { ", ..." });
+        }
+        out.push(')');
+        if !output.is_unit() {
+            out.push_str(" -> ");
+            self.write_ty(output, out);
+        }
+    }
+
+    /// Appends `dyn Trait<A, Assoc = T> + Auto`: the principal trait with its arguments and
+    /// associated types, then the auto traits by their paths, bytewise.
+    fn write_dyn(
+        &self,
+        predicates: &'tcx ty::List<ty::PolyExistentialPredicate<'tcx>>,
+        out: &mut String,
+    ) {
+        let tcx = self.tcx;
+        out.push_str("dyn ");
+        let mut wrote = false;
+        if let Some(principal) = predicates.principal() {
+            let trait_ref = tcx
+                .instantiate_bound_regions_with_erased(principal)
+                .with_self_ty(tcx, tcx.types.trait_object_dummy_self);
+            self.write_item(trait_ref.def_id, out);
+            let mut open = false;
+            let mut separate = |out: &mut String| {
+                out.push_str(if open { ", " } else { "<" });
+                open = true;
+            };
+            let generics = tcx.generics_of(trait_ref.def_id);
+            for arg in generics.own_args_no_defaults(tcx, trait_ref.args.as_slice()) {
+                if !matches!(arg.kind(), GenericArgKind::Lifetime(_)) {
+                    separate(out);
+                    self.write_arg(*arg, out);
+                }
+            }
+            for projection in predicates.projection_bounds() {
+                let projection = tcx.instantiate_bound_regions_with_erased(projection);
+                separate(out);
+                out.push_str(tcx.item_name(projection.def_id).as_str());
+                out.push_str(" = ");
+                if let Some(ty) = projection.term.as_type() {
+                    self.write_ty(ty, out);
+                } else if let Some(constant) = projection.term.as_const() {
+                    self.write_const(constant, out);
+                }
+            }
+            if open {
+                out.push('>');
+            }
+            wrote = true;
+        }
+        let mut auto_traits: SmallVec<[String; 2]> = predicates
+            .auto_traits()
+            .map(|def_id| {
+                let mut path = String::new();
+                self.write_item(def_id, &mut path);
+                path
+            })
+            .collect();
+        auto_traits.sort_unstable();
+        for path in auto_traits {
+            if wrote {
+                out.push_str(" + ");
+            }
+            out.push_str(&path);
+            wrote = true;
+        }
+    }
+
+    /// Appends `<impl Trait<A> for Ty>`, the name of the impl `impl_id` of a trait whose self type
+    /// is a type parameter (an open blanket impl).
+    pub(crate) fn write_impl(&self, impl_id: DefId, out: &mut String) {
+        let trait_ref = self
+            .tcx
+            .impl_trait_ref(impl_id)
+            .instantiate_identity()
+            .skip_normalization();
+        out.push_str("<impl ");
+        self.write_item(trait_ref.def_id, out);
+        self.write_args(trait_ref.def_id, trait_ref.args.as_slice(), false, out);
+        out.push_str(" for ");
+        self.write_ty(trait_ref.self_ty(), out);
+        out.push('>');
+    }
+}

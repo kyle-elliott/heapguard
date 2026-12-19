@@ -307,10 +307,7 @@ fn holds_alloc_free<'a>(
     if instances.is_empty() {
         if reported.insert((krate.id(), &func.key)) {
             let label = report.crate_label(krate);
-            eprintln!(
-                "heapguard: FAILED {assertion} for `{label}::{}`:",
-                func.display_name
-            );
+            eprintln!("heapguard: FAILED {assertion} for `{label}::{}`:", func.key);
             eprintln!("{}", render_effect_card(&label, func));
         }
         return false;
@@ -330,7 +327,7 @@ fn holds_alloc_free<'a>(
         "heapguard: FAILED {assertion} for `{label}::{}`: its only unknowns are calls \
          through its type parameters (`{unknown_call}`), and {} of its {analyzed} analyzed \
          instances may allocate or are unknown:",
-        func.display_name,
+        func.key,
         failing.len()
     );
     for (instance_crate, instance) in failing {

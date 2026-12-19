@@ -1,19 +1,15 @@
 //! The comparison of two workspace reports: regressions and improvements by function.
 
 use crate::crate_id::{CrateId, TargetKind};
+use crate::legacy_keys::pairing_spelling;
 use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
 use crate::summary::CrateCounts;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::ops::AddAssign;
-
-/// The first segments of the paths of the standard-library crates whose items a crate that loads
-/// `std` prints by their path in `std` (`core::fmt::Debug` as `std::fmt::Debug`).
-const STD_FACADE_PREFIXES: [&str; 2] = ["core::", "alloc::"];
 
 /// Per-crate before/after aggregate counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,7 +190,8 @@ fn crate_counts(crates: &[&CrateReport]) -> CrateCounts {
     counts
 }
 
-/// The allocation diagnostics of each function of `crates`, by its name.
+/// The allocation diagnostics of each function of `crates`, by the name that they give it
+/// ([`diag_name`]).
 fn diag_counts_by_fn<'a>(crates: &[&'a CrateReport]) -> FxHashMap<&'a str, usize> {
     let mut map: FxHashMap<&'a str, usize> = FxHashMap::default();
     for d in crates.iter().flat_map(|c| &c.diagnostics) {
@@ -205,46 +202,10 @@ fn diag_counts_by_fn<'a>(crates: &[&'a CrateReport]) -> FxHashMap<&'a str, usize
     map
 }
 
-fn fn_lookup_key(f: &FunctionReportEntry) -> &str {
-    if f.key.is_empty() {
-        f.display_name.as_str()
-    } else {
-        f.key.as_str()
-    }
-}
-
-/// `key` with each path that starts in `core` or `alloc` starting in `std` instead
-/// (`<T as core::fmt::Debug>::fmt` as `<T as std::fmt::Debug>::fmt`): HeapGuard 0.1.3 and later
-/// print the items of `core` and `alloc` by their path in `std` in a crate that loads `std`, earlier
-/// versions by their own. A path starts at the start of `key` or after a character that is neither
-/// part of an identifier nor `:`, so a `core` that follows another segment (`x::core::y`, a module
-/// of the crate) and an identifier that ends in `core` (`my_core::x`) stay.
-fn std_spelling(key: &str) -> Cow<'_, str> {
-    let mut spelled = String::new();
-    // The length of the start of `key` that `spelled` holds, respelled.
-    let mut copied = 0;
-    let mut at_path_start = true;
-    for (i, c) in key.char_indices() {
-        if at_path_start
-            && let Some(prefix) = STD_FACADE_PREFIXES
-                .iter()
-                .find(|prefix| key[i..].starts_with(*prefix))
-        {
-            if copied == 0 {
-                spelled.reserve(key.len());
-            }
-            spelled.push_str(&key[copied..i]);
-            spelled.push_str("std::");
-            copied = i + prefix.len();
-        }
-        at_path_start = !(c.is_alphanumeric() || c == '_' || c == ':');
-    }
-    if copied == 0 {
-        Cow::Borrowed(key)
-    } else {
-        spelled.push_str(&key[copied..]);
-        Cow::Owned(spelled)
-    }
+/// The name of `f` in the diagnostics of its crate: its key in schema 2, its display name in a
+/// report of schema 1.
+fn diag_name(f: &FunctionReportEntry) -> &str {
+    f.legacy_display_name.as_deref().unwrap_or(&f.key)
 }
 
 /// The functions of a crate pair that [`pair_functions`] leaves without a partner, by side.
@@ -261,16 +222,17 @@ impl AddAssign for Unpaired {
     }
 }
 
-/// A function of the baseline crates of a pair, and whether a function of the candidate pairs with
-/// it.
+/// A function of the baseline crates of a pair, the schema of its report, and whether a function
+/// of the candidate pairs with it.
 struct Baseline<'a> {
     entry: &'a FunctionReportEntry,
+    schema_version: u32,
     paired: Cell<bool>,
 }
 
 /// The keys of one side of a crate pair, among the functions that the exact pass of
-/// [`pair_functions`] left, that read alike under [`std_spelling`]: none, one, or several, which
-/// pair with none.
+/// [`pair_functions`] left, that read alike under [`pairing_spelling`]: none, one, or several,
+/// which pair with none.
 #[derive(Debug, Clone, Copy, Default)]
 enum Spelled<'a> {
     #[default]
@@ -291,9 +253,9 @@ impl<'a> Spelled<'a> {
 }
 
 /// Pairs the functions of the crates `after` with those of the crates `before`: by key, then,
-/// among the functions left, by [`std_spelling`] of their keys where it pairs one key of each
-/// side. Calls `pair` with each pair, the function of `before` first, and returns the counts of
-/// the functions left without a partner.
+/// when one side is a report of schema 1, among the functions left by [`pairing_spelling`] of
+/// their keys where it pairs one key of each side. Calls `pair` with each pair, the function of
+/// `before` first, and returns the counts of the functions left without a partner.
 fn pair_functions<'a>(
     before: &[&'a CrateReport],
     after: &[&'a CrateReport],
@@ -301,24 +263,32 @@ fn pair_functions<'a>(
 ) -> Unpaired {
     let b_fns: FxHashMap<&'a str, Baseline<'a>> = before
         .iter()
-        .flat_map(|c| &c.functions)
-        .map(|entry| {
-            let paired = Cell::new(false);
-            (fn_lookup_key(entry), Baseline { entry, paired })
+        .flat_map(|c| {
+            c.functions.iter().map(|entry| {
+                let baseline = Baseline {
+                    entry,
+                    schema_version: c.schema_version,
+                    paired: Cell::new(false),
+                };
+                (entry.key.as_str(), baseline)
+            })
         })
         .collect();
     let mut a_left = Vec::new();
-    for af in after.iter().flat_map(|c| &c.functions) {
-        if let Some(b) = b_fns.get(fn_lookup_key(af)) {
-            b.paired.set(true);
-            pair(b.entry, af);
-        } else {
-            a_left.push(af);
+    for c in after {
+        for af in &c.functions {
+            if let Some(b) = b_fns.get(af.key.as_str()) {
+                b.paired.set(true);
+                pair(b.entry, af);
+            } else {
+                a_left.push((af, c.schema_version));
+            }
         }
     }
-    if b_fns.values().all(|b| b.paired.get()) {
+    let legacy = before.iter().chain(after).any(|c| c.schema_version < 2);
+    if !legacy || b_fns.values().all(|b| b.paired.get()) {
         return Unpaired {
-            before: 0,
+            before: b_fns.values().filter(|b| !b.paired.get()).count(),
             after: a_left.len(),
         };
     }
@@ -327,22 +297,22 @@ fn pair_functions<'a>(
     if !a_left.is_empty() {
         let a_left: Vec<_> = a_left
             .into_iter()
-            .map(|af| (std_spelling(fn_lookup_key(af)), af))
+            .map(|(af, schema_version)| (pairing_spelling(&af.key, schema_version), af))
             .collect();
         let b_left: Vec<_> = b_fns
             .iter()
             .filter(|(_, b)| !b.paired.get())
-            .map(|(&key, _)| (std_spelling(key), key))
+            .map(|(&key, b)| (pairing_spelling(key, b.schema_version), key))
             .collect();
         let mut by_spelling: FxHashMap<&str, [Spelled<'a>; 2]> = FxHashMap::default();
         for (spelling, key) in &b_left {
             by_spelling.entry(spelling).or_default()[0].add(key);
         }
         for (spelling, af) in &a_left {
-            by_spelling.entry(spelling).or_default()[1].add(fn_lookup_key(af));
+            by_spelling.entry(spelling).or_default()[1].add(&af.key);
         }
         for (spelling, af) in &a_left {
-            if let [Spelled::One(key), Spelled::One(_)] = by_spelling[spelling.as_ref()] {
+            if let [Spelled::One(key), Spelled::One(_)] = by_spelling[spelling.as_str()] {
                 let b = &b_fns[key];
                 b.paired.set(true);
                 pair(b.entry, af);
@@ -354,7 +324,7 @@ fn pair_functions<'a>(
         before: before
             .iter()
             .flat_map(|c| &c.functions)
-            .filter(|f| !b_fns[fn_lookup_key(f)].paired.get())
+            .filter(|f| !b_fns[f.key.as_str()].paired.get())
             .count(),
         after: unpaired_after,
     }
@@ -396,9 +366,10 @@ fn crates_by_id(
 /// Compare two `WorkspaceReport`s (`before` baseline vs. `after` candidate), crate by crate. When
 /// one of them comes from HeapGuard 0.1.3 or earlier, whose reports name no package, the crates
 /// pair by crate name and whether they are binaries. The functions of two paired crates pair by
-/// key, then by their keys with the paths of `core` and `alloc` read as paths of `std` where that
-/// pairs one function with one; each crate counts the functions that pair with none, and so do
-/// those of a crate that only one report holds.
+/// key; when one report is of schema 1 (HeapGuard 0.1), then by their keys as both schemas can
+/// spell them (without crate hashes, lifetimes, the default allocator, `<impl ..>` paths and
+/// `core::`/`alloc::` spellings) where that pairs one function with one. Each crate counts the
+/// functions that pair with none, and so do those of a crate that only one report holds.
 #[must_use]
 pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> ReportDiff {
     let legacy = before
@@ -438,14 +409,14 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
             let b_sites = diag_counts_by_fn(b_crs);
             let a_sites = diag_counts_by_fn(a_crs);
             pair_functions(b_crs, a_crs, |bf, af| {
-                let sb = b_sites.get(bf.display_name.as_str()).copied().unwrap_or(0);
-                let sa = a_sites.get(af.display_name.as_str()).copied().unwrap_or(0);
+                let sb = b_sites.get(diag_name(bf)).copied().unwrap_or(0);
+                let sa = a_sites.get(diag_name(af)).copied().unwrap_or(0);
                 let Some(kind) = FunctionDiffKind::of_change(bf, af, sb, sa) else {
                     return;
                 };
                 let entry = FunctionDiff {
                     crate_name: label.clone(),
-                    function: af.display_name.clone(),
+                    function: af.key.clone(),
                     kind,
                     sites_before: sb,
                     sites_after: sa,
@@ -605,36 +576,12 @@ mod tests {
     use heapguard_models::{EffectSummary, ExtendedEffects, HeapEffects};
 
     #[test]
-    fn std_spelling_reads_core_and_alloc_paths_as_std() {
-        let rows = [
-            ("path of core", "core::x", "std::x"),
-            (
-                "trait of core in a qualified path",
-                "<T as core::fmt::Debug>::fmt",
-                "<T as std::fmt::Debug>::fmt",
-            ),
-            (
-                "paths of alloc and core in generic arguments",
-                "alloc::vec::Vec<core::option::Option<u8>>",
-                "std::vec::Vec<std::option::Option<u8>>",
-            ),
-            (
-                "first segment only",
-                "alloc::alloc::alloc",
-                "std::alloc::alloc",
-            ),
-            ("identifier ending in core", "my_core::x", "my_core::x"),
-            ("module core under another", "x::core::y", "x::core::y"),
-        ];
-        for (name, key, spelled) in rows {
-            assert_eq!(std_spelling(key), spelled, "{name}");
-        }
-    }
-
-    #[test]
-    fn diff_reports_pairs_std_spellings_one_to_one_and_counts_the_rest() {
-        // A function of `key` that allocates at `sites` diagnostics, or is allocation-free at none.
-        let function = |key: &str, sites: usize| {
+    fn diff_reports_pairs_legacy_spellings_one_to_one_and_counts_the_rest() {
+        // A function of `key` that allocates at `sites` diagnostics, or is allocation-free at none;
+        // a report of schema 1 names it by its display name, `key` without its crate hash.
+        let function = |key: &str, sites: usize, schema_version: u32| {
+            let name = key.split('#').next().unwrap_or(key);
+            let function = if schema_version < 2 { name } else { key };
             let effects = if sites == 0 {
                 EffectSummary::bottom()
             } else {
@@ -642,7 +589,7 @@ mod tests {
             };
             let entry = FunctionReportEntry {
                 key: key.into(),
-                display_name: key.into(),
+                legacy_display_name: (schema_version < 2).then(|| name.into()),
                 is_local: true,
                 effects,
                 hot_effects: None,
@@ -654,10 +601,10 @@ mod tests {
                 primary_witness_locations: None,
                 unknown_witness: None,
                 incomplete_reason: None,
-                generic_def: None,
+                generic_item: None,
             };
             let diag = ExprReportEntry {
-                function: key.into(),
+                function: function.into(),
                 span: SourceSpan::default(),
                 diagnostic: ProjectedDiagnostic {
                     category: LintCategory::HeapAllocation,
@@ -673,17 +620,17 @@ mod tests {
             };
             (entry, vec![diag; sites])
         };
-        let report = |crates: &[(&str, &[(&str, usize)])]| {
+        let report = |schema_version: u32, crates: &[(&str, &[(&str, usize)])]| {
             WorkspaceReport::from_crates(
                 crates
                     .iter()
                     .map(|&(name, functions)| {
                         let (functions, diagnostics): (Vec<_>, Vec<_>) = functions
                             .iter()
-                            .map(|&(key, sites)| function(key, sites))
+                            .map(|&(key, sites)| function(key, sites, schema_version))
                             .unzip();
                         CrateReport {
-                            schema_version: SCHEMA_VERSION,
+                            schema_version,
                             crate_name: name.into(),
                             package: name.into(),
                             target_kind: TargetKind::Lib,
@@ -696,31 +643,40 @@ mod tests {
                     .collect(),
             )
         };
-        let before = report(&[(
-            "demo",
-            &[
-                // Regresses under its `std` spelling.
-                ("<T as core::default::Default>::default", 0),
-                // Keeps its site under its `std` spelling.
-                ("helper::<alloc::string::String>", 1),
-                // Two spellings of `wrap::<std::cell::Cell<u8>>`: neither pairs.
-                ("wrap::<core::cell::Cell<u8>>", 0),
-                ("wrap::<alloc::cell::Cell<u8>>", 0),
-                ("removed", 0),
-            ],
-        )]);
-        let after = report(&[
-            (
+        let before = report(
+            1,
+            &[(
                 "demo",
                 &[
-                    ("<T as std::default::Default>::default", 1),
-                    ("helper::<std::string::String>", 1),
-                    ("wrap::<std::cell::Cell<u8>>", 1),
-                    ("added", 1),
+                    // Regresses under its `std` spelling.
+                    ("<T as core::default::Default>::default", 0),
+                    // Keeps its site under its `std` spelling and without its crate hash.
+                    (
+                        "helper::<alloc::string::String, dep::Thing#0123456789abcdef>",
+                        1,
+                    ),
+                    // Two spellings of `wrap::<std::cell::Cell<u8>>`: neither pairs.
+                    ("wrap::<core::cell::Cell<u8>>", 0),
+                    ("wrap::<alloc::cell::Cell<u8>>", 0),
+                    ("removed", 0),
                 ],
-            ),
-            ("fresh", &[("new_crate", 0)]),
-        ]);
+            )],
+        );
+        let after = report(
+            SCHEMA_VERSION,
+            &[
+                (
+                    "demo",
+                    &[
+                        ("<T as std::default::Default>::default", 1),
+                        ("helper::<std::string::String, dep@dep1::Thing>", 1),
+                        ("wrap::<std::cell::Cell<u8>>", 1),
+                        ("added", 1),
+                    ],
+                ),
+                ("fresh", &[("new_crate", 0)]),
+            ],
+        );
 
         let diff = diff_reports(&before, &after);
         let regressions: Vec<_> = diff
@@ -751,5 +707,18 @@ mod tests {
             "{rendered}"
         );
         assert!(!render_diff(&diff_reports(&after, &after)).contains("unpaired"));
+        // Two reports of schema 2 pair by key alone.
+        let respelled = report(
+            SCHEMA_VERSION,
+            &[("demo", &[("<T as core::default::Default>::default", 0)])],
+        );
+        let diff = diff_reports(&respelled, &after);
+        assert_eq!(
+            (
+                diff.crates[0].unpaired_before,
+                diff.crates[0].unpaired_after
+            ),
+            (1, 4)
+        );
     }
 }

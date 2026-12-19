@@ -466,7 +466,7 @@ pub fn dynamic(s: &dyn a::Store) -> u64 { s.put(1) }
             .iter()
             .filter(|c| c["crate_name"] == krate)
             .flat_map(|c| c[list].as_array().cloned().unwrap_or_default())
-            .find(|f| f["display_name"] == name)
+            .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no `{name}` in the {list} of `{krate}`: {report}"))
     };
     assert_eq!(
@@ -479,7 +479,11 @@ pub fn dynamic(s: &dyn a::Store) -> u64 { s.put(1) }
     );
     let instance = entry("b", "instances", "a::total::<a::Mem>");
     assert_eq!(instance["allocation_free"], true, "{instance}");
-    assert_eq!(instance["generic_def"], "a::total", "{instance}");
+    assert_eq!(
+        instance["generic_item"],
+        entry("a", "functions", "total::<S>")["generic_item"],
+        "{instance}"
+    );
 
     let wit = entry("b", "functions", "wit");
     assert_eq!(
@@ -587,7 +591,7 @@ fn cli_cached_mode_unifies_the_features_of_the_workspace() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|f| f["display_name"] == "uses_x")
+        .find(|f| f["key"] == "uses_x")
         .unwrap_or_else(|| panic!("no `uses_x` in the report of `a`: {report}"));
     assert!(
         uses_x["effects"]["incomplete"] == false && uses_x["primary_witness"][1] == "fdep::only_x",
@@ -716,7 +720,7 @@ pub fn spawn_and_join() {
         }
         let function = functions
             .iter()
-            .find(|f| f["display_name"] == name)
+            .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no `{name}` in the report: {report}"));
         let effects = function.get(effects).unwrap_or(&function["effects"]);
         let may = effects["may"].as_str().unwrap_or_default();

@@ -161,7 +161,7 @@ pub fn stack_pointer() -> *mut u8 {
     ] {
         let entry = app["functions"]
             .as_array()
-            .and_then(|functions| functions.iter().find(|f| f["display_name"] == name))
+            .and_then(|functions| functions.iter().find(|f| f["key"] == name))
             .unwrap_or_else(|| panic!("no `{name}` in {app}"));
         assert_eq!(
             entry["allocation_free"], heap_free,

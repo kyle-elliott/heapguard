@@ -94,7 +94,7 @@ pub fn calls_boxed_dyn_size(source: &dyn Source) -> usize {
         .as_array()
         .unwrap()
         .iter()
-        .find(|f| f["display_name"] == "calls_boxed_dyn_size")
+        .find(|f| f["key"] == "calls_boxed_dyn_size")
         .unwrap_or_else(|| panic!("no `calls_boxed_dyn_size` in {report}"));
     assert_eq!(entry["effects"]["incomplete"], true);
     assert!(
@@ -204,7 +204,7 @@ counts!({});
     let function = |name: &str| {
         functions
             .iter()
-            .find(|f| f["display_name"] == name)
+            .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no `{name}` in {report}"))
     };
 
@@ -460,7 +460,7 @@ pub async fn async_err(ok: bool) -> Result<u32, String> {
             .as_array()
             .unwrap()
             .iter()
-            .find(|f| f["display_name"] == name)
+            .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no `{name}` in {krate}"))
             .clone()
     };

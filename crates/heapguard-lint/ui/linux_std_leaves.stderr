@@ -6,8 +6,8 @@ LL |     GUARD.with(|g| g.0)
    |
    = note: allocation witness:
            linux_tls_destructor()
-             └─ std::thread::LocalKey::<Guard>::with::<{closure@$DIR/linux_std_leaves.rs:41:16: 41:19}, u8>()
-                  └─ std::thread::LocalKey::<Guard>::try_with::<{closure@$DIR/linux_std_leaves.rs:41:16: 41:19}, u8>()
+             └─ std::thread::LocalKey::<Guard>::with::<{closure@linux_tls_destructor::{closure#0}}, u8>()
+                  └─ std::thread::LocalKey::<Guard>::try_with::<{closure@linux_tls_destructor::{closure#0}}, u8>()
                        └─ <{closure@GUARD::{constant#0}::{closure#0}} as std::ops::FnOnce<(std::option::Option<&mut std::option::Option<Guard>>,)>>::call_once()
                             └─ GUARD::{constant#0}::{closure#0}()
                                  └─ std::thread::local_impl::EagerStorage::<Guard>::get()

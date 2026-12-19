@@ -362,8 +362,6 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         {
             return Resolved::omitted(ExtendedEffects::empty());
         }
-        let virt_path = self.names.def_path(callee_def_id);
-
         let name = self.intern(NameSource::Item(callee_def_id));
         let receiver_types = site
             .args
@@ -378,7 +376,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
 
         if let Some(resolved_cha) =
-            self.try_resolve_virtual_cha(site, callee_def_id, callee_args, &virt_path, name)
+            self.try_resolve_virtual_cha(site, callee_def_id, callee_args, name)
         {
             return resolved_cha;
         }
@@ -456,7 +454,6 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             None => {}
         }
         let Callee {
-            def_path,
             name: name_with_args,
             ..
         } = callee;
@@ -476,7 +473,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             return Resolved::unresolved(UnresolvedReason::MissingMir, item_name, ext);
         };
         if let Some(resolved_cha) =
-            self.try_resolve_virtual_cha(site, callee_def_id, callee_args, &def_path, item_name)
+            self.try_resolve_virtual_cha(site, callee_def_id, callee_args, item_name)
         {
             return resolved_cha;
         }
@@ -523,7 +520,6 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         site: &CallSite<'_, 'tcx>,
         callee_def_id: DefId,
         callee_args: GenericArgs<'tcx>,
-        virt_path: &str,
         name: NameId,
     ) -> Option<Resolved<'tcx>> {
         if let Some(cha_targets) =
@@ -544,7 +540,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let cha_entries = index.closes(
             item_id(self.tcx, callee_def_id),
             &trait_method_key,
-            virt_path,
+            &self.item_path(callee_def_id),
         )?;
 
         let (live, visible_crates) = match resolve_visible_cha_targets(

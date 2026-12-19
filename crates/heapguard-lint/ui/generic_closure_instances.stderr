@@ -18,7 +18,7 @@ LL |         self.inner.with(|tasks| f(tasks))
    |
    = note: allocation witness:
            Tasks::<S>::with_inner::<F, R>()
-             └─ Slot::<std::vec::Vec<S>>::with::<R, {closure@$DIR/generic_closure_instances.rs:28:25: 28:32}>()
+             └─ Slot::<std::vec::Vec<S>>::with::<R, {closure@Tasks::<S>::with_inner::<F, R>::{closure#0}}>()
                   └─ Tasks::<S>::with_inner::<F, R>::{closure#0}()
                        └─ <F as std::ops::FnOnce<(&mut std::vec::Vec<S>,)>>::call_once (trait method of a type parameter)
    = note: condition: trait method of a type parameter
@@ -34,9 +34,9 @@ LL | |         })
    |
    = note: allocation witness:
            Tasks::<S>::grow()
-             └─ Tasks::<S>::with_inner::<{closure@$DIR/generic_closure_instances.rs:38:25: 38:32}, usize>()
-                  └─ Slot::<std::vec::Vec<S>>::with::<usize, {closure@$DIR/generic_closure_instances.rs:28:25: 28:32}>()
-                       └─ Tasks::<S>::with_inner::<{closure@$DIR/generic_closure_instances.rs:38:25: 38:32}, usize>::{closure#0}()
+             └─ Tasks::<S>::with_inner::<{closure@Tasks::<S>::grow::{closure#0}}, usize>()
+                  └─ Slot::<std::vec::Vec<S>>::with::<usize, {closure@Tasks::<S>::with_inner::<{closure@Tasks::<S>::grow::{closure#0}}, usize>::{closure#0}}>()
+                       └─ Tasks::<S>::with_inner::<{closure@Tasks::<S>::grow::{closure#0}}, usize>::{closure#0}()
                             └─ Tasks::<S>::grow::{closure#0}()
                                  └─ std::vec::Vec::<S>::reserve()
                                       └─ RawVec::reserve()
@@ -79,9 +79,9 @@ LL |     pub fn grow(&self) -> usize {
    |
    = note: allocation witness:
            Tasks::<S>::grow()
-             └─ Tasks::<S>::with_inner::<{closure@$DIR/generic_closure_instances.rs:38:25: 38:32}, usize>()
-                  └─ Slot::<std::vec::Vec<S>>::with::<usize, {closure@$DIR/generic_closure_instances.rs:28:25: 28:32}>()
-                       └─ Tasks::<S>::with_inner::<{closure@$DIR/generic_closure_instances.rs:38:25: 38:32}, usize>::{closure#0}()
+             └─ Tasks::<S>::with_inner::<{closure@Tasks::<S>::grow::{closure#0}}, usize>()
+                  └─ Slot::<std::vec::Vec<S>>::with::<usize, {closure@Tasks::<S>::with_inner::<{closure@Tasks::<S>::grow::{closure#0}}, usize>::{closure#0}}>()
+                       └─ Tasks::<S>::with_inner::<{closure@Tasks::<S>::grow::{closure#0}}, usize>::{closure#0}()
                             └─ Tasks::<S>::grow::{closure#0}()
                                  └─ std::vec::Vec::<S>::reserve()
                                       └─ RawVec::reserve()

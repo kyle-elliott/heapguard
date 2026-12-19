@@ -283,7 +283,7 @@ fn cli_report_names_std_items_by_their_crate() {
     let function = |name: &str| {
         functions
             .iter()
-            .find(|f| f["display_name"] == name)
+            .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no `{name}` in {report}"))
     };
     for name in ["raw", "zeroed", "arc_slice", "rc_slice"] {
@@ -381,7 +381,7 @@ pub fn count(m: &mut reexp::HashMap<u32, u32>) {
     let function = |name: &str| {
         functions
             .iter()
-            .find(|f| f["display_name"] == name)
+            .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no `{name}` in {report}"))
     };
     for name in ["wake_reexported", "wake_std"] {
@@ -448,7 +448,7 @@ pub(super) fn functions(report: &serde_json::Value) -> &[serde_json::Value] {
 
 /// kyle-elliott/heapguard#38: each function has one entry, with a name of its own. The calls of a
 /// method of an impl that is generic over lifetimes only share the entry of its definition, so
-/// an assertion on it fails once; a call from a generic function (`Crew::<'_, D>::home`) adds no
+/// an assertion on it fails once; a call from a generic function (`Crew::<D>::home`) adds no
 /// entry either. Each instance of a function that takes a closure of a generic function names the
 /// instance whose closure it takes, also of a closure inside the arguments of another closure.
 #[test]
@@ -501,11 +501,11 @@ pub fn both() -> u64 {
     );
     let mut names: Vec<&str> = functions(&report)
         .iter()
-        .map(|f| f["display_name"].as_str().expect("display_name"))
+        .map(|f| f["key"].as_str().expect("key"))
         .collect();
     for name in [
-        "S::<'a>::copy",
-        "Crew::<'a, D>::home",
+        "S::copy",
+        "Crew::<D>::home",
         "names::<&mut {closure@outer::<u8>::{closure#0}}>",
         "each_leaf::<{closure@names::<&mut {closure@outer::<u8>::{closure#0}}>::{closure#0}}>",
         "each_leaf::<{closure@names::<&mut {closure@outer::<u16>::{closure#0}}>::{closure#0}}>",
@@ -572,7 +572,7 @@ pub fn make_unit() -> Box<()> {
     let entry = |name: &str| {
         functions(&report)
             .iter()
-            .find(|f| f["display_name"] == name)
+            .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no `{name}` in {report}"))
     };
     for name in ["fetch::<u32>", "fetch::<u64>"] {
@@ -627,7 +627,7 @@ pub fn a(s: &String) -> String {
     );
     let instance = functions(&report)
         .iter()
-        .find(|f| f["display_name"] == "c::<std::string::String>")
+        .find(|f| f["key"] == "c::<std::string::String>")
         .unwrap_or_else(|| panic!("no `c::<std::string::String>` in {report}"));
     assert!(
         instance["allocation_free"] == false
@@ -723,7 +723,7 @@ pub fn both<T>(x: T, sink: &dyn Sink) -> usize {
     let entry = |name: &str| {
         functions(&report)
             .iter()
-            .find(|f| f["display_name"] == name)
+            .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no `{name}` in {report}"))
     };
     let drop_it = entry("drop_it::<T>");

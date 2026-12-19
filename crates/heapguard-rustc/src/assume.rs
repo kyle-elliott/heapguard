@@ -6,14 +6,16 @@
 //! - `path::to::function` trusts every instance of the function. The path matches the full path
 //!   or a suffix of it that starts after `::`; generic arguments do not take part.
 //! - A callee with generic arguments, such as
-//!   `<std::slice::Iter<'_, u8> as std::iter::Iterator>::collect::<std::vec::Vec<u8>>`, trusts that
-//!   one instance: it matches the name of the instance in witnesses, without whitespace, or a
-//!   suffix of it that starts after `::`.
+//!   `<std::slice::Iter<u8> as std::iter::Iterator>::collect::<std::vec::Vec<u8>>`, trusts that
+//!   one instance: it matches the name of the instance in witnesses, or a suffix of it that starts
+//!   after `::`, both without whitespace; lifetimes in the rule do not take part
+//!   ([`normalize_path_text`]).
 //! - `callee@caller::path` trusts the calls of `callee` that `caller::path` makes itself.
 //! - `callee@file.rs:LINE` trusts the calls of `callee` whose expression spans line `LINE` of a
 //!   file whose path ends with `file.rs`.
 
 use heapguard_models::{normalize_def_path, normalize_def_path_cow, path_ends_with};
+use heapguard_report::normalize_path_text;
 use std::borrow::Cow;
 
 /// The rules of one analysis.
@@ -233,7 +235,7 @@ impl Callee {
     fn parse(text: &str) -> Self {
         let compact = compact(text);
         if compact.contains('<') {
-            Self::Instance(compact)
+            Self::Instance(normalize_path_text(text))
         } else {
             Self::Path(normalize_def_path(&compact))
         }
@@ -290,12 +292,12 @@ mod tests {
     const COLLECT: CalleeNames<'static> = CalleeNames {
         def_path: "core::iter::Iterator::collect",
         cache_key: "core::iter::traits::iterator::Iterator::collect",
-        display: "<std::slice::Iter<'_, u8> as std::iter::Iterator>::collect::<std::vec::Vec<u8>>",
+        display: "<std::slice::Iter<u8> as std::iter::Iterator>::collect::<std::vec::Vec<u8>>",
         link_symbol: None,
     };
 
     const COLLECT_STRING: CalleeNames<'static> = CalleeNames {
-        display: "<std::str::Chars<'_> as std::iter::Iterator>::collect::<std::string::String>",
+        display: "<std::str::Chars as std::iter::Iterator>::collect::<std::string::String>",
         ..COLLECT
     };
 

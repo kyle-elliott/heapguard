@@ -165,7 +165,7 @@ fn main() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|f| f["display_name"] == "run_alloc_codec")
+        .find(|f| f["key"] == "run_alloc_codec")
         .expect("run_alloc_codec summary");
     assert_eq!(
         alloc_fn["effects"]["incomplete"], false,
@@ -429,7 +429,7 @@ impl cw_a::Map for Wide {
             .iter()
             .filter(|c| c["crate_name"] == krate)
             .flat_map(|c| c["functions"].as_array().unwrap())
-            .find(|f| f["display_name"] == name)
+            .find(|f| f["key"] == name)
             .unwrap_or_else(|| panic!("no function `{name}` in the report of `{krate}`"))
             .clone()
     };
