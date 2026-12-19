@@ -11,7 +11,7 @@
 //! poll of a future.
 
 use super::TyPattern::Adt;
-use super::{Model, ModelSpec, ModelTarget, NamePattern, PureCondition, impl_of, item};
+use super::{Model, ModelSpec, ModelTarget, NamePattern, PureCondition, TraitImpls, impl_of, item};
 
 /// Never uses the heap.
 const PURE: Model = Model::Pure(PureCondition::Always);
@@ -26,7 +26,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::any",
             except: &[],
-            trait_impls: false,
+            trait_impls: TraitImpls::Excluded,
         },
         PURE,
     ),
@@ -34,7 +34,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::arch",
             except: &[],
-            trait_impls: false,
+            trait_impls: TraitImpls::Excluded,
         },
         PURE,
     ),
@@ -43,7 +43,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::core_arch",
             except: &[],
-            trait_impls: false,
+            trait_impls: TraitImpls::Excluded,
         },
         PURE,
     ),
@@ -51,7 +51,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::hint",
             except: &[],
-            trait_impls: false,
+            trait_impls: TraitImpls::Excluded,
         },
         PURE,
     ),
@@ -59,7 +59,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::marker",
             except: &[],
-            trait_impls: false,
+            trait_impls: TraitImpls::Excluded,
         },
         PURE,
     ),
@@ -72,7 +72,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
                 "core::mem::ManuallyDrop::drop",
                 "core::mem::MaybeUninit::assume_init_drop",
             ],
-            trait_impls: false,
+            trait_impls: TraitImpls::Excluded,
         },
         PURE,
     ),
@@ -80,7 +80,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::ptr",
             except: &["core::ptr::drop_glue", "core::ptr::hash"],
-            trait_impls: false,
+            trait_impls: TraitImpls::Excluded,
         },
         PURE,
     ),
@@ -89,7 +89,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::core_simd",
             except: &[],
-            trait_impls: false,
+            trait_impls: TraitImpls::Excluded,
         },
         PURE,
     ),
@@ -97,7 +97,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::sync::atomic",
             except: &[],
-            trait_impls: false,
+            trait_impls: TraitImpls::Excluded,
         },
         PURE,
     ),
@@ -135,7 +135,7 @@ pub(super) const CORE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::alloc",
             except: &[],
-            trait_impls: true,
+            trait_impls: TraitImpls::All,
         },
         Model::BodyDecides,
     ),
@@ -170,7 +170,7 @@ pub(super) const PANIC_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::panicking",
             except: &[],
-            trait_impls: true,
+            trait_impls: TraitImpls::All,
         },
         Model::Panic,
     ),
@@ -178,7 +178,7 @@ pub(super) const PANIC_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "alloc::panicking",
             except: &[],
-            trait_impls: true,
+            trait_impls: TraitImpls::All,
         },
         Model::Panic,
     ),
@@ -186,7 +186,7 @@ pub(super) const PANIC_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::panicking",
             except: &[],
-            trait_impls: true,
+            trait_impls: TraitImpls::All,
         },
         Model::Panic,
     ),

@@ -7,7 +7,9 @@
 //! their symbol instead, [`is_pure_c_library_function`](crate::is_pure_c_library_function)).
 
 use super::TyPattern::{Adt, Ref};
-use super::{Model, ModelSpec, ModelTarget, NamePattern, Platform, PureCondition, impl_of, item};
+use super::{
+    Model, ModelSpec, ModelTarget, NamePattern, Platform, PureCondition, TraitImpls, impl_of, item,
+};
 
 /// Never uses the heap.
 const PURE: Model = Model::Pure(PureCondition::Always);
@@ -749,12 +751,14 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
     ModelSpec::new(
         ModelTarget::TypeMethods {
             self_ty: Adt("std::path::Components"),
+            trait_impls: TraitImpls::All,
         },
         PURE,
     ),
     ModelSpec::new(
         ModelTarget::TypeMethods {
             self_ty: Adt("std::path::Display"),
+            trait_impls: TraitImpls::All,
         },
         PURE,
     ),
@@ -762,7 +766,7 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::sys::cmath",
             except: &[],
-            trait_impls: true,
+            trait_impls: TraitImpls::All,
         },
         PURE,
     ),
@@ -770,7 +774,7 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::sys::io::error",
             except: &[],
-            trait_impls: true,
+            trait_impls: TraitImpls::All,
         },
         PURE,
     ),
@@ -778,7 +782,7 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::sys::pal",
             except: &[],
-            trait_impls: true,
+            trait_impls: TraitImpls::All,
         },
         PURE,
     ),
@@ -786,25 +790,28 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::sys::sync",
             except: &[],
-            trait_impls: true,
+            trait_impls: TraitImpls::All,
         },
         PURE,
     ),
     ModelSpec::new(
         ModelTarget::TypeMethods {
             self_ty: Adt("std::time::Instant"),
+            trait_impls: TraitImpls::All,
         },
         PURE,
     ),
     ModelSpec::new(
         ModelTarget::TypeMethods {
             self_ty: Adt("std::time::SystemTime"),
+            trait_impls: TraitImpls::All,
         },
         PURE,
     ),
     ModelSpec::new(
         ModelTarget::TypeMethods {
             self_ty: Adt("std::thread::local_impl::EagerStorage"),
+            trait_impls: TraitImpls::All,
         },
         Model::Pure(PureCondition::FirstArgNoDrop),
     )

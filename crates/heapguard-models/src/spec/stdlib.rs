@@ -691,12 +691,9 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
         Adt("std::io::Stderr"),
         text(T::IoAlloc),
     ),
-    impl_of(
-        "std::io::Write",
-        "write_fmt",
-        Adt("std::io::StdoutLock"),
-        text(T::IoAlloc),
-    ),
+    // The locks of the standard streams and the writers of `sys::stdio::windows` take
+    // `write_fmt` (and the latter `write_all`) from the trait: the walk reads its body, which
+    // writes through the methods below.
     impl_of(
         "std::io::Write",
         "write",
@@ -707,12 +704,6 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
         "std::io::Write",
         "write_all",
         Adt("std::io::StdoutLock"),
-        text(T::IoAlloc),
-    ),
-    impl_of(
-        "std::io::Write",
-        "write_fmt",
-        Adt("std::io::StderrLock"),
         text(T::IoAlloc),
     ),
     impl_of(
@@ -729,13 +720,6 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
     ),
     impl_of(
         "std::io::Write",
-        "write_fmt",
-        Adt("std::sys::stdio::windows::Stdout"),
-        text(T::IoAlloc),
-    )
-    .on(Platform::Windows),
-    impl_of(
-        "std::io::Write",
         "write",
         Adt("std::sys::stdio::windows::Stdout"),
         text(T::IoAlloc),
@@ -743,28 +727,7 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
     .on(Platform::Windows),
     impl_of(
         "std::io::Write",
-        "write_all",
-        Adt("std::sys::stdio::windows::Stdout"),
-        text(T::IoAlloc),
-    )
-    .on(Platform::Windows),
-    impl_of(
-        "std::io::Write",
-        "write_fmt",
-        Adt("std::sys::stdio::windows::Stderr"),
-        text(T::IoAlloc),
-    )
-    .on(Platform::Windows),
-    impl_of(
-        "std::io::Write",
         "write",
-        Adt("std::sys::stdio::windows::Stderr"),
-        text(T::IoAlloc),
-    )
-    .on(Platform::Windows),
-    impl_of(
-        "std::io::Write",
-        "write_all",
         Adt("std::sys::stdio::windows::Stderr"),
         text(T::IoAlloc),
     )

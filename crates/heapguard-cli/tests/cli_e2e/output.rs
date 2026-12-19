@@ -1,8 +1,8 @@
 //! The output of runs: the terminal output of runs that take several `cargo check` passes, where
 //! each crate prints its final diagnostics once, the ones of the report; the source locations that
-//! the report gives, and the names of the items of the standard library, by their crate; the
-//! entries of the report, one for each function and instance, and the failures that the gates print
-//! for them.
+//! the report gives, and the names of the items of the standard library, by their crate, and the
+//! I/O effects of its modules; the entries of the report, one for each function and instance, and
+//! the failures that the gates print for them.
 
 use super::cli_bin;
 use std::fs;
@@ -400,6 +400,49 @@ pub fn count(m: &mut reexp::HashMap<u32, u32>) {
         assert!(
             !entry.to_string().contains("reexp::"),
             "an entry names an item of `std` through `reexp`: {entry}"
+        );
+    }
+}
+
+/// The `IO` of the I/O modules of `std` (`std::fs`) comes from their functions and the impls of
+/// the I/O traits (`Write`, `Seek`), not from their other trait impls: the clone of `Permissions`
+/// does no I/O. The `write_all` that `File` takes from `Write` stays allocation-free.
+#[test]
+fn cli_io_effects_of_std_fs_come_from_its_io_trait_impls() {
+    let (report, stderr) = check_package(
+        "fsio",
+        r"use std::io::{Seek, Write};
+
+pub fn clone_permissions(p: &std::fs::Permissions) -> std::fs::Permissions {
+    p.clone()
+}
+
+pub fn seek_file(f: &mut std::fs::File) -> bool {
+    f.stream_position().is_ok()
+}
+
+pub fn write_file(f: &mut std::fs::File, b: &[u8]) -> bool {
+    f.write_all(b).is_ok()
+}
+",
+        &[],
+    );
+    let functions = functions(&report);
+    for (name, io) in [
+        ("clone_permissions", false),
+        ("seek_file", true),
+        ("write_file", true),
+    ] {
+        let entry = functions
+            .iter()
+            .find(|f| f["key"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {report}\n{stderr}"));
+        let has_io = entry["extended_effects"]
+            .as_str()
+            .is_some_and(|flags| flags.split(" | ").any(|flag| flag == "IO"));
+        assert!(
+            entry["allocation_free"] == true && has_io == io,
+            "`{name}` is allocation-free, with IO {io}: {entry}"
         );
     }
 }

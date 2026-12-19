@@ -72,16 +72,19 @@ Other changes:
 - The models and rules of the standard library describe the items they name, not the printed
   paths of those items: they hold for an item that `std` re-exports from `core` or `alloc` (a
   `#![no_std]` crate's `core::iter::Iterator::collect`, `std::rt::begin_panic`), for a method that a
-  trait provides (`write_fmt` of `StderrLock`, `write_all` of `File`), and for the inherent
-  methods of `dyn Any`. A rule of a leaf module of `core` (`mem`, `ptr`) no longer covers the
+  type takes from its trait (`write_all` and `read_exact` of `File`, which do not allocate), and
+  for the inherent methods of `dyn Any`. A rule of a leaf module of `core` (`mem`, `ptr`) no longer covers the
   trait impls of the module, which run the code of their type arguments (`Debug`, `Hash`), and the
   rules of `core::simd` and `core::arch` cover the items that those modules re-export.
 - The extended effects (`LOCK`, `BLOCKING`, `PANIC`, `IO`, `ATOMIC`) come from the items of the
   standard library and of the `parking_lot` crate: a function of another crate no longer gets them
   because its path contains `parking_lot::`, `::unwrap`, `::panic_` or `::sync::atomic::`; it still
   gets those of the functions that it calls. The items of the standard library get theirs at any
-  spelling (`Mutex::<T>::lock`, `io::stdout`, the `Read` and `Write` impls of `File`), and the
-  address types of `std::net`, which `core` defines, no longer get `IO`.
+  spelling (`Mutex::<T>::lock`, `io::stdout`), and the `IO` of `std::fs`, `std::net`,
+  `std::io::stdio` and `Command` comes from their functions and their impls of `Read`, `Write`,
+  `Seek` and `BufRead` (`File` and `&File`), not from their other trait impls (the `Clone` of
+  `Permissions`, the `Debug` of `File`). The address types of `std::net`, which `core` defines, no
+  longer get `IO`.
 - A rule of `--assume-alloc-free` or `--custom-allocator` that matches no function in any analyzed
   crate prints a warning (``heapguard: warning: --assume-alloc-free `nope::f` matched no function
   in any analyzed crate``), and so does a pattern of `--open-trait` that names no trait method of
