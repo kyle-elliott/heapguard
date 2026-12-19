@@ -29,8 +29,11 @@
   METHOD=EFFECT` state the effect, `alloc-free` or `may-allocate`, of every impl of a trait
   method. A `dyn` call of the method that neither its receiver, the privacy of the trait nor
   `--closed-world` resolves takes that effect instead of `unresolved dynamic dispatch`, so
-  `log_it(logger: &dyn log::Log, ..)` is allocation-free under `log::Log::log = "alloc-free"`. Each
-  impl that the run analyzes is checked against the contract: one that breaks it is a
+  `log_it(logger: &dyn log::Log, ..)` is allocation-free under `log::Log::log = "alloc-free"`. A
+  condition `<L as log::Log>::log` that an instance makes such a call (`emit::<dyn log::Log>`)
+  takes the effect too, also where `--mode cached` settles it from a summary. Each impl that
+  the run analyzes is checked against the contract (`--mode cached` checks every impl of each
+  dependency, `--mode deep` those that the walk reaches): one that breaks it is a
   `heap_contract_violation` (deny) at the method and an entry of `contract_violations` in the
   report; one of the workspace fails `check`, one of a dependency prints a warning. A function
   lists the contracts that its effects rest on (`contracts` in the report,
