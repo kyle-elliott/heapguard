@@ -40,9 +40,9 @@ use heapguard_report::{
 };
 use in_place::InPlaceItems;
 use names::{InstanceKey, Names};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::def_id::{CrateNum, DefId, LocalDefId};
 use rustc_hir::{CoroutineKind, CoroutineSource};
 use rustc_middle::ty::{
     Instance, InstanceKind, List, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
@@ -154,6 +154,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
             .map(|&def_id| UnresolvedTraitMethod {
                 cache_key: canonical_def_key(tcx, def_id),
                 def_path: extractor.names.model_path(def_id),
+                trait_crate: tcx.stable_crate_id(def_id.krate).as_u64(),
             })
             .collect();
         unresolved_virtual_methods.sort();
@@ -200,7 +201,14 @@ struct MirExtractor<'cfg, 'tcx> {
     names: Names<'tcx>,
     models: ModelRegistry,
     assume: AssumeRules,
-    cached_summaries: FxHashMap<&'cfg str, &'cfg CachedFunctionSummary>,
+    /// The summaries of the caches of other crates, by the stable crate id of each crate: a
+    /// summary stands only for a function of its own crate, not for one at the same path in
+    /// another crate of the same name.
+    cached_summaries: FxHashMap<u64, &'cfg FxHashMap<String, CachedFunctionSummary>>,
+    /// The instances of generic functions with a node that no rule describes, with the crate of
+    /// each function, when there are summaries: those whose polymorphic summary is incomplete
+    /// only through its type parameters are [`MirExtractor::polymorphic_body_instances`].
+    generic_instances: Vec<(NodeId, CrateNum)>,
     cha_index: Option<&'cfg WorkspaceChaIndex>,
     max_call_depth: usize,
     include_drops: bool,
@@ -231,23 +239,18 @@ struct MirExtractor<'cfg, 'tcx> {
 
 impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     fn new(tcx: TyCtxt<'tcx>, config: &'cfg ExtractorConfig) -> Self {
-        let total_cached: usize = config
+        let cached_summaries = config
             .external_caches
             .iter()
-            .map(|c| c.summaries.len())
-            .sum();
-        let mut cached_summaries = FxHashMap::with_capacity_and_hasher(total_cached, FxBuildHasher);
-        for cache in &config.external_caches {
-            for (k, v) in &cache.summaries {
-                cached_summaries.insert(k.as_str(), v);
-            }
-        }
+            .map(|cache| (cache.stable_crate_id, &cache.summaries))
+            .collect();
         Self {
             tcx,
             models: ModelRegistry::new(config.custom_allocators.clone()),
             names: Names::new(tcx),
             assume: AssumeRules::new(config.assume_alloc_free.iter().map(String::as_str)),
             cached_summaries,
+            generic_instances: Vec::new(),
             cha_index: config.cha_index.as_ref(),
             max_call_depth: config.max_call_depth,
             include_drops: config.include_drops,
@@ -318,30 +321,39 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     }
 
     /// The monomorphic instances of other crates' generic functions that the walk entered, of
-    /// those whose cached polymorphic summary (under the canonical path of the function) is
-    /// incomplete only through its type parameters.
+    /// those whose cached polymorphic summary (under the canonical path of the function, in the
+    /// cache of its crate) is incomplete only through its type parameters.
     fn polymorphic_body_instances(&self) -> Vec<NodeId> {
-        if self.cached_summaries.is_empty() {
-            return Vec::new();
-        }
-        self.graph
-            .nodes()
+        self.generic_instances
             .iter()
-            .filter(|node| {
+            .filter(|&&(node_id, krate)| {
+                let node = self.graph.node(node_id);
                 !node.is_local
                     && node.has_body
                     && !node.is_model_derived
-                    && node.is_generic
                     && !node.is_polymorphic
                     && self
-                        .cached_summaries
-                        .get(node.cache_key.as_str())
+                        .crate_summaries(krate)
+                        .and_then(|summaries| summaries.get(node.cache_key.as_str()))
                         .is_some_and(|body| {
                             body.incomplete_reason == Some(IncompleteReason::TypeParameter)
                         })
             })
-            .map(|node| node.id)
+            .map(|&(node_id, _)| node_id)
             .collect()
+    }
+
+    /// The summaries of the cache of `krate`, when the run loaded one.
+    fn crate_summaries(
+        &self,
+        krate: CrateNum,
+    ) -> Option<&'cfg FxHashMap<String, CachedFunctionSummary>> {
+        if self.cached_summaries.is_empty() {
+            return None;
+        }
+        self.cached_summaries
+            .get(&self.tcx.stable_crate_id(krate).as_u64())
+            .copied()
     }
 
     /// Gives each local node that the walk registered but never entered unknown effects (`call
@@ -509,6 +521,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         };
         let rule = self.bodyless(&callee, summaries);
         let is_foreign = callee.is_foreign;
+        let generic = rule.is_none() && callee.is_generic() && !self.cached_summaries.is_empty();
         // Never mark 1-CFA specialized clones, the nodes of a caller's facts or the instances of a
         // generic caller as local roots so `CrateReport.functions` counts each local function
         // exactly once.
@@ -517,6 +530,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let node_id = self.insert_callee_node(callee, is_root);
         if !specialized {
             self.instance_nodes.insert((instance, drop_free), node_id);
+        }
+        if generic {
+            self.generic_instances
+                .push((node_id, instance.def_id().krate));
         }
         match rule {
             Some(rule) => self.apply_bodyless(node_id, rule),

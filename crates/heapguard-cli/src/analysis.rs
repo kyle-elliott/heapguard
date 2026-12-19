@@ -196,9 +196,11 @@ fn run_closed_world_rounds(
     let affected_crates: FxHashSet<&str> = caches
         .iter()
         .filter(|c| {
-            c.unresolved_virtual_methods
-                .iter()
-                .any(|m| cha_index.closes(&m.cache_key, &m.def_path).is_some())
+            c.unresolved_virtual_methods.iter().any(|m| {
+                cha_index
+                    .closes(m.trait_crate, &m.cache_key, &m.def_path)
+                    .is_some()
+            })
         })
         .map(|c| c.crate_name.as_str())
         .collect();

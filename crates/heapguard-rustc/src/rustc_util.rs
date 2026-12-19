@@ -3,13 +3,13 @@
 use heapguard_analysis::{FunctionNode, LocalEffectFact};
 use heapguard_models::AbstractSize;
 use heapguard_report::CachedFunctionSummary;
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashMap, FxHasher};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_middle::mir::{self, Body, Operand, Place};
 use rustc_middle::ty::{
-    self, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind, TypeSuperVisitable,
-    TypeVisitable, TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
+    self, AliasTyKind, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind,
+    TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
 };
 use rustc_span::{Symbol, sym};
 use std::fmt::Write;
@@ -152,35 +152,75 @@ pub(crate) fn is_concrete_monomorphic<'tcx, T: TypeVisitable<TyCtxt<'tcx>>>(valu
         && !value.references_error()
 }
 
+/// The crates of the session whose name another crate of the session shares: two versions of one
+/// crate, or a crate that the standard library depends on (`hashbrown`, `libc`) and its release
+/// on crates.io. The compiler prints the items of each by the name of its crate (`foo::make`), so
+/// their paths do not tell them apart (kyle-elliott/heapguard#66). The local crate does not
+/// count: the compiler prints its items without its name.
+#[derive(Debug, Default)]
+pub(crate) struct SharedCrates {
+    /// The stable crate id of each such crate.
+    ids: FxHashMap<CrateNum, u64>,
+    /// The name of each such crate with a trailing `::`, once.
+    prefixes: Vec<String>,
+}
+
+impl SharedCrates {
+    /// The crates of `tcx` whose name another one shares.
+    pub(crate) fn new(tcx: TyCtxt<'_>) -> Self {
+        let mut crates: Vec<(Symbol, CrateNum)> = tcx
+            .crates(())
+            .iter()
+            .map(|&krate| (tcx.crate_name(krate), krate))
+            .collect();
+        crates.sort_unstable();
+        let mut shared = Self::default();
+        for group in crates.chunk_by(|a, b| a.0 == b.0) {
+            if let [(name, _), _, ..] = group {
+                shared.prefixes.push(format!("{name}::"));
+                shared.ids.extend(
+                    group
+                        .iter()
+                        .map(|&(_, krate)| (krate, tcx.stable_crate_id(krate).as_u64())),
+                );
+            }
+        }
+        shared
+    }
+
+    /// Whether `name`, a printed path, may name an item of such a crate.
+    fn may_name(&self, name: &str) -> bool {
+        self.prefixes
+            .iter()
+            .any(|prefix| name.contains(prefix.as_str()))
+    }
+}
+
 /// The hash of the monomorphic `args` of `def_id` that `name`, its printed path, does not tell
-/// apart (kyle-elliott/heapguard#14), if any; `found` receives each closure-like type that the
-/// hash covers, in the order of the path. The compiler prints a local closure, coroutine or
+/// apart (kyle-elliott/heapguard#14), and of the crates of the items of the path whose name
+/// another crate shares ([`SharedCrates`]), if any; `found` receives each closure-like type that
+/// the hash covers, in the order of the path. The compiler prints a local closure, coroutine or
 /// coroutine closure by its span alone, without the generic arguments of its parent, and a
 /// closure that a macro expands by the span in the macro: two instances whose arguments differ
-/// only in such types print alike. No hash for any other path, nor for the path of a polymorphic
+/// only in such types print alike. No hash of closure-like types for the path of a polymorphic
 /// instance: those keep sharing a node, whose calls through type parameters stay unknown, while
-/// each monomorphic instance gets one of its own.
+/// each monomorphic instance gets one of its own. No hash for any other path: the hash leaves the
+/// key of a function that a path tells apart as it is.
 pub(crate) fn unprinted_identity<'tcx>(
     tcx: TyCtxt<'tcx>,
+    shared: &SharedCrates,
     name: &str,
     def_id: DefId,
     args: GenericArgs<'tcx>,
     found: Option<&mut Vec<Ty<'tcx>>>,
 ) -> Option<u64> {
-    // Every closure-like type prints with `@`: most paths need no walk.
-    if !name.contains('@') || args.has_param() {
-        return None;
-    }
+    let mut visitor = UnprintedIdentity::new(tcx, shared, name, args.has_param(), found)?;
+    visitor.visit_def(def_id);
     // The path of a closure shows the arguments of its parent, which determine the others.
     let printed = if tcx.is_closure_like(def_id) {
         &args.as_slice()[..tcx.generics_of(def_id).parent_count]
     } else {
         args.as_slice()
-    };
-    let mut visitor = UnprintedIdentity {
-        tcx,
-        hasher: None,
-        found,
     };
     visitor.visit_args(printed);
     visitor.hash()
@@ -190,11 +230,12 @@ pub(crate) fn unprinted_identity<'tcx>(
 /// with `args`, when it has one.
 pub(crate) fn append_unprinted_identity<'tcx>(
     tcx: TyCtxt<'tcx>,
+    shared: &SharedCrates,
     name: &mut String,
     def_id: DefId,
     args: GenericArgs<'tcx>,
 ) {
-    if let Some(hash) = unprinted_identity(tcx, name, def_id, args, None) {
+    if let Some(hash) = unprinted_identity(tcx, shared, name, def_id, args, None) {
         push_identity_hash(name, hash);
     }
 }
@@ -203,16 +244,12 @@ pub(crate) fn append_unprinted_identity<'tcx>(
 /// not tell it apart; see [`unprinted_identity`].
 pub(crate) fn append_unprinted_ty_identity<'tcx>(
     tcx: TyCtxt<'tcx>,
+    shared: &SharedCrates,
     name: &mut String,
     ty: Ty<'tcx>,
 ) {
-    if !name.contains('@') || ty.has_param() {
+    let Some(mut visitor) = UnprintedIdentity::new(tcx, shared, name, ty.has_param(), None) else {
         return;
-    }
-    let mut visitor = UnprintedIdentity {
-        tcx,
-        hasher: None,
-        found: None,
     };
     ty.visit_with(&mut visitor);
     if let Some(hash) = visitor.hash() {
@@ -228,15 +265,42 @@ pub(crate) fn push_identity_hash(name: &mut String, hash: u64) {
 /// The visitor of [`unprinted_identity`].
 struct UnprintedIdentity<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
-    /// The hash of the types found so far; `None` before the first.
+    /// Hashes the local closure-like types that the path prints alike.
+    closures: bool,
+    /// The crates whose items the path prints alike, when it may name one.
+    shared: Option<&'a SharedCrates>,
+    /// The hash of the types and crates found so far; `None` before the first.
     hasher: Option<FxHasher>,
-    /// Receives each type found, when the caller names them.
+    /// Receives each closure-like type found, when the caller names them.
     found: Option<&'a mut Vec<Ty<'tcx>>>,
 }
 
 impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for UnprintedIdentity<'_, 'tcx> {
     fn visit_ty(&mut self, ty: Ty<'tcx>) {
         match *ty.kind() {
+            TyKind::Adt(adt, _) => {
+                self.visit_def(adt.did());
+                ty.super_visit_with(self);
+            }
+            TyKind::FnDef(did, _) => {
+                self.visit_def(did);
+                ty.super_visit_with(self);
+            }
+            TyKind::Foreign(did) => self.visit_def(did),
+            TyKind::Dynamic(predicates, ..) => {
+                for predicate in predicates {
+                    self.visit_def(predicate.def_id());
+                }
+                ty.super_visit_with(self);
+            }
+            TyKind::Alias(_, alias) => {
+                let (AliasTyKind::Projection { def_id }
+                | AliasTyKind::Inherent { def_id }
+                | AliasTyKind::Opaque { def_id }
+                | AliasTyKind::Free { def_id }) = alias.kind;
+                self.visit_def(def_id);
+                ty.super_visit_with(self);
+            }
             TyKind::Closure(did, args) => {
                 self.visit_closure_like(ty, did, args.as_closure().parent_args());
             }
@@ -255,10 +319,39 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for UnprintedIdentity<'_, 'tcx> {
     }
 }
 
-impl<'tcx> UnprintedIdentity<'_, 'tcx> {
+impl<'a, 'tcx> UnprintedIdentity<'a, 'tcx> {
+    /// The visitor of a path `name` whose arguments hold a type parameter when `has_param`; none
+    /// when the path prints no local closure-like type of a monomorphic instance and names no
+    /// crate of `shared`: most paths need no walk.
+    fn new(
+        tcx: TyCtxt<'tcx>,
+        shared: &'a SharedCrates,
+        name: &str,
+        has_param: bool,
+        found: Option<&'a mut Vec<Ty<'tcx>>>,
+    ) -> Option<Self> {
+        // Every closure-like type prints with `@`.
+        let closures = !has_param && name.contains('@');
+        let shared = shared.may_name(name).then_some(shared);
+        (closures || shared.is_some()).then_some(Self {
+            tcx,
+            closures,
+            shared,
+            hasher: None,
+            found,
+        })
+    }
+
     fn visit_args(&mut self, args: &[ty::GenericArg<'tcx>]) {
         for arg in args {
             arg.visit_with(self);
+        }
+    }
+
+    /// Hashes the stable crate id of the crate of `did` when another crate shares its name.
+    fn visit_def(&mut self, did: DefId) {
+        if let Some(&id) = self.shared.and_then(|shared| shared.ids.get(&did.krate)) {
+            self.hasher.get_or_insert_default().write_u64(id);
         }
     }
 
@@ -271,7 +364,8 @@ impl<'tcx> UnprintedIdentity<'_, 'tcx> {
         did: DefId,
         parent_args: &[ty::GenericArg<'tcx>],
     ) {
-        if !did.is_local() {
+        self.visit_def(did);
+        if !did.is_local() || !self.closures {
             self.visit_args(parent_args);
         } else if self.span_prints_alike(did, parent_args) {
             // The stable hash of the whole type covers the types inside it.

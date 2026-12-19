@@ -59,7 +59,7 @@ impl Callee<'_> {
     }
 
     /// The instance has type or const arguments.
-    fn is_generic(&self) -> bool {
+    pub(super) fn is_generic(&self) -> bool {
         let args = self.instance.args;
         args.types().next().is_some() || args.consts().next().is_some()
     }
@@ -204,8 +204,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         type_ctx
     }
 
-    /// The summary of `summaries` that stands for `callee`: by its cache key, its key or its
-    /// path, or by its key alone for a generic function with MIR.
+    /// The summary of `summaries` in the cache of the crate of `callee` that stands for it: by
+    /// its cache key, its key or its path, or by its key alone for a generic function with MIR.
     fn cached_summary(
         &self,
         callee: &Callee<'tcx>,
@@ -214,20 +214,21 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let Summaries::Instance { specialized } = summaries else {
             return None;
         };
-        let mir_available = self.tcx.is_mir_available(callee.instance.def_id());
+        let def_id = callee.instance.def_id();
+        let cached = self.crate_summaries(def_id.krate)?;
+        let mir_available = self.tcx.is_mir_available(def_id);
         if specialized && mir_available {
             return None;
         }
-        let by_instance = self.cached_summaries.get(callee.key.key.as_str());
+        let by_instance = cached.get(callee.key.key.as_str());
         if mir_available && callee.is_generic() {
             by_instance
         } else {
-            self.cached_summaries
+            cached
                 .get(callee.cache_key.as_str())
                 .or(by_instance)
-                .or_else(|| self.cached_summaries.get(callee.def_path.as_str()))
+                .or_else(|| cached.get(callee.def_path.as_str()))
         }
-        .copied()
     }
 
     /// The node of `callee`, a local root when `is_local`, with the facts of its function.

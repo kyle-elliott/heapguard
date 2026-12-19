@@ -48,6 +48,10 @@ pub struct UnresolvedTraitMethod {
     pub cache_key: String,
     /// The path of the trait method as the models name it, through its visible re-export.
     pub def_path: String,
+    /// The stable crate id of the crate that defines the trait, which tells it from a trait at
+    /// the same path in another crate of the same name.
+    #[serde(default)]
+    pub trait_crate: u64,
 }
 
 /// A single concrete (or blanket) implementation of a trait method exported for workspace CHA.
@@ -130,18 +134,22 @@ impl WorkspaceChaIndex {
     }
 
     /// The impls over which `--closed-world` closes a call of the trait method with the cache key
-    /// `trait_method_cache_key` and the path `trait_def_path`, both for the extractor and for the
-    /// choice of the crates that Pass 2 checks again. `None` if an `--open-trait` pattern keeps the
-    /// trait open, a crate outside the workspace defines it (its impls in other crates are
-    /// unknown), or it has no known impl, an open blanket impl, or more than
-    /// [`MAX_WORKSPACE_CHA_TARGETS`] impls.
+    /// `trait_method_cache_key` and the path `trait_def_path` of a trait of the crate with the
+    /// stable id `trait_crate`, both for the extractor and for the choice of the crates that Pass
+    /// 2 checks again. `None` if an `--open-trait` pattern keeps the trait open, a crate outside
+    /// the workspace defines it (its impls in other crates are unknown), an impl under its key
+    /// implements the trait of another crate of the same name, or it has no known impl, an open
+    /// blanket impl, or more than [`MAX_WORKSPACE_CHA_TARGETS`] impls.
     #[must_use]
     pub fn closes(
         &self,
+        trait_crate: u64,
         trait_method_cache_key: &str,
         trait_def_path: &str,
     ) -> Option<&[TraitImplSummary]> {
-        if self.is_trait_open(trait_method_cache_key, trait_def_path) {
+        if !self.workspace_crates.contains(&trait_crate)
+            || self.is_trait_open(trait_method_cache_key, trait_def_path)
+        {
             return None;
         }
         let entries = self.trait_impls.get(trait_method_cache_key)?;
@@ -149,7 +157,7 @@ impl WorkspaceChaIndex {
             || entries.len() > MAX_WORKSPACE_CHA_TARGETS
             || entries
                 .iter()
-                .any(|e| e.is_open_blanket || !self.workspace_crates.contains(&e.trait_crate))
+                .any(|e| e.is_open_blanket || e.trait_crate != trait_crate)
         {
             return None;
         }

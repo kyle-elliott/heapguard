@@ -256,10 +256,12 @@ decode_instruction()
     #[test]
     fn workspace_cha_index_merge_open_and_blanket_guards() {
         // The stable crate ids: `core_lib` defines the traits and `plat_a` implements them, both in
-        // the workspace; `ext_lib` is a dependency outside it.
+        // the workspace; `ext_lib` is a dependency outside it, and so is another version of
+        // `core_lib`, whose traits have the same paths.
         const CORE_LIB: u64 = 1;
         const PLAT_A: u64 = 2;
         const EXT_LIB: u64 = 3;
+        const OTHER_CORE_LIB: u64 = 4;
         let core_lib = CrateSummaryCache {
             schema_version: 1,
             crate_name: "core_lib".into(),
@@ -334,30 +336,52 @@ decode_instruction()
 
         let idx = WorkspaceChaIndex::merge_from_caches(&[core_lib.clone(), c1.clone()], vec![]);
         assert_eq!(
-            idx.closes("core_lib::Codec::encode", "core_lib::Codec::encode")
-                .map(<[TraitImplSummary]>::len),
+            idx.closes(
+                CORE_LIB,
+                "core_lib::Codec::encode",
+                "core_lib::Codec::encode"
+            )
+            .map(<[TraitImplSummary]>::len),
             Some(1)
+        );
+        // The trait at the same path of the other `core_lib` is not the workspace's: its impls
+        // are unknown.
+        assert!(
+            idx.closes(
+                OTHER_CORE_LIB,
+                "core_lib::Codec::encode",
+                "core_lib::Codec::encode"
+            )
+            .is_none()
         );
         // Non-delegating blanket impl must conservatively decline lookup
         assert!(
-            idx.closes("core_lib::BlanketTrait::run", "core_lib::BlanketTrait::run")
-                .is_none()
+            idx.closes(
+                CORE_LIB,
+                "core_lib::BlanketTrait::run",
+                "core_lib::BlanketTrait::run"
+            )
+            .is_none()
         );
         // A trait of a crate outside the workspace stays open: its impls elsewhere are unknown.
         assert!(
-            idx.closes("ext_lib::Sink::put", "ext_lib::Sink::put")
+            idx.closes(EXT_LIB, "ext_lib::Sink::put", "ext_lib::Sink::put")
                 .is_none()
         );
         // A trait method with more impls than the bound stays open.
         assert!(
-            idx.closes("core_lib::Wide::run", "core_lib::Wide::run")
+            idx.closes(CORE_LIB, "core_lib::Wide::run", "core_lib::Wide::run")
                 .is_none()
         );
         // Without the cache of its defining crate, a workspace trait counts as one of another crate.
         let idx_partial = WorkspaceChaIndex::merge_from_caches(&[c1.clone()], vec![]);
         assert!(
             idx_partial
-                .closes("core_lib::Codec::encode", "core_lib::Codec::encode")
+                .closes(
+                    CORE_LIB,
+                    "core_lib::Codec::encode",
+                    "core_lib::Codec::encode"
+                )
                 .is_none()
         );
 
@@ -370,6 +394,7 @@ decode_instruction()
         assert!(
             idx_open_path
                 .closes(
+                    CORE_LIB,
                     "core_lib::Codec::encode",
                     "core_lib::prelude::Codec::encode"
                 )
@@ -381,7 +406,11 @@ decode_instruction()
             WorkspaceChaIndex::merge_from_caches(&[core_lib, c1], vec!["core_lib::Codec".into()]);
         assert!(
             idx_open
-                .closes("core_lib::Codec::encode", "core_lib::Codec::encode")
+                .closes(
+                    CORE_LIB,
+                    "core_lib::Codec::encode",
+                    "core_lib::Codec::encode"
+                )
                 .is_none()
         );
         assert!(!idx_open.is_trait_open(

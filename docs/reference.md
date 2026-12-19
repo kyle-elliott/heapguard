@@ -149,16 +149,18 @@ cargo heapguard check --assume-alloc-free 'collect@src/decode.rs:212'
 
 A rule after `@` trusts only those calls of the callee: the callee keeps its effects everywhere
 else. A rule without `@` also replaces the effects of the function itself, so `inspect` of a
-trusted function shows none; analyze with a configuration without the rule to see them.
+trusted function shows none; analyze with a configuration without the rule to see them. A path
+names the function in every crate of that name, such as each version of a dependency.
 
 ### Closed world
 
 `--closed-world` (`closed_world = true`) resolves a `dyn` call of a trait that a workspace member
 defines through the implementations of that trait in the workspace; the traits of dependencies stay
-open, as crates outside the workspace may implement them. `--open-trait` (`open_traits`) keeps
-traits open: its path matches whole `::` segments anywhere in the path of a trait method, so
-`Codec` keeps every method of `codec::Codec` and of `plugin::Codec` open but none of `Codecs`, and
-`Codec::encode` keeps only that method open.
+open, as crates outside the workspace may implement them, also a trait of another version of a
+workspace member, which has the same path. `--open-trait` (`open_traits`) keeps traits open: its
+path matches whole `::` segments anywhere in the path of a trait method, so `Codec` keeps every
+method of `codec::Codec` and of `plugin::Codec` open but none of `Codecs`, and `Codec::encode`
+keeps only that method open.
 
 ```bash
 cargo heapguard check --closed-world --workspace
@@ -334,7 +336,12 @@ summarizes each function bottom-up over the strongly connected components of tha
   `--assume-alloc-free` (`'sysconf@src/pool.rs:42'` for a `sysconf(_SC_PAGESIZE)`).
 - **Cross-crate summary caching**: per-crate summaries, keyed by the compiler-canonical `DefPath`
   (the same across `pub use` re-exports), let `--mode cached` resolve calls into other workspace
-  crates without `-Zalways-encode-mir`.
+  crates without `-Zalways-encode-mir`. The summary of a crate stands only for its own functions,
+  not for those of another crate of the same name.
+- **Crates that share a name**: two versions of one crate (`syn` 1 and 2), or a crate of
+  crates.io and the one of the same name that the standard library uses (`hashbrown`), print their
+  items by the same paths (`foo::make`). Each function keeps its own effects, and witnesses name it
+  by that path.
 - **Diagnostics at the source**: macro calls like `format!()` and `vec![]` give one diagnostic at
   the macro invocation, and `#[derive(...)]` implementations are left out unless
   `--include-derives` asks for them. Panic and unwind cleanup paths are left out unless
