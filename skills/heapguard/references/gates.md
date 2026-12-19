@@ -14,7 +14,7 @@ only when the user asks.
 | `/// @heapguard:alloc_free` or `#[doc(alias = "heapguard::alloc_free")]` on a function | That function, on every `check` |
 | `--deny-alloc` / `deny_alloc = true` | Any allocation or unknown diagnostic of the analyzed crates |
 | `--contract <method>=alloc-free` / `[contracts]` | Every impl of the trait method in the workspace (the `dyn` calls of the method assume it) |
-| `--deny-foreign-alloc` / `deny_foreign_alloc = true` | With the assertions above, in-source markers included, also an allocation from a foreign allocator (`FOREIGN_ALLOC`: Python's), which they pass otherwise; the failure shows the path to the allocator |
+| `--deny-foreign-alloc` / `deny_foreign_alloc = true` | With the assertions above, in-source markers and `alloc-free` contracts included, also an allocation from a foreign allocator (`FOREIGN_ALLOC`: Python's), which they pass otherwise; the failure shows the path to the allocator |
 
 ## Names
 

@@ -57,21 +57,22 @@
   turns `## Unreleased` into the section of the release (#93).
 - The C library functions that HeapGuard knows are reviewed data files of the repository, one per
   library, each entry citing the source it was checked against, and now cover zstd, Python's C API
-  as `pyo3-ffi` declares it, OpenSSL and AWS-LC besides the C library of Linux, `blake3` and
-  `psm`: a call of `ZSTD_compressBound` is complete and allocation-free instead of unknown at
+  as `pyo3-ffi` declares it, OpenSSL and AWS-LC besides the C library of Linux, `blake3` and `psm`:
+  a call of `ZSTD_compressBound` is complete and allocation-free instead of unknown at
   `FFI boundary`, one of `ZSTD_createCCtx` a conditional allocation through `malloc` (C `malloc`
-  counts as the heap), one of `ZSTD_freeCCtx` a deallocation. AWS-LC matches by the symbols with
-  a prefix of its version that `aws-lc-sys` links (`aws_lc_0_48_0_AES_ecb_encrypt`). A function
-  that allocates from Python's allocator (`PyTuple_New`, `PyLong_FromLong`) is complete and
-  allocates nothing from the heap, and carries the new extended effect `FOREIGN_ALLOC`
-  (`Foreign alloc` on the effect card); allocation-free assertions pass on it, and fail on it with
-  `--deny-foreign-alloc` (`deny_foreign_alloc` in `heapguard.toml`), the in-source markers in the
-  lint too, showing the path to the allocator as an allocation witness does
-  (`extended_witnesses` in the JSON report, carried through the summary caches). This holds for Python 3.12 and
-  later, where `pyo3-ffi` declares `PyErr_GetRaisedException`; before 3.12 an allocation may run
-  the finalizers of the garbage collector, and the call stays unknown. An entry of the data can
-  require such a symbol of the declaring crate (`requires-declared`). `cargo heapguard doctor`
-  checks the data against the specs and the crates that bind the libraries (#92).
+  counts as the heap), one of `ZSTD_freeCCtx` a deallocation. AWS-LC matches by the symbols with a
+  prefix of its version that `aws-lc-sys` links (`aws_lc_0_48_0_AES_ecb_encrypt`). A function that
+  allocates from Python's allocator (`PyTuple_New`, `PyLong_FromLong`) is complete and allocates
+  nothing from the heap, and carries the new extended effect `FOREIGN_ALLOC` (`Foreign alloc` on the
+  effect card); allocation-free assertions pass on it, and fail on it with `--deny-foreign-alloc`
+  (`deny_foreign_alloc` in `heapguard.toml`), the in-source markers in the lint and the `alloc-free`
+  trait contracts too, showing the path to the allocator as an allocation witness does
+  (`extended_witnesses` in the JSON report, carried through the summary caches). This holds for
+  Python 3.12 and later, where `pyo3-ffi` declares `PyErr_GetRaisedException`; before 3.12 an
+  allocation may run the finalizers of the garbage collector, and the call stays unknown. An entry
+  of the data can require such a symbol of the declaring crate (`requires-declared`).
+  `cargo heapguard doctor` checks the data against the specs and the crates that bind the libraries
+  (#92).
 
 ## 0.3.0 (2026-12-19)
 

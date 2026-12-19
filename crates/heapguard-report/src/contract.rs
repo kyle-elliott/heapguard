@@ -1,16 +1,19 @@
 //! The impls of trait methods with a contract (`[contracts]` of `heapguard.toml`, `--contract`)
 //! that break it, as the reports and the summaries record them.
 
+use crate::config::DiagnosticFilter;
 use crate::diagnostic::write_witness_tree_lines;
 use crate::report::{FunctionEffects, WorkspaceReport, witness_entries};
-use heapguard_analysis::{Contract, FunctionNode, NameRenderer, WitnessStore};
+use heapguard_analysis::{Contract, ContractEffect, FunctionNode, NameRenderer, WitnessStore};
+use heapguard_models::ExtendedEffects;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
 /// An impl method of a trait method with a contract that breaks the contract: under
 /// `alloc-free`, it may allocate or reallocate, or has an unknown effect (under its conditions,
-/// for a generic one).
+/// for a generic one), or allocates from a foreign allocator, which only `--deny-foreign-alloc`
+/// counts ([`Self::is_kept_by`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractViolation {
     /// The contract.
@@ -25,6 +28,10 @@ pub struct ContractViolation {
     pub location: Option<String>,
     /// The method breaks the contract through an unknown effect, not through a known allocation.
     pub unknown: bool,
+    /// The method breaks the contract only by an allocation of a foreign allocator (the
+    /// `FOREIGN_ALLOC` effect), which `--deny-foreign-alloc` denies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign_alloc: bool,
     /// The frames from the method to the allocation or the unknown call.
     pub witness: Vec<String>,
     /// The source location of each frame of `witness` (see
@@ -47,12 +54,26 @@ impl ContractViolation {
         names: &NameRenderer<'_>,
         crate_name: &str,
     ) -> Option<Self> {
-        if contract.effect.holds_for(function.effects) {
-            return None;
-        }
+        // A method that keeps the contract on the heap breaks it by an allocation of a foreign
+        // allocator, when the filter of the run denies it.
+        let foreign = if contract.effect.holds_for(function.effects) {
+            if contract.effect != ContractEffect::AllocFree {
+                return None;
+            }
+            Some(
+                function
+                    .extended_sites
+                    .iter()
+                    .find(|site| site.effect == ExtendedEffects::FOREIGN_ALLOC)?,
+            )
+        } else {
+            None
+        };
         // The known allocation first, else the unknown.
         let allocates = function.effects.may.allocates_or_reallocates();
-        let witness = if allocates {
+        let witness = if let Some(site) = foreign {
+            Some(site.witness)
+        } else if allocates {
             function.primary_site.map(|site| site.witness)
         } else {
             function.unknown_site.map(|unknown| unknown.witness)
@@ -66,11 +87,24 @@ impl ContractViolation {
             crate_name: crate_name.to_owned(),
             location: (!node.span.is_dummy())
                 .then(|| format!("{}:{}:{}", node.span.file, node.span.line, node.span.col)),
-            unknown: !allocates,
+            unknown: foreign.is_none() && !allocates,
+            foreign_alloc: foreign.is_some(),
             witness,
             witness_locations,
-            cold: contract.effect.holds_for(function.hot_effects),
+            cold: foreign.map_or_else(
+                || contract.effect.holds_for(function.hot_effects),
+                |site| site.cold,
+            ),
         })
+    }
+
+    /// Whether the run reports the violation under `filter`: not a cold one under
+    /// `--ignore-cold`, and one by an allocation of a foreign allocator only under
+    /// `--deny-foreign-alloc`.
+    #[must_use]
+    pub const fn is_kept_by(&self, filter: DiagnosticFilter) -> bool {
+        !(filter.ignore_cold && self.cold)
+            && (!self.foreign_alloc || filter.denies(ExtendedEffects::FOREIGN_ALLOC))
     }
 
     /// The line of the violation in the terminal: the method, the contract, and how the method
@@ -83,6 +117,8 @@ impl ContractViolation {
         }
         let reason = if self.unknown {
             "has an unknown effect"
+        } else if self.foreign_alloc {
+            "allocates from a foreign allocator"
         } else {
             "may allocate"
         };
