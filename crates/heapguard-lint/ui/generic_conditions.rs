@@ -67,6 +67,16 @@ fn drop_pair<T, U>(pair: (T, U)) {
 }
 
 /// @heapguard:alloc_free
+/// The drop of a slice of `T` is the drop of each element: the condition is `drop(T)`, as for the
+/// drop of a `Vec<T>`, and its `Noisy` instance fails.
+fn drop_slice<T>(items: &mut [std::mem::ManuallyDrop<T>]) {
+    let items = std::ptr::from_mut(items) as *mut [T];
+    // SAFETY: `ManuallyDrop<T>` has the layout of `T`, and the caller never uses the dropped
+    // elements again.
+    unsafe { std::ptr::drop_in_place(items) };
+}
+
+/// @heapguard:alloc_free
 /// A `dyn` call stays unknown, not a condition.
 fn call_dyn<T>(x: T, f: &dyn Fn(T) -> u32) -> u32 {
     f(x)
@@ -129,6 +139,7 @@ fn main() {
     let _ = sum_all(&[1u32, 2]);
     extend_all(&mut Vec::new(), &[1u8]);
     drop_pair((1u8, Noisy));
+    drop_slice(&mut [std::mem::ManuallyDrop::new(Noisy)]);
     let _ = call_dyn(1u8, &|x| u32::from(x));
     let _ = call_pointer(2, double);
     let _ = nest(&1u8, 3);
