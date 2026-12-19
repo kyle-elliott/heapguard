@@ -268,11 +268,15 @@ it the crates pair by crate name and `is_bin`. It pairs the functions of two pai
 `key`, which depends only on the code: a function keeps its key under another version of HeapGuard
 and another `-C metadata`. Produce both reports with one version of HeapGuard all the same, or the
 diff mixes changes of the analysis into changes of the code. A report of HeapGuard 0.1
-(`schema_version` 1) spells keys otherwise: against it, the functions that no key pairs then pair
-by their keys read without crate hashes (`#0123456789abcdef`), lifetimes and the default
-allocator, with `<impl ..>` paths as methods of their self types and each path that starts with
-`core::` or `alloc::` as starting with `std::`, where that pairs one key of each report; a closure
-that 0.1 names by its span never pairs. The functions that still have no partner, such as a
+(`schema_version` 1) spells keys otherwise. Against it, the functions that no key pairs then pair
+by their keys read without crate hashes (`#0123456789abcdef`), lifetimes, the default allocator,
+the parentheses around `dyn` types and the `::` before generic arguments, with `<impl ..>` paths as
+methods of their self types, the body of an async function as its coroutine and each path that
+starts with `core::` or `alloc::` as starting with `std::`. The functions still left then pair by
+their keys read with each path inside brackets by its last segment, as 0.1 names the items of
+other crates through the re-exports that the crate sees (`serde::Serialize` for
+`serde_core::Serialize`). Either pass pairs two keys only where they are the only keys of their
+reports that read alike; a closure that 0.1 names by its span never pairs. The functions that still have no partner, such as a
 renamed, removed or added function or those of a crate that only one report holds, are counted in
 `unpaired_before` and `unpaired_after` of the crate and of the totals, and the table shows them
 under the crate as `unpaired functions` when there are any: their changes are not listed.

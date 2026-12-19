@@ -29,8 +29,10 @@ written as the new names read.
   rule of the user in the crate.
 - `diff` pairs the functions of two reports of schema 2 by key. Against a report of HeapGuard 0.1
   it pairs the functions whose keys both versions spell alike once crate hashes, lifetimes, the
-  default allocator, `<impl ..>` paths and the `core::`/`alloc::` spellings are set aside, one
-  with one, and counts the others as unpaired.
+  default allocator, `<impl ..>` paths, async function bodies, parentheses around `dyn` and the
+  `core::`/`alloc::` spellings are set aside, then those that are alike with each path inside
+  brackets read by its last segment (0.1 names items through re-exports, `serde::Serialize` for
+  `serde_core::Serialize`), one with one, and counts the others as unpaired.
 - `--assume-alloc-free`, `--custom-allocator` and `--open-trait` match the canonical paths of the
   functions and trait methods, as witnesses print them, instead of their printed definition paths:
   a rule names a function by the end of its canonical path (`Iterator::collect`), also by its
