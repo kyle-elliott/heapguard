@@ -84,7 +84,9 @@ The foreign functions that HeapGuard knows are data: one file per library in
 build script of `heapguard-models` turns into tables; adding a library needs no code. A file names
 the library (`name`), the crates that bind it (`crates`, as the compiler names them: `zstd_sys`),
 the targets where its symbols name its functions (`targets`: `any`, or `glibc-or-musl` for the C
-library of Linux), the prefix of its symbol versions if it has them (`symbol-versions`), and the
+library of Linux), the prefix of its symbol versions if it has them (`symbol-versions`), the prefix
+that its symbols carry around its version if they do (`symbol-prefix = "aws_lc_{version}_"`, where
+`{version}` stands for groups of digits that `_` joins), and the
 source it was reviewed against (`source`). Each `[[functions]]` entry lists `symbols` (as a
 declaration links to them) and an `effect`:
 

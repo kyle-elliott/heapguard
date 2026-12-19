@@ -617,15 +617,18 @@ summarizes each function bottom-up over the strongly connected components of tha
     memory of the operating system, not of the heap), and the functions that compute on the
     caller's memory or read the state of the thread (`pthread_self`, `__errno_location`,
     `sigemptyset`, `memchr`, `strlen`, ...). A signal that `raise` or `kill` sends runs its
-    handler outside the analysis, as a signal at any other point does.
+    handler outside the analysis, as a signal at any other point does. AWS-LC's AES and ChaCha20
+    primitives, `CRYPTO_memcmp`, `OPENSSL_cleanse` and getters (`EC_GROUP_get_curve_name`,
+    `EVP_PKEY_up_ref`), which `aws-lc-sys` links by symbols with a prefix of its version
+    (`aws_lc_0_48_0_AES_ecb_encrypt`): an entry matches it at any version.
   - `allocates`: may allocate from the heap, through `malloc` of the C library or the allocator
     that the caller gave the library (`ZSTD_customMem`, `CRYPTO_set_mem_functions`), and may free
     what it allocated before: a conditional allocation whose witness ends in `malloc()`
     (`ZSTD_createCCtx`, `ZSTD_decompressStream`, `ZSTD_compress`, `BN_new`). The heap of a C
     library is the heap that HeapGuard reports on: `malloc` is the allocator of Rust's `System`,
     and `libc::malloc` is an allocator terminal too.
-  - `frees`: may free to the heap (`ZSTD_freeCCtx`, `ZSTD_CCtx_reset`, `CRYPTO_free`): a
-    deallocation, whose witness ends in `free()`.
+  - `frees`: may free to the heap (`ZSTD_freeCCtx`, `ZSTD_CCtx_reset`, `CRYPTO_free`, AWS-LC's
+    `OPENSSL_free`): a deallocation, whose witness ends in `free()`.
   - `foreign-allocator`: allocates from an allocator that manages memory of its own and is not the
     heap, Python's (`PyObject_Malloc`, `PyMem_Malloc`): `PyTuple_New`, `PyDict_New`,
     `PyLong_FromLong`, `PyBytes_FromStringAndSize`, `PyList_Append`, and the functions that
@@ -647,7 +650,9 @@ summarizes each function bottom-up over the strongly connected components of tha
 
   A function matches by the symbol that its declaration links to, its `#[link_name]` or else its
   name, whichever crate declares it and with any ABI but Rust's: `libc`, or `errno`, which declares
-  `__errno_location` as `errno_location`, or a crate's own `extern "C"` block. A symbol of a
+  `__errno_location` as `errno_location`, or a crate's own `extern "C"` block. A link name that
+  starts with `\u{1}` is the symbol of the linker as it is, as `bindgen` writes it for AWS-LC; on
+  Apple and 32-bit Windows it has the leading `_` of the C symbols of the target. A symbol of a
   version of glibc (`cfgetispeed@GLIBC_2.2.5`, as `libc` links it) matches as the function. A
   declaration that links a known name to another symbol (`#[link_name = "my_read"] fn read`), or
   that has the Rust ABI (`extern "Rust"`), stays unknown, and so does a `libc` function on a 32-bit
@@ -666,9 +671,10 @@ summarizes each function bottom-up over the strongly connected components of tha
   (`ZSTD_compressStream2`, `ZSTD_endStream`: it calls the sequence producer that the caller may
   register); in Python's C API `Py_DecRef` (the deallocator of the type, which a class of `pyo3`
   implements in Rust), `PyGILState_Ensure`, `PyGILState_Release`, `PyEval_RestoreThread` and the
-  calls of Python code (`PyObject_Call`, `PyObject_GetAttr`, `PyLong_AsLong`); and the functions of
-  `aws-lc-sys`, which links them by symbols with a prefix of its version. These calls keep the
-  `FFI` extended effect. Trust a call whose arguments rule out the heap with
+  calls of Python code (`PyObject_Call`, `PyObject_GetAttr`, `PyLong_AsLong`); and in AWS-LC every
+  function with an error path, which allocates the error state of the thread, or a call through a
+  table of methods (`EVP_PKEY_bits`, `RAND_bytes`, `HKDF_expand`). These calls keep the `FFI`
+  extended effect. Trust a call whose arguments rule out the heap with
   `--assume-alloc-free` (`'sysconf@src/pool.rs:42'` for a `sysconf(_SC_PAGESIZE)`).
   `cargo heapguard doctor` checks the data on its toolchain: no spec of HeapGuard contradicts it,
   and the data of a library whose crate the toolchain loads (`libc`) matches a declaration of that

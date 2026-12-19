@@ -56,6 +56,36 @@ pub struct CLibrary {
     /// (`cfgetispeed@GLIBC_2.2.5`) names the function, a symbol at a version of another library
     /// (`read@MYLIB_1`) another function.
     pub symbol_versions: Option<&'static str>,
+    /// The prefix that its symbols carry before the names of its functions, with the version of
+    /// the library in it (`aws_lc_0_48_0_` of `aws_lc_0_48_0_AES_ecb_encrypt`).
+    pub symbol_prefix: Option<CSymbolPrefix>,
+}
+
+/// The prefix of the symbols of a library with its version in it ([`CLibrary::symbol_prefix`]):
+/// `head`, the version (groups of digits that `_` joins, `0_48_0`), then `tail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CSymbolPrefix {
+    /// The text before the version (`aws_lc_`).
+    pub head: &'static str,
+    /// The text after the version (`_`).
+    pub tail: &'static str,
+}
+
+impl CSymbolPrefix {
+    /// The name of the function that `symbol` links to without the prefix, when it has one.
+    fn strip(self, symbol: &str) -> Option<&str> {
+        let rest = symbol.strip_prefix(self.head)?;
+        // Each group of digits of the version and the `_` after it.
+        let mut end = 0;
+        for group in rest.split('_') {
+            if group.is_empty() || !group.bytes().all(|byte| byte.is_ascii_digit()) {
+                break;
+            }
+            end += group.len() + 1;
+        }
+        let name = rest[end.checked_sub(1)?..].strip_prefix(self.tail)?;
+        (!name.is_empty()).then_some(name)
+    }
 }
 
 impl CLibrary {
@@ -134,19 +164,27 @@ include!(concat!(env!("OUT_DIR"), "/c_libraries.rs"));
 /// `read` of `libc` and of any other crate, `__errno_location` that `errno` declares as
 /// `errno_location`. A symbol at a version of the library (`cfgetispeed@GLIBC_2.2.5`, which `libc`
 /// links on Linux with glibc) names the function at that version, which the data holds for as for
-/// any other; a version of another library (`read@MYLIB_1`) names another function.
+/// any other; a version of another library (`read@MYLIB_1`) names another function. A symbol with
+/// the versioned prefix of a library ([`CLibrary::symbol_prefix`]) names the function of that
+/// library, at any version; the same name without it a function of another library.
 #[must_use]
 pub fn c_library_function(symbol: &str, libc: TargetLibc) -> Option<&'static CFunction> {
     let (name, version) = match symbol.split_once('@') {
         Some((name, version)) => (name, Some(version.trim_start_matches('@'))),
         None => (symbol, None),
     };
+    let (prefix, name) = LIBRARIES
+        .iter()
+        .filter_map(|library| library.symbol_prefix)
+        .find_map(|prefix| Some((Some(prefix), prefix.strip(name)?)))
+        .unwrap_or((None, name));
     let start = FUNCTIONS.partition_point(|function| function.symbol < name);
     FUNCTIONS[start..]
         .iter()
         .take_while(|function| function.symbol == name)
         .find(|function| {
-            function.library.holds_on(libc)
+            function.library.symbol_prefix == prefix
+                && function.library.holds_on(libc)
                 && version.is_none_or(|version| {
                     function
                         .library
@@ -237,6 +275,36 @@ mod tests {
             ("python reference", "Py_IncRef", linux, free),
             ("python deallocator", "Py_DecRef", linux, None),
             ("stack pointer", "rust_psm_stack_pointer", other, free),
+            (
+                "aws-lc at a version",
+                "aws_lc_0_48_0_AES_ecb_encrypt",
+                other,
+                free,
+            ),
+            (
+                "aws-lc at another version",
+                "aws_lc_1_2_AES_ecb_encrypt",
+                linux,
+                free,
+            ),
+            (
+                "aws-lc name without its prefix",
+                "AES_ecb_encrypt",
+                linux,
+                None,
+            ),
+            (
+                "aws-lc prefix without a version",
+                "aws_lc_AES_ecb_encrypt",
+                linux,
+                None,
+            ),
+            (
+                "aws-lc release",
+                "aws_lc_0_48_0_OPENSSL_free",
+                linux,
+                Some(CEffect::Frees),
+            ),
         ] {
             assert_eq!(
                 c_library_function(symbol, libc).map(|function| function.effect),
