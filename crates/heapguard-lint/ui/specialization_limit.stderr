@@ -1,0 +1,39 @@
+warning: Unknown · unresolved function pointer
+  --> $DIR/specialization_limit.rs:7:5
+   |
+LL |     f(x)
+   |     ^^^^
+   |
+   = note: allocation witness:
+           apply()
+             └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/specialization_limit.rs:23:5
+   |
+LL |     apply(triple, 1)
+   |     ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           second()
+             └─ apply()
+                  └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/specialization_limit.rs:27:23
+   |
+LL |     let _ = first() + second();
+   |                       ^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ second()
+                  └─ apply()
+                       └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: 3 warnings emitted
+

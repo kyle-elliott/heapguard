@@ -170,6 +170,13 @@
   through the impls of that crate, as `--mode cached` does in the analysis of the dependency.
   HeapGuard 0.3.0 took the declared `pub` of the supertrait for an open trait (11 functions of
   `regex-automata` were unknown through `aho-corasick`'s `Automaton`).
+- `--max-specializations` (`max_specializations` in `heapguard.toml` and `dylint.toml`,
+  `HEAPGUARD_MAX_SPECIALIZATIONS`) bounds the specializations of one function for the function
+  pointers and `dyn` types that its callers pass; a call past it walks the function without them.
+  It was a fixed 32, and is 64 by default: `syn` calls its private `peek_impl` with the `peek` of
+  more than 32 token types, so 250 of its functions were `unresolved function pointer` in
+  `--mode deep` (258 to 8) and as many in `--mode cached`, for 0.2% more instructions on 24
+  crates. Another value summarizes the dependencies again.
 
 ## 0.3.0 (2026-12-19)
 

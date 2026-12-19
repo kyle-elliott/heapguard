@@ -614,7 +614,10 @@ summarizes each function bottom-up over the strongly connected components of tha
 - **Local devirtualization and function pointers whose value the analysis sees**: resolves
   `let f: fn() = helper; f();` and local `&Concrete as &dyn Trait` coercions before falling back to
   `heap_unknown_effect`. A function pointer that a local or an argument holds resolves to the
-  functions that it was made of at each call site, as a closure does, also through the generic
+  functions that it was made of at each call site, as a closure does (the walk specializes a
+  function for the function pointers and `dyn` types of each call, up to `--max-specializations`
+  of them, 64 by default; `max_specializations` in `heapguard.toml`: a call past it walks the
+  function without them), also through the generic
   functions that take it by value or by `&mut` (`let pred: fn(&&u32) -> bool = is_even;
   v.iter().filter(pred).count()` calls `is_even`; `Filter::next` passes `&mut self.predicate` to
   `find`). A call that may write another function behind a `&mut` forgets what it held: a function
@@ -761,12 +764,13 @@ summarizes each function bottom-up over the strongly connected components of tha
   frames. Summaries hold nothing that a later build of HeapGuard reads: Cargo
   builds a dependency again for a new build of HeapGuard, another toolchain, and other options
   that change a summary (`--max-recursion`, `--max-fn-targets`, `--max-conditions`,
-  `--include-unwind`, `--custom-allocator`, `--assume-alloc-free`, `--contract`). A rule of the
-  user that matches in the analysis of a dependency counts once in `rule_matches` of each
-  workspace crate that reads its summaries, directly or through those of another dependency, and
-  an impl of a dependency that breaks a contract is in `contract_violations` of each such crate.
-  A summary names the contracts that it rests on by their key and effect, so a crate that reads
-  it under other contracts (a summary cache of another run) still names them right.
+  `--max-specializations`, `--include-unwind`, `--custom-allocator`, `--assume-alloc-free`,
+  `--contract`). A rule of the user that matches in the analysis of a dependency counts once in
+  `rule_matches` of each workspace crate that reads its summaries, directly or through those of
+  another dependency, and an impl of a dependency that breaks a contract is in
+  `contract_violations` of each such crate. A summary names the contracts that it rests on by
+  their key and effect, so a crate that reads it under other contracts (a summary cache of
+  another run) still names them right.
 - **Crates that share a name**: two versions of one crate (`syn` 1 and 2) name their items by
   their crate and the end of the path of its root file that tells the crates apart
   (`foo@foo1::make` for `foo1/src/lib.rs`), so a name does not change with the build of
@@ -899,9 +903,9 @@ has the standard library of the host only: `rustup target add --toolchain nightl
 sets the options of every command; unknown keys are errors. Its keys: `mode`, `closed_world`,
 `open_traits`, `profile`, `target`, `features`, `all_features`, `no_default_features`,
 `include_derives`, `include_unwind`, `max_recursion`, `max_fn_targets`, `max_conditions`,
-`custom_allocators`, `assume_alloc_free`, `contracts` (a table), `assert_alloc_free`,
-`assert_alloc_free_prefix`, `deny_alloc`, `deny_foreign_alloc`, `no_unknown`, `ignore_cold`.
-Command-line options add to its lists.
+`max_specializations`, `custom_allocators`, `assume_alloc_free`, `contracts` (a table),
+`assert_alloc_free`, `assert_alloc_free_prefix`, `deny_alloc`, `deny_foreign_alloc`,
+`no_unknown`, `ignore_cold`. Command-line options add to its lists.
 
 When the lint runs through `cargo dylint` rather than `cargo heapguard`, it reads `[heapguard_lint]`
 of `dylint.toml`:
@@ -911,6 +915,7 @@ of `dylint.toml`:
 max_recursion = 32
 max_fn_targets = 64
 max_conditions = 512
+max_specializations = 64
 include_unwind_paths = false
 include_drops = true
 skip_derive_macros = true

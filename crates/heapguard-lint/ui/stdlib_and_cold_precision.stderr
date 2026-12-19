@@ -1,5 +1,5 @@
 warning: Transitive allocation · 7 call edges
-  --> $DIR/stdlib_and_cold_precision.rs:17:5
+  --> $DIR/stdlib_and_cold_precision.rs:18:5
    |
 LL | /     xs.iter()
 LL | |         .map(|&x| {
@@ -24,7 +24,7 @@ LL | |         .collect::<()>();
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
 warning: Heap allocation · 16 bytes
-  --> $DIR/stdlib_and_cold_precision.rs:41:17
+  --> $DIR/stdlib_and_cold_precision.rs:42:17
    |
 LL |     let mut v = Vec::with_capacity(16);
    |                 ^^^^^^^^^^^^^^^^^^^^^^
@@ -38,7 +38,7 @@ LL |     let mut v = Vec::with_capacity(16);
    = note: `#[warn(heap_allocation)]` on by default
 
 warning: Potential allocation · input-dependent
-  --> $DIR/stdlib_and_cold_precision.rs:52:23
+  --> $DIR/stdlib_and_cold_precision.rs:53:23
    |
 LL |         let err = Err(format!("bad: {b}"));
    |                       ^^^^^^^^^^^^^^^^^^^
@@ -54,7 +54,7 @@ LL |         let err = Err(format!("bad: {b}"));
    = note: `#[warn(heap_conditional_allocation)]` on by default
 
 warning: Heap allocation · 8 bytes
-  --> $DIR/stdlib_and_cold_precision.rs:94:9
+  --> $DIR/stdlib_and_cold_precision.rs:95:9
    |
 LL |         Box::new(self.0) == Box::new(other.0)
    |         ^^^^^^^^^^^^^^^^
@@ -67,7 +67,7 @@ LL |         Box::new(self.0) == Box::new(other.0)
    = note: allocation size: 8 bytes
 
 warning: Heap allocation · 8 bytes
-  --> $DIR/stdlib_and_cold_precision.rs:94:29
+  --> $DIR/stdlib_and_cold_precision.rs:95:29
    |
 LL |         Box::new(self.0) == Box::new(other.0)
    |                             ^^^^^^^^^^^^^^^^^
@@ -80,7 +80,7 @@ LL |         Box::new(self.0) == Box::new(other.0)
    = note: allocation size: 8 bytes
 
 warning: Transitive allocation · 7 call edges
-  --> $DIR/stdlib_and_cold_precision.rs:100:5
+  --> $DIR/stdlib_and_cold_precision.rs:101:5
    |
 LL |     map.get(&BoxedKey(key)).copied()
    |     ^^^^^^^^^^^^^^^^^^^^^^^
@@ -100,7 +100,7 @@ LL |     map.get(&BoxedKey(key)).copied()
    = note: allocation size: 8 bytes
 
 warning: Heap allocation · 1 byte
-  --> $DIR/stdlib_and_cold_precision.rs:124:25
+  --> $DIR/stdlib_and_cold_precision.rs:125:25
    |
 LL |         f.write_str(if *Box::new(1u8) == 1 { "1" } else { "0" })
    |                         ^^^^^^^^^^^^^
@@ -113,7 +113,7 @@ LL |         f.write_str(if *Box::new(1u8) == 1 { "1" } else { "0" })
    = note: allocation size: 1 byte
 
 warning: Transitive allocation · 2 call edges
-  --> $DIR/stdlib_and_cold_precision.rs:132:5
+  --> $DIR/stdlib_and_cold_precision.rs:133:5
    |
 LL |     write!(counter, "{}", BoxedDisplay)
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -128,7 +128,7 @@ LL |     write!(counter, "{}", BoxedDisplay)
    = note: allocation size: 1 byte
 
 warning: Heap allocation · 8 bytes
-  --> $DIR/stdlib_and_cold_precision.rs:19:21
+  --> $DIR/stdlib_and_cold_precision.rs:20:21
    |
 LL |             let _ = Box::new(x);
    |                     ^^^^^^^^^^^

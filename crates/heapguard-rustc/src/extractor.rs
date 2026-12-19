@@ -54,8 +54,9 @@ use heapguard_models::{
     EffectSummary, ExtendedEffects, MAX_COMPANIONS, ModelLookup,
 };
 use heapguard_report::{
-    CachedCondition, CachedFunctionSummary, ContractViolation, DEFAULT_MAX_FN_TARGETS, ReportKeys,
-    RuleMatches, TraitImplSummary, UnresolvedTraitMethod, WorkspaceChaIndex,
+    CachedCondition, CachedFunctionSummary, ContractViolation, DEFAULT_MAX_FN_TARGETS,
+    DEFAULT_MAX_SPECIALIZATIONS, ReportKeys, RuleMatches, TraitImplSummary, UnresolvedTraitMethod,
+    WorkspaceChaIndex,
 };
 use in_place::InPlaceItems;
 use runtime_checks::body_check_may_fail;
@@ -88,6 +89,9 @@ pub struct ExtractorConfig {
     pub max_fn_targets: usize,
     /// The most conditions of one generic function: a function with more is unknown.
     pub max_conditions: usize,
+    /// The most 1-CFA specializations of one function for the values that its callers pass: a
+    /// call past it walks the function without them.
+    pub max_specializations: usize,
     /// Count the calls that run only while unwinding.
     pub include_unwind_paths: bool,
     /// Count heap-owning drop glue.
@@ -123,6 +127,7 @@ impl Default for ExtractorConfig {
             max_recursion: heapguard_report::DEFAULT_MAX_RECURSION,
             max_fn_targets: DEFAULT_MAX_FN_TARGETS,
             max_conditions: DEFAULT_MAX_CONDITIONS,
+            max_specializations: DEFAULT_MAX_SPECIALIZATIONS,
             include_unwind_paths: false,
             include_drops: true,
             custom_allocators: Vec::new(),
@@ -418,6 +423,8 @@ struct MirExtractor<'cfg, 'tcx> {
     generic_instances: Vec<NodeId>,
     cha_index: Option<&'cfg WorkspaceChaIndex>,
     max_recursion: usize,
+    /// The most 1-CFA specializations of one node ([`ExtractorConfig::max_specializations`]).
+    max_specializations: usize,
     include_drops: bool,
     /// The local crate is a crate of the workspace, not a dependency analyzed for its summaries
     /// ([`ExtractorConfig::dependency`]): its cold hints mark cold paths
@@ -480,6 +487,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             generic_instances: Vec::new(),
             cha_index: config.cha_index.as_ref(),
             max_recursion: config.max_recursion,
+            max_specializations: config.max_specializations,
             include_drops: config.include_drops,
             local_in_workspace: !config.dependency,
             graph: CallGraph::with_contracts(ContractTable::new(config.contracts.clone())),

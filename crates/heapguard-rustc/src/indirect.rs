@@ -45,8 +45,6 @@ use std::borrow::Cow;
 const MAX_UNSIZE_TARGETS: usize = 16;
 /// Maximum 1-CFA specialization nesting depth.
 pub const MAX_SPEC_DEPTH: usize = 16;
-/// Maximum number of specialized variants per base call-graph node key.
-pub const MAX_SPECS_PER_NODE: usize = 32;
 /// The deepest chain of calls whose returned function pointers a body reads.
 const MAX_RETURN_DEPTH: usize = 8;
 

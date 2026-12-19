@@ -518,6 +518,7 @@ pub(crate) fn run_cargo_check(session: &CheckSession<'_>, pass: &CheckPass<'_>) 
         max_recursion: common.resolved_max_recursion(),
         max_fn_targets: common.resolved_max_fn_targets(),
         max_conditions: common.resolved_max_conditions(),
+        max_specializations: common.resolved_max_specializations(),
         include_unwind_paths: common.include_unwind,
         skip_derive_macros: !common.include_derives,
         ignore_cold: filter.ignore_cold,
