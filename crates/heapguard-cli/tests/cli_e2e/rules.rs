@@ -6,7 +6,8 @@ use std::fs;
 use std::process::Command;
 
 /// A rule of `--assume-alloc-free` or `--custom-allocator` that matches no function in any crate
-/// of the run warns, and one that matches in only one of the crates does not.
+/// of the run warns, and one that matches in only one of the crates does not, also where it names
+/// a function or a caller of that crate after the name of the crate.
 #[test]
 fn cli_rules_that_match_no_function_warn() {
     let tmp = tempfile::tempdir().expect("tempdir");

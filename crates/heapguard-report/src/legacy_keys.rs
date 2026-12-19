@@ -342,6 +342,12 @@ mod tests {
                 true,
             ),
             (
+                "crate beside a root item of its name, in an argument",
+                "helper::<u8, dep::Thing#0123456789abcdef>",
+                "helper::<u8, ::dep::Thing>",
+                true,
+            ),
+            (
                 "closure by span and by path",
                 "each::<u8, {closure@src/lib.rs:4:9: 4:17}>",
                 "each::<u8, {closure@main::{closure#0}}>",
