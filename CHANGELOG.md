@@ -39,6 +39,15 @@
   such crates by package or kind (`shared (a1)`, `p (lib test)`); `--closed-world` closes a call
   over the impls of both members, where it kept one; and `diff` pairs crates by package, name and
   kind, or by name and `is_bin` against a report of 0.1.3 or earlier (#72).
+- On Linux with glibc or musl, the reviewed C library functions that use no heap (#56) are
+  allocation-free whichever crate declares them, not only in `libc`: `errno` declares
+  `__errno_location` as `errno_location`, which left every caller of `errno::errno` an unknown
+  `FFI boundary`. A function matches by the symbol that its `extern "C"` or `extern "system"`
+  declaration links to, its `#[link_name]` or else its name. A declaration that links a listed
+  name to another symbol, or that has another ABI, stays unknown. The calls keep the `FFI`
+  extended effect. On a 32-bit target where `libc` links a function to its symbol for a 64-bit
+  `time_t` (`__fstat64_time64` of glibc with `_TIME_BITS=64`, `__fstat_time64` of musl 1.2), a
+  call of it is now unknown (#77).
 
 ## 0.1.3 (2026-12-19)
 

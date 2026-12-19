@@ -326,8 +326,15 @@ summarizes each function bottom-up over the strongly connected components of tha
 - **Foreign functions that use no heap**: a call of a foreign function is `heap_unknown_effect`
   (`FFI boundary`), except the SIMD kernels of `blake3`, the reads of the stack pointer and of the
   stack direction of `psm` (`rust_psm_stack_pointer`, which `stacker` calls), and, on Linux with
-  glibc or musl, a list of the functions of the `libc` crate, chosen by what they do in glibc and
-  musl (not analyzed):
+  glibc or musl, a list of the functions of the C library, chosen by what they do in glibc and
+  musl (not analyzed). A function of the list matches by the symbol that its `extern "C"` or
+  `extern "system"` declaration links to, its `#[link_name]` or else its name, whichever crate
+  declares it: `libc`, or `errno`, which declares `__errno_location` as `errno_location`. A symbol
+  of a version of glibc (`cfgetispeed@GLIBC_2.2.5`, as `libc` links it) matches as the function. A
+  declaration that links a listed name to another symbol (`#[link_name = "my_read"] fn read`), or
+  that has another ABI (`extern "Rust"`), stays unknown, and so does a `libc` function on a 32-bit
+  target where `libc` links it to its symbol for a 64-bit `time_t` (`__fstat64_time64` of glibc
+  with `_TIME_BITS=64`, `__fstat_time64` of musl 1.2). The list:
   - the wrappers of system calls: `syscall`, `read`, `write`, `close`, `socket`, `accept4`,
     `recvmsg`, `getsockopt`, `setsockopt`, `epoll_ctl`, `epoll_wait`, `prctl`, `fcntl`, `ioctl`,
     `isatty`, `sigaction`, `clock_gettime`, `getpid`, `stat`, `kill`, ...;
@@ -338,11 +345,11 @@ summarizes each function bottom-up over the strongly connected components of tha
     (`pthread_self`, `__errno_location`, `sigemptyset`, `memchr`, `strlen`, ...).
 
   A signal that `raise` or `kill` sends runs its handler outside the analysis, as a signal at any
-  other point does. Every other `libc` function stays unknown, among them those that allocate or
+  other point does. Every other C library function stays unknown, among them those that allocate or
   may allocate: `sysconf` (in glibc, `_SC_TZNAME_MAX` may load the time zone), `dlsym`,
   `localtime_r`, `strerror_r`, `getcwd`, `getaddrinfo`, `strdup`, `opendir`, `closedir`, `fopen`,
   `setenv`, `qsort`, `pthread_create`, the `printf` family, and the name service (`getpwnam_r`).
-  On other targets (Windows, macOS, the BSDs) every `libc` function stays unknown. These calls
+  On other targets (Windows, macOS, the BSDs) every C library function stays unknown. These calls
   keep the `FFI` extended effect. Trust a call whose arguments rule out the heap with
   `--assume-alloc-free` (`'sysconf@src/pool.rs:42'` for a `sysconf(_SC_PAGESIZE)`).
 - **Cross-crate summary caching**: per-crate summaries, keyed by the compiler-canonical `DefPath`

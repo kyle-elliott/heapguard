@@ -13,7 +13,7 @@ pub use effects::{
     EffectSummary, ExtendedEffects, HeapEffects, classify_extended_effects, is_stdlib_panic_path,
 };
 #[doc(inline)]
-pub use foreign::{TargetLibc, is_pure_foreign_function};
+pub use foreign::{TargetLibc, is_pure_c_library_function, is_pure_foreign_function};
 #[doc(inline)]
 pub use pure::{CorePurity, core_purity, is_pure_stdlib_path};
 #[doc(inline)]
