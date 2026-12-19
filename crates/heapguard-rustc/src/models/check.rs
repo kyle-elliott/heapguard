@@ -81,7 +81,7 @@ impl<'tcx> Definitions<'tcx> {
 /// describes a function whose signature takes a callback.
 pub(crate) fn check_specs(tcx: TyCtxt<'_>) -> SelfCheck {
     let crates = CrateNames::new(tcx);
-    let resolver = PathResolver::new(tcx, &crates);
+    let resolver = PathResolver::new(tcx, &crates, false);
     let index = ModelIndex::new(tcx, &resolver);
     let definitions = Definitions::new(tcx);
     let resolution = Checker {
@@ -149,7 +149,7 @@ pub(crate) fn check_specs(tcx: TyCtxt<'_>) -> SelfCheck {
 /// functions.
 pub(crate) fn check_signature_guard(tcx: TyCtxt<'_>) -> SelfCheck {
     let crates = CrateNames::new(tcx);
-    let resolver = PathResolver::new(tcx, &crates);
+    let resolver = PathResolver::new(tcx, &crates, false);
     let index = ModelIndex::new(tcx, &resolver);
     let definitions = Definitions::new(tcx);
     let mut checked = 0;

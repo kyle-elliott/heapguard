@@ -16,7 +16,7 @@ use heapguard_models::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{CrateNum, DefId};
+use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE};
 use rustc_middle::ty::{self, GenericArgs, Instance, TraitRef, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::{Symbol, sym};
 use rustc_target::spec::{Env, Os};
@@ -187,6 +187,7 @@ impl<'a, 'tcx> ModelIndex<'a, 'tcx> {
             .crates(())
             .iter()
             .copied()
+            .chain(resolver.names_local_crate().then_some(LOCAL_CRATE))
             .filter(|&krate| crate_names.contains(&tcx.crate_name(krate)))
             .collect();
         Self {

@@ -106,7 +106,7 @@ fn exception(krate: Symbol, path: &[Symbol]) -> Option<usize> {
 /// public path finds the path of the whole walk.
 pub(crate) fn check_std_spelling(tcx: TyCtxt<'_>) -> SelfCheck {
     let crates = CrateNames::new(tcx);
-    let resolver = PathResolver::new(tcx, &crates);
+    let resolver = PathResolver::new(tcx, &crates, false);
     let spelling = StdSpelling::new(tcx);
     let walked = PublicPaths::new(tcx);
     let looked_up = PublicPaths::new(tcx);
