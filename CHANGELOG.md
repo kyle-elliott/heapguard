@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A crate of crates.io that the standard library also depends on (`hashbrown`, `libc`, `gimli`)
+  keeps its name in keys and witnesses (`count::<hashbrown::HashMap<u32, u32>>`) instead of a
+  label with its version or registry directory, which changed with `cargo update`; the standard
+  library's own copy is `hashbrown@std` (#83).
+
 ## 0.2.0 (2026-12-19)
 
 Functions are told apart by their identity in the compiler and named by canonical paths that do
