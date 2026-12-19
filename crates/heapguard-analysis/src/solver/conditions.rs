@@ -465,6 +465,48 @@ mod tests {
         }
     }
 
+    /// A call that does not carry the conditions of a callee that also deallocates (the drop of
+    /// a `Box<T>`) is unknown through the conditions: its site leads to the first of them, not to
+    /// the deallocation.
+    #[test]
+    fn a_condition_comes_before_a_deallocation_in_the_site_of_a_call() {
+        let mut graph = CallGraph::new();
+        let caller = function(&mut graph, "caller", false);
+        let owned_drop = function(&mut graph, "owned_drop::<T>", true);
+        let dealloc = function(&mut graph, "allocator::deallocate", false);
+        let node = graph.node_mut(dealloc);
+        node.is_model_derived = true;
+        node.local_effects = EffectSummary::definite(HeapEffects::DEALLOCATE);
+        node.local_fact = Some(LocalEffectFact {
+            kind: AllocationKind::Deallocation,
+            size: AbstractSize::Unknown,
+            predicate: AbstractPredicate::Always,
+            head_span: None,
+            witness_tail: Vec::new(),
+        });
+        let drop = condition(&mut graph, "drop(T)");
+        let to_drop = call(&mut graph, caller, CallTarget::Direct(owned_drop), 1);
+        call(&mut graph, owned_drop, CallTarget::Condition(drop), 2);
+        call(&mut graph, owned_drop, CallTarget::Direct(dealloc), 3);
+
+        let result = solve(&graph, &SolverConfig::default());
+        let site = &result.edge_sites[&to_drop];
+        assert_eq!(site.kind, AllocationKind::Unknown, "{site:?}");
+        assert_eq!(site.condition, AbstractPredicate::UnresolvedGenericTarget);
+        assert!(site.effects.may_deallocate(), "{site:?}");
+        assert_eq!(
+            rendered(&graph, &result.witnesses.get(site.witness).frames),
+            [
+                ("caller".to_owned(), Some(1)),
+                ("owned_drop::<T>".to_owned(), Some(2)),
+                (
+                    "drop(T) (generic target of an indirect call)".to_owned(),
+                    None
+                ),
+            ]
+        );
+    }
+
     /// A function with more conditions than the limit is unknown, and so are its callers, which
     /// take none of its conditions.
     #[test]
@@ -472,11 +514,13 @@ mod tests {
         let mut graph = CallGraph::new();
         let caller = function(&mut graph, "caller::<T>", true);
         let many = function(&mut graph, "many::<T>", true);
+        let few = function(&mut graph, "few::<T>", true);
         let clone = condition(&mut graph, "<T as Clone>::clone");
         let default = condition(&mut graph, "<T as Default>::default");
         call(&mut graph, caller, CallTarget::Direct(many), 1);
         call(&mut graph, many, CallTarget::Condition(clone), 2);
         call(&mut graph, many, CallTarget::Condition(default), 3);
+        call(&mut graph, few, CallTarget::Condition(clone), 4);
 
         let config = SolverConfig {
             max_conditions: 1,
@@ -495,6 +539,18 @@ mod tests {
                 "{summary:?}"
             );
         }
+        // A function within the limit keeps its conditions.
+        let summary = &result.summaries[&few];
+        assert!(
+            !summary.effects.incomplete && summary.unknown_site.is_none(),
+            "{summary:?}"
+        );
+        let conditions: Vec<_> = summary
+            .conditions
+            .iter()
+            .map(|site| site.condition)
+            .collect();
+        assert_eq!(conditions, [clone]);
     }
 
     /// A call that settles a condition of a summary of another crate carries the first frames
