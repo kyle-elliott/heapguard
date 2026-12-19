@@ -382,10 +382,10 @@ pub enum CompanionTiming {
     Always,
 }
 
-/// The companion kinds that one model has at most ([`SemanticModelSummary::companions`]): a
-/// callback or element clone, and the drop of elements, as `Vec::resize_with` calls its closure
-/// when it grows and drops the elements that it removes when it shrinks.
-pub const MAX_COMPANIONS: usize = 2;
+/// The companion kinds that one model has at most ([`SemanticModelSummary::companions`]): the
+/// steps of an iterator, its drop, and the hash of the keys of the items, as `collect` into a
+/// `HashMap` makes them.
+pub const MAX_COMPANIONS: usize = 3;
 
 /// Describes the user-supplied iterator, closure, or `Clone` companion call invoked internally by
 /// a modeled standard-library operation, or the drops of the elements that it removes.
@@ -462,6 +462,22 @@ pub enum CompanionKind {
         /// The operation drops the items that it takes from the iterator.
         items: bool,
     },
+    /// The calls that a hash table, a `HashMap<K, V, S>` or `HashSet<K, S>` that the receiver
+    /// points to or that the operation returns (`collect`, `from_iter`), makes on a key:
+    /// `<S as BuildHasher>::hash_one(&key)`, which builds a hasher, runs `<K as Hash>::hash` and
+    /// finishes the hasher, and with `eq` `<K as PartialEq>::eq`, which compares the key with the
+    /// keys of its bucket. A key of a primitive type adds no comparison, and no hash with the
+    /// hasher of the standard library; an operation on another type (a `collect` into a
+    /// `String`) adds nothing.
+    HashKey {
+        /// The operation compares the key with the keys of the table (`insert`; `reserve` only
+        /// hashes them again).
+        eq: bool,
+    },
+    /// `<K as Ord>::cmp` of the key `K`, the first type argument of the instance, which a B-tree
+    /// compares with its keys (`BTreeMap::insert`, `BTreeSet::insert`). A key of a primitive type
+    /// adds none.
+    OrdKey,
 }
 
 impl CompanionKind {
@@ -471,10 +487,13 @@ impl CompanionKind {
         match self {
             Self::FnMutArg { timing, .. } | Self::ElemClone { timing, .. } => timing,
             // The hasher runs where the rehash allocates the new table; the drops run where the
-            // model does not allocate, or after its allocation.
-            Self::HashTableRehash { .. } | Self::ElemDrop { .. } | Self::IterDrop { .. } => {
-                CompanionTiming::Always
-            }
+            // model does not allocate, or after its allocation; a key is hashed or compared on
+            // every call.
+            Self::HashTableRehash { .. }
+            | Self::ElemDrop { .. }
+            | Self::IterDrop { .. }
+            | Self::HashKey { .. }
+            | Self::OrdKey => CompanionTiming::Always,
             Self::None
             | Self::IteratorNext
             | Self::IntoIterNext { .. }

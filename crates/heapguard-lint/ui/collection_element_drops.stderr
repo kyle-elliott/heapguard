@@ -210,7 +210,7 @@ LL | pub fn insert_generic<T: Hash + Eq>(s: &mut HashSet<T>, x: T) -> bool {
                   └─ hashbrown::RawTable::reserve_rehash()
                        └─ allocator::allocate()
    = note: condition: capacity exhausted
-   = note: conditions of `insert_generic::<T>`: `drop(T)`
+   = note: conditions of `insert_generic::<T>`: `<T as std::cmp::PartialEq>::eq`, `<T as std::hash::Hash>::hash::<std::hash::DefaultHasher>` and `drop(T)`
 
 error: aborting due to 3 previous errors; 11 warnings emitted
 

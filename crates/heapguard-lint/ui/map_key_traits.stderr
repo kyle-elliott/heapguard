@@ -1,0 +1,231 @@
+warning: Transitive allocation · 3 call edges
+  --> $DIR/map_key_traits.rs:17:9
+   |
+LL |         self.0.to_string().hash(state);
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <Key as std::hash::Hash>::hash::<H>()
+             └─ <u32 as std::string::ToString>::to_string()
+                  └─ <u32 as alloc::string::SpecToString>::spec_to_string()
+                       └─ <u8 as <[T]>::to_vec_in::ConvertVec>::to_vec#1::<std::alloc::Global>()
+                            └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                 └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/map_key_traits.rs:23:9
+   |
+LL |         self.0.to_string().cmp(&other.0.to_string())
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <Key as std::cmp::Ord>::cmp()
+             └─ <u32 as std::string::ToString>::to_string()
+                  └─ <u32 as alloc::string::SpecToString>::spec_to_string()
+                       └─ <u8 as <[T]>::to_vec_in::ConvertVec>::to_vec#1::<std::alloc::Global>()
+                            └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                 └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/map_key_traits.rs:23:33
+   |
+LL |         self.0.to_string().cmp(&other.0.to_string())
+   |                                 ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <Key as std::cmp::Ord>::cmp()
+             └─ <u32 as std::string::ToString>::to_string()
+                  └─ <u32 as alloc::string::SpecToString>::spec_to_string()
+                       └─ <u8 as <[T]>::to_vec_in::ConvertVec>::to_vec#1::<std::alloc::Global>()
+                            └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                 └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Heap allocation
+  --> $DIR/map_key_traits.rs:29:17
+   |
+LL |     let mut m = HashMap::with_capacity(4);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           insert_with_room()
+             └─ std::collections::HashMap::<Key, u32>::with_capacity()
+                  └─ hashbrown::RawTable::with_capacity()
+                       └─ allocator::allocate()
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 6 call edges
+  --> $DIR/map_key_traits.rs:30:5
+   |
+LL |     m.insert(Key(1), 1u32);
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           insert_with_room()
+             └─ <std::hash::RandomState as std::hash::B$DIRldHasher>::hash_one::<&Key>()
+                  └─ <&Key as std::hash::Hash>::hash::<std::hash::DefaultHasher>()
+                       └─ <Key as std::hash::Hash>::hash::<std::hash::DefaultHasher>()
+                            └─ <u32 as std::string::ToString>::to_string()
+                                 └─ <u32 as alloc::string::SpecToString>::spec_to_string()
+                                      └─ <u8 as <[T]>::to_vec_in::ConvertVec>::to_vec#1::<std::alloc::Global>()
+                                           └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                                └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/map_key_traits.rs:37:5
+   |
+LL |     m.insert(k, 1)
+   |     ^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           insert_generic::<K>()
+             └─ std::collections::HashMap::<K, u32>::insert()
+                  └─ hashbrown::RawTable::reserve_rehash()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/map_key_traits.rs:43:5
+   |
+LL |     s.insert(k)
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           btree_insert_generic::<K>()
+             └─ std::collections::BTreeSet::<K>::insert()
+                  └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/map_key_traits.rs:49:5
+   |
+LL |     s.reserve(8);
+   |     ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           reserve_generic::<K>()
+             └─ std::collections::HashSet::<K>::reserve()
+                  └─ hashbrown::RawTable::reserve_rehash()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Potential allocation · iterator-dependent
+  --> $DIR/map_key_traits.rs:55:5
+   |
+LL |     keys.into_iter().map(|k| (k, 1)).collect()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           collect_generic::<K>()
+             └─ <std::iter::Map<std::vec::IntoIter<K>, {closure@collect_generic::<K>::{closure#0}}> as std::iter::Iterator>::collect::<std::collections::HashMap<K, u32>>()
+                  └─ FromIterator::from_iter()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: iterator-dependent
+
+warning: Transitive allocation · 9 call edges
+  --> $DIR/map_key_traits.rs:66:5
+   |
+LL |     contains_generic(m, &Key(1))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           contains_key()
+             └─ contains_generic::<Key>()
+                  └─ std::collections::HashMap::<Key, u32>::contains_key::<Key>()
+                       └─ hashbrown::HashMap::<Key, u32, std::hash::RandomState>::contains_key::<Key>()
+                            └─ <std::hash::RandomState as std::hash::B$DIRldHasher>::hash_one::<&Key>()
+                                 └─ <&Key as std::hash::Hash>::hash::<std::hash::DefaultHasher>()
+                                      └─ <Key as std::hash::Hash>::hash::<std::hash::DefaultHasher>()
+                                           └─ <u32 as std::string::ToString>::to_string()
+                                                └─ <u32 as alloc::string::SpecToString>::spec_to_string()
+                                                     └─ <u8 as <[T]>::to_vec_in::ConvertVec>::to_vec#1::<std::alloc::Global>()
+                                                          └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                                               └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+error: Allocation-free violation in `contains_generic::<K>` · instance `contains_generic::<Key>` · Transitive allocation · 8 call edges
+  --> $DIR/map_key_traits.rs:60:1
+   |
+LL | fn contains_generic<K: Hash + Eq>(m: &HashMap<K, u32>, k: &K) -> bool {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           contains_generic::<Key>()
+             └─ std::collections::HashMap::<Key, u32>::contains_key::<Key>()
+                  └─ hashbrown::HashMap::<Key, u32, std::hash::RandomState>::contains_key::<Key>()
+                       └─ <std::hash::RandomState as std::hash::B$DIRldHasher>::hash_one::<&Key>()
+                            └─ <&Key as std::hash::Hash>::hash::<std::hash::DefaultHasher>()
+                                 └─ <Key as std::hash::Hash>::hash::<std::hash::DefaultHasher>()
+                                      └─ <u32 as std::string::ToString>::to_string()
+                                           └─ <u32 as alloc::string::SpecToString>::spec_to_string()
+                                                └─ <u8 as <[T]>::to_vec_in::ConvertVec>::to_vec#1::<std::alloc::Global>()
+                                                     └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                                          └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: `contains_generic::<K>` is allocation-free if `<K as std::hash::Hash>::hash::<std::hash::DefaultHasher>` and `<K as hashbrown::Eq$DIRvalent<K>>::eq$DIRvalent` are
+   = note: `#[deny(heap_alloc_free_violation)]` on by default
+
+error: Allocation-free violation in `reserve_generic::<K>` · Conditional allocation · capacity exhausted
+  --> $DIR/map_key_traits.rs:48:1
+   |
+LL | pub fn reserve_generic<K: Hash + Eq>(s: &mut HashSet<K>) {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           reserve_generic::<K>()
+             └─ std::collections::HashSet::<K>::reserve()
+                  └─ hashbrown::RawTable::reserve_rehash()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: conditions of `reserve_generic::<K>`: `<K as std::hash::Hash>::hash::<std::hash::DefaultHasher>`
+
+error: Allocation-free violation in `btree_insert_generic::<K>` · Conditional allocation · capacity exhausted
+  --> $DIR/map_key_traits.rs:42:1
+   |
+LL | pub fn btree_insert_generic<K: Ord>(s: &mut BTreeSet<K>, k: K) -> bool {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           btree_insert_generic::<K>()
+             └─ std::collections::BTreeSet::<K>::insert()
+                  └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: conditions of `btree_insert_generic::<K>`: `<K as std::cmp::Ord>::cmp` and `drop(K)`
+
+error: Allocation-free violation in `insert_generic::<K>` · Conditional allocation · capacity exhausted
+  --> $DIR/map_key_traits.rs:36:1
+   |
+LL | pub fn insert_generic<K: Hash + Eq>(m: &mut HashMap<K, u32>, k: K) -> Option<u32> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           insert_generic::<K>()
+             └─ std::collections::HashMap::<K, u32>::insert()
+                  └─ hashbrown::RawTable::reserve_rehash()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: conditions of `insert_generic::<K>`: `<K as std::cmp::PartialEq>::eq`, `<K as std::hash::Hash>::hash::<std::hash::DefaultHasher>` and `drop(K)`
+
+error: Allocation-free violation in `collect_generic::<K>` · Potential allocation · iterator-dependent
+  --> $DIR/map_key_traits.rs:54:1
+   |
+LL | pub fn collect_generic<K: Hash + Eq>(keys: Vec<K>) -> HashMap<K, u32> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           collect_generic::<K>()
+             └─ <std::iter::Map<std::vec::IntoIter<K>, {closure@collect_generic::<K>::{closure#0}}> as std::iter::Iterator>::collect::<std::collections::HashMap<K, u32>>()
+                  └─ FromIterator::from_iter()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: iterator-dependent
+   = note: conditions of `collect_generic::<K>`: `<K as std::cmp::PartialEq>::eq`, `<K as std::hash::Hash>::hash::<std::hash::DefaultHasher>` and `drop(K)`
+
+error: aborting due to 5 previous errors; 10 warnings emitted
+

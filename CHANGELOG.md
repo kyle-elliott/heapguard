@@ -82,6 +82,16 @@ Changes:
   `drop(<I as Iterator>::Item)`, and the step of the iterator of an `I: IntoIterator` that
   `extend` and `from_iter` take is the condition
   `<<I as IntoIterator>::IntoIter as Iterator>::next`, which was missing (#97).
+- The hash and B-tree maps and sets run the `Hash`, `PartialEq` and `Ord` impls of their keys:
+  `insert` of a `HashMap` or `HashSet` hashes the key with the map's hasher
+  (`<S as BuildHasher>::hash_one`) and compares it with `<K as PartialEq>::eq`, `reserve` hashes
+  the keys again, `collect` and `from_iter` into a `HashMap` do both for each item, and `insert`
+  of a `BTreeMap` or `BTreeSet` compares the key with `<K as Ord>::cmp`. Their models ran none of
+  them, so a `Hash` impl that allocates was missed and a generic function got none of these
+  conditions. A primitive key with the hasher of the standard library adds no call. The
+  comparison closure that a lookup (`get`, `contains_key`, `remove`, `entry`) passes as a
+  `&mut dyn FnMut` resolves under the bounds of a generic caller, so such a lookup has the
+  conditions of its key instead of the unknown `unresolved dynamic dispatch` (#98).
 
 ## 0.2.1 (2026-12-19)
 
