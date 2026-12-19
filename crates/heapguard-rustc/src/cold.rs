@@ -22,7 +22,7 @@ use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::mir::{
     self, AggregateKind, BasicBlock, Body, Operand, Place, Rvalue, StatementKind, TerminatorKind,
 };
-use rustc_middle::ty::{TyCtxt, TyKind};
+use rustc_middle::ty::{self, TyCtxt, TyKind};
 use rustc_span::{Symbol, sym};
 
 /// How many calls reach a local closure, and how many of them are not cold.
@@ -207,14 +207,24 @@ fn forward_cold_blocks<'tcx>(
     Some(in_cold)
 }
 
+/// Whether `func` is `core::hint::cold_path` or the `cold_path` intrinsic that it calls.
 fn is_cold_path_hint<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, func: &Operand<'tcx>) -> bool {
-    let TyKind::FnDef(def_id, _) = func.ty(body, tcx).kind() else {
+    let TyKind::FnDef(def_id, _) = *func.ty(body, tcx).kind() else {
         return false;
     };
+    if tcx
+        .intrinsic(def_id)
+        .is_some_and(|intrinsic| intrinsic.name == ty::Intrinsic::Rustc(sym::cold_path))
+    {
+        return true;
+    }
+    // `core::hint::cold_path`: a function `cold_path` of the module `hint` at the root of `core`.
     SysrootCrate::of(tcx, def_id.krate) == Some(SysrootCrate::Core)
-        && tcx
-            .opt_item_name(*def_id)
-            .is_some_and(|n| n.as_str() == "cold_path")
+        && tcx.opt_item_name(def_id) == Some(sym::cold_path)
+        && tcx.opt_parent(def_id).is_some_and(|module| {
+            tcx.opt_item_name(module) == Some(sym::hint)
+                && tcx.opt_parent(module).is_some_and(DefId::is_crate_root)
+        })
 }
 
 /// The exit state before `kind` runs, from the entry states of its normal successors.

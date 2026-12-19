@@ -7,18 +7,17 @@
 //! [`resolve_without_instance`]: MirExtractor::resolve_without_instance
 
 use super::MirExtractor;
-use super::facts::{build_call_type_context, is_known_pure_stdlib};
-use super::in_place::{InPlaceItems, is_vec_collect};
+use super::in_place::InPlaceItems;
 use crate::assume::CalleeNames;
 use crate::identity::NameSource;
 use crate::identity::ids::item_id;
+use crate::models::call_type_context;
 use crate::rustc_util::{SysrootCrate, apply_cached_summary, canonical_def_key};
 use crate::span::to_source_span;
 use heapguard_analysis::{InstanceId, NameId, NodeId};
 use heapguard_models::{
-    CallTypeContext, EffectSummary, ExtendedEffects, ModelLookup, TargetLibc,
-    classify_extended_effects, has_dependency_models, is_pure_c_library_function,
-    is_pure_foreign_function,
+    AllocatorTerminal, CallTypeContext, EffectSummary, ExtendedEffects, Model, ModelLookup,
+    SemanticModel, TargetLibc, is_pure_c_library_function,
 };
 use heapguard_report::CachedFunctionSummary;
 use rustc_abi::ExternAbi;
@@ -49,7 +48,8 @@ pub(super) struct Callee<'tcx> {
     sysroot: Option<SysrootCrate>,
     /// The function is a foreign item (`extern "C"`).
     pub(super) is_foreign: bool,
-    /// The auxiliary effects of the call itself: atomics, locks, blocking, panics, I/O, FFI.
+    /// The auxiliary effects of the call itself: atomics, locks, blocking, panics, I/O, FFI
+    /// ([`ModelIndex::extended`](crate::models::ModelIndex::extended)).
     pub(super) extended: ExtendedEffects,
 }
 
@@ -110,12 +110,16 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let def_id = instance.def_id();
         let def_path = self.names.def_path(def_id);
         let is_foreign = self.tcx.is_foreign_item(def_id);
+        let mut extended = self.models.extended(def_id);
+        if is_foreign {
+            extended |= ExtendedEffects::FFI;
+        }
         Callee {
             instance,
             typing_env,
             id,
             name: self.intern(NameSource::Instance(instance)),
-            extended: classify_extended_effects(&def_path, is_foreign),
+            extended,
             def_path,
             attrs: self.tcx.codegen_fn_attrs(def_id),
             sysroot: SysrootCrate::of(self.tcx, def_id.krate),
@@ -142,65 +146,73 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         {
             return Some(Bodyless::Free);
         }
-        if self.may_have_model(callee) {
-            let type_ctx = self.call_type_context(callee);
-            if let Some(lookup) = self.models.lookup(&callee.def_path, link_symbol, &type_ctx) {
-                return Some(Bodyless::Modeled(lookup, type_ctx));
-            }
+        if let Some(modeled) = self.modeled(callee) {
+            return Some(modeled);
         }
         if let Some(summary) = self.cached_summary(callee, summaries) {
             return Some(Bodyless::Cached(summary));
         }
         let def_id = callee.instance.def_id();
         (matches!(self.tcx.def_kind(def_id), DefKind::Ctor(..))
-            || is_known_pure_stdlib(
-                self.tcx,
-                def_id,
-                &callee.def_path,
-                Some(callee.instance.args),
-            )
-            || (callee.is_foreign && is_pure_foreign(self.tcx, callee)))
+            || self.models.is_pure(callee.instance)
+            || (callee.is_foreign && is_pure_c_library(self.tcx, callee)))
         .then_some(Bodyless::Free)
     }
 
-    /// Whether a model or an allocator terminal of [`ModelRegistry::lookup`] may describe
-    /// `callee`: a function of a sysroot crate, a foreign function, one with a link symbol, one of
-    /// a dependency crate with models, or any function when the user names allocators. Elsewhere
-    /// a path that happens to match a model is the user's own function, whose body the walk
-    /// analyzes.
-    ///
-    /// [`ModelRegistry::lookup`]: heapguard_models::ModelRegistry::lookup
-    fn may_have_model(&self, callee: &Callee<'tcx>) -> bool {
-        let def_id = callee.instance.def_id();
-        callee.sysroot.is_some()
-            || callee.is_foreign
-            || callee.link_symbol().is_some()
-            || !self.models.custom_allocators.is_empty()
-            || (!def_id.is_local()
-                && has_dependency_models(self.tcx.crate_name(def_id.krate).as_str()))
+    /// The model of `callee`, in the order of 0.1.4: an allocator shim (`__rust_alloc`), a
+    /// function that the user names as an allocator, then the other models. `None` also for a
+    /// semantic model that sends the call on ([`SemanticModel::evaluate`]).
+    fn modeled(&self, callee: &Callee<'tcx>) -> Option<Bodyless<'cfg>> {
+        let model = self.models.model(callee.instance);
+        let terminal = |kind, name, effect| {
+            Bodyless::Modeled(
+                ModelLookup::Terminal(AllocatorTerminal::definite(kind, name, effect)),
+                CallTypeContext::default(),
+            )
+        };
+        if let Some(Model::Terminal { kind, name, effect }) = model
+            && model.is_some_and(Model::is_allocator_shim)
+        {
+            return Some(terminal(kind, name, effect));
+        }
+        if !self.custom_allocators.is_empty()
+            && let Some(custom) = self.custom_allocators.terminal(&callee.def_path)
+        {
+            return Some(Bodyless::Modeled(
+                ModelLookup::Terminal(custom),
+                CallTypeContext::default(),
+            ));
+        }
+        match model? {
+            Model::Terminal { kind, name, effect } => Some(terminal(kind, name, effect)),
+            Model::Semantic(model) => {
+                let type_ctx = self.call_type_context(callee, model);
+                let summary = model.evaluate(&type_ctx)?;
+                Some(Bodyless::Modeled(ModelLookup::Semantic(summary), type_ctx))
+            }
+            _ => None,
+        }
     }
 
-    /// The facts of the call of `callee` that the models read: the types of its arguments for a
-    /// function of the standard library, and the in-place collect of a `collect` into a `Vec`.
-    fn call_type_context(&self, callee: &Callee<'tcx>) -> CallTypeContext {
+    /// The facts of the call of `callee` that `model` reads. A function outside the standard
+    /// library (`hashbrown`, `proc_macro`) gets none.
+    fn call_type_context(&self, callee: &Callee<'tcx>, model: SemanticModel) -> CallTypeContext {
         if !callee.sysroot.is_some_and(SysrootCrate::is_stdlib) {
             return CallTypeContext::default();
         }
-        let mut type_ctx = build_call_type_context(
+        call_type_context(
             self.tcx,
             &self.names,
             callee.typing_env,
             callee.instance,
-            &callee.def_path,
-        );
-        if is_vec_collect(self.tcx, callee.instance.def_id())
-            && let Some(items) = self
-                .in_place_items
-                .get_or_init(|| InPlaceItems::find(self.tcx))
-        {
-            type_ctx.in_place_collect = items.facts(self.tcx, callee.typing_env, callee.instance);
-        }
-        type_ctx
+            model,
+            || {
+                self.in_place_items
+                    .get_or_init(|| InPlaceItems::find(self.tcx))
+                    .as_ref()?
+                    .facts(self.tcx, callee.typing_env, callee.instance)
+            },
+        )
     }
 
     /// The summary of `summaries` in the cache of the crate of `callee` that stands for it: that
@@ -274,18 +286,15 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     }
 }
 
-/// Whether the foreign function of `callee` uses no heap: a function of `alloc`, `blake3` or
-/// `psm`, by its crate and name ([`is_pure_foreign_function`]), or a function of the C library,
-/// by the symbol that its declaration of the C ABI (`extern "C"`, `extern "system"`) links to,
+/// Whether the foreign function of `callee` is a function of the C library that uses no heap, by
+/// the symbol that its declaration of the C ABI (`extern "C"`, `extern "system"`) links to,
 /// whichever crate declares it ([`is_pure_c_library_function`]). Two declarations of one symbol
 /// link to one function, as `errno` declares `__errno_location` as `errno_location`; a
-/// declaration of another ABI (`extern "Rust"`) is no function of the C library.
-fn is_pure_foreign(tcx: TyCtxt<'_>, callee: &Callee<'_>) -> bool {
+/// declaration of another ABI (`extern "Rust"`) is no function of the C library. The pure foreign
+/// functions of crates (`blake3`, `psm`) are specs of the models.
+fn is_pure_c_library(tcx: TyCtxt<'_>, callee: &Callee<'_>) -> bool {
     let def_id = callee.instance.def_id();
-    is_pure_foreign_function(
-        tcx.crate_name(def_id.krate).as_str(),
-        tcx.item_name(def_id).as_str(),
-    ) || callee.link_symbol().is_some_and(|symbol| {
+    callee.link_symbol().is_some_and(|symbol| {
         is_pure_c_library_function(symbol, target_libc(tcx))
             && matches!(
                 tcx.fn_sig(def_id).skip_binder().abi(),

@@ -118,6 +118,49 @@ pub(crate) fn is_formatter_adt(tcx: TyCtxt<'_>, adt_did: DefId) -> bool {
             .is_some_and(|n| n.as_str() == "Formatter")
 }
 
+/// The ADT that the impl of the method `def_id` is for, when it is an inherent method of one.
+pub(crate) fn self_adt_of_method(tcx: TyCtxt<'_>, def_id: DefId) -> Option<DefId> {
+    let impl_id = tcx.inherent_impl_of_assoc(def_id)?;
+    match tcx
+        .type_of(impl_id)
+        .instantiate_identity()
+        .skip_normalization()
+        .kind()
+    {
+        TyKind::Adt(adt, _) => Some(adt.did()),
+        _ => None,
+    }
+}
+
+/// Whether `adt` is an atomic type of `core::sync::atomic` (`AtomicPtr`, `AtomicUsize`,
+/// `Atomic<T>`): an ADT of `core` named `Atomic*` in the module `atomic` of the module `sync`.
+pub(crate) fn is_atomic_adt(tcx: TyCtxt<'_>, adt: DefId) -> bool {
+    let named = |def_id: DefId, name: Symbol| tcx.opt_item_name(def_id) == Some(name);
+    tcx.crate_name(adt.krate) == sym::core
+        && tcx
+            .opt_item_name(adt)
+            .is_some_and(|name| name.as_str().starts_with("Atomic"))
+        && tcx.opt_parent(adt).is_some_and(|atomic| {
+            named(atomic, sym::atomic)
+                && tcx
+                    .opt_parent(atomic)
+                    .is_some_and(|sync| named(sync, sym::sync))
+        })
+}
+
+/// Whether `adt` is `std::sync::OnceLock` or `core::cell::OnceCell`.
+pub(crate) fn is_once_cell_adt(tcx: TyCtxt<'_>, adt: DefId) -> bool {
+    let Some(name) = tcx.opt_item_name(adt) else {
+        return false;
+    };
+    let krate = tcx.crate_name(adt.krate);
+    match name.as_str() {
+        "OnceLock" => krate == sym::std,
+        "OnceCell" => krate == sym::core,
+        _ => false,
+    }
+}
+
 /// Canonical cache key (`<crate><verbose_def_path>`) invariant across `pub use` re-exports.
 pub(crate) fn canonical_def_key(tcx: TyCtxt<'_>, def_id: DefId) -> String {
     let krate = tcx.crate_name(def_id.krate);

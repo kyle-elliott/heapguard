@@ -1,7 +1,7 @@
-//! The foreign functions that use no heap: the marker of the allocator shim of `alloc`, the SIMD
-//! kernels of `blake3`, the stack pointer reads of `psm`, and a reviewed list of the functions of
-//! the C library, which match by the symbol that a declaration of any crate links to. Any other
-//! foreign function is an unknown effect (`FFI boundary`).
+//! The functions of the C library that use no heap: a reviewed list, which matches by the symbol
+//! that a declaration of any crate links to. The pure foreign functions of crates (`alloc`,
+//! `blake3`, `psm`) are specs ([`model_specs`](crate::model_specs)). Any other foreign function
+//! is an unknown effect (`FFI boundary`).
 //!
 //! A call of such a function keeps the `FFI` extended effect: it still crosses the foreign
 //! function interface, and the list only resolves its heap effects.
@@ -11,8 +11,6 @@
 //! memory or to static or thread-local state of the C library, with no allocation of the C
 //! library known in either. A function that allocates, frees, runs a callback, or whose behavior
 //! differs between versions of glibc in a way that may allocate, stays unknown.
-
-use crate::pure::is_sorted;
 
 /// The C library of the target, as far as [`is_pure_c_library_function`] reads it: the list of
 /// its functions holds only on the C libraries it was chosen for.
@@ -358,38 +356,6 @@ const _: () = assert!(
     "the lists of C library functions must stay sorted by bytes"
 );
 
-/// Whether the foreign function `item` of `krate` uses no heap of the process: the marker that
-/// `alloc` calls before each allocation to keep the allocator shim required, the SIMD kernels of
-/// `blake3`, which hash caller buffers, and the reads of the stack pointer and of the stack
-/// direction of `psm` (a register move or a constant, in the assembly of each architecture).
-///
-/// They match by the crate and the item name, whatever ABI declares the item: `psm` declares its
-/// functions `extern "sysv64"` on x86-64. The functions of the C library match by their symbol
-/// instead ([`is_pure_c_library_function`]).
-#[must_use]
-pub fn is_pure_foreign_function(krate: &str, item: &str) -> bool {
-    PURE_FOREIGN_FUNCTIONS.contains(&(krate, item))
-}
-
-/// The foreign functions of [`is_pure_foreign_function`], by their crate and name.
-pub(crate) const PURE_FOREIGN_FUNCTIONS: &[(&str, &str)] = &[
-    ("alloc", "__rust_no_alloc_shim_is_unstable_v2"),
-    ("blake3", "blake3_compress_in_place_avx512"),
-    ("blake3", "blake3_compress_in_place_sse41"),
-    ("blake3", "blake3_compress_in_place_sse2"),
-    ("blake3", "blake3_compress_xof_avx512"),
-    ("blake3", "blake3_compress_xof_sse41"),
-    ("blake3", "blake3_compress_xof_sse2"),
-    ("blake3", "blake3_hash_many_avx512"),
-    ("blake3", "blake3_hash_many_avx2"),
-    ("blake3", "blake3_hash_many_sse41"),
-    ("blake3", "blake3_hash_many_sse2"),
-    ("blake3", "blake3_hash_many_neon"),
-    ("blake3", "blake3_xof_many_avx512"),
-    ("psm", "rust_psm_stack_pointer"),
-    ("psm", "rust_psm_stack_direction"),
-];
-
 /// Whether the function of the C library that a foreign declaration links to by `symbol` uses
 /// no heap of the process, when `libc` is [`TargetLibc::GlibcOrMusl`]: the system calls, the
 /// operations on the address space and the computations on memory in the lists above.
@@ -414,33 +380,33 @@ pub fn is_pure_c_library_function(symbol: &str, libc: TargetLibc) -> bool {
     }
 }
 
+/// Whether `items` ascend strictly by bytes.
+const fn is_sorted(items: &[&str]) -> bool {
+    let mut idx = 1;
+    while idx < items.len() {
+        if !precedes(items[idx - 1].as_bytes(), items[idx].as_bytes()) {
+            return false;
+        }
+        idx += 1;
+    }
+    true
+}
+
+/// Whether `a` precedes `b` by bytes.
+const fn precedes(a: &[u8], b: &[u8]) -> bool {
+    let mut idx = 0;
+    while idx < a.len() && idx < b.len() {
+        if a[idx] != b[idx] {
+            return a[idx] < b[idx];
+        }
+        idx += 1;
+    }
+    a.len() < b.len()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{TargetLibc, is_pure_c_library_function, is_pure_foreign_function};
-
-    /// The listed functions of `alloc`, `blake3` and `psm` use no heap, the other functions of
-    /// those crates stay unknown, and a function of the C library does not match by its crate.
-    #[test]
-    fn foreign_functions_of_crates_are_pure_only_on_their_lists() {
-        for (name, krate, item, pure) in [
-            (
-                "allocator shim marker",
-                "alloc",
-                "__rust_no_alloc_shim_is_unstable_v2",
-                true,
-            ),
-            ("simd kernel", "blake3", "blake3_hash_many_avx2", true),
-            ("stack pointer", "psm", "rust_psm_stack_pointer", true),
-            ("stack switch", "psm", "rust_psm_on_stack", false),
-            ("C library by its crate", "libc", "getsockopt", false),
-        ] {
-            assert_eq!(
-                is_pure_foreign_function(krate, item),
-                pure,
-                "{name}: `{krate}::{item}`"
-            );
-        }
-    }
+    use super::{TargetLibc, is_pure_c_library_function};
 
     /// The listed symbols use no heap on glibc and musl, at any version of glibc; the functions
     /// that allocate, free, run a callback or may allocate in glibc stay unknown, a symbol that

@@ -141,21 +141,22 @@ impl TextModel {
     pub(super) const fn context_needs(self) -> ContextNeeds {
         match self {
             // The operations of a `String` fix the size of an element (one byte,
-            // [`CollectionOp::fixed_elem_size`]).
+            // [`CollectionOp::fixed_elem_size`]); a `to_string` copies a `str` or formats through a
+            // `dyn Display`; `proc_macro` is no crate of the standard library, whose walk builds no
+            // facts.
             Self::StringNew
             | Self::StringWithCapacity
             | Self::StringPush
             | Self::StringPushStr
-            | Self::StringReserve => ContextNeeds::empty(),
+            | Self::StringReserve
+            | Self::ToString
+            | Self::ProcMacroValue
+            | Self::ProcMacroDrop
+            | Self::ProcMacroBridge => ContextNeeds::empty(),
             Self::StringFrom => ContextNeeds::ELEM_LAYOUT.union(ContextNeeds::BUFFER_MOVE),
-            // `proc_macro` is no crate of the standard library: the walk builds no facts for it.
-            Self::ProcMacroValue | Self::ProcMacroDrop | Self::ProcMacroBridge => {
-                ContextNeeds::empty()
-            }
             Self::Repeat
             | Self::StringClone
             | Self::Format
-            | Self::ToString
             | Self::Transform
             | Self::IoAlloc
             | Self::StdioBuffer

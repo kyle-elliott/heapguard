@@ -3,7 +3,7 @@
 //! path, environment and process modules, of `proc_macro` and of the header maps of `http` and
 //! `tonic`.
 
-use super::TyPattern::{Adt, AdtOf, Any, Array, Dyn, Ref, Slice, Str};
+use super::TyPattern::{Adt, AdtOf, Any, Array, Dyn, Param, Ref, Slice, Str};
 use super::{
     Model, ModelSpec, ModelTarget, NamePattern, Platform, impl_of, impl_with, inherent, item,
 };
@@ -127,10 +127,18 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
     item("std::boxed::Box::new_zeroed_in", vec(V::BoxNew)),
     item("std::boxed::Box::try_new", vec(V::BoxNew)),
     item("std::boxed::Box::try_new_uninit_in", vec(V::BoxNew)),
+    // The clones of a box of a sized element or of a slice, whose first type argument is the
+    // element; a box of `str`, `OsStr`, `Path` or `CStr` copies its bytes in its body.
     impl_of(
         "std::clone::Clone",
         "clone",
-        Adt("std::boxed::Box"),
+        AdtOf("std::boxed::Box", &Param),
+        vec(V::BoxClone),
+    ),
+    impl_of(
+        "std::clone::Clone",
+        "clone",
+        AdtOf("std::boxed::Box", &Slice(&Param)),
         vec(V::BoxClone),
     ),
     item("std::string::String::new", text(T::StringNew)),
@@ -476,7 +484,7 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
     item("std::sys::fs::set_times_nofollow", text(T::IoAlloc)),
     item("std::sys::fs::windows::symlink_inner", text(T::IoAlloc)).on(Platform::Windows),
     item("std::sys::path::windows::absolute", text(T::IoAlloc)).on(Platform::Windows),
-    item("std::sys::path::unix::absolute", text(T::IoAlloc)).on(Platform::Unix),
+    item("std::sys::path::unix_like::absolute", text(T::IoAlloc)).on(Platform::Unix),
     item("std::path::absolute", text(T::IoAlloc)),
     impl_of(
         "std::convert::From",
@@ -558,11 +566,13 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
     item(
         "std::sys::net::connection::socket::TcpStream::connect::inner",
         text(T::IoAlloc),
-    ),
+    )
+    .on(Platform::NotWasm),
     item(
         "std::sys::net::connection::socket::UdpSocket::bind::inner",
         text(T::IoAlloc),
-    ),
+    )
+    .on(Platform::NotWasm),
     item(
         "std::sys::thread_local::destructors::list::register",
         text(T::IoAlloc),

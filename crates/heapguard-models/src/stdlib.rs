@@ -2,11 +2,9 @@
 //!
 //! A [`SemanticModel`] is one behavior of a call, which [`SemanticModel::evaluate`] gives under
 //! the facts of the call ([`CallTypeContext`]). The models live in one submodule for each family
-//! of types. [`ModelRegistry`] answers a printed path with an allocator terminal (Layer 1) or a
-//! model of this layer, by the rules of 0.1.4 ([`legacy`]).
+//! of types; the specs ([`model_specs`](crate::model_specs)) name the functions they describe.
 
 mod collections;
-pub(crate) mod legacy;
 mod shared;
 mod sync;
 mod text;
@@ -24,26 +22,10 @@ pub use text::TextModel;
 pub use vec::VecModel;
 
 use crate::effects::{EffectSummary, HeapEffects};
-use crate::terminals::{AllocatorTerminal, match_terminal_or_normalize, normalize_def_path};
+use crate::terminals::AllocatorTerminal;
 use crate::types::{AbstractPredicate, AbstractSize, AllocationKind};
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
-
-/// The crates outside the sysroot (`core`, `alloc`, `std`, `proc_macro`) whose functions a model
-/// or an allocator terminal names: `hashbrown`, the table behind the `HashMap` of the standard
-/// library and behind `indexmap` (the probes and the rehash of its raw table, `hash_maps`), `http`
-/// and `tonic` (their header maps, `header_maps`), `allocator_api2` (its `Allocator` trait and
-/// `Global`, in the terminals) and `libc` (the C allocator, in the terminals). A model or a
-/// terminal of another crate needs its crate here, or the walk never looks it up.
-pub(crate) const MODELED_DEPENDENCIES: [&str; 5] =
-    ["hashbrown", "http", "tonic", "allocator_api2", "libc"];
-
-/// Whether functions of the crate `krate`, other than the sysroot crates, may have a model or an
-/// allocator terminal of [`ModelRegistry::lookup`].
-#[must_use]
-pub fn has_dependency_models(krate: &str) -> bool {
-    MODELED_DEPENDENCIES.contains(&krate)
-}
 
 /// Identifies a modeled standard library collection / allocation operation
 /// so that abstract interpretation in `heapguard-analysis` can refine it with
@@ -489,9 +471,6 @@ pub struct CallTypeContext {
     /// other than the heap-allocating stdlib unsized types (`str`, `[T]`, `Path`, `OsStr`, `CStr`),
     /// so its MIR (`<B as ToOwned>::to_owned`) should be walked instead.
     pub cow_borrowed_is_unmodeled: bool,
-    /// True when the call is `<str as ToString>::to_string`, whose path is the one of the blanket
-    /// `impl<T: Display> ToString for T`: a copy of the string.
-    pub str_to_string: bool,
 }
 
 /// The target container family of an `Iterator::collect::<B>()` call.
@@ -557,41 +536,6 @@ pub enum ModelLookup {
     Terminal(AllocatorTerminal),
     /// A Layer 2 standard library model.
     Semantic(SemanticModelSummary),
-}
-
-/// Registry of Layer 1 allocator terminals and Layer 2 stdlib semantic models.
-#[derive(Debug, Clone, Default)]
-pub struct ModelRegistry {
-    /// The normalized paths of the user's allocator functions.
-    pub custom_allocators: Vec<String>,
-}
-
-impl ModelRegistry {
-    /// A registry with the user's allocator functions.
-    #[must_use]
-    pub fn new(custom_allocators: Vec<String>) -> Self {
-        let custom_allocators = custom_allocators
-            .into_iter()
-            .map(|c| normalize_def_path(&c))
-            .collect();
-        Self { custom_allocators }
-    }
-
-    /// Look up a function path (and optional link symbol) in Layer 1 terminals and Layer 2 models.
-    #[must_use]
-    pub fn lookup(
-        &self,
-        def_path: &str,
-        link_symbol: Option<&str>,
-        ctx: &CallTypeContext,
-    ) -> Option<ModelLookup> {
-        match match_terminal_or_normalize(def_path, link_symbol, &self.custom_allocators, true) {
-            Ok(terminal) => Some(ModelLookup::Terminal(terminal)),
-            Err(norm) => legacy::semantic_model(def_path, &norm, ctx)
-                .and_then(|model| model.evaluate(ctx))
-                .map(ModelLookup::Semantic),
-        }
-    }
 }
 
 /// A Layer 2 model: one behavior of a call of the standard library (or of a modeled dependency),

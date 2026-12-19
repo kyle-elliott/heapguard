@@ -18,6 +18,30 @@
   it verifies the rules of HeapGuard that depend on the toolchain, first which items of `core` and
   `alloc` `std` re-exports at the same path. The JSON report holds `self_check` (each check with the
   items it covered and its problems); a problem fails `doctor`.
+- Soundness: the clone of a `Box<str>` was reported allocation-free, as the model of the clone of
+  a box took the allocator for the boxed value. The model now describes the clones of a box of a
+  sized value or of a slice only; the clone of a box of a string or a path allocates through its
+  body.
+- Soundness: a rule that a function of the standard library never allocates no longer describes a
+  function that takes a callback (a function pointer, a closure, a `dyn Fn*`, or a type parameter
+  bounded by `Fn*`): its body decides, so the callback is analyzed. The panic helper that runs the
+  closure of `catch_unwind` and the closure-taking atomic updates (`fetch_update`) are walked.
+- The models and rules of the standard library describe the items they name, not the printed
+  paths of those items: they hold for an item that `std` re-exports from `core` or `alloc` (a
+  `#![no_std]` crate's `core::iter::Iterator::collect`, `std::rt::begin_panic`), for a method that a
+  trait provides (`write_fmt` of `StderrLock`, `write_all` of `File`), and for the inherent
+  methods of `dyn Any`. A rule of a leaf module of `core` (`mem`, `ptr`) no longer covers the
+  trait impls of the module, which run the code of their type arguments (`Debug`, `Hash`), and the
+  rules of `core::simd` and `core::arch` cover the items that those modules re-export.
+- The extended effects (`LOCK`, `BLOCKING`, `PANIC`, `IO`, `ATOMIC`) come from the items of the
+  standard library and of the `parking_lot` crate: a function of another crate no longer gets them
+  because its path contains `parking_lot::`, `::unwrap`, `::panic_` or `::sync::atomic::`; it still
+  gets those of the functions that it calls. The items of the standard library get theirs at any
+  spelling (`Mutex::<T>::lock`, `io::stdout`, the `Read` and `Write` impls of `File`), and the
+  address types of `std::net`, which `core` defines, no longer get `IO`.
+- `cargo heapguard doctor` also checks the models of the standard library on the toolchain: each
+  names items that exist (`model specs`), and no rule that a function never allocates describes a
+  function that takes a callback (`signature guard`).
 
 ## 0.1.4 (2026-12-19)
 

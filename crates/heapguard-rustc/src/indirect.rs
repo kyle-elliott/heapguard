@@ -19,8 +19,9 @@ pub(crate) use local::LocalIndirectFacts;
 pub(crate) use spec::{SpecCall, build_call_spec_context, format_spec_suffix};
 
 use crate::rustc_util::{
-    call_fn_def_id, instantiate_ty, is_concrete_monomorphic, is_lazy_cell_adt, is_smart_ptr_adt,
-    is_stdlib_crate, operand_plain_local, resolve_env, unsized_self_ty, unwrap_closure_shim,
+    call_fn_def_id, instantiate_ty, is_atomic_adt, is_concrete_monomorphic, is_formatter_adt,
+    is_lazy_cell_adt, is_once_cell_adt, is_smart_ptr_adt, is_stdlib_crate, operand_plain_local,
+    resolve_env, self_adt_of_method, unsized_self_ty, unwrap_closure_shim,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
@@ -586,12 +587,9 @@ impl StaticCellOp {
         receiver_ty: impl FnOnce() -> Ty<'tcx>,
     ) -> Option<Self> {
         let name = tcx.opt_item_name(def_id)?;
-        let path_has = |needles: [&str; 2]| {
-            let path = tcx.def_path_str(def_id);
-            needles.iter().any(|needle| path.contains(needle))
-        };
-        let atomic = || path_has(["AtomicPtr", "atomic::Atomic"]);
-        let once = || path_has(["OnceLock", "OnceCell"]);
+        let cell = || self_adt_of_method(tcx, def_id);
+        let atomic = || cell().is_some_and(|adt| is_atomic_adt(tcx, adt));
+        let once = || cell().is_some_and(|adt| is_once_cell_adt(tcx, adt));
         let op = match name.as_str() {
             "load" if atomic() => Self::Load,
             "store" if atomic() => Self::Store {
@@ -706,10 +704,8 @@ fn classify_forwarding_call<'tcx>(
 
     match name {
         "new" | "new_v1" => {
-            let path = tcx.def_path_str(def_id);
-            flags.unsize_forward = (path.ends_with("::Formatter::new")
-                || path.ends_with("::Formatter::new_v1"))
-                && crate::rustc_util::is_core_or_std_crate(tcx, def_id);
+            flags.unsize_forward =
+                self_adt_of_method(tcx, def_id).is_some_and(|adt| is_formatter_adt(tcx, adt));
         }
         "deref" | "deref_mut" | "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "unwrap"
         | "unwrap_unchecked" | "expect" => {

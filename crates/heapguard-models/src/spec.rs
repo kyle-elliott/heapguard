@@ -10,8 +10,6 @@ mod effects;
 mod pure;
 mod stdlib;
 mod terminals;
-#[cfg(test)]
-mod tests;
 
 use crate::effects::{ExtendedEffects, HeapEffects};
 use crate::stdlib::SemanticModel;
@@ -64,22 +62,28 @@ pub enum ModelTarget {
         /// The arguments of the trait after the self type, each matched in order; empty for any.
         trait_args: &'static [TyPattern],
     },
-    /// Every function defined in the module or below, except the items of `except` (paths
-    /// relative to the module).
+    /// Every function defined in the module or below, except the items at the paths of
+    /// `except`, and except the methods of trait impls unless `trait_impls`.
     Module {
         /// The path of the module.
         path: &'static str,
         /// The items of the module that the spec leaves out.
         except: &'static [&'static str],
+        /// Whether the methods of the trait impls of the module are covered too. A leaf module
+        /// of `core` leaves them out: a `Debug`, `Hash` or `PartialEq` impl of a generic type
+        /// calls the impl of its type argument, and a formatting impl writes into the writer of
+        /// its formatter.
+        trait_impls: bool,
     },
     /// Every inherent and trait-impl method whose self type matches `self_ty`.
     TypeMethods {
         /// The self type of the impls.
         self_ty: TyPattern,
     },
-    /// Every function defined in `scope` (a module or crate path) or below whose name matches.
+    /// Every function defined in `scope` (a module, a crate or a function, for the items that a
+    /// body defines) or below whose name matches.
     Named {
-        /// The path of the module or crate.
+        /// The path of the module, crate or function.
         scope: &'static str,
         /// The names that the spec matches.
         name: NamePattern,
@@ -120,6 +124,9 @@ pub enum TyPattern {
     Array(&'static TyPattern),
     /// A primitive by name (`u8`).
     Prim(&'static str),
+    /// A type parameter of the impl: the impls generic over the type, not those for one type
+    /// (`impl<T: Clone, A> Clone for Box<T, A>`, not `impl<A> Clone for Box<OsStr, A>`).
+    Param,
 }
 
 /// A pattern of function names in a [`ModelTarget::Named`].
@@ -195,6 +202,16 @@ pub enum Platform {
     NotWasm,
 }
 
+impl Model {
+    /// The link-level Rust allocator shims (`__rust_alloc`, `__rust_dealloc`, …), whose witness
+    /// frame is their symbol: the walk checks them before the allocators that the user names, as
+    /// the link symbols that the compiler knows.
+    #[must_use]
+    pub fn is_allocator_shim(self) -> bool {
+        matches!(self, Self::Terminal { name, .. } if name.starts_with("__rust_"))
+    }
+}
+
 impl ModelSpec {
     /// The spec of `model` for `target` on every target.
     pub(crate) const fn new(target: ModelTarget, model: Model) -> Self {
@@ -267,4 +284,51 @@ pub fn model_specs() -> impl Iterator<Item = &'static ModelSpec> {
     ]
     .into_iter()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Model, ModelSpec, Platform, model_specs};
+
+    /// The kind of result that a model gives: specs of different kinds of one target combine (a
+    /// purity and an extended effect), two of one kind conflict.
+    const fn kind(model: Model) -> u8 {
+        match model {
+            Model::Terminal { .. } | Model::Semantic(_) | Model::Omitted => 0,
+            Model::Pure(_) | Model::BodyDecides | Model::Panic => 1,
+            Model::Extended(_) => 2,
+        }
+    }
+
+    /// Whether a spec of `a` and one of `b` can hold on one target.
+    const fn overlap(a: Platform, b: Platform) -> bool {
+        match (a, b) {
+            (Platform::Any, _) | (_, Platform::Any) => true,
+            (Platform::Wasm, other) | (other, Platform::Wasm) => matches!(other, Platform::Wasm),
+            (Platform::Windows, other) | (other, Platform::Windows) => {
+                matches!(other, Platform::Windows | Platform::NotWasm)
+            }
+            // `Unix`, `Linux` and `NotWasm` hold on Linux.
+            _ => true,
+        }
+    }
+
+    /// No two specs of one kind of result name the same target on a target that both hold on.
+    #[test]
+    fn no_two_specs_of_one_kind_share_a_target() {
+        let specs: Vec<&ModelSpec> = model_specs().collect();
+        for (idx, a) in specs.iter().enumerate() {
+            for b in &specs[idx + 1..] {
+                assert!(
+                    a.target != b.target
+                        || kind(a.model) != kind(b.model)
+                        || !overlap(a.platform, b.platform),
+                    "two specs of {:?}: {:?} and {:?}",
+                    a.target,
+                    a.model,
+                    b.model
+                );
+            }
+        }
+    }
 }

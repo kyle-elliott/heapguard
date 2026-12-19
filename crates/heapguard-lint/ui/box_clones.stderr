@@ -1,0 +1,45 @@
+warning: Heap allocation · 8 bytes
+  --> $DIR/box_clones.rs:9:5
+   |
+LL |     b.clone()
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           clone_box_u64()
+             └─ <std::boxed::Box<u64> as std::clone::Clone>::clone()
+                  └─ alloc::boxed::Box::new()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/box_clones.rs:14:5
+   |
+LL |     b.clone()
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           clone_box_str()
+             └─ <std::boxed::Box<str> as std::clone::Clone>::clone()
+                  └─ std::boxed::Box::<[u8]>::clone_from_ref_in()
+                       └─ std::boxed::Box::<[u8]>::try_clone_from_ref_in()
+                            └─ <std::alloc::Global as std::alloc::Allocator>::allocate()
+                                 └─ allocator::allocate()
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/box_clones.rs:19:5
+   |
+LL |     b.clone()
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           clone_box_path()
+             └─ std::path::<impl std::clone::Clone for std::boxed::Box<std::path::Path>>::clone()
+                  └─ std::boxed::Box::<std::path::Path>::clone_from_ref_in()
+                       └─ std::boxed::Box::<std::path::Path>::try_clone_from_ref_in()
+                            └─ <std::alloc::Global as std::alloc::Allocator>::allocate()
+                                 └─ allocator::allocate()
+
+warning: 3 warnings emitted
+
