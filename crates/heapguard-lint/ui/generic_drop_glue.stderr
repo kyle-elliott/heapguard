@@ -1,28 +1,3 @@
-warning: Unknown · drop of a type parameter
-  --> $DIR/generic_drop_glue.rs:23:18
-   |
-LL |         unsafe { ptr::drop_in_place(slice) }
-   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: allocation witness:
-           <InlineBuf<T, N> as std::ops::Drop>::drop()
-             └─ std::ptr::drop_in_place::<[T]>()
-                  └─ core::ptr::drop_glue::<[T]> (drop of a type parameter)
-   = note: condition: drop of a type parameter
-   = note: `#[warn(heap_unknown_effect)]` on by default
-
-warning: Unknown · drop of a type parameter
-  --> $DIR/generic_drop_glue.rs:40:14
-   |
-LL |     unsafe { ptr::drop_in_place(s as *mut [T]) }
-   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: allocation witness:
-           drop_slice::<T>()
-             └─ std::ptr::drop_in_place::<[T]>()
-                  └─ core::ptr::drop_glue::<[T]> (drop of a type parameter)
-   = note: condition: drop of a type parameter
-
 warning: Heap deallocation · drop_slice::<std::string::String>
   --> $DIR/generic_drop_glue.rs:51:5
    |
@@ -42,5 +17,5 @@ note: the lint level is defined here
 LL | #[warn(heap_deallocation)]
    |        ^^^^^^^^^^^^^^^^^
 
-warning: 3 warnings emitted
+warning: 1 warning emitted
 

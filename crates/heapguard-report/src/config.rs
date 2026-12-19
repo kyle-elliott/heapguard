@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-/// Current JSON schema version for reports, caches, and workspace CHA indices: 2 since the keys
-/// are canonical paths (HeapGuard 0.2).
-pub const SCHEMA_VERSION: u32 = 2;
+/// Current JSON schema version for reports, caches, and workspace CHA indices: 3 since generic
+/// functions have conditions (HeapGuard 0.3); 2 since the keys are canonical paths (HeapGuard
+/// 0.2).
+pub const SCHEMA_VERSION: u32 = 3;
 /// Default of the recursion limit of the walk ([`LintRunConfig::max_recursion`]), shared across
 /// CLI, lint, and extractor: the most times that one function recurs on a call chain with larger
 /// generic arguments than each time before. Only a polymorphic recursion (`f::<T>` calling
@@ -190,6 +191,8 @@ pub struct LintRunConfig {
     pub max_recursion: usize,
     /// The number of functions that one value may point to.
     pub max_fn_targets: usize,
+    /// The most conditions of one generic function: a function with more is unknown.
+    pub max_conditions: usize,
     /// Count the calls that run only while unwinding.
     pub include_unwind_paths: bool,
     /// Count heap-owning drop glue.
@@ -234,6 +237,7 @@ impl Default for LintRunConfig {
         Self {
             max_recursion: DEFAULT_MAX_RECURSION,
             max_fn_targets: DEFAULT_MAX_FN_TARGETS,
+            max_conditions: heapguard_analysis::DEFAULT_MAX_CONDITIONS,
             include_unwind_paths: false,
             include_drops: true,
             skip_derive_macros: true,
@@ -288,13 +292,14 @@ impl LintRunConfig {
     }
 
     /// The options that a summary depends on besides the code, as the text of
-    /// [`SUMMARY_OPTIONS_ENV`]: the recursion and target limits, the unwind and drop paths, and the
-    /// rules of the user.
+    /// [`SUMMARY_OPTIONS_ENV`]: the recursion, target and condition limits, the unwind and drop
+    /// paths, and the rules of the user.
     #[must_use]
     pub fn summary_options(&self) -> String {
         serde_json::json!({
             "max_recursion": self.max_recursion,
             "max_fn_targets": self.max_fn_targets,
+            "max_conditions": self.max_conditions,
             "include_unwind_paths": self.include_unwind_paths,
             "include_drops": self.include_drops,
             "custom_allocators": self.custom_allocators,

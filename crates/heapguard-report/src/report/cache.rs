@@ -6,10 +6,10 @@ use crate::config::SCHEMA_VERSION;
 use crate::crate_id::{CrateId, cache_file_crate_id};
 use crate::json;
 use heapguard_analysis::{
-    AnalysisResult, CallGraph, FrameName, IncompleteReason, InstanceId, ItemId, NameRenderer,
-    NameStore, SourceSpan, WitnessFrame,
+    AnalysisResult, CallGraph, ConditionExpr, ConditionId, FrameName, FunctionSummary, InstanceId,
+    ItemId, NameRenderer, NameStore, NodeId, SourceSpan, WitnessFrame,
 };
-use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects};
+use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects, UnresolvedReason};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +20,13 @@ use std::path::{Path, PathBuf};
 /// each impl joins the call graph of the crate under analysis as a target of every call of the
 /// method, so a trait with more impls stays open to keep the graph bounded.
 pub const MAX_WORKSPACE_CHA_TARGETS: usize = 256;
+
+/// The most frames of the path of a summary to one of its conditions that the summary keeps
+/// ([`CachedConditionSite::witness_frames`]): the function with the location of its call, and
+/// its callee with the location of its own call. The frames of these paths are the bulk of the
+/// conditions in a summary file: measured on a workspace of 411 crates, 2 frames grow its
+/// summaries by 14% and every frame by 21%.
+pub const MAX_CACHED_CONDITION_FRAMES: usize = 2;
 
 /// Serializable cross-crate summary cache used by `--mode cached` and `--closed-world`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +46,10 @@ pub struct CrateSummaryCache {
     /// The summary of each local function, by its instance: an instance of a generic function by
     /// its own, the polymorphic body of a function by [`InstanceId::of_item`].
     pub summaries: FxHashMap<InstanceId, CachedFunctionSummary>,
+    /// The conditions that the summaries refer to, by their index
+    /// ([`CachedConditionSite::condition`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<CachedCondition>,
     /// The impls that this crate defines of each trait method, by the trait method.
     #[serde(default)]
     pub trait_impls: BTreeMap<ItemId, Vec<TraitImplSummary>>,
@@ -256,14 +267,85 @@ pub struct CachedFunctionSummary {
     /// The predicate of the primary site (`Unknown` in caches that predate this field).
     #[serde(default)]
     pub predicate: AbstractPredicate,
-    /// Why `effects` are incomplete (`None` when they are complete, and in caches that predate
-    /// this field).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incomplete_reason: Option<IncompleteReason>,
     /// The shortest path to a call whose effects are unknown, when the primary witness leads
     /// elsewhere (to a known allocation); `None` when the primary witness is that path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown: Option<CachedUnknown>,
+    /// The conditions of a polymorphic body (a summary under [`InstanceId::of_item`]), over the
+    /// generic parameters of its function: a caller instantiates them with the arguments of its
+    /// instance. `effects` are the effects of the function when none of them allocates or is
+    /// unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<CachedConditionSite>,
+}
+
+/// A condition that the summaries of a crate refer to ([`CrateSummaryCache::conditions`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedCondition {
+    /// The condition over the generic parameters of the function whose summary refers to it;
+    /// none when a type of it is outside what a summary expresses: an instance is unknown
+    /// through it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<ConditionExpr>,
+    /// The text of the call, with the marks of its crates (`<T as std::clone::Clone>::clone`).
+    pub text: String,
+}
+
+/// The path of a summary to one of its conditions ([`CachedFunctionSummary::conditions`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedConditionSite {
+    /// The index of the condition in [`CrateSummaryCache::conditions`] of the same file.
+    pub condition: u32,
+    /// The call edges between the function and the condition.
+    pub call_edges: usize,
+    /// Every path to the condition runs only on the way to a panic or an `Err` return, or in a
+    /// `#[cold]` function.
+    pub cold: bool,
+    /// Every normal execution of the function reaches the condition.
+    pub must: bool,
+    /// The first frames of the path, at most [`MAX_CACHED_CONDITION_FRAMES`]; the condition
+    /// follows them.
+    pub witness_frames: Vec<String>,
+    /// The source location (`file:line:col`) of each frame of `witness_frames`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_locations: Vec<Option<String>>,
+}
+
+impl CachedConditionSite {
+    /// The path to splice below the frame of the function in a crate that calls it, its names in
+    /// `names` (see [`CachedFunctionSummary::witness_tail`]).
+    pub fn witness_tail(&self, names: &mut NameStore) -> (Option<SourceSpan>, Vec<WitnessFrame>) {
+        witness_tail(&self.witness_frames, &self.witness_locations, names)
+    }
+}
+
+/// The conditions of the summaries of one crate as its cache holds them, each once.
+#[derive(Debug, Default)]
+pub struct CachedConditions {
+    /// The conditions, by their index.
+    table: Vec<CachedCondition>,
+    /// The index of each condition of the crate analysis.
+    index: FxHashMap<ConditionId, u32>,
+}
+
+impl CachedConditions {
+    /// The index of `condition` of `graph`, whose names `names` renders.
+    fn index_of(
+        &mut self,
+        graph: &CallGraph,
+        names: &NameRenderer<'_>,
+        condition: ConditionId,
+    ) -> u32 {
+        *self.index.entry(condition).or_insert_with(|| {
+            let index = u32::try_from(self.table.len()).unwrap_or(u32::MAX);
+            let entry = graph.conditions.get(condition);
+            self.table.push(CachedCondition {
+                expr: entry.expr.clone(),
+                text: names.name(entry.name).as_ref().to_owned(),
+            });
+            index
+        })
+    }
 }
 
 /// The shortest path of a summary to a call whose effects are unknown
@@ -293,14 +375,20 @@ impl CachedUnknown {
 }
 
 impl CachedFunctionSummary {
-    /// The cached summary of a function with the summary `sum`, whose witnesses are in
-    /// `witnesses` and `names` renders.
+    /// The cached summary of the function of `node`, whose witnesses are in `result` and whose
+    /// names `names` renders. Its conditions refer to `conditions`; without them (the summary of
+    /// an impl that a `dyn` call reaches without type arguments) they are an unknown of the
+    /// summary.
     #[must_use]
     pub fn from_node_summary(
-        sum: &heapguard_analysis::FunctionSummary,
-        witnesses: &heapguard_analysis::WitnessStore,
+        node: NodeId,
+        graph: &CallGraph,
+        result: &AnalysisResult,
         names: &NameRenderer<'_>,
+        conditions: Option<&mut CachedConditions>,
     ) -> Self {
+        let sum = &result.summaries[&node];
+        let witnesses = &result.witnesses;
         let ((witness_frames, witness_locations), call_edges, predicate) = match &sum.primary_site {
             Some(site) => (
                 witness_entries(witnesses.get(site.witness), names),
@@ -328,7 +416,7 @@ impl CachedFunctionSummary {
                     cold: unknown.cold,
                 }
             });
-        Self {
+        let mut cached = Self {
             effects: sum.effects,
             hot_effects: Some(sum.hot_effects),
             extended_effects: sum.extended_effects,
@@ -336,8 +424,84 @@ impl CachedFunctionSummary {
             witness_locations,
             call_edges,
             predicate,
-            incomplete_reason: sum.incomplete_reason,
             unknown,
+            conditions: Vec::new(),
+        };
+        match conditions {
+            Some(table) => {
+                cached.conditions = sum
+                    .conditions
+                    .iter()
+                    .map(|site| {
+                        let mut frames = result.condition_witness(graph, node, site);
+                        // The last frame is the condition, which the table names.
+                        frames.pop();
+                        frames.truncate(MAX_CACHED_CONDITION_FRAMES);
+                        let (witness_frames, witness_locations) =
+                            super::frame_entries(&frames, names);
+                        CachedConditionSite {
+                            condition: table.index_of(graph, names, site.condition),
+                            call_edges: site.call_edges as usize,
+                            cold: site.cold,
+                            must: site.must,
+                            witness_frames,
+                            witness_locations,
+                        }
+                    })
+                    .collect();
+            }
+            None => cached.fold_conditions(node, graph, result, sum, names),
+        }
+        cached
+    }
+
+    /// Makes the conditions of `sum`, the summary of `node`, an unknown of the summary: a caller
+    /// that does not give the type arguments of the function cannot settle them.
+    fn fold_conditions(
+        &mut self,
+        node: NodeId,
+        graph: &CallGraph,
+        result: &AnalysisResult,
+        sum: &FunctionSummary,
+        names: &NameRenderer<'_>,
+    ) {
+        let Some(site) = sum
+            .conditions
+            .iter()
+            .min_by_key(|site| (site.cold, site.call_edges))
+        else {
+            return;
+        };
+        self.effects.incomplete = true;
+        if let Some(hot) = &mut self.hot_effects
+            && sum.conditions.iter().any(|site| !site.cold)
+        {
+            hot.incomplete = true;
+        }
+        let mut frames = result.condition_witness(graph, node, site);
+        if let Some(last) = frames.last_mut() {
+            last.name =
+                FrameName::Unresolved(last.name.name(), UnresolvedReason::GenericIndirectTarget);
+        }
+        let (witness_frames, witness_locations) = super::frame_entries(&frames, names);
+        let call_edges = site.call_edges as usize;
+        if sum.primary_site.is_none() {
+            self.witness_frames = witness_frames;
+            self.witness_locations = witness_locations;
+            self.call_edges = call_edges;
+            self.predicate = AbstractPredicate::UnresolvedGenericTarget;
+        } else if self
+            .unknown
+            .as_ref()
+            .is_none_or(|unknown| (site.cold, call_edges) < (unknown.cold, unknown.call_edges))
+        {
+            self.unknown = Some(CachedUnknown {
+                condition: AbstractPredicate::UnresolvedGenericTarget,
+                witness_frames,
+                witness_locations,
+                call_edges,
+                cold: site.cold,
+            });
         }
     }
 
@@ -388,12 +552,26 @@ impl CrateSummaryCache {
         names: &NameRenderer<'_>,
     ) -> Self {
         let mut summaries = FxHashMap::default();
+        let mut conditions = CachedConditions::default();
         for node in graph.nodes() {
-            if !node.is_local {
+            // A polymorphic instance other than the definition has the type parameters of its
+            // caller: no other crate instantiates its conditions.
+            if !node.is_local
+                || (node.is_polymorphic
+                    && node
+                        .item
+                        .is_some_and(|item| node.instance != InstanceId::of_item(item)))
+            {
                 continue;
             }
-            if let Some(sum) = result.summaries.get(&node.id) {
-                let entry = CachedFunctionSummary::from_node_summary(sum, &result.witnesses, names);
+            if result.summaries.contains_key(&node.id) {
+                let entry = CachedFunctionSummary::from_node_summary(
+                    node.id,
+                    graph,
+                    result,
+                    names,
+                    Some(&mut conditions),
+                );
                 summaries.insert(node.instance, entry);
             }
         }
@@ -403,6 +581,7 @@ impl CrateSummaryCache {
             package: id.package.to_owned(),
             stable_crate_id,
             summaries,
+            conditions: conditions.table,
             trait_impls: BTreeMap::new(),
             unresolved_virtual_methods: Vec::new(),
             rule_matches: BTreeMap::new(),

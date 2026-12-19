@@ -1,14 +1,23 @@
 //! The interprocedural fixed point: function summaries in reverse topological order of the
 //! strongly connected components, and the allocation site of each call edge.
 
+mod conditions;
+
+pub use conditions::ConditionSite;
+
+use conditions::{
+    condition_limit_site, generic_target_witness, give_up_conditions, merge_condition_sites,
+    offer_conditions,
+};
+
 use crate::graph::{
-    CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, IncompleteReason, NodeId,
-    RefinedCallEffect, SourceSpan,
+    CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, NodeId, RefinedCallEffect, SourceSpan,
 };
 use crate::names::{FrameName, NameId};
 use crate::witness::{WitnessFrame, WitnessStore};
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects, HeapEffects,
+    UnresolvedReason,
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -61,21 +70,17 @@ pub struct UnknownSite {
 }
 
 /// The order of unknown sites: lower comes first.
-type UnknownPriority = (bool, bool, usize);
+type UnknownPriority = (bool, usize);
 
 impl UnknownSite {
-    /// The order of an unknown site with `cold`, `condition` and `call_edges`: hot before cold,
-    /// then a drop of a type parameter after every other unknown, then fewer call edges.
-    const fn priority_of(
-        cold: bool,
-        condition: &AbstractPredicate,
-        call_edges: usize,
-    ) -> UnknownPriority {
-        (cold, condition.is_type_parameter_drop(), call_edges)
+    /// The order of an unknown site with `cold` and `call_edges`: hot before cold, then fewer
+    /// call edges.
+    const fn priority_of(cold: bool, call_edges: usize) -> UnknownPriority {
+        (cold, call_edges)
     }
 
     const fn priority(&self) -> UnknownPriority {
-        Self::priority_of(self.cold, &self.condition, self.call_edges)
+        Self::priority_of(self.cold, self.call_edges)
     }
 
     /// True if an unknown site of `priority` comes before `best`, if any.
@@ -101,9 +106,10 @@ pub struct FunctionSummary {
     /// (the primary site prefers a known allocation).
     #[serde(default)]
     pub unknown_site: Option<UnknownSite>,
-    /// Why `effects` are incomplete; `None` when they are complete.
+    /// The conditions under which `effects` are the effects of the function, by condition:
+    /// empty unless the function is polymorphic. `effects.incomplete` is for real unknowns only.
     #[serde(default)]
-    pub incomplete_reason: Option<IncompleteReason>,
+    pub conditions: Box<[ConditionSite]>,
     /// A model, a cached summary or an assumption gives the effects.
     pub is_model_derived: bool,
     /// True when hydrated from a cross-crate summary cache rather than a Layer 1/2 model.
@@ -117,6 +123,12 @@ pub struct FunctionSummary {
 /// the walk runs; 32 calls are more than a person follows.
 const DEFAULT_MAX_WITNESS_DEPTH: usize = 32;
 
+/// The most conditions that one function keeps, by default ([`SolverConfig::max_conditions`]): a
+/// function with more is unknown (`condition limit reached`). Measured over 411 crates, 8 of
+/// 143,118 polymorphic functions have more than 256 conditions (a visitor of 373 methods among
+/// them) and none more than 512 once the conditions too large to keep are unknowns.
+pub const DEFAULT_MAX_CONDITIONS: usize = 512;
+
 /// Configuration for the interprocedural fixed-point solver.
 #[derive(Debug, Clone)]
 pub struct SolverConfig {
@@ -128,6 +140,8 @@ pub struct SolverConfig {
     pub max_witness_depth: usize,
     /// The most rounds of the fixed point of one strongly connected component.
     pub max_scc_iterations: usize,
+    /// The most conditions of one function: a function with more is unknown.
+    pub max_conditions: usize,
 }
 
 impl Default for SolverConfig {
@@ -137,6 +151,7 @@ impl Default for SolverConfig {
             include_drops: true,
             max_witness_depth: DEFAULT_MAX_WITNESS_DEPTH,
             max_scc_iterations: 64,
+            max_conditions: DEFAULT_MAX_CONDITIONS,
         }
     }
 }
@@ -154,6 +169,8 @@ pub struct AnalysisResult {
     pub hot_unknown_sites: FxHashMap<EdgeId, AllocationSite>,
     /// The witnesses that the sites name.
     pub witnesses: WitnessStore,
+    /// The most frames of one witness ([`SolverConfig::max_witness_depth`]).
+    pub max_witness_depth: usize,
 }
 
 /// Solve interprocedural heap allocation effects over `graph` in reverse topological SCC order.
@@ -167,6 +184,8 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
     let mut summaries: FxHashMap<NodeId, FunctionSummary> = FxHashMap::default();
     let mut edge_sites: FxHashMap<EdgeId, AllocationSite> = FxHashMap::default();
     let mut hot_unknown_sites: FxHashMap<EdgeId, AllocationSite> = FxHashMap::default();
+    // The condition sites of one function in one round, before their merge.
+    let mut conditions: Vec<ConditionSite> = Vec::new();
 
     // 1. Initialize every node with its local facts (allocator terminals / stdlib models / caches).
     for node in graph.nodes() {
@@ -180,6 +199,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
         loop {
             iter += 1;
             let mut changed = false;
+            let mut conditions_changed = false;
 
             for &node_id in scc {
                 let node = graph.node(node_id);
@@ -194,7 +214,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 let mut best_site: Option<AllocationSite> =
                     summaries[&node_id].primary_site.clone();
                 let mut best_unknown = summaries[&node_id].unknown_site.clone();
-                let mut unresolved = local_unknowns_unresolved(node);
+                conditions.clear();
 
                 for &edge_id in graph.outgoing_edges(node_id) {
                     let edge = graph.edge(edge_id);
@@ -219,10 +239,20 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                         continue;
                     }
 
+                    // A polymorphic caller takes the conditions of the call as its own: the walk
+                    // instantiated the callee with the caller's arguments, so they are over the
+                    // caller's type parameters. For any other caller, or a call of a generic
+                    // function without its type arguments, they are unknowns of the call.
+                    let carries = node.is_polymorphic && !edge.generic_target;
+                    if carries {
+                        offer_conditions(edge, node.is_cold, &summaries, &mut conditions);
+                    }
+
                     let edge_eval = evaluate_edge(
                         edge,
                         node.name,
                         node.is_cold,
+                        carries,
                         graph,
                         &summaries,
                         &mut witnesses,
@@ -238,12 +268,12 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                         // unknown for a call that joins only its unknowns or has a hot unknown
                         // behind a cold allocation, whose site leads to it.
                         let unknown = if site.effects.incomplete {
-                            unresolved = unresolved
-                                || edge_unknowns_unresolved(edge, node.is_polymorphic, &summaries);
                             unknown_through_edge(
                                 edge,
                                 &site,
                                 node.name,
+                                carries,
+                                graph,
                                 &summaries,
                                 &mut witnesses,
                                 config,
@@ -296,7 +326,25 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     }
                 }
 
+                merge_condition_sites(&mut conditions);
+                if conditions.len() > config.max_conditions {
+                    // More conditions than a function keeps: the function is unknown.
+                    conditions.clear();
+                    new_effects.incomplete = true;
+                    new_hot.incomplete = true;
+                    if let Some(limit) =
+                        condition_limit_site(node, best_unknown.as_ref(), &mut witnesses)
+                    {
+                        best_unknown = Some(limit);
+                    }
+                }
+
                 let cur = summaries.get_mut(&node_id).unwrap();
+                if *cur.conditions != *conditions {
+                    cur.conditions = conditions.as_slice().into();
+                    changed = true;
+                    conditions_changed = true;
+                }
                 if cur.effects != new_effects || cur.hot_effects != new_hot {
                     cur.effects = new_effects;
                     cur.hot_effects = new_hot;
@@ -310,11 +358,6 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     cur.unknown_site = best_unknown;
                     changed = true;
                 }
-                let new_reason = incomplete_reason(new_effects.incomplete, unresolved);
-                if cur.incomplete_reason != new_reason {
-                    cur.incomplete_reason = new_reason;
-                    changed = true;
-                }
                 if cur.primary_site.is_none() && best_site.is_some() {
                     cur.primary_site = best_site;
                     changed = true;
@@ -326,7 +369,16 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 }
             }
 
-            if !changed || iter >= config.max_scc_iterations {
+            if !changed {
+                break;
+            }
+            if iter >= config.max_scc_iterations {
+                if conditions_changed {
+                    // The conditions of the cycle did not settle: its functions are unknown.
+                    for &node_id in scc {
+                        give_up_conditions(graph.node(node_id), &mut summaries, &mut witnesses);
+                    }
+                }
                 break;
             }
         }
@@ -337,6 +389,7 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
         edge_sites,
         hot_unknown_sites,
         witnesses,
+        max_witness_depth: config.max_witness_depth,
     }
 }
 
@@ -408,55 +461,9 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
         extended_effects: node.base_extended_effects(),
         primary_site,
         unknown_site,
-        incomplete_reason: incomplete_reason(
-            node.local_effects.incomplete,
-            local_unknowns_unresolved(node),
-        ),
+        conditions: Box::default(),
         is_model_derived: node.is_model_derived,
         is_cached_summary: node.cached_call_edges.is_some(),
-    }
-}
-
-/// The reason of incomplete effects: unresolved when some unknown stays unknown in every
-/// instance, else the type parameters of the polymorphic body.
-const fn incomplete_reason(incomplete: bool, unresolved: bool) -> Option<IncompleteReason> {
-    match (incomplete, unresolved) {
-        (false, _) => None,
-        (true, true) => Some(IncompleteReason::Unresolved),
-        (true, false) => Some(IncompleteReason::TypeParameter),
-    }
-}
-
-/// True if the function's own effects hold an unknown that its instances do not resolve: all
-/// but the cached summary of a polymorphic body whose unknowns are its type parameters.
-fn local_unknowns_unresolved(node: &FunctionNode) -> bool {
-    node.local_effects.incomplete
-        && !(node.is_polymorphic
-            && node.local_incomplete_reason == Some(IncompleteReason::TypeParameter))
-}
-
-/// True if the incomplete call `edge` of a caller holds an unknown that the caller's instances do
-/// not resolve. Only a polymorphic caller resolves anything: a call through its type parameters,
-/// or a polymorphic callee whose unknowns are its type parameters (the caller's instances call
-/// the callee's instances).
-fn edge_unknowns_unresolved(
-    edge: &CallEdge,
-    polymorphic_caller: bool,
-    summaries: &FxHashMap<NodeId, FunctionSummary>,
-) -> bool {
-    match edge.callee {
-        CallTarget::Unresolved(reason) => !(polymorphic_caller && reason.is_type_parameter()),
-        CallTarget::Direct(_) | CallTarget::Indirect(_) => {
-            edge.callee.targets().iter().any(|target| {
-                summaries
-                    .get(target)
-                    .is_some_and(|callee| match callee.incomplete_reason {
-                        Some(IncompleteReason::Unresolved) => true,
-                        Some(IncompleteReason::TypeParameter) => !polymorphic_caller,
-                        None => false,
-                    })
-            })
-        }
     }
 }
 
@@ -493,20 +500,27 @@ fn local_unknown_site(
 }
 
 /// The unknown site of a caller through `edge`, whose site `site` is incomplete, when it comes
-/// before `best`.
+/// before `best`. A call that does not `carry` the conditions of its callees reaches them as
+/// unknowns.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the call, its site, the caller and the solver state that the unknown reads"
+)]
 fn unknown_through_edge(
     edge: &CallEdge,
     site: &AllocationSite,
     caller_name: NameId,
+    carries: bool,
+    graph: &CallGraph,
     summaries: &FxHashMap<NodeId, FunctionSummary>,
     witnesses: &mut WitnessStore,
     config: &SolverConfig,
     best: Option<&UnknownSite>,
 ) -> Option<UnknownSite> {
-    if let CallTarget::Unresolved(_) = edge.callee {
+    if let CallTarget::Unresolved(_) | CallTarget::Condition(_) = edge.callee {
         // The unknown is the callee of the edge.
         let call_edges = 1;
-        let priority = UnknownSite::priority_of(site.cold, &site.condition, call_edges);
+        let priority = UnknownSite::priority_of(site.cold, call_edges);
         return UnknownSite::comes_before(priority, best).then(|| UnknownSite {
             witness: site.witness,
             condition: site.condition.clone(),
@@ -514,7 +528,9 @@ fn unknown_through_edge(
             cold: site.cold,
         });
     }
-    let (callee, unknown) = edge
+    // A site without unknown effects on its hot paths has no hot unknown.
+    let hot_site = site.hot_effects.incomplete;
+    let unknown = edge
         .callee
         .targets()
         .iter()
@@ -522,14 +538,44 @@ fn unknown_through_edge(
             let callee = summaries.get(target)?;
             Some((callee, callee.unknown_site.as_ref()?))
         })
-        .min_by_key(|(_, unknown)| unknown.priority())?;
-    // A site without unknown effects on its hot paths has no hot unknown.
-    let cold = !site.hot_effects.incomplete || unknown.cold;
+        .min_by_key(|(_, unknown)| unknown.priority());
+    let condition = if carries {
+        None
+    } else {
+        edge.callee
+            .targets()
+            .iter()
+            .filter_map(|&target| Some((target, summaries.get(&target)?.first_condition()?)))
+            .min_by_key(|(_, condition)| condition.priority())
+    };
+    let condition_first = match (&unknown, &condition) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some((_, unknown)), Some((_, condition))) => {
+            (condition.cold, condition.call_edges as usize) < (unknown.cold, unknown.call_edges)
+        }
+    };
+    let caller_frame = WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone());
+    if condition_first {
+        let (target, condition) = condition?;
+        let cold = !hot_site || condition.cold;
+        let call_edges = condition.call_edges as usize + 1;
+        if !UnknownSite::comes_before(UnknownSite::priority_of(cold, call_edges), best) {
+            return None;
+        }
+        let (witness, call_edges) =
+            generic_target_witness(graph, summaries, target, caller_frame, witnesses, config)?;
+        return Some(UnknownSite {
+            witness,
+            condition: AbstractPredicate::UnresolvedGenericTarget,
+            call_edges,
+            cold,
+        });
+    }
+    let (callee, unknown) = unknown?;
+    let cold = !hot_site || unknown.cold;
     let call_edges = unknown.call_edges + 1;
-    if !UnknownSite::comes_before(
-        UnknownSite::priority_of(cold, &unknown.condition, call_edges),
-        best,
-    ) {
+    if !UnknownSite::comes_before(UnknownSite::priority_of(cold, call_edges), best) {
         return None;
     }
     // The site of a direct call already prepends the caller to the callee's primary witness.
@@ -542,7 +588,7 @@ fn unknown_through_edge(
         site.witness
     } else {
         witnesses.prepend_frame(
-            WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone()),
+            caller_frame,
             unknown.witness,
             true,
             config.max_witness_depth,
@@ -603,17 +649,31 @@ const fn is_cold_site(effects: EffectSummary, hot_effects: EffectSummary) -> boo
 }
 
 /// The allocation site of a call edge of a caller that is cold when `caller_cold`, with its hot
-/// effects: none on a cold edge or in a cold caller.
+/// effects: none on a cold edge or in a cold caller. A call that `carries` the conditions of its
+/// callees has no effect through them; any other call is unknown through them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the call, its caller and the solver state that the site reads"
+)]
 fn evaluate_edge(
     edge: &CallEdge,
     caller_name: NameId,
     caller_cold: bool,
+    carries: bool,
     graph: &CallGraph,
     summaries: &FxHashMap<NodeId, FunctionSummary>,
     witnesses: &mut WitnessStore,
     config: &SolverConfig,
 ) -> Option<AllocationSite> {
-    let mut site = evaluate_callee(edge, caller_name, graph, summaries, witnesses, config)?;
+    let mut site = evaluate_callee(
+        edge,
+        caller_name,
+        carries,
+        graph,
+        summaries,
+        witnesses,
+        config,
+    )?;
     if edge.is_cold || caller_cold {
         site.hot_effects = EffectSummary::bottom();
     }
@@ -621,43 +681,69 @@ fn evaluate_edge(
     Some(site)
 }
 
+/// The site of a call without a known callee, named `target`, unknown for `reason`.
+fn unresolved_site(
+    edge: &CallEdge,
+    caller_name: NameId,
+    target: NameId,
+    reason: UnresolvedReason,
+    witnesses: &mut WitnessStore,
+) -> AllocationSite {
+    let w_id = witnesses.insert(
+        vec![
+            WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone()),
+            WitnessFrame::named(FrameName::Unresolved(target, reason)),
+        ],
+        1,
+    );
+    AllocationSite {
+        kind: AllocationKind::Unknown,
+        effects: EffectSummary::unknown(),
+        size: AbstractSize::Unknown,
+        condition: reason.to_predicate(),
+        witness: w_id,
+        span: edge.span.clone(),
+        target,
+        call_edges: 1,
+        is_unwind_path: edge.is_unwind_path,
+        detail: Some(reason.label().to_owned()),
+        hot_effects: EffectSummary::unknown(),
+        cold: false,
+    }
+}
+
 fn evaluate_callee(
     edge: &CallEdge,
     caller_name: NameId,
+    carries: bool,
     graph: &CallGraph,
     summaries: &FxHashMap<NodeId, FunctionSummary>,
     witnesses: &mut WitnessStore,
     config: &SolverConfig,
 ) -> Option<AllocationSite> {
     match &edge.callee {
-        CallTarget::Unresolved(reason) => {
-            let target = edge.callee_name.name();
-            let w_id = witnesses.insert(
-                vec![
-                    WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone()),
-                    WitnessFrame::named(FrameName::Unresolved(target, *reason)),
-                ],
-                1,
-            );
-            Some(AllocationSite {
-                kind: AllocationKind::Unknown,
-                effects: EffectSummary::unknown(),
-                size: AbstractSize::Unknown,
-                condition: reason.to_predicate(),
-                witness: w_id,
-                span: edge.span.clone(),
-                target,
-                call_edges: 1,
-                is_unwind_path: edge.is_unwind_path,
-                detail: Some(reason.label().to_owned()),
-                hot_effects: EffectSummary::unknown(),
-                cold: false,
-            })
-        }
+        CallTarget::Unresolved(reason) => Some(unresolved_site(
+            edge,
+            caller_name,
+            edge.callee_name.name(),
+            *reason,
+            witnesses,
+        )),
+        // A condition of the caller has no effect of its own; one that the caller does not
+        // carry is unknown.
+        CallTarget::Condition(_) if carries => None,
+        CallTarget::Condition(condition) => Some(unresolved_site(
+            edge,
+            caller_name,
+            graph.conditions.get(*condition).name,
+            UnresolvedReason::GenericIndirectTarget,
+            witnesses,
+        )),
         CallTarget::Direct(callee_id) => evaluate_direct_callee(
             edge,
             *callee_id,
             caller_name,
+            carries,
             graph,
             summaries,
             witnesses,
@@ -674,6 +760,7 @@ fn evaluate_callee(
                     edge,
                     target_id,
                     caller_name,
+                    carries,
                     graph,
                     summaries,
                     witnesses,
@@ -709,17 +796,24 @@ fn evaluate_callee(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the call, its callee, its caller and the solver state that the site reads"
+)]
 fn evaluate_direct_callee(
     edge: &CallEdge,
     callee_id: NodeId,
     caller_name: NameId,
+    carries: bool,
     graph: &CallGraph,
     summaries: &FxHashMap<NodeId, FunctionSummary>,
     witnesses: &mut WitnessStore,
     config: &SolverConfig,
 ) -> Option<AllocationSite> {
     let callee_sum = summaries.get(&callee_id)?;
-    if callee_sum.effects.is_allocation_free() {
+    // The conditions of a callee that the call does not carry are unknowns of the call.
+    let foreign_conditions = !carries && !callee_sum.conditions.is_empty();
+    if callee_sum.effects.is_allocation_free() && !foreign_conditions {
         return None;
     }
     let target = graph.node(callee_id).name;
@@ -741,6 +835,17 @@ fn evaluate_direct_callee(
             config.max_witness_depth,
         );
         (witness, if counts_edge { ps.call_edges + 1 } else { 0 })
+    } else if foreign_conditions
+        && let Some((witness, call_edges)) = generic_target_witness(
+            graph,
+            summaries,
+            callee_id,
+            caller_frame.clone(),
+            witnesses,
+            config,
+        )
+    {
+        (witness, call_edges)
     } else {
         let witness = witnesses.insert(
             vec![caller_frame, WitnessFrame::named(FrameName::Fn(target))],
@@ -785,6 +890,15 @@ fn evaluate_direct_callee(
         }
         Some(RefinedCallEffect::ProvenAllocationFree { .. }) | None => {}
     }
+    if foreign_conditions {
+        effects.incomplete = true;
+        if callee_sum.conditions.iter().any(|site| !site.cold) {
+            hot_effects.incomplete = true;
+        }
+        if callee_primary.is_none() {
+            condition = AbstractPredicate::UnresolvedGenericTarget;
+        }
+    }
 
     let is_transitive = counts_edge && total_edges >= 1;
     let kind = if let Some(override_kind) = refined_kind_override {
@@ -812,13 +926,13 @@ fn evaluate_direct_callee(
 }
 
 /// Sort key returned by [`site_priority`]: lower values represent higher-priority sites.
-pub type SitePriority = (bool, bool, bool, u8, bool, usize);
+pub type SitePriority = (bool, bool, bool, u8, usize);
 
 /// Canonical priority ordering for selecting a representative allocation site at a span or
 /// function summary: lower tuple wins (allocations before unknown sites, both before pure
-/// deallocations, then hot before cold, `AllocationKind::priority_rank`, a drop of a type
-/// parameter after every other unknown, shorter witness chain). So the primary site of a function
-/// that may allocate is an allocation, as the sites of its callers classify the function.
+/// deallocations, then hot before cold, `AllocationKind::priority_rank`, shorter witness chain).
+/// So the primary site of a function that may allocate is an allocation, as the sites of its
+/// callers classify the function.
 #[must_use]
 pub const fn site_priority(site: &AllocationSite) -> SitePriority {
     (
@@ -826,7 +940,6 @@ pub const fn site_priority(site: &AllocationSite) -> SitePriority {
         matches!(site.kind, AllocationKind::Unknown),
         site.cold,
         site.kind.priority_rank(),
-        site.condition.is_type_parameter_drop(),
         site.call_edges,
     )
 }

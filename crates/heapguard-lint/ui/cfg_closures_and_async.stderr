@@ -186,29 +186,6 @@ LL |     let _ = marked_generic_allocating_instance(&String::new());
                             └─ allocator::allocate()
    = note: condition: input-dependent
 
-warning: Unknown · trait method of a type parameter
-  --> $DIR/cfg_closures_and_async.rs:74:5
-   |
-LL |     x.clone()
-   |     ^^^^^^^^^
-   |
-   = note: allocation witness:
-           marked_generic_free_instance::<T>()
-             └─ <T as std::clone::Clone>::clone (trait method of a type parameter)
-   = note: condition: trait method of a type parameter
-   = note: `#[warn(heap_unknown_effect)]` on by default
-
-warning: Unknown · trait method of a type parameter
-  --> $DIR/cfg_closures_and_async.rs:80:5
-   |
-LL |     x.clone()
-   |     ^^^^^^^^^
-   |
-   = note: allocation witness:
-           marked_generic_allocating_instance::<T>()
-             └─ <T as std::clone::Clone>::clone (trait method of a type parameter)
-   = note: condition: trait method of a type parameter
-
 warning: Heap allocation · 8 bytes
   --> $DIR/cfg_closures_and_async.rs:36:15
    |
@@ -249,16 +226,18 @@ LL |     vec![0u8; n].len()
                             └─ allocator::allocate()
    = note: condition: capacity exhausted
 
-error: Allocation-free violation in `marked_generic_allocating_instance::<T>` · Unknown · trait method of a type parameter
+error: Allocation-free violation in `marked_generic_allocating_instance::<T>` · instance `marked_generic_allocating_instance::<std::string::String>` · Potential allocation · input-dependent
   --> $DIR/cfg_closures_and_async.rs:79:1
    |
 LL | fn marked_generic_allocating_instance<T: Clone>(x: &T) -> T {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: allocation witness:
-           marked_generic_allocating_instance::<T>()
-             └─ <T as std::clone::Clone>::clone (trait method of a type parameter)
-   = note: condition: trait method of a type parameter
+           marked_generic_allocating_instance::<std::string::String>()
+             └─ <std::string::String as std::clone::Clone>::clone()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
    = note: `#[deny(heap_alloc_free_violation)]` on by default
 
 error: Allocation-free violation in `marked_async_alloc` · Transitive allocation · 2 call edges
@@ -275,5 +254,5 @@ LL | async fn marked_async_alloc(n: usize) -> usize {
                             └─ allocator::allocate()
    = note: condition: capacity exhausted
 
-error: aborting due to 2 previous errors; 18 warnings emitted
+error: aborting due to 2 previous errors; 16 warnings emitted
 

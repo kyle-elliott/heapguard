@@ -19,7 +19,7 @@ use crate::rustc_util::{
     apply_cached_summary, identity_instance_env, instantiate_ty, instantiated_fn_sig,
     is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
 };
-use heapguard_analysis::{CallTarget, InstanceId, NameId, NodeId};
+use heapguard_analysis::{CallTarget, ConditionId, InstanceId, NameId, NodeId};
 use heapguard_models::{
     AbstractSize, CollectionOp, CompanionKind, CompanionTiming, ExtendedEffects, Model,
     UnresolvedReason,
@@ -106,6 +106,15 @@ impl Resolved<'_> {
         extended: ExtendedEffects,
     ) -> Self {
         Self::new(CallTarget::Unresolved(reason), Some(name), extended)
+    }
+
+    /// A call through the type parameters of the caller, its condition `condition`, named `name`.
+    pub(super) fn condition(
+        condition: ConditionId,
+        name: NameId,
+        extended: ExtendedEffects,
+    ) -> Self {
+        Self::new(CallTarget::Condition(condition), Some(name), extended)
     }
 
     /// A call that cannot allocate and that the graph leaves out.
@@ -289,7 +298,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             })) => Resolved::omitted(ExtendedEffects::empty()),
             // The drop glue of a type of the type parameters that may need a drop (`T`, `[T]`,
             // `[T; N]`, `Vec<T>`): the compiler builds it only for an instance, which drops its
-            // own type, so it is a drop of a type parameter.
+            // own type, so it is a condition of the caller.
             Ok(resolved)
                 if callee_args.has_param()
                     && matches!(
@@ -299,16 +308,11 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                             ..
                         })
                     )
-                    && self.tcx.is_lang_item(callee_def_id, LangItem::DropGlue) =>
+                    && self.tcx.is_lang_item(callee_def_id, LangItem::DropGlue)
+                    && let Some(dropped) = callee_args.types().next() =>
             {
-                Resolved::unresolved(
-                    UnresolvedReason::TypeParameterDrop,
-                    self.intern(NameSource::Instance(Instance::new_raw(
-                        callee_def_id,
-                        callee_args,
-                    ))),
-                    ExtendedEffects::empty(),
-                )
+                let (condition, name) = self.drop_condition(dropped);
+                Resolved::condition(condition, name, ExtendedEffects::empty())
             }
             // `<fn(..) as FnOnce>::call_once(f, args)`: a call through the pointer `f`.
             // Clear `args` and `op` because `site.args` holds `[f, args_tuple]`, not the
@@ -464,24 +468,24 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             .types()
             .any(|t| matches!(t.peel_refs().kind(), TyKind::Dynamic(..)));
         // A trait method of a type parameter in a polymorphic body (`source.size()` with
-        // `S: Source`): any implementation may run, so it is unknown unless CHA closes the
-        // trait. Monomorphized instances resolve it to the impl.
+        // `S: Source`): any implementation may run, so it is a condition of the caller unless CHA
+        // closes the trait. Monomorphized instances resolve it to the impl.
         let item_name = self.intern(NameSource::Item(callee_def_id));
-        let reason = if is_dyn {
-            UnresolvedReason::DynamicDispatch
-        } else if callee_args.has_param() {
-            UnresolvedReason::TypeParameter
-        } else {
+        if !is_dyn && !callee_args.has_param() {
             return Resolved::unresolved(UnresolvedReason::MissingMir, item_name, ext);
-        };
+        }
         if let Some(resolved_cha) =
             self.try_resolve_virtual_cha(site, callee_def_id, callee_args, item_name)
         {
             return resolved_cha;
         }
         self.unresolved_virtual_methods.insert(callee_def_id);
-        let name = if is_dyn { item_name } else { name_with_args };
-        Resolved::unresolved(reason, name, ext)
+        if is_dyn {
+            Resolved::unresolved(UnresolvedReason::DynamicDispatch, item_name, ext)
+        } else {
+            let condition = self.trait_method_condition(callee_def_id, callee_args, name_with_args);
+            Resolved::condition(condition, name_with_args, ext)
+        }
     }
 
     /// Resolves each instance at `site`: the distinct nodes and the joined auxiliary effects. An
@@ -569,7 +573,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             } else {
                 let impl_name = self.graph.names.intern_owned(&entry.name);
                 let nid = self.graph.get_or_insert_node(id, impl_name, None, false);
-                apply_cached_summary(&mut self.graph, nid, &entry.summary);
+                apply_cached_summary(&mut self.graph, nid, &entry.summary, &[]);
                 nid
             };
             if !targets.contains(&nid) {

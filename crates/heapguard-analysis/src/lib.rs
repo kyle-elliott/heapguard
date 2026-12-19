@@ -6,6 +6,7 @@
 //! - Abstract interpretation domain for conditional allocations (`domain`)
 //! - Interprocedural fixed-point solver (`solver`)
 
+mod condition;
 mod domain;
 mod graph;
 mod identity;
@@ -13,6 +14,11 @@ mod names;
 mod solver;
 mod witness;
 
+#[doc(inline)]
+pub use condition::{
+    ArgExpr, Condition, ConditionExpr, ConditionId, ConditionKind, ConditionStore, ConstExpr,
+    FloatWidth, IntWidth, TyExpr, UintWidth,
+};
 #[doc(inline)]
 pub use domain::{
     AbstractEnv, AbstractValue, AbstractVec, BinArithOp, CfgInterpretOutput,
@@ -22,8 +28,8 @@ pub use domain::{
 };
 #[doc(inline)]
 pub use graph::{
-    CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, IncompleteReason, LocalEffectFact,
-    LocalUnknownFact, NodeId, RefinedCallEffect, SourceSpan, WitnessId,
+    CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, LocalEffectFact, LocalUnknownFact,
+    NodeId, RefinedCallEffect, SourceSpan, WitnessId,
 };
 #[doc(inline)]
 pub use identity::{InstanceId, ItemId};
@@ -34,8 +40,8 @@ pub use names::{
 };
 #[doc(inline)]
 pub use solver::{
-    AllocationSite, AnalysisResult, FunctionSummary, SitePriority, SolverConfig, UnknownSite,
-    site_priority, solve,
+    AllocationSite, AnalysisResult, ConditionSite, DEFAULT_MAX_CONDITIONS, FunctionSummary,
+    SitePriority, SolverConfig, UnknownSite, site_priority, solve,
 };
 #[doc(inline)]
 pub use witness::{Witness, WitnessFrame, WitnessStore};

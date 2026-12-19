@@ -21,12 +21,11 @@ mod dependency;
 
 use crate_id::{local_package, local_target_kind};
 use dependency::DependencyPass;
-use heapguard_analysis::{IncompleteReason, NameRenderer, NodeId};
+use heapguard_analysis::{NameRenderer, NodeId};
 use heapguard_report::{
     CrateId, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
     ProjectedDiagnostic, ReportNodes, SELF_CHECK_ENV, SUMMARY_OPTIONS_ENV, WorkspaceChaIndex,
-    checks_through_instances, holds_through_instances, project_site, project_unknown_site,
-    select_diagnostic_sites,
+    project_site, project_unknown_site, select_diagnostic_sites,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, SummarySources, project_to_user_span};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
@@ -81,9 +80,10 @@ dylint_linting::declare_lint! {
 
 dylint_linting::declare_lint! {
     /// Function marked allocation-free (`#[doc(alias = "heapguard::alloc_free")]` or `/// @heapguard:alloc_free`)
-    /// may allocate or has unresolved heap effects. A generic function whose only unknowns are
-    /// calls through its type parameters holds through its instances in the crate, as
-    /// `--assert-alloc-free` checks it through those of the workspace.
+    /// may allocate or has unresolved heap effects. A generic function that is allocation-free
+    /// under its conditions (the calls through its type parameters) holds when each of its
+    /// instances in the crate is allocation-free, as `--assert-alloc-free` checks those of the
+    /// workspace.
     pub HEAP_ALLOC_FREE_VIOLATION,
     Deny,
     "function marked allocation-free may allocate or has unknown heap effects"
@@ -214,6 +214,7 @@ fn extractor_config(config: &LintRunConfig, dependency: bool) -> ExtractorConfig
     ExtractorConfig {
         max_recursion: config.max_recursion,
         max_fn_targets: config.max_fn_targets,
+        max_conditions: config.max_conditions,
         include_unwind_paths: config.include_unwind_paths,
         include_drops: config.include_drops,
         custom_allocators: config.custom_allocators.clone(),
@@ -318,17 +319,30 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 else {
                     continue;
                 };
-                let holds = function.is_allocation_free(filter.ignore_cold)
-                    || (checks_through_instances(
-                        function.incomplete_reason,
-                        function.checked_effects(filter.ignore_cold),
-                    ) && holds_through_instances(
-                        crate_instances(&analysis, node_id)
-                            .map(|instance| instance.is_allocation_free(filter.ignore_cold)),
-                    ));
-                if !holds {
+                let free = function.is_allocation_free(filter.ignore_cold);
+                let free_if_conditions =
+                    !free && function.is_allocation_free_if_conditions(filter.ignore_cold);
+                // A generic function that is allocation-free under its conditions fails through
+                // the first instance in the crate that is not allocation-free.
+                let failing_instance = if free_if_conditions {
+                    crate_instances(&analysis, node_id)
+                        .find(|(_, instance)| !instance.is_allocation_free(filter.ignore_cold))
+                } else {
+                    None
+                };
+                if !free && (!free_if_conditions || failing_instance.is_some()) {
                     let span = tcx.def_span(owner.to_def_id());
-                    let name = names.name(analysis.graph.node(node_id).name);
+                    let mut name = names.name(analysis.graph.node(node_id).name).to_string();
+                    let function = match failing_instance {
+                        Some((instance_node, instance)) => {
+                            name = format!(
+                                "{name}` · instance `{}",
+                                names.name(analysis.graph.node(instance_node).name)
+                            );
+                            instance
+                        }
+                        None => function,
+                    };
                     // Where cold paths are left out, a cold allocation does not fail the check: a
                     // hot unknown does.
                     let hot_unknown = function.unknown_site.filter(|unknown| {
@@ -376,7 +390,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                     skip: &skip_nodes,
                     asserted_alloc_free: &alloc_free_nodes,
                     async_bodies: &analysis.async_bodies,
-                    polymorphic_body_instances: &analysis.polymorphic_body_instances,
+                    conditional_instances: &analysis.conditional_instances,
                 },
                 &diagnostic_sites,
                 &names,
@@ -515,21 +529,26 @@ fn error_chain(err: &dyn std::error::Error) -> String {
     out
 }
 
-/// The analyzed instances in this crate of the generic local function of `body`: the local
-/// nodes of its definition that are not themselves unknown only through type parameters, as
-/// `WorkspaceReport::instances_of` lists them across the workspace.
+/// The analyzed monomorphic instances in this crate of the generic local function of `body`,
+/// with their nodes, as `WorkspaceReport::instances_of` lists them across the workspace: the
+/// local nodes of its definition without conditions of their own.
 fn crate_instances<'a>(
     analysis: &'a CrateAnalysis<'_>,
     body: NodeId,
-) -> impl Iterator<Item = FunctionEffects<'a>> {
+) -> impl Iterator<Item = (NodeId, FunctionEffects<'a>)> {
     let definition = analysis.graph.node(body).item;
     analysis
         .graph
         .nodes()
         .iter()
         .filter(move |node| node.is_local && node.is_generic && node.item == definition)
-        .filter_map(|node| FunctionEffects::of(&analysis.result, node.id, &analysis.async_bodies))
-        .filter(|instance| instance.incomplete_reason != Some(IncompleteReason::TypeParameter))
+        .filter_map(|node| {
+            let instance = FunctionEffects::of(&analysis.result, node.id, &analysis.async_bodies)?;
+            instance
+                .conditions
+                .is_empty()
+                .then_some((node.id, instance))
+        })
 }
 
 #[cfg(test)]
@@ -645,18 +664,6 @@ LL |     Box::new(42u64)
    = note: allocation size: 8 bytes
    = note: `#[warn(heap_allocation)]` on by default
 
-warning: Unknown · trait method of a type parameter
-  --> $DIR/sample.rs:16:5
-   |
-LL |     x.clone()
-   |     ^^^^^^^^^
-   |
-   = note: allocation witness:
-           dup::<T>()
-             └─ <T as std::clone::Clone>::clone (trait method of a type parameter)
-   = note: condition: trait method of a type parameter
-   = note: `#[warn(heap_unknown_effect)]` on by default
-
 warning: Transitive allocation · 1 call edge
   --> $DIR/sample.rs:20:13
    |
@@ -686,7 +693,7 @@ LL |     let _ = dup(&String::new());
                             └─ allocator::allocate()
    = note: condition: input-dependent
 
-warning: 4 warnings emitted
+warning: 3 warnings emitted
 
 ",
         )
@@ -724,9 +731,10 @@ warning: 4 warnings emitted
                 .iter()
                 .any(|f| f.key == "drop_vec" && f.effects.may_deallocate() && f.allocation_free)
         );
-        // The JSON diagnostics are the ones of the terminal: the body of `dup` reports its unknown
-        // call, not the `String::clone` of its instance `dup::<String>` at the same span. The
-        // terminal hides deallocations (`heap_deallocation` is allowed by default).
+        // The JSON diagnostics are the ones of the terminal: the call of the body of `dup` through
+        // its type parameter is a condition, which no diagnostic reports, and the `String::clone`
+        // of its instance `dup::<String>` reports at the call of the instance. The terminal hides
+        // deallocations (`heap_deallocation` is allowed by default).
         let mut shown: Vec<(u32, u32, &str)> = report
             .diagnostics
             .iter()
@@ -738,7 +746,6 @@ warning: 4 warnings emitted
             shown,
             [
                 (4, 5, "Heap allocation · 8 bytes"),
-                (16, 5, "Unknown · trait method of a type parameter"),
                 (20, 13, "Transitive allocation · 1 call edge"),
                 (23, 13, "Transitive allocation · 1 call edge"),
             ]
@@ -768,22 +775,53 @@ warning: 4 warnings emitted
             })
             .expect("a summary whose witness starts at `sample::alloc_u64`");
         assert!(alloc_u64.effects.may_allocate());
-        // `free_fn` alone has no heap effect: the summaries agree with the report.
+        // The body of `dup` has no effect of its own: it is allocation-free if the clone of its
+        // type parameter is.
+        let dup = report
+            .functions
+            .iter()
+            .find(|f| f.key == "dup::<T>")
+            .expect("the body of `dup`");
+        assert!(
+            !dup.allocation_free && dup.is_allocation_free_if_conditions(false),
+            "{dup:?}"
+        );
+        let conditions: Vec<&str> = dup.conditions.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(conditions, ["<T as std::clone::Clone>::clone"]);
+        // `free_fn` and the body of `dup` have no heap effect: the summaries agree with the
+        // report, and the summary of `dup` carries its condition.
         let without_effects: Vec<&str> = report
             .functions
             .iter()
             .filter(|f| f.effects.is_allocation_free())
             .map(|f| f.key.as_str())
             .collect();
-        assert_eq!(without_effects, ["free_fn"]);
+        assert_eq!(without_effects, ["free_fn", "dup::<T>"]);
         assert_eq!(
             cache
                 .summaries
                 .values()
                 .filter(|summary| summary.effects.is_allocation_free())
                 .count(),
-            1,
-            "the summary of `free_fn` is the one without heap effects"
+            2,
+            "the summaries of `free_fn` and `dup` are those without heap effects"
+        );
+        let with_conditions: Vec<usize> = cache
+            .summaries
+            .values()
+            .map(|summary| summary.conditions.len())
+            .filter(|&count| count > 0)
+            .collect();
+        assert_eq!(
+            with_conditions,
+            [1],
+            "only the summary of `dup` has a condition"
+        );
+        assert_eq!(cache.conditions.len(), 1);
+        assert!(
+            cache.conditions[0].text.ends_with("::clone::Clone>::clone"),
+            "{:?}",
+            cache.conditions[0]
         );
     }
 }

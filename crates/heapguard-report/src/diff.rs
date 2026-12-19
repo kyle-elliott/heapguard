@@ -612,7 +612,7 @@ mod tests {
                 primary_witness: None,
                 primary_witness_locations: None,
                 unknown_witness: None,
-                incomplete_reason: None,
+                conditions: Vec::new(),
                 generic_item: None,
             };
             let diag = ExprReportEntry {

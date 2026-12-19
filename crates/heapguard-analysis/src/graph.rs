@@ -1,5 +1,6 @@
 //! The instance-sensitive call graph: one node per function instance, one edge per call site.
 
+use crate::condition::{ConditionId, ConditionStore};
 use crate::identity::{InstanceId, ItemId};
 use crate::names::{FrameName, NameId, NameStore};
 use crate::witness::WitnessFrame;
@@ -91,16 +92,20 @@ pub enum CallTarget {
     Indirect(Vec<NodeId>),
     /// No known callee.
     Unresolved(UnresolvedReason),
+    /// A call through the type parameters of a generic function that only an instance resolves:
+    /// a condition of the caller.
+    Condition(ConditionId),
 }
 
 impl CallTarget {
-    /// Slice of resolved callee [`NodeId`]s (empty for [`Self::Unresolved`]).
+    /// Slice of resolved callee [`NodeId`]s (empty for [`Self::Unresolved`] and
+    /// [`Self::Condition`]).
     #[must_use]
     pub fn targets(&self) -> &[NodeId] {
         match self {
             Self::Direct(target) => std::slice::from_ref(target),
             Self::Indirect(targets) => targets.as_slice(),
-            Self::Unresolved(_) => &[],
+            Self::Unresolved(_) | Self::Condition(_) => &[],
         }
     }
 }
@@ -144,18 +149,16 @@ pub struct CallEdge {
     /// for the allocations of the companion, so the witness of the site stays the model's.
     #[serde(default)]
     pub unknowns_only: bool,
-}
-
-/// Why the effects of a function are incomplete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IncompleteReason {
-    /// Every unknown is a call through a type parameter of the polymorphic body (a trait method
-    /// of the parameter): each monomorphic instance resolves it.
-    TypeParameter,
-    /// Some unknown stays unknown in every instance, such as dynamic dispatch, a function
-    /// pointer, FFI or missing MIR.
-    Unresolved,
+    /// True if a callee is a generic function that the call reaches without its type arguments
+    /// (a function pointer or a `dyn` call to the function under its own declaration): the
+    /// conditions of the callee are over its own type parameters, not the caller's, so they are
+    /// unknowns of the call.
+    #[serde(default)]
+    pub generic_target: bool,
+    /// The frames of a summary of another crate between the caller and the callee: the path in
+    /// the caller, a function of that crate, to the call that settles one of its conditions.
+    #[serde(default)]
+    pub summary_frames: Option<Box<[WitnessFrame]>>,
 }
 
 /// Local effect fact directly associated with a node (e.g. allocator terminal or stdlib model).
@@ -222,14 +225,10 @@ pub struct FunctionNode {
     /// polymorphic body.
     #[serde(default)]
     pub is_generic: bool,
-    /// Some argument of the instance is a generic parameter: the polymorphic body, whose calls
-    /// through the parameters stay unknown until an instance resolves them.
+    /// Some argument of the instance is a generic parameter: a polymorphic body, whose calls
+    /// through the parameters are its conditions, which each instance resolves.
     #[serde(default)]
     pub is_polymorphic: bool,
-    /// Why `local_effects` are incomplete, as the summary cache of another crate records it;
-    /// `None` counts as [`IncompleteReason::Unresolved`].
-    #[serde(default)]
-    pub local_incomplete_reason: Option<IncompleteReason>,
     /// The effects of the function itself, without its calls.
     pub local_effects: EffectSummary,
     /// Explicit hot-path subset of `local_effects` for cached cross-crate summaries (preserves
@@ -276,6 +275,8 @@ impl FunctionNode {
 pub struct CallGraph {
     /// The names of the nodes and of the frames of their witnesses.
     pub names: NameStore,
+    /// The conditions that the calls of the graph through type parameters are.
+    pub conditions: ConditionStore,
     key_to_node: FxHashMap<InstanceId, NodeId>,
     nodes: Vec<FunctionNode>,
     edges: Vec<CallEdge>,
@@ -365,7 +366,6 @@ impl CallGraph {
             is_cold: false,
             is_generic: false,
             is_polymorphic: false,
-            local_incomplete_reason: None,
             local_effects: EffectSummary::bottom(),
             local_hot_effects: None,
             cached_call_edges: None,
@@ -411,6 +411,8 @@ impl CallGraph {
             refined_effect: None,
             is_cold: false,
             unknowns_only: false,
+            generic_target: false,
+            summary_frames: None,
         });
         self.outgoing[from.0 as usize].push(id);
         id

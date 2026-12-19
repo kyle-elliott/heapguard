@@ -75,18 +75,6 @@ LL |     Ok(r?)
    = note: allocation size: 1 byte
    = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
 
-warning: Unknown · trait method of a type parameter
-  --> $DIR/core_and_callback_soundness.rs:40:5
-   |
-LL |     T::default()
-   |     ^^^^^^^^^^^^
-   |
-   = note: allocation witness:
-           generic_default::<T>()
-             └─ <T as std::default::Default>::default (trait method of a type parameter)
-   = note: condition: trait method of a type parameter
-   = note: `#[warn(heap_unknown_effect)]` on by default
-
 warning: Transitive allocation · 1 call edge
   --> $DIR/core_and_callback_soundness.rs:46:5
    |
@@ -100,18 +88,6 @@ LL |     items.into_iter().map(Box::new).collect()
                        └─ alloc::alloc::exchange_malloc()
                             └─ allocator::allocate()
    = note: allocation size: 8 bytes
-
-warning: Unknown · trait method of a type parameter
-  --> $DIR/core_and_callback_soundness.rs:51:5
-   |
-LL |     items.into_iter().map(f).collect()
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: allocation witness:
-           in_place_collect_generic_map::<F>()
-             └─ <std::iter::Map<std::vec::IntoIter<u32>, F> as std::iter::Iterator>::next()
-                  └─ <F as std::ops::FnMut<(u32,)>>::call_mut (trait method of a type parameter)
-   = note: condition: trait method of a type parameter
 
 warning: Transitive allocation · 2 call edges
   --> $DIR/core_and_callback_soundness.rs:56:5
@@ -343,5 +319,5 @@ LL |     std::panic::catch_unwind(|| Box::new(x))
                        └─ allocator::allocate()
    = note: allocation size: 8 bytes
 
-warning: 24 warnings emitted
+warning: 22 warnings emitted
 

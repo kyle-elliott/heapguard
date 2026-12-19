@@ -19,7 +19,7 @@ use heapguard_models::{
     AllocatorTerminal, CallTypeContext, EffectSummary, ExtendedEffects, Model, ModelLookup,
     SemanticModel, TargetLibc, is_pure_c_library_function,
 };
-use heapguard_report::CachedFunctionSummary;
+use heapguard_report::{CachedCondition, CachedFunctionSummary};
 use rustc_abi::ExternAbi;
 use rustc_hir::def::DefKind;
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
@@ -74,18 +74,15 @@ impl<'tcx> Callee<'tcx> {
 }
 
 /// The rule that gives the effects of a callee without a walk of its body.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a rule lives on the stack from its lookup to its node; a box would allocate per call"
-)]
 pub(super) enum Bodyless<'cfg> {
     /// It does not allocate: the user trusts it, or it is a constructor, an allocation-free
     /// function of the standard library, or a pure foreign function.
     Free,
     /// A model describes it under the facts of the call.
     Modeled(ModelLookup, CallTypeContext),
-    /// The summary of another crate gives its effects.
-    Cached(&'cfg CachedFunctionSummary),
+    /// The summary of another crate gives its effects; its conditions refer to the conditions
+    /// of the summaries of that crate.
+    Cached(&'cfg CachedFunctionSummary, &'cfg [CachedCondition]),
 }
 
 /// The summaries of other crates that may stand for a callee.
@@ -148,8 +145,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         if let Some(modeled) = self.modeled(callee) {
             return Some(modeled);
         }
-        if let Some(summary) = self.cached_summary(callee, summaries) {
-            return Some(Bodyless::Cached(summary));
+        if let Some((summary, conditions)) = self.cached_summary(callee, summaries) {
+            return Some(Bodyless::Cached(summary, conditions));
         }
         let def_id = callee.instance.def_id();
         (matches!(self.tcx.def_kind(def_id), DefKind::Ctor(..))
@@ -217,30 +214,32 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
 
     /// The summary of `summaries` in the cache of the crate of `callee` that stands for it: that
     /// of its function, else of its instance, or that of its instance alone for a generic
-    /// function with MIR.
+    /// function with MIR; with the conditions of that cache, to which its conditions refer.
     fn cached_summary(
         &self,
         callee: &Callee<'tcx>,
         summaries: Summaries,
-    ) -> Option<&'cfg CachedFunctionSummary> {
+    ) -> Option<(&'cfg CachedFunctionSummary, &'cfg [CachedCondition])> {
         let Summaries::Instance { specialized } = summaries else {
             return None;
         };
         let def_id = callee.instance.def_id();
         let item = item_id(self.tcx, def_id);
-        let crate_summaries = &self.summaries.of_crate(item.crate_id())?.summaries;
+        let cache = self.summaries.of_crate(item.crate_id())?;
+        let crate_summaries = &cache.summaries;
         let mir_available = self.tcx.is_mir_available(def_id);
         if specialized && mir_available {
             return None;
         }
         let by_instance = crate_summaries.get(&callee.id);
-        if mir_available && callee.is_generic() {
+        let summary = if mir_available && callee.is_generic() {
             by_instance
         } else {
             crate_summaries
                 .get(&InstanceId::of_item(item))
                 .or(by_instance)
-        }
+        }?;
+        Some((summary, &cache.conditions))
     }
 
     /// The node of `callee`, a local root when `is_local`, with the facts of its function.
@@ -277,8 +276,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             Bodyless::Modeled(lookup, type_ctx) => {
                 self.apply_model_lookup(node_id, lookup, &type_ctx);
             }
-            Bodyless::Cached(summary) => {
-                apply_cached_summary(&mut self.graph, node_id, summary);
+            Bodyless::Cached(summary, conditions) => {
+                apply_cached_summary(&mut self.graph, node_id, summary, conditions);
             }
         }
     }
