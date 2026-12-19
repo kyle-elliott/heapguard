@@ -21,7 +21,7 @@ pub use text::TextModel;
 #[doc(inline)]
 pub use vec::VecModel;
 
-use crate::effects::{EffectSummary, HeapEffects};
+use crate::effects::{EffectSummary, ExtendedEffects, HeapEffects};
 use crate::terminals::AllocatorTerminal;
 use crate::types::{AbstractPredicate, AbstractSize, AllocationKind};
 use bitflags::bitflags;
@@ -552,8 +552,10 @@ impl CallTypeContext {
 pub enum CollectTarget {
     /// Collecting into `alloc::vec::Vec<T>`.
     Vec,
-    /// Collecting into another modeled allocating standard-library collection (`String`, `HashMap`, ...).
-    OtherModeled,
+    /// Collecting into `String`.
+    String,
+    /// Collecting into `std::collections::HashMap`.
+    HashMap,
     /// Collecting into an unmodeled target (`()`, `Result`, `Option`, custom `FromIterator`, or a
     /// type parameter) whose `FromIterator::from_iter` MIR should be walked instead.
     Unmodeled,
@@ -602,6 +604,11 @@ pub struct SemanticModelSummary {
     /// The companion user callbacks, iterator steps, element clones and element drops of this
     /// modeled operation, [`CompanionKind::None`] in the slots that it does not use.
     pub companions: [CompanionKind; MAX_COMPANIONS],
+    /// The effects of the call besides the heap: `PANIC` for a call that may allocate or
+    /// reallocate, whose capacity overflow panics and whose allocation failure aborts through
+    /// `handle_alloc_error`, unless it returns the error (`try_reserve`). The effects of one
+    /// function, such as the bounds check of `Vec::remove`, are extended specs of it.
+    pub extended: ExtendedEffects,
 }
 
 /// Unified lookup result across Layer 1 (allocator terminals) and Layer 2 (semantic models).
@@ -778,6 +785,14 @@ impl SemanticModelSummary {
         size: AbstractSize,
         predicate: AbstractPredicate,
     ) -> Self {
+        let extended = if effects
+            .may
+            .intersects(HeapEffects::ALLOCATE.union(HeapEffects::REALLOCATE))
+        {
+            ExtendedEffects::PANIC
+        } else {
+            ExtendedEffects::empty()
+        };
         Self {
             op,
             effects,
@@ -785,7 +800,28 @@ impl SemanticModelSummary {
             predicate,
             witness_tail: &[],
             companions: [CompanionKind::None; MAX_COMPANIONS],
+            extended,
         }
+    }
+
+    /// The model of a call that also frees the buffer that its allocation replaces: the old
+    /// table of a rehash.
+    const fn frees_old_buffer(mut self) -> Self {
+        if self
+            .effects
+            .may
+            .intersects(HeapEffects::ALLOCATE.union(HeapEffects::REALLOCATE))
+        {
+            self.effects.may = self.effects.may.union(HeapEffects::DEALLOCATE);
+        }
+        self
+    }
+
+    /// The model of a call that returns the failure of its allocation (`try_reserve`,
+    /// `Box::try_new`) instead of panicking.
+    const fn fallible(mut self) -> Self {
+        self.extended = self.extended.difference(ExtendedEffects::PANIC);
+        self
     }
 
     /// Provably allocation-free model (`EffectSummary::bottom()`).

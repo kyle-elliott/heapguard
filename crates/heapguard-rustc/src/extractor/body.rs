@@ -13,8 +13,8 @@ use crate::cold::cold_call_blocks;
 use crate::identity::NameSource;
 use crate::indirect::LocalIndirectFacts;
 use crate::mir_lower::{
-    MirBlockCall, compute_must_execute_blocks, local_const_str_len, local_debug_name,
-    lower_mir_to_cfg, operand_const_u64,
+    MirBlockCall, compute_must_execute_blocks, format_literal_len, local_const_str_len,
+    local_debug_name, lower_mir_to_cfg, operand_const_u64,
 };
 use crate::rules::RuleCallee;
 use crate::rustc_util::{instantiate_ty, is_concrete_monomorphic, operand_plain_local};
@@ -647,8 +647,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         rule.map(str::to_owned)
     }
 
-    /// The refinement of a constructor with a capacity (`Vec::with_capacity`, `vec![x; n]`) or
-    /// an empty string literal (`String::from("")`, `"".to_owned()`, `"".to_string()`).
+    /// The refinement of a constructor with a capacity (`Vec::with_capacity`, `vec![x; n]`), an
+    /// empty string literal (`String::from("")`, `"".to_owned()`, `"".to_string()`), or a
+    /// `format!` of a literal without arguments, which copies the literal.
     fn refine_capacity_call(
         &self,
         walk: &BodyWalk<'_, 'tcx>,
@@ -664,6 +665,18 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 });
             }
             return None;
+        }
+        if op == CollectionOp::Format {
+            let arg = &args.first()?.node;
+            return match format_literal_len(self.tcx, walk.item.typing_env, walk.body, arg)? {
+                0 => Some(RefinedCallEffect::ProvenAllocationFree {
+                    reason: "empty format string".into(),
+                }),
+                len => Some(RefinedCallEffect::DefiniteAllocation {
+                    size: AbstractSize::Exact(len),
+                    predicate: AbstractPredicate::Always,
+                }),
+            };
         }
         let arg_idx = op.capacity_arg_index()?;
         let arg = &args.get(arg_idx)?.node;

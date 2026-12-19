@@ -17,9 +17,16 @@ pub enum SharedModel {
     ArcNew,
     /// `Rc::new`: allocates the shared block.
     RcNew,
-    /// `Arc::make_mut` and `Rc::make_mut`: a shared payload is cloned into a new block. The
-    /// clone of `T` runs when the block is allocated, so its effects join the call.
-    MakeMut,
+    /// `Arc::make_mut`: a shared payload is cloned into a new block, and one with weak
+    /// references moved into one. The clone of `T` runs when the block is allocated, so its
+    /// effects join the call. The old `Arc` that it releases may be the last one by then (the
+    /// other owners drop theirs meanwhile), which drops `T` and frees the block, and so may the
+    /// weak reference of a moved payload.
+    ArcMakeMut,
+    /// `Rc::make_mut`: a shared payload is cloned into a new block, and one with weak references
+    /// moved into one. The old `Rc` that it releases has another owner, and the weak references
+    /// keep a moved block.
+    RcMakeMut,
     /// `Cow::to_mut`: allocates when the value is borrowed.
     CowToMut,
     /// `Cow::into_owned`: allocates when the value is borrowed.
@@ -35,16 +42,10 @@ impl SharedModel {
             Self::RcClone => SemanticModelSummary::free(CollectionOp::RcClone),
             Self::ArcNew => shared_block(call, CollectionOp::ArcNew),
             Self::RcNew => shared_block(call, CollectionOp::RcNew),
-            Self::MakeMut => SemanticModelSummary::conditional_alloc(
-                CollectionOp::ArcMakeMut,
-                call.ctx.elem_type_size(),
-                AbstractPredicate::InputDependent,
-            )
-            .via(&["alloc::boxed::Box::new", "allocator::allocate"])
-            .with_companion(CompanionKind::ElemClone {
-                source: ElemCloneSource::FirstTypeArg,
-                timing: CompanionTiming::Always,
-            }),
+            Self::ArcMakeMut => make_mut(call)
+                .frees_old_buffer()
+                .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
+            Self::RcMakeMut => make_mut(call),
             Self::CowToMut => return cow(call, CollectionOp::CowToMut),
             Self::CowIntoOwned => return cow(call, CollectionOp::CowIntoOwned),
         })
@@ -56,11 +57,28 @@ impl SharedModel {
             // A string or a path owns bytes, whose count the call does not know: its unsized
             // type is no element, so only a borrowed slice gives a layout.
             Self::CowToMut | Self::CowIntoOwned => ContextNeeds::COW_BORROWED,
-            Self::ArcClone | Self::RcClone | Self::ArcNew | Self::RcNew | Self::MakeMut => {
-                ContextNeeds::ELEM_LAYOUT
-            }
+            Self::ArcClone
+            | Self::RcClone
+            | Self::ArcNew
+            | Self::RcNew
+            | Self::ArcMakeMut
+            | Self::RcMakeMut => ContextNeeds::ELEM_LAYOUT,
         }
     }
+}
+
+/// The clone of a shared payload into a new block by `make_mut`, with the clone of `T`.
+fn make_mut(call: &Call<'_>) -> SemanticModelSummary {
+    SemanticModelSummary::conditional_alloc(
+        CollectionOp::ArcMakeMut,
+        call.ctx.elem_type_size(),
+        AbstractPredicate::InputDependent,
+    )
+    .via(&["alloc::boxed::Box::new", "allocator::allocate"])
+    .with_companion(CompanionKind::ElemClone {
+        source: ElemCloneSource::FirstTypeArg,
+        timing: CompanionTiming::Always,
+    })
 }
 
 /// The allocation of the shared block of `op`: the strong and weak counts (2 * `usize`, 16 bytes

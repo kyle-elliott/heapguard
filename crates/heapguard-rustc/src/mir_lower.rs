@@ -8,14 +8,15 @@ mod symbolic;
 use self::loops::{DetectedLoop, detect_counted_loops, detect_range_locals, loop_safe_to_collapse};
 use self::symbolic::SymbolicCounts;
 use crate::rustc_util::{
-    const_array_len, is_alloc_or_std_crate, is_concrete_monomorphic, is_plain_or_deref_place,
-    normal_predecessors, operand_plain_local,
+    call_fn_def_id, const_array_len, is_alloc_or_std_crate, is_concrete_monomorphic,
+    is_plain_or_deref_place, normal_predecessors, operand_plain_local,
 };
 use heapguard_analysis::{
     BinArithOp, CowState, DenseCfg, EdgeId, LocalId, LocalOrConst, MiniBlock, MiniBlockId, MiniCfg,
     MiniOp,
 };
 use heapguard_models::{AbstractSize, CollectionOp, CountArg, CountRole};
+use rustc_attr_ir::LangItem;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_middle::mir::{
     self, AggregateKind, BasicBlock, BinOp, Body, Operand, Rvalue, StatementKind, TerminatorKind,
@@ -603,6 +604,63 @@ pub fn local_const_str_len<'tcx>(
         }
     }
     None
+}
+
+/// The byte length of the literal of `op`, a `fmt::Arguments` that `Arguments::from_str` builds
+/// from a constant `&str` (`format_args!` of a literal without arguments): its `as_str` is the
+/// literal, so `alloc::fmt::format` copies it (`format!("lit")`).
+#[must_use]
+pub fn format_literal_len<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    body: &Body<'tcx>,
+    op: &Operand<'tcx>,
+) -> Option<u64> {
+    let local = operand_plain_local(op)?;
+    let mut literal = None;
+    for bb_data in body.basic_blocks.iter() {
+        let assigns = bb_data.statements.iter().any(
+            |stmt| matches!(&stmt.kind, StatementKind::Assign(assign) if assign.0.local == local),
+        );
+        if assigns {
+            return None;
+        }
+        let TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } = &bb_data.terminator.kind
+        else {
+            continue;
+        };
+        if destination.local != local {
+            continue;
+        }
+        if !destination.projection.is_empty() || literal.is_some() {
+            return None;
+        }
+        let def_id = call_fn_def_id(func)?;
+        let from_str = tcx
+            .opt_item_name(def_id)
+            .is_some_and(|name| name.as_str() == "from_str")
+            && tcx.impl_of_assoc(def_id).is_some_and(|impl_id| {
+                matches!(
+                    tcx.type_of(impl_id).instantiate_identity().skip_normalization().kind(),
+                    TyKind::Adt(adt, _) if tcx.is_lang_item(adt.did(), LangItem::FormatArguments)
+                )
+            });
+        if !from_str {
+            return None;
+        }
+        literal = Some(local_const_str_len(
+            tcx,
+            typing_env,
+            body,
+            &args.first()?.node,
+        )?);
+    }
+    literal
 }
 
 fn eval_const_str_len<'tcx>(

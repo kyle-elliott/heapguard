@@ -58,6 +58,9 @@ pub enum VecModel {
     RawVecInnerGrow,
     /// `Box::new` and the other constructors of a box: allocate unless the payload is zero-sized.
     BoxNew,
+    /// `Box::try_new` and `try_new_uninit_in`: allocate like [`VecModel::BoxNew`], and return
+    /// the failure of the allocation instead of aborting.
+    BoxTryNew,
     /// `<Box<T> as Clone>::clone`: allocates and clones the payload.
     BoxClone,
 }
@@ -168,16 +171,8 @@ impl VecModel {
             Self::RawVecGrow | Self::RawVecInnerGrow => {
                 call.grow(CollectionOp::RawVecGrow, &["allocator::allocate"])
             }
-            Self::BoxNew => {
-                if call.zst {
-                    return SemanticModelSummary::free(CollectionOp::BoxNew);
-                }
-                SemanticModelSummary::definite_alloc(
-                    CollectionOp::BoxNew,
-                    call.ctx.elem_type_size(),
-                )
-                .via(&["alloc::alloc::exchange_malloc", "allocator::allocate"])
-            }
+            Self::BoxNew => box_new(call),
+            Self::BoxTryNew => box_new(call).fallible(),
             Self::BoxClone => clone_of_first_type_arg(
                 call,
                 SemanticModelSummary::definite_alloc(
@@ -197,6 +192,15 @@ impl VecModel {
             _ => ContextNeeds::ELEM_LAYOUT,
         }
     }
+}
+
+/// The allocation of a box: free for a zero-sized payload.
+fn box_new(call: &Call<'_>) -> SemanticModelSummary {
+    if call.zst {
+        return SemanticModelSummary::free(CollectionOp::BoxNew);
+    }
+    SemanticModelSummary::definite_alloc(CollectionOp::BoxNew, call.ctx.elem_type_size())
+        .via(&["alloc::alloc::exchange_malloc", "allocator::allocate"])
 }
 
 /// `model`, the clone of a buffer of the first type argument, with the clone of each element as
