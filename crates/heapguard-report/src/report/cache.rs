@@ -255,6 +255,36 @@ pub struct CachedFunctionSummary {
     /// this field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<IncompleteReason>,
+    /// The shortest path to a call whose effects are unknown, when the primary witness leads
+    /// elsewhere (to a known allocation); `None` when the primary witness is that path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<CachedUnknown>,
+}
+
+/// The shortest path of a summary to a call whose effects are unknown
+/// ([`CachedFunctionSummary::unknown`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedUnknown {
+    /// Why the effects of the call are unknown, such as unresolved dynamic dispatch.
+    pub condition: AbstractPredicate,
+    /// The frames of the path.
+    pub witness_frames: Vec<String>,
+    /// The source location (`file:line:col`) of each frame of `witness_frames`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_locations: Vec<Option<String>>,
+    /// The call edges between the function and the unknown call.
+    pub call_edges: usize,
+    /// True if the path runs only on the way to a panic or an `Err` return, or in a `#[cold]`
+    /// function.
+    pub cold: bool,
+}
+
+impl CachedUnknown {
+    /// The path to splice below the frame of the function in a crate that calls it, its names in
+    /// `names` (see [`CachedFunctionSummary::witness_tail`]).
+    pub fn witness_tail(&self, names: &mut NameStore) -> (Option<SourceSpan>, Vec<WitnessFrame>) {
+        witness_tail(&self.witness_frames, &self.witness_locations, names)
+    }
 }
 
 impl CachedFunctionSummary {
@@ -275,6 +305,25 @@ impl CachedFunctionSummary {
             ),
             None => ((Vec::new(), Vec::new()), 0, AbstractPredicate::Unknown),
         };
+        let unknown = sum
+            .unknown_site
+            .as_ref()
+            .filter(|unknown| {
+                sum.primary_site
+                    .as_ref()
+                    .is_none_or(|site| site.witness != unknown.witness)
+            })
+            .map(|unknown| {
+                let (witness_frames, witness_locations) =
+                    witness_entries(witnesses.get(unknown.witness), names);
+                CachedUnknown {
+                    condition: unknown.condition.clone(),
+                    witness_frames,
+                    witness_locations,
+                    call_edges: unknown.call_edges,
+                    cold: unknown.cold,
+                }
+            });
         Self {
             name,
             effects: sum.effects,
@@ -285,6 +334,7 @@ impl CachedFunctionSummary {
             call_edges,
             predicate,
             incomplete_reason: sum.incomplete_reason,
+            unknown,
         }
     }
 
@@ -293,25 +343,34 @@ impl CachedFunctionSummary {
     /// call, and the frames after it. The first frame names the function as its own crate does,
     /// so it is left out.
     pub fn witness_tail(&self, names: &mut NameStore) -> (Option<SourceSpan>, Vec<WitnessFrame>) {
-        let location = |idx: usize| {
-            self.witness_locations
-                .get(idx)
-                .and_then(Option::as_deref)
-                .and_then(parse_location)
-        };
-        let tail = self
-            .witness_frames
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(idx, name)| WitnessFrame {
-                name: FrameName::Fn(names.intern_owned(name)),
-                span: location(idx),
-                note: None,
-            })
-            .collect();
-        (location(0), tail)
+        witness_tail(&self.witness_frames, &self.witness_locations, names)
     }
+}
+
+/// The location of the first of `frames` and the frames after it, with the `locations` of
+/// [`witness_entries`], their names in `names`.
+fn witness_tail(
+    frames: &[String],
+    locations: &[Option<String>],
+    names: &mut NameStore,
+) -> (Option<SourceSpan>, Vec<WitnessFrame>) {
+    let location = |idx: usize| {
+        locations
+            .get(idx)
+            .and_then(Option::as_deref)
+            .and_then(parse_location)
+    };
+    let tail = frames
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(idx, name)| WitnessFrame {
+            name: FrameName::Fn(names.intern_owned(name)),
+            span: location(idx),
+            note: None,
+        })
+        .collect();
+    (location(0), tail)
 }
 
 impl CrateSummaryCache {

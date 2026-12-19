@@ -67,9 +67,9 @@ and a value that only borrows, guards or weakly points to a `T` (`&T`, `MutexGua
 effects are unknown, and its `condition` (such as `unresolved dynamic dispatch`): a hot unknown
 before a cold one, and a drop of a type parameter after every other unknown that is as hot, however
 long their paths. Its primary witness shows a known allocation first, a cold one before a hot
-unknown, so the effect card of a failed assertion prints both. When the unknown lies in another
-crate below a known allocation of its summary, the path ends at that crate's function, whose own
-entry names the call. A call whose callee both allocates and has an unknown effect is one
+unknown, so the effect card of a failed assertion prints both. The summary of another crate
+carries the path and the condition of its unknown as well, so a path through that crate continues
+to the unknown call. A call whose callee both allocates and has an unknown effect is one
 allocation diagnostic, whose witness leads to the allocation that the callee's primary witness
 shows; the unknown is a `heap_unknown_effect` at the call that makes it and the `unknown_witness`
 of each function that reaches it.

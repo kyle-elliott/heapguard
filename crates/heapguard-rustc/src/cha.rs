@@ -500,6 +500,7 @@ pub(crate) fn collect_local_trait_impl_summaries<'tcx>(
                                 call_edges: 0,
                                 predicate: AbstractPredicate::UnresolvedDynamicDispatch,
                                 incomplete_reason: Some(IncompleteReason::Unresolved),
+                                unknown: None,
                             },
                         });
                 }

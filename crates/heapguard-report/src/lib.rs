@@ -30,9 +30,9 @@ pub use diff::{CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, diff_repor
 pub use json::JsonFileError;
 #[doc(inline)]
 pub use report::{
-    CachedFunctionSummary, CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects,
-    FunctionMatch, FunctionReportEntry, MAX_WORKSPACE_CHA_TARGETS, ReportKeys, ReportNodes,
-    RuleFlag, RuleMatches, TraitImplSummary, UnknownWitness, UnresolvedTraitMethod,
+    CachedFunctionSummary, CachedUnknown, CrateReport, CrateSummaryCache, ExprReportEntry,
+    FunctionEffects, FunctionMatch, FunctionReportEntry, MAX_WORKSPACE_CHA_TARGETS, ReportKeys,
+    ReportNodes, RuleFlag, RuleMatches, TraitImplSummary, UnknownWitness, UnresolvedTraitMethod,
     WorkspaceChaIndex, WorkspaceReport, checks_through_instances, holds_through_instances,
     normalize_path_text, open_trait_matches, spell_type_text,
 };
@@ -334,6 +334,7 @@ decode_instruction()
                 call_edges: 0,
                 predicate: AbstractPredicate::Never,
                 incomplete_reason: None,
+                unknown: None,
             },
         };
         c1.trait_impls.insert(sink, vec![fast_codec.clone()]);
@@ -364,6 +365,7 @@ decode_instruction()
                     call_edges: 0,
                     predicate: AbstractPredicate::Unknown,
                     incomplete_reason: Some(heapguard_analysis::IncompleteReason::Unresolved),
+                    unknown: None,
                 },
             }],
         );

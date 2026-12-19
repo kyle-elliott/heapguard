@@ -383,6 +383,9 @@ pub fn call_ffi(x: u64) -> u64 {
 /// kyle-elliott/heapguard#22: a polymorphic body whose only unknowns are its type parameters has its
 /// own status, and `--assert-alloc-free` and its in-source marker check it through the instances
 /// of other crates.
+/// kyle-elliott/heapguard#86: the summary of a function that allocates and also makes an
+/// unknown call keeps the condition and the path of the unknown for the crates that call it, also
+/// where `--ignore-cold` reports the hot unknown behind a cold allocation (#84).
 #[test]
 fn cli_cross_crate_witness_locations_and_generic_instances() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -412,6 +415,21 @@ impl Store for Heap { fn put(&self, v: u64) -> u64 { *Box::new(v) } }
 
 /// @heapguard:alloc_free
 pub fn total<S: Store>(s: &S) -> u64 { s.put(2) }
+
+pub fn collect(hook: &dyn Fn() -> u64) -> Vec<u64> {
+    let mut v = Vec::with_capacity(4);
+    v.push(hook());
+    v
+}
+
+#[cold]
+#[inline(never)]
+fn slow(n: usize) -> u64 { vec![0u8; n].len() as u64 }
+
+pub fn collect_cold(n: usize, hook: &dyn Fn() -> u64) -> u64 {
+    if n > 1000 { return slow(n); }
+    hook()
+}
 ",
         ),
         (
@@ -424,6 +442,10 @@ pub fn total<S: Store>(s: &S) -> u64 { s.put(2) }
 pub fn mono() -> u64 { a::total(&a::Mem) }
 
 pub fn dynamic(s: &dyn a::Store) -> u64 { s.put(1) }
+
+pub fn forward(hook: &dyn Fn() -> u64) -> usize { a::collect(hook).len() }
+
+pub fn forward_cold(n: usize, hook: &dyn Fn() -> u64) -> u64 { a::collect_cold(n, hook) }
 ",
         ),
     ] {
@@ -438,13 +460,14 @@ pub fn dynamic(s: &dyn a::Store) -> u64 { s.put(1) }
         fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
     }
     let report_path = root.join("report.json");
-    let check = || {
+    let check = |extra: &[&str]| {
         let out = Command::new(cli_bin())
             .args(["check", "--mode", "deep", "--workspace", "--manifest-path"])
             .arg(root.join("Cargo.toml"))
             .args(["--format", "json", "-o"])
             .arg(&report_path)
             .args(["--assert-alloc-free", "total"])
+            .args(extra)
             .output()
             .expect("run cargo-heapguard check");
         (
@@ -455,7 +478,7 @@ pub fn dynamic(s: &dyn a::Store) -> u64 { s.put(1) }
 
     // `total::<S>` is unknown through `S::put`, and its only instance, `total::<Mem>` in `b`,
     // allocates nothing.
-    let (ok, stderr) = check();
+    let (ok, stderr) = check(&[]);
     assert!(ok, "the instance of `total` is allocation-free:\n{stderr}");
     let report: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
@@ -511,12 +534,56 @@ pub fn dynamic(s: &dyn a::Store) -> u64 { s.put(1) }
         "the frame of `push` keeps its location from the cache: {wit}"
     );
 
+    // The primary witness of `collect` is its allocation; its unknown is the call of `hook`.
+    let forward = entry("b", "functions", "forward");
+    assert_eq!(
+        forward["unknown_witness"]["condition"], "unresolved dynamic dispatch",
+        "{forward}"
+    );
+    assert_eq!(
+        forward["unknown_witness"]["frames"],
+        serde_json::json!([
+            "forward",
+            "a::collect",
+            "std::ops::Fn::call (unresolved dynamic dispatch)"
+        ]),
+        "{forward}"
+    );
+
+    // `collect_cold` allocates only on a cold path and calls `hook` on its hot one: without cold
+    // sites, the call of it reports that unknown, along the path that the summary of `a` carries.
+    let (ok, stderr) = check(&["--ignore-cold"]);
+    assert!(ok, "`check --ignore-cold` runs:\n{stderr}");
+    let cold_report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let at_forward_cold: Vec<_> = cold_report["crates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["crate_name"] == "b")
+        .flat_map(|c| c["diagnostics"].as_array().unwrap())
+        .filter(|d| d["function"] == "forward_cold")
+        .map(|d| serde_json::json!({ "category": d["category"], "witness": d["witness"] }))
+        .collect();
+    assert_eq!(
+        at_forward_cold,
+        [serde_json::json!({
+            "category": "heap_unknown_effect",
+            "witness": [
+                "forward_cold",
+                "a::collect_cold",
+                "std::ops::Fn::call (unresolved dynamic dispatch)"
+            ],
+        })],
+        "{cold_report}"
+    );
+
     // An instance that allocates fails the assertion of `total`.
     let b_lib = root.join("b/src/lib.rs");
     let mut source = fs::read_to_string(&b_lib).unwrap();
     source.push_str("\npub fn heap() -> u64 { a::total(&a::Heap) }\n");
     fs::write(&b_lib, source).unwrap();
-    let (ok, stderr) = check();
+    let (ok, stderr) = check(&[]);
     assert!(!ok, "`total::<Heap>` allocates:\n{stderr}");
     assert!(
         stderr.contains("FAILED allocation-free assertion for `a::total::<S>`")
