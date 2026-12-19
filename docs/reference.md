@@ -150,6 +150,10 @@ Keys, witnesses and diagnostics name functions and types by their canonical path
   (`main#test`), so the tests keep their names; the methods of two impls of one trait for one type
   under specialization end in `#1`, `#2` after that of the most general impl.
 
+A rule (`--assume-alloc-free`, `--custom-allocator`, `--open-trait`) names an item of the analyzed
+crate with or without the name of the crate in front (`decode::table` or
+`my_crate::decode::table`).
+
 `check` evaluates every gate, prints the effect card and the witness of each failure, and exits
 with 1 when one fails.
 
@@ -195,8 +199,10 @@ open, as crates outside the workspace may implement them, also a trait of anothe
 workspace member, which has the same path. `--open-trait` (`open_traits`) keeps traits open: its
 path matches whole `::` segments anywhere in the canonical path of a trait method, after the name
 of its crate, so `Codec` keeps every method of `codec::Codec` and of `plugin::Codec` open but none
-of `Codecs`, and `Codec::encode` keeps only that method open. A pattern that names no trait method
-of an unresolved call prints a warning.
+of `Codecs`, and `Codec::encode` keeps only that method open. A pattern names a trait of the
+analyzed crate with or without the name of the crate in front (`PureCodec` or
+`codec_traits::PureCodec`). A pattern that names no trait method of an unresolved call prints a
+warning.
 
 ```bash
 cargo heapguard check --closed-world --workspace
