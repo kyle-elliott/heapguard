@@ -1,0 +1,213 @@
+//! Generates the tables of the C library functions that HeapGuard knows from the data files of
+//! `data/c-libraries`, one per library: `c_libraries.rs` in `OUT_DIR`, which `src/foreign.rs`
+//! includes. A file that does not parse, an unknown key or effect, an entry without a review, or
+//! a symbol that two entries name for one target stops the build.
+
+use serde::Deserialize;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::{env, fs};
+
+/// The directory of the data files, relative to the manifest.
+const DATA_DIR: &str = "data/c-libraries";
+
+/// The name of the generated file in `OUT_DIR`.
+const OUT_FILE: &str = "c_libraries.rs";
+
+/// A data file: one C library.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Library {
+    /// The name of the library.
+    name: String,
+    /// The crates that bind the library.
+    crates: Vec<String>,
+    /// The targets where its symbols name its functions.
+    targets: Targets,
+    /// The prefix of the symbol versions of the library (`GLIBC_`).
+    #[serde(default)]
+    symbol_versions: Option<String>,
+    /// The source that the entries were reviewed against.
+    source: String,
+    /// The entries.
+    functions: Vec<Entry>,
+}
+
+/// `targets` of a library.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum Targets {
+    /// Every target.
+    Any,
+    /// Linux with glibc or musl.
+    GlibcOrMusl,
+}
+
+/// Functions of one effect, with the review that holds for each.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Entry {
+    /// The symbols of the functions.
+    symbols: Vec<String>,
+    /// What the functions do with the heap.
+    effect: Effect,
+    /// The foreign allocator of a `foreign-allocator` effect.
+    #[serde(default)]
+    allocator: Option<String>,
+    /// Where the functions were checked: the file and the function in the source.
+    reviewed: String,
+}
+
+/// `effect` of an entry.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "kebab-case")]
+enum Effect {
+    /// Uses no heap.
+    HeapFree,
+    /// May allocate from the heap, and free.
+    Allocates,
+    /// May free to the heap.
+    Frees,
+    /// Allocates from a foreign allocator.
+    ForeignAllocator,
+}
+
+/// One function of the generated table.
+struct Function<'a> {
+    /// Its symbol.
+    symbol: &'a str,
+    /// The index of its library.
+    library: usize,
+    /// The Rust expression of its effect.
+    effect: String,
+}
+
+fn main() {
+    println!("cargo::rerun-if-changed={DATA_DIR}");
+    let manifest = env::var("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR");
+    let dir = Path::new(&manifest).join(DATA_DIR);
+    let mut paths: Vec<_> = fs::read_dir(&dir)
+        .unwrap_or_else(|err| panic!("read {}: {err}", dir.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+        .collect();
+    paths.sort();
+    let libraries: Vec<Library> = paths
+        .iter()
+        .map(|path| {
+            let text = fs::read_to_string(path)
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+            let library: Library =
+                toml::from_str(&text).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            validate(&library, path);
+            library
+        })
+        .collect();
+    let mut functions = Vec::new();
+    for (index, library) in libraries.iter().enumerate() {
+        for entry in &library.functions {
+            let effect = match entry.effect {
+                Effect::HeapFree => "CEffect::HeapFree".to_owned(),
+                Effect::Allocates => "CEffect::Allocates".to_owned(),
+                Effect::Frees => "CEffect::Frees".to_owned(),
+                Effect::ForeignAllocator => format!(
+                    "CEffect::ForeignAllocator({:?})",
+                    entry.allocator.as_deref().unwrap_or_default()
+                ),
+            };
+            functions.extend(entry.symbols.iter().map(|symbol| Function {
+                symbol,
+                library: index,
+                effect: effect.clone(),
+            }));
+        }
+    }
+    functions.sort_by(|a, b| a.symbol.cmp(b.symbol));
+    for pair in functions.windows(2) {
+        let (a, b) = (&libraries[pair[0].library], &libraries[pair[1].library]);
+        assert!(
+            pair[0].symbol != pair[1].symbol
+                || (a.targets != b.targets
+                    && a.targets != Targets::Any
+                    && b.targets != Targets::Any),
+            "`{}` is in {} and in {} for one target",
+            pair[0].symbol,
+            a.name,
+            b.name
+        );
+    }
+    let out = Path::new(&env::var("OUT_DIR").expect("Cargo sets OUT_DIR")).join(OUT_FILE);
+    fs::write(&out, generate(&libraries, &functions))
+        .unwrap_or_else(|err| panic!("write {}: {err}", out.display()));
+}
+
+/// Stops the build on a library of `path` whose data is incomplete.
+fn validate(library: &Library, path: &Path) {
+    let at = path.display();
+    assert!(!library.name.trim().is_empty(), "{at}: `name` is empty");
+    assert!(!library.crates.is_empty(), "{at}: `crates` is empty");
+    assert!(!library.source.trim().is_empty(), "{at}: `source` is empty");
+    assert!(!library.functions.is_empty(), "{at}: no `functions`");
+    for entry in &library.functions {
+        assert!(
+            !entry.reviewed.trim().is_empty(),
+            "{at}: an entry of {:?} has no review",
+            entry.symbols
+        );
+        assert!(!entry.symbols.is_empty(), "{at}: an entry has no symbols");
+        for symbol in &entry.symbols {
+            assert!(
+                !symbol.is_empty()
+                    && symbol
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+                "{at}: `{symbol}` is no C symbol"
+            );
+        }
+        let names_allocator = entry
+            .allocator
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty());
+        assert!(
+            names_allocator == matches!(entry.effect, Effect::ForeignAllocator),
+            "{at}: an entry of {:?} names an `allocator` exactly when its effect is \
+             `foreign-allocator`",
+            entry.symbols
+        );
+    }
+}
+
+/// The Rust source of the tables of `libraries`, whose `functions` ascend by symbol.
+fn generate(libraries: &[Library], functions: &[Function<'_>]) -> String {
+    let mut out = String::new();
+    for (index, library) in libraries.iter().enumerate() {
+        let targets = match library.targets {
+            Targets::Any => "CLibraryTargets::Any",
+            Targets::GlibcOrMusl => "CLibraryTargets::GlibcOrMusl",
+        };
+        let _ = writeln!(
+            out,
+            "const LIBRARY_{index}: CLibrary = CLibrary {{ name: {:?}, crates: &{:?}, \
+             targets: {targets}, symbol_versions: {:?} }};",
+            library.name, library.crates, library.symbol_versions,
+        );
+    }
+    out.push_str(
+        "// The libraries, in the order of their files.\nconst LIBRARIES: &[&CLibrary] = &[",
+    );
+    for index in 0..libraries.len() {
+        let _ = write!(out, "&LIBRARY_{index}, ");
+    }
+    out.push_str(
+        "];\n// The functions, ascending by symbol.\nconst FUNCTIONS: &[CFunction] = &[\n",
+    );
+    for function in functions {
+        let _ = writeln!(
+            out,
+            "    CFunction {{ symbol: {:?}, library: &LIBRARY_{}, effect: {} }},",
+            function.symbol, function.library, function.effect
+        );
+    }
+    out.push_str("];\n");
+    out
+}

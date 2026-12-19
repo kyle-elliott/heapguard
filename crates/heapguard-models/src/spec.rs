@@ -8,7 +8,6 @@
 mod core_rules;
 mod effects;
 mod pure;
-mod pure_foreign;
 mod stdlib;
 mod terminals;
 
@@ -93,7 +92,8 @@ pub enum ModelTarget {
         /// The names that the spec matches.
         name: NamePattern,
     },
-    /// A foreign function of a crate by its name (`blake3`, `psm`, `libc`).
+    /// A foreign function of a crate by its name (`alloc`, `libc`). The functions of C libraries
+    /// that match by their symbol are data ([`c_library_function`](crate::c_library_function)).
     Foreign {
         /// The name of the crate that declares the function.
         krate: &'static str,
@@ -301,8 +301,8 @@ pub(crate) const fn inherent(self_ty: TyPattern, method: &'static str, model: Mo
 }
 
 /// Every spec, by family: the allocator terminals, the semantic models, the pure functions of
-/// `alloc` and `std`, the rules of `core`, the panic helpers, the calls without an edge, the
-/// extended effects and the pure foreign functions.
+/// `alloc` and `std`, the rules of `core`, the panic helpers, the calls without an edge and the
+/// extended effects.
 pub fn model_specs() -> impl Iterator<Item = &'static ModelSpec> {
     [
         terminals::TERMINAL_SPECS,
@@ -312,7 +312,6 @@ pub fn model_specs() -> impl Iterator<Item = &'static ModelSpec> {
         core_rules::PANIC_SPECS,
         core_rules::CONSTANT_SPECS,
         effects::EXTENDED_SPECS,
-        pure_foreign::FOREIGN_SPECS,
     ]
     .into_iter()
     .flatten()

@@ -1,0 +1,134 @@
+# The functions of zstd, which `zstd-sys` builds from the C source that it bundles (`zstd/lib`).
+#
+# zstd allocates through `ZSTD_customMalloc` and frees through `ZSTD_customFree`
+# (`lib/common/allocations.h`): `malloc` and `free` of the C library, or the functions of the
+# `ZSTD_customMem` that the caller passed to an `*_advanced` constructor. Either is an allocation
+# of the heap here: the custom functions are the allocator of the context. The weak trace hooks
+# (`ZSTD_trace_*`, `lib/common/zstd_trace.h`), which a program may define, are outside the data, as
+# a `malloc` that a program replaces is.
+#
+# Not here, and so unknown: the compression of a context whose parameters the caller set
+# (`ZSTD_compressStream`, `ZSTD_compressStream2`, `ZSTD_compress2`, `ZSTD_flushStream`,
+# `ZSTD_endStream`): it calls the sequence producer that the caller may have registered on the
+# context (`ZSTD_registerSequenceProducer`, `lib/compress/zstd_compress.c` `ZSTD_buildSeqStore`),
+# a callback.
+
+name = "zstd"
+crates = ["zstd_sys"]
+targets = "any"
+source = "zstd 1.6.0 (`zstd-sys` 2.2.0) and 1.5.7 (`zstd-sys` 2.0.16), where the functions that use no heap have the same bodies"
+
+[[functions]]
+effect = "heap-free"
+reviewed = """
+Constants and arithmetic on the arguments: `lib/compress/zstd_compress.c` `ZSTD_compressBound` \
+(`ZSTD_COMPRESSBOUND`), `ZSTD_minCLevel`, `ZSTD_maxCLevel`, `ZSTD_CStreamInSize`, \
+`ZSTD_CStreamOutSize`, `ZSTD_cParam_getBounds` (a `switch` of constants), `ZSTD_getCParams` \
+(`ZSTD_getCParams_internal`: the table of levels and `ZSTD_adjustCParams_internal`); \
+`lib/decompress/zstd_decompress.c` `ZSTD_DStreamInSize`, `ZSTD_DStreamOutSize`; \
+`lib/common/zstd_common.c` `ZSTD_versionNumber`, `ZSTD_versionString`, `ZSTD_isError`, \
+`ZSTD_getErrorName` (`lib/common/error_private.c` `ERR_getErrorString`: static strings).
+"""
+symbols = [
+    "ZSTD_CStreamInSize", "ZSTD_CStreamOutSize", "ZSTD_DStreamInSize", "ZSTD_DStreamOutSize",
+    "ZSTD_cParam_getBounds", "ZSTD_compressBound", "ZSTD_getCParams", "ZSTD_getErrorName",
+    "ZSTD_isError", "ZSTD_maxCLevel", "ZSTD_minCLevel", "ZSTD_versionNumber", "ZSTD_versionString",
+]
+
+[[functions]]
+effect = "heap-free"
+reviewed = """
+Reads of the caller's buffers: `lib/decompress/zstd_decompress.c` `ZSTD_getFrameHeader` \
+(`ZSTD_getFrameHeader_advanced`), `ZSTD_getFrameContentSize`, `ZSTD_getDecompressedSize`, \
+`ZSTD_findFrameCompressedSize` and `ZSTD_decompressBound` (`ZSTD_findFrameSizeInfo`, and for a \
+legacy frame `lib/legacy/zstd_legacy.h` `ZSTD_findFrameSizeInfoLegacy` and \
+`ZSTD_getDecompressedSize_legacy`, which parse the header with `ZSTDv0N_findFrameSizeInfoLegacy` \
+and `ZSTDv0N_getFrameParams`), `ZSTD_getDictID_fromDict`, `ZSTD_getDictID_fromFrame`; \
+`lib/dictBuilder/zdict.c` `ZDICT_getDictID`.
+"""
+symbols = [
+    "ZDICT_getDictID", "ZSTD_decompressBound", "ZSTD_findFrameCompressedSize",
+    "ZSTD_getDecompressedSize", "ZSTD_getDictID_fromDict", "ZSTD_getDictID_fromFrame",
+    "ZSTD_getFrameContentSize", "ZSTD_getFrameHeader",
+]
+
+[[functions]]
+effect = "heap-free"
+reviewed = """
+Reads and writes of the fields of a context: `lib/compress/zstd_compress.c` \
+`ZSTD_CCtx_setParameter` (`ZSTD_isUpdateAuthorized`, `ZSTD_CCtxParams_setParameter`: a field of \
+`requestedParams`; the workers of `ZSTD_c_nbWorkers` start at the next compression), \
+`ZSTD_CCtx_setPledgedSrcSize`, `ZSTD_sizeof_CCtx` (`ZSTD_sizeof_localDict`, \
+`lib/compress/zstdmt_compress.c` `ZSTDMT_sizeof_CCtx`), `ZSTD_sizeof_CDict`, \
+`ZSTD_getDictID_fromCDict`; `lib/decompress/zstd_decompress.c` `ZSTD_sizeof_DCtx`; \
+`lib/decompress/zstd_ddict.c` `ZSTD_sizeof_DDict`, `ZSTD_getDictID_fromDDict`.
+"""
+symbols = [
+    "ZSTD_CCtx_setParameter", "ZSTD_CCtx_setPledgedSrcSize", "ZSTD_getDictID_fromCDict",
+    "ZSTD_getDictID_fromDDict", "ZSTD_sizeof_CCtx", "ZSTD_sizeof_CDict", "ZSTD_sizeof_DCtx",
+    "ZSTD_sizeof_DDict",
+]
+
+[[functions]]
+effect = "frees"
+reviewed = """
+Release a context, a dictionary or the dictionaries of a context through `ZSTD_customFree`: \
+`lib/compress/zstd_compress.c` `ZSTD_freeCCtx` (`ZSTD_freeCCtxContent`: \
+`lib/compress/zstdmt_compress.c` `ZSTDMT_freeCCtx` joins the workers, `ZSTD_clearAllDicts`, \
+`ZSTD_cwksp_free`), `ZSTD_freeCDict`, `ZSTD_CCtx_reset` (`ZSTD_clearAllDicts`; in 1.6.0 \
+`ZSTDMT_waitForPendingJobs` releases the buffers of an abandoned frame), `ZSTD_CCtx_refCDict`, \
+`ZSTD_CCtx_refPrefix` (`ZSTD_CCtx_refPrefix_advanced`: `ZSTD_clearAllDicts`), `ZSTD_initCStream` \
+(`ZSTD_CCtx_reset`, `ZSTD_CCtx_refCDict`, `ZSTD_CCtx_setParameter`); \
+`lib/decompress/zstd_decompress.c` `ZSTD_freeDCtx` (`ZSTD_clearDict`, \
+`ZSTD_freeLegacyStreamContext`, `ZSTD_clearDDictSet`), `ZSTD_DCtx_reset` (`ZSTD_clearDict`, \
+`ZSTD_clearDDictSet`), `ZSTD_DCtx_setParameter` (in 1.6.0 `ZSTD_d_refMultipleDDicts` clears the \
+set of dictionaries), `ZSTD_initDStream` (`ZSTD_DCtx_reset`, `ZSTD_DCtx_refDDict` of null: \
+`ZSTD_clearDict`, `ZSTD_clearDDictSet`); `lib/decompress/zstd_ddict.c` `ZSTD_freeDDict`.
+"""
+symbols = [
+    "ZSTD_CCtx_refCDict", "ZSTD_CCtx_refPrefix", "ZSTD_CCtx_reset", "ZSTD_DCtx_reset",
+    "ZSTD_DCtx_setParameter", "ZSTD_freeCCtx", "ZSTD_freeCDict", "ZSTD_freeDCtx", "ZSTD_freeDDict",
+    "ZSTD_initCStream", "ZSTD_initDStream",
+]
+
+[[functions]]
+effect = "allocates"
+reviewed = """
+Allocate a context or a dictionary through `ZSTD_customMalloc` or `ZSTD_customCalloc`, and may \
+free a previous one: `lib/compress/zstd_compress.c` `ZSTD_createCCtx`, `ZSTD_createCCtx_advanced`, \
+`ZSTD_createCDict`, `ZSTD_CCtx_loadDictionary` and `ZSTD_CCtx_loadDictionary_advanced` (a copy of \
+the dictionary); `lib/decompress/zstd_decompress.c` `ZSTD_createDCtx`, \
+`ZSTD_createDCtx_advanced`, `ZSTD_DCtx_loadDictionary`, `ZSTD_DCtx_loadDictionary_advanced` and \
+`ZSTD_DCtx_refPrefix` (`ZSTD_createDDict_advanced_internal`), `ZSTD_DCtx_refDDict` \
+(`ZSTD_createDDictHashSet`, `ZSTD_DDictHashSet_addDDict`); `lib/decompress/zstd_ddict.c` \
+`ZSTD_createDDict`, `ZSTD_createDDict_advanced`, `ZSTD_createDDict_byReference`; \
+`lib/dictBuilder/zdict.c` `ZDICT_trainFromBuffer` (`lib/dictBuilder/fastcover.c` \
+`ZDICT_optimizeTrainFromBuffer_fastCover`: `malloc`).
+"""
+symbols = [
+    "ZDICT_trainFromBuffer", "ZSTD_CCtx_loadDictionary", "ZSTD_CCtx_loadDictionary_advanced",
+    "ZSTD_DCtx_loadDictionary", "ZSTD_DCtx_loadDictionary_advanced", "ZSTD_DCtx_refDDict",
+    "ZSTD_DCtx_refPrefix", "ZSTD_createCCtx", "ZSTD_createCCtx_advanced", "ZSTD_createCDict",
+    "ZSTD_createDCtx", "ZSTD_createDCtx_advanced", "ZSTD_createDDict", "ZSTD_createDDict_advanced",
+    "ZSTD_createDDict_byReference",
+]
+
+[[functions]]
+effect = "allocates"
+reviewed = """
+Compress or decompress, growing the buffers of the context through `ZSTD_customMalloc` and \
+`ZSTD_customFree`: `lib/compress/zstd_compress.c` `ZSTD_compress` (a context of its own), \
+`ZSTD_compressCCtx` and `ZSTD_compress_usingDict` (`ZSTD_CCtxParams_init_internal` clears the \
+parameters of the simple API in `simpleApiParams`, so no sequence producer runs), \
+`ZSTD_compress_usingCDict` (`ZSTD_compressBegin_usingCDict_internal`: parameters of the \
+dictionary, initialized the same way); `lib/decompress/zstd_decompress.c` `ZSTD_decompress` (a \
+context of its own), `ZSTD_decompressDCtx`, `ZSTD_decompress_usingDict`, \
+`ZSTD_decompress_usingDDict` (a legacy frame decodes in a context that \
+`ZSTD_decompressLegacy` allocates), `ZSTD_decompressStream` (the buffers `inBuff` and `outBuff`, \
+`ZSTD_initLegacyStream`).
+"""
+symbols = [
+    "ZSTD_compress", "ZSTD_compressCCtx", "ZSTD_compress_usingCDict", "ZSTD_compress_usingDict",
+    "ZSTD_decompress", "ZSTD_decompressDCtx", "ZSTD_decompressStream", "ZSTD_decompress_usingDDict",
+    "ZSTD_decompress_usingDict",
+]

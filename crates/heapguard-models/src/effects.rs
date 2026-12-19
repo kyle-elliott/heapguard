@@ -210,7 +210,8 @@ impl EffectSummary {
 
 bitflags! {
     /// Extensible effect lattice propagated alongside heap allocations so `heapguard inspect`
-    /// and structured reports expose atomics, locks, blocking, panics, I/O, and FFI.
+    /// and structured reports expose atomics, locks, blocking, panics, I/O, FFI, and the
+    /// allocations of foreign allocators.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     pub struct ExtendedEffects: u16 {
         /// A new heap block.
@@ -231,6 +232,9 @@ bitflags! {
         const IO              = 1 << 7;
         /// A call through a foreign function interface.
         const FFI             = 1 << 8;
+        /// An allocation from a foreign allocator, which manages memory of its own (Python's),
+        /// not from the heap.
+        const FOREIGN_ALLOC   = 1 << 9;
     }
 }
 

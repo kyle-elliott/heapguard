@@ -1,0 +1,28 @@
+warning: Conditional allocation · unknown condition
+  --> $DIR/c_library_data.rs:29:14
+   |
+LL |     unsafe { ZSTD_createCCtx() }
+   |              ^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           context()
+             └─ ZSTD_createCCtx()
+                  └─ malloc()
+   = note: condition: unknown condition
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Unknown · FFI boundary
+  --> $DIR/c_library_data.rs:39:14
+   |
+LL |     unsafe { renamed::ZSTD_compressBound(n) }
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           bound_renamed()
+             └─ renamed::ZSTD_compressBound()
+                  └─ renamed::ZSTD_compressBound (FFI)
+   = note: condition: FFI boundary
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: 2 warnings emitted
+

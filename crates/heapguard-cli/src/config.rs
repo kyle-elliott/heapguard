@@ -61,6 +61,9 @@ pub struct HeapGuardFileConfig {
     pub assert_alloc_free_prefix: Vec<String>,
     /// Fail `check` if any allocation diagnostic is emitted.
     pub deny_alloc: bool,
+    /// Fail an allocation-free assertion on an allocation of a foreign allocator
+    /// (`--deny-foreign-alloc`).
+    pub deny_foreign_alloc: bool,
     /// Exclude `heap_unknown_effect` diagnostics from reports and `--deny-alloc` gates.
     pub no_unknown: bool,
     /// Leave cold effects out of reports and gates (`--ignore-cold`).

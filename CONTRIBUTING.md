@@ -57,7 +57,7 @@ independent of the compiler's private API:
 
 | Crate | Compiler-independent | Responsibility |
 | --- | --- | --- |
-| [`heapguard-models`](crates/heapguard-models) | Yes | The `HeapEffects` / `EffectSummary` lattice, `ExtendedEffects`, allocator terminals (layer 1) and standard library models (layer 2) |
+| [`heapguard-models`](crates/heapguard-models) | Yes | The `HeapEffects` / `EffectSummary` lattice, `ExtendedEffects`, allocator terminals (layer 1), standard library models (layer 2) and the data of the C libraries (`data/c-libraries`) |
 | [`heapguard-analysis`](crates/heapguard-analysis) | Yes | Instance-sensitive call graph, fixed-point solver over strongly connected components, shortest-path witnesses, interval and relational abstract interpreter |
 | [`heapguard-report`](crates/heapguard-report) | Yes | Witness trees, diagnostic projection, summary tables, effect cards, JSON and SARIF reports, cross-crate summary caches |
 | [`heapguard-rustc`](crates/heapguard-rustc) | No (`rustc_private`) | Demand-driven `Instance<'tcx>` discovery, MIR extraction, layout queries, loop and string-literal lowering, `fn` pointer and `dyn` devirtualization, cold paths, macro call-site spans |
@@ -76,6 +76,32 @@ and an install needs no `cargo-dylint`.
 
 [docs/reference.md](docs/reference.md) describes what the analysis resolves and how
 `cargo heapguard` runs the compiler.
+
+## Describe a C library
+
+The foreign functions that HeapGuard knows are data: one file per library in
+[`crates/heapguard-models/data/c-libraries`](crates/heapguard-models/data/c-libraries), which the
+build script of `heapguard-models` turns into tables; adding a library needs no code. A file names
+the library (`name`), the crates that bind it (`crates`, as the compiler names them: `zstd_sys`),
+the targets where its symbols name its functions (`targets`: `any`, or `glibc-or-musl` for the C
+library of Linux), the prefix of its symbol versions if it has them (`symbol-versions`), and the
+source it was reviewed against (`source`). Each `[[functions]]` entry lists `symbols` (as a
+declaration links to them) and an `effect`:
+
+- `heap-free`: uses no heap;
+- `allocates`: may allocate from the heap through `malloc` or the allocator that the caller gave
+  the library, and may free;
+- `frees`: may free to the heap;
+- `foreign-allocator` with `allocator = "<name>"`: allocates from an allocator that is not the heap
+  (Python's).
+
+Its `reviewed` text cites the file and the function of the library's source that show the effect.
+Leave out a function that you have not read, that runs a callback or code of the caller (a
+deallocator of a type, a registered hook), or whose effect differs between the versions that the
+crate supports in a way you cannot bound; say why in a comment of the file when it is a function
+that callers use often. The build stops on an unknown key or effect, an entry without a review or
+a symbol that two entries name for one target. `cargo heapguard doctor` checks the data on its
+toolchain against the specs and against the crates that it loads (`libc`).
 
 ## Tests
 

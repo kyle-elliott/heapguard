@@ -1,5 +1,6 @@
-//! The foreign functions that use no heap: the SIMD kernels of `blake3`, the stack pointer read of
-//! `psm` and the system calls of `libc`, without an assumption.
+//! The foreign functions of the data of the C libraries: the SIMD kernels of `blake3`, the stack
+//! pointer read of `psm` and the system calls of `libc`, which use no heap, and the functions of
+//! Python's C API that allocate from Python's allocator, without an assumption.
 
 use super::cli_bin;
 use std::fs;
@@ -190,4 +191,66 @@ pub fn stack_pointer() -> *mut u8 {
             );
         }
     }
+}
+
+/// kyle-elliott/heapguard#92: a function of Python's C API that allocates from Python's allocator
+/// (`PyTuple_New`) is complete and allocates nothing from the heap, so its caller passes
+/// `--assert-alloc-free`, and carries the `FOREIGN_ALLOC` effect, on which `--deny-foreign-alloc`
+/// fails the assertion.
+#[test]
+fn cli_python_allocator_is_a_foreign_allocation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"pyobjects\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"unsafe extern "C" {
+    fn PyTuple_New(size: isize) -> *mut u8;
+}
+
+pub fn pair() -> *mut u8 {
+    unsafe { PyTuple_New(2) }
+}
+"#,
+    )
+    .unwrap();
+    let check = |gate: &[&str]| {
+        Command::new(cli_bin())
+            .args(["check", "--mode", "fast", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .args(["--format", "json", "--assert-alloc-free", "pair"])
+            .args(gate)
+            .output()
+            .expect("run cargo-heapguard check")
+    };
+    let out = check(&[]);
+    assert!(
+        out.status.success(),
+        "Python's allocator must not fail the assertion:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON report");
+    let entry = report["crates"][0]["functions"]
+        .as_array()
+        .and_then(|functions| functions.iter().find(|f| f["key"] == "pair"))
+        .unwrap_or_else(|| panic!("no `pair` in {report}"));
+    assert!(
+        entry["allocation_free"] == true
+            && entry["effects"]["incomplete"] == false
+            && entry["extended_effects"]
+                .as_str()
+                .is_some_and(|effects| effects.contains("FOREIGN_ALLOC")),
+        "`pair` is complete, allocation-free and allocates from Python's allocator: {entry}"
+    );
+    let denied = check(&["--deny-foreign-alloc"]);
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        !denied.status.success() && stderr.contains("Foreign alloc:     May"),
+        "`--deny-foreign-alloc` must fail the assertion on `pair`:\n{stderr}"
+    );
 }
