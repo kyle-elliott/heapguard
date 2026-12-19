@@ -35,6 +35,13 @@ const NON_OWNING_STD_ADTS: [&str; 12] = [
 /// need no drop (`T: Copy`) while the declaration of `instance` does not. A walk of the
 /// polymorphic body of `instance` under `typing_env` drops a value of them as nothing, so its
 /// node must not stand for the call of a caller that lacks these facts.
+///
+/// The declaration knows such a type to need no drop only as the argument of a type parameter of
+/// its own whose bounds rule the drop out, which its own environment decides: its bounds
+/// instantiated with the caller's arguments need not normalize without the caller's bounds (the
+/// trait solver overflows on `<impl Override as Override>::Behavior` under
+/// `<impl Override as Override>::Behavior: Behavior` beside `impl<B: Behavior> Override for B`).
+/// A type nested in an argument (`T` in `Vec<T>`) is not known to need no drop.
 pub(super) fn caller_drop_free_params<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: Instance<'tcx>,
@@ -43,6 +50,8 @@ pub(super) fn caller_drop_free_params<'tcx>(
     if !instance.args.has_non_region_param() {
         return List::empty();
     }
+    let def_id = instance.def_id();
+    let declared_params = GenericArgs::identity_for_item(tcx, def_id);
     let mut drop_free = Vec::new();
     let mut declared_env = None;
     for leaf in instance
@@ -59,13 +68,19 @@ pub(super) fn caller_drop_free_params<'tcx>(
         {
             continue;
         }
-        let declared = *declared_env.get_or_insert_with(|| {
-            let param_env = ty::EarlyBinder::bind(tcx, tcx.param_env(instance.def_id()))
-                .instantiate(tcx, instance.args)
-                .skip_normalization();
-            TypingEnv::new(param_env, typing_env.typing_mode())
-        });
-        if leaf.needs_drop(tcx, declared) {
+        let declared = *declared_env
+            .get_or_insert_with(|| TypingEnv::new(tcx.param_env(def_id), typing_env.typing_mode()));
+        let declared_drop_free = instance
+            .args
+            .iter()
+            .zip(declared_params)
+            .any(|(arg, param)| {
+                arg.as_type() == Some(leaf)
+                    && param
+                        .as_type()
+                        .is_some_and(|param| !param.needs_drop(tcx, declared))
+            });
+        if !declared_drop_free {
             drop_free.push(leaf);
         }
     }
