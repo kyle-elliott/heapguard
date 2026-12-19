@@ -111,6 +111,10 @@ Changes:
   `--mode deep` as in `--mode cached` (with `opt-level = 3` for its dependencies, 74 functions of
   `tokio` become complete, through the model of `File::read` that `mio` calls). The first `deep`
   or `fast` run after the upgrade rebuilds the dependencies.
+- The clone of an `Arc`, `Arc::make_mut`, `Once::call_once` and `call_once_force`, and the force
+  and the deref of a `LazyLock` have the `ATOMIC` effect: their models stood for the atomic
+  operations of their bodies without it, which `--mode deep` saw only where an optimized
+  dependency inlined them.
 
 ## 0.2.1 (2026-12-19)
 
