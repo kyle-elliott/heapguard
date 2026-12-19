@@ -143,8 +143,12 @@ Keys, witnesses and diagnostics name functions and types by their canonical path
   `<[u64]>::sort` of an inherent one, `std::io::Read::read` for a trait method that no impl
   resolves; a closure by the path of its parent instance
   (`apply::<{closure@parse::<u8>::{closure#0}}>`), also inside the arguments of another closure;
-- generic arguments without lifetimes and without trailing default arguments (`Vec<u8>`, not
-  `Vec<u8, std::alloc::Global>`);
+- generic arguments without trailing default arguments (`Vec<u8>`, not
+  `Vec<u8, std::alloc::Global>`), and no lifetimes: not in generic arguments, references, bounds,
+  nor in the parameter of an `impl Trait` argument (`count::<impl IntoIterator<Item = &u8>>`);
+- a `dyn` type never in parentheses (`Box<dyn std::any::Any + Send>`), one of `Fn`, `FnMut`,
+  `FnOnce` or their async forms with its arguments in parentheses as the source writes them
+  (`Box<dyn std::ops::FnMut(u8)>`, `&dyn std::ops::Fn(&u8) -> bool`, no `-> ()`);
 - items of one name in one scope by their place (`_::helper`, `_#1::helper` for the functions of
   two `const _` blocks); in a test target, the items that the test harness adds end in `#test`
   (`main#test`), so the tests keep their names; the methods of two impls of one trait for one type

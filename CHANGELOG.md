@@ -14,7 +14,11 @@ written as the new names read.
   - a closure is named by its path, also in generic arguments
     (`helper::<u8, {closure@each::<u8>::{closure#0}}>`), never by its span;
   - lifetimes and default generic arguments are left out (`Parser::next`, `Iter<u8>`, `Vec<u8>`,
-    `HashMap<K, V>`);
+    `HashMap<K, V>`), lifetimes also in references, bounds and the parameter of an `impl Trait`
+    argument (`count::<impl IntoIterator<Item = &u8>>`);
+  - a `dyn` type is never in parentheses (`Box<dyn Any + Send>`), and one of `Fn`, `FnMut`,
+    `FnOnce` or their async forms has its arguments in parentheses as the source writes them
+    (`Box<dyn std::ops::FnMut(u8)>`, `&dyn std::ops::Fn(&u8) -> bool`);
   - methods are named by their self type (`<Frame as Decode>::decode`, `Vec::<u8>::push`,
     `<[u64]>::sort`), never by their impl (`<impl ..>`);
   - the items of `core` and `alloc` are named by their paths in `std` in every crate, `#![no_std]`

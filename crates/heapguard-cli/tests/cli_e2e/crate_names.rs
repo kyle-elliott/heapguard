@@ -895,6 +895,52 @@ fn cli_items_of_modules_in_method_bodies_print_after_the_method() {
     );
 }
 
+/// Keys print no lifetimes, also not in the parameter of an `impl Trait` argument, which rustc
+/// names by its bounds as the source writes them, and print a `dyn` type of a closure trait with
+/// its arguments in parentheses, as the source writes it.
+#[test]
+fn cli_keys_print_closure_traits_as_written_and_no_lifetimes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    write_lib(
+        &root.join("app"),
+        "app",
+        "0.1.0",
+        "[workspace]",
+        "fn hold<X>(x: X) -> usize {\n    drop(x);\n    0\n}\n\n\
+         pub fn count<'e>(items: impl IntoIterator<Item = &'e u8> + 'e) -> usize {\n    \
+         items.into_iter().count()\n}\n\n\
+         pub fn hold_fn_mut() -> usize {\n    \
+         let f: Box<dyn FnMut(u8)> = Box::new(|_| {});\n    hold(f)\n}\n\n\
+         pub fn hold_fn() -> usize {\n    \
+         let g: Box<dyn Fn(&u8, u8) -> usize> = Box::new(|_, n| usize::from(n));\n    \
+         hold(g)\n}\n",
+    );
+    let (functions, report) = app_allocation_free(&root.join("app/Cargo.toml"), "deep");
+    assert!(
+        functions
+            .iter()
+            .any(|(key, _)| key == "count::<impl IntoIterator<Item = &u8>>"),
+        "{functions:#?}"
+    );
+    for (function, instance) in [
+        (
+            "hold_fn_mut",
+            "hold::<std::boxed::Box<dyn std::ops::FnMut(u8)>>",
+        ),
+        (
+            "hold_fn",
+            "hold::<std::boxed::Box<dyn std::ops::Fn(&u8, u8) -> usize>>",
+        ),
+    ] {
+        assert_eq!(
+            app_witness(&report, function).get(1),
+            Some(&instance),
+            "{report}"
+        );
+    }
+}
+
 /// The methods of two impls of one trait for one type under specialization, whose headers print
 /// alike, have keys of their own: the most general impl's `fill`, and `fill#1` of the impl that
 /// specializes it, each with its own effects.

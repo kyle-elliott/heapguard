@@ -17,6 +17,7 @@
 
 use super::std_spelling::StdSpelling;
 use super::{CrateNames, PublicPaths};
+use heapguard_report::spell_type_text;
 use rustc_abi::ExternAbi;
 use rustc_hash::FxHashMap;
 use rustc_hir::def::DefKind;
@@ -238,7 +239,16 @@ impl<'tcx> CanonicalPrinter<'tcx> {
                     self.write_args(def_id, alias.args.as_slice(), false, out);
                 }
             },
-            TyKind::Param(param) => out.push_str(param.name.as_str()),
+            TyKind::Param(param) => {
+                let name = param.name.as_str();
+                // The parameter of an `impl Trait` argument is named by its bounds as the source
+                // writes them (`impl IntoIterator<Item = &'a u8>`).
+                if name.starts_with("impl ") {
+                    out.push_str(&spell_type_text(name));
+                } else {
+                    out.push_str(name);
+                }
+            }
             TyKind::Pat(..)
             | TyKind::View(..)
             | TyKind::UnsafeBinder(_)
@@ -706,7 +716,19 @@ impl<'tcx> CanonicalPrinter<'tcx> {
         if abi != ExternAbi::Rust {
             let _ = write!(out, "extern \"{}\" ", abi.as_str());
         }
-        out.push_str("fn(");
+        out.push_str("fn");
+        self.write_signature(inputs, c_variadic, Some(output), out);
+    }
+
+    /// Appends `(A, B, ...) -> R`, without `-> R` where `output` is `()` or unknown.
+    fn write_signature(
+        &self,
+        inputs: &[Ty<'tcx>],
+        c_variadic: bool,
+        output: Option<Ty<'tcx>>,
+        out: &mut String,
+    ) {
+        out.push('(');
         for (index, input) in inputs.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
@@ -717,14 +739,18 @@ impl<'tcx> CanonicalPrinter<'tcx> {
             out.push_str(if inputs.is_empty() { "..." } else { ", ..." });
         }
         out.push(')');
-        if !output.is_unit() {
+        if let Some(output) = output
+            && !output.is_unit()
+        {
             out.push_str(" -> ");
             self.write_ty(output, out);
         }
     }
 
     /// Appends `dyn Trait<A, Assoc = T> + Auto`: the principal trait with its arguments and
-    /// associated types, then the auto traits by their paths, bytewise.
+    /// associated types, or with its arguments in parentheses and its output for the traits of
+    /// closures (`Fn`, `FnMut`, `FnOnce` and their async forms) as the source writes them
+    /// (`dyn Fn(A, B) -> R`, `dyn FnMut(u8)`), then the auto traits by their paths, bytewise.
     fn write_dyn(
         &self,
         predicates: &'tcx ty::List<ty::PolyExistentialPredicate<'tcx>>,
@@ -738,31 +764,56 @@ impl<'tcx> CanonicalPrinter<'tcx> {
                 .instantiate_bound_regions_with_erased(principal)
                 .with_self_ty(tcx, tcx.types.trait_object_dummy_self);
             self.write_item(trait_ref.def_id, out);
-            let mut open = false;
-            let mut separate = |out: &mut String| {
-                out.push_str(if open { ", " } else { "<" });
-                open = true;
-            };
-            let generics = tcx.generics_of(trait_ref.def_id);
-            for arg in generics.own_args_no_defaults(tcx, trait_ref.args.as_slice()) {
-                if !matches!(arg.kind(), GenericArgKind::Lifetime(_)) {
+            let projections: SmallVec<[_; 1]> = predicates
+                .projection_bounds()
+                .map(|projection| tcx.instantiate_bound_regions_with_erased(projection))
+                .collect();
+            let closure_inputs = (tcx.fn_trait_kind_from_def_id(trait_ref.def_id).is_some()
+                || tcx
+                    .async_fn_trait_kind_from_def_id(trait_ref.def_id)
+                    .is_some())
+            .then(|| trait_ref.args.types().nth(1))
+            .flatten()
+            .and_then(|inputs| match *inputs.kind() {
+                TyKind::Tuple(inputs) => Some(inputs),
+                _ => None,
+            })
+            .filter(|_| {
+                projections
+                    .iter()
+                    .all(|projection| tcx.item_name(projection.def_id) == sym::Output)
+            });
+            if let Some(inputs) = closure_inputs {
+                let output = projections
+                    .first()
+                    .and_then(|projection| projection.term.as_type());
+                self.write_signature(inputs, false, output, out);
+            } else {
+                let mut open = false;
+                let mut separate = |out: &mut String| {
+                    out.push_str(if open { ", " } else { "<" });
+                    open = true;
+                };
+                let generics = tcx.generics_of(trait_ref.def_id);
+                for arg in generics.own_args_no_defaults(tcx, trait_ref.args.as_slice()) {
+                    if !matches!(arg.kind(), GenericArgKind::Lifetime(_)) {
+                        separate(out);
+                        self.write_arg(*arg, out);
+                    }
+                }
+                for projection in &projections {
                     separate(out);
-                    self.write_arg(*arg, out);
+                    out.push_str(tcx.item_name(projection.def_id).as_str());
+                    out.push_str(" = ");
+                    if let Some(ty) = projection.term.as_type() {
+                        self.write_ty(ty, out);
+                    } else if let Some(constant) = projection.term.as_const() {
+                        self.write_const(constant, out);
+                    }
                 }
-            }
-            for projection in predicates.projection_bounds() {
-                let projection = tcx.instantiate_bound_regions_with_erased(projection);
-                separate(out);
-                out.push_str(tcx.item_name(projection.def_id).as_str());
-                out.push_str(" = ");
-                if let Some(ty) = projection.term.as_type() {
-                    self.write_ty(ty, out);
-                } else if let Some(constant) = projection.term.as_const() {
-                    self.write_const(constant, out);
+                if open {
+                    out.push('>');
                 }
-            }
-            if open {
-                out.push('>');
             }
             wrote = true;
         }
