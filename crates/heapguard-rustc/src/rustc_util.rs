@@ -4,15 +4,16 @@ use heapguard_analysis::{FunctionNode, LocalEffectFact};
 use heapguard_models::AbstractSize;
 use heapguard_report::CachedFunctionSummary;
 use rustc_hash::{FxHashMap, FxHasher};
-use rustc_hir::CoroutineKind;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{CrateNum, DefId};
+use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE};
+use rustc_hir::{CoroutineKind, ItemKind};
 use rustc_middle::mir::{self, Body, Operand, Place};
 use rustc_middle::ty::{
     self, AliasTyKind, EarlyBinder, GenericArgs, Instance, IsRigid, Ty, TyCtxt, TyKind,
     TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
 };
 use rustc_span::{FileName, RemapPathScopeComponents, Symbol, sym};
+use std::cell::RefCell;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -147,34 +148,90 @@ pub(crate) fn is_concrete_monomorphic<'tcx, T: TypeVisitable<TyCtxt<'tcx>>>(valu
         && !value.references_error()
 }
 
-/// The crates of the session whose name another crate of the session shares: two versions of one
-/// crate, or a crate that the standard library depends on (`hashbrown`, `libc`) and its release
-/// on crates.io. The compiler prints the items of each by the name of its crate (`foo::make`), so
-/// their paths do not tell them apart (kyle-elliott/heapguard#66). The local crate does not
-/// count: the compiler prints its items without its name.
+/// The crates of the session whose items the compiler prints alike, because their paths start
+/// with the same name. Two crates of one name: two versions of one crate, or a crate that the
+/// standard library depends on (`hashbrown`, `libc`) and its release on crates.io, whose items
+/// the compiler prints by the name of their crate (`foo::make`, kyle-elliott/heapguard#66). The
+/// local crate, when an item at its root has the name of a loaded crate: the compiler prints the
+/// items of the local crate without its name, from their item at the root, so the `make` of a
+/// local `mod dep` prints like the `make` of the crate `dep` (kyle-elliott/heapguard#73). A crate
+/// that the local crate renames at its root (`extern crate foo as bar;`) prints by that name too.
+/// The items of the other crate tell the two apart: the local crate keeps its keys.
 #[derive(Debug, Default)]
 pub(crate) struct SharedCrates {
-    /// The identity of each such crate ([`crate_identity`]).
+    /// The identity of each such crate other than the local one ([`crate_identity`]).
     ids: FxHashMap<CrateNum, u64>,
-    /// The name of each such crate with a trailing `::`, once.
+    /// Whether the items of the local crate print like those of another crate.
+    local: bool,
+    /// Each name that starts the paths of such crates, with a trailing `::`, once.
     prefixes: Vec<String>,
+    /// Whether the path of each item of such a crate that a key named so far starts with a name
+    /// of `prefixes`: one that prints through another crate (`std::option::Option` of `core`)
+    /// prints like no item of another crate of the name.
+    named_alike: RefCell<FxHashMap<DefId, bool>>,
 }
 
 impl SharedCrates {
-    /// The crates of `tcx` whose name another one shares.
+    /// The crates of `tcx` whose items print like those of another one.
     pub(crate) fn new(tcx: TyCtxt<'_>) -> Self {
         let mut crates: Vec<(Symbol, CrateNum)> = tcx
             .crates(())
             .iter()
             .map(|&krate| (tcx.crate_name(krate), krate))
             .collect();
+        // The names of the items at the root of the local crate, which start the paths of its
+        // items: a `use` and a macro start none, and an `extern crate` names another crate.
+        let mut local = Vec::new();
+        for &id in tcx.hir_root_module().item_ids {
+            let item = tcx.hir_item(id);
+            match item.kind {
+                ItemKind::Use(..) | ItemKind::Macro(..) => {}
+                ItemKind::ExternCrate(_, ident) => crates.extend(
+                    tcx.extern_mod_stmt_cnum(item.owner_id.def_id)
+                        .filter(|&krate| krate != LOCAL_CRATE)
+                        .map(|krate| (ident.name, krate)),
+                ),
+                // The compiler prints a foreign item without its block.
+                ItemKind::ForeignMod { items, .. } => local.extend(
+                    items
+                        .iter()
+                        .map(|&foreign| tcx.hir_foreign_item(foreign).ident.name),
+                ),
+                ref kind => local.extend(kind.ident().map(|ident| ident.name)),
+            }
+        }
         crates.sort_unstable();
+        crates.dedup();
+        let loaded = crates.len();
+        for name in local {
+            if crates[..loaded]
+                .binary_search_by(|(other, _)| other.cmp(&name))
+                .is_ok()
+            {
+                crates.push((name, LOCAL_CRATE));
+            }
+        }
+        if crates.len() > loaded {
+            crates.sort_unstable();
+            crates.dedup();
+        }
         let mut shared = Self::default();
+        // The root file of each such crate, and how many of its last components tell it apart
+        // from the other crates of each of its names; `None` when one of them has that file.
+        let mut ends: FxHashMap<CrateNum, (PathBuf, Option<usize>)> = FxHashMap::default();
         for group in crates.chunk_by(|a, b| a.0 == b.0) {
             let [(name, _), _, ..] = group else {
                 continue;
             };
             shared.prefixes.push(format!("{name}::"));
+            // The local crate sorts first.
+            let group = match group {
+                [(_, LOCAL_CRATE), others @ ..] => {
+                    shared.local = true;
+                    others
+                }
+                _ => group,
+            };
             let roots: Vec<PathBuf> = group
                 .iter()
                 .map(|&(_, krate)| root_file(tcx, krate))
@@ -186,11 +243,14 @@ impl SharedCrates {
                     .filter(|&(other, _)| other != index)
                     .map(|(_, other)| other.as_path());
                 let end = distinct_end(root, others);
-                shared
-                    .ids
-                    .insert(krate, crate_identity(tcx, krate, root, end));
+                let known = ends.entry(krate).or_insert_with(|| (root.clone(), Some(1)));
+                known.1 = known.1.zip(end).map(|(known, end)| known.max(end));
             }
         }
+        shared.ids = ends
+            .into_iter()
+            .map(|(krate, (root, end))| (krate, crate_identity(tcx, krate, &root, end)))
+            .collect();
         shared
     }
 
@@ -198,9 +258,41 @@ impl SharedCrates {
     fn may_name(&self, name: &str) -> bool {
         self.prefixes
             .iter()
-            .any(|prefix| name.contains(prefix.as_str()))
+            .any(|prefix| starts_a_path(name, prefix))
+    }
+
+    /// Whether `def_path` prints the path of `did`, an item of such a crate, by a name that it
+    /// shares with another crate.
+    fn names_alike(&self, did: DefId, def_path: &dyn Fn(DefId) -> String) -> bool {
+        if let Some(&alike) = self.named_alike.borrow().get(&did) {
+            return alike;
+        }
+        let alike = self.may_name(&def_path(did));
+        self.named_alike.borrow_mut().insert(did, alike);
+        alike
     }
 }
+
+/// Whether `prefix` (`log::`) starts a path in `text`: at the start of `text` or after a
+/// character that ends no identifier and no path segment (`<`, ` `, `&`, `(`, `@` of a closure;
+/// not `::`, `'` of a lifetime or `#` of `{closure#0}`). The path of an item of a crate starts
+/// with the name of the crate, so `log::` in `catalog::` or `x::log::` names none.
+fn starts_a_path(text: &str, prefix: &str) -> bool {
+    text.match_indices(prefix).any(|(at, _)| {
+        text.as_bytes()[..at].last().is_none_or(|&byte| {
+            !(byte.is_ascii_alphanumeric()
+                || byte == b'_'
+                || !byte.is_ascii()
+                || matches!(byte, b':' | b'\'' | b'#'))
+        })
+    })
+}
+
+/// What the hash of a path ([`unprinted_identity`]) takes for an item of the local crate when the
+/// local crate prints its items like another crate: no crate identity, only the place of the item
+/// among the items of that other crate. Any value but those identities and 0 does: a hash starts
+/// at 0, which a 0 would leave as it is.
+const LOCAL_ITEM: u64 = 1;
 
 /// The path of the root source file of `krate` as its crate records it: absolute, after the
 /// remapping of its paths (`/rustc/<commit>/library/std/src/lib.rs` for the standard library).
@@ -273,16 +365,17 @@ fn path_end_hash(root: &Path, end: usize) -> u64 {
 /// monomorphic instance gets one of its own. Neither for any other path: a path that tells its
 /// function apart stays the key as it is. The hash covers only what the code determines, so the
 /// same code gets the same keys under every build of HeapGuard and every `-C metadata`
-/// (kyle-elliott/heapguard#71).
+/// (kyle-elliott/heapguard#71). `def_path` prints the path of an item as the key does.
 pub(crate) fn unprinted_identity<'tcx>(
     tcx: TyCtxt<'tcx>,
     shared: &SharedCrates,
+    def_path: &dyn Fn(DefId) -> String,
     name: &str,
     def_id: DefId,
     args: GenericArgs<'tcx>,
     found: &mut Vec<Ty<'tcx>>,
 ) -> Option<FxHasher> {
-    let mut visitor = UnprintedIdentity::new(tcx, shared, name, args.has_param(), found)?;
+    let mut visitor = UnprintedIdentity::new(tcx, shared, def_path, name, args.has_param(), found)?;
     visitor.visit_def(def_id);
     // The path of a closure shows the arguments of its parent, which determine the others.
     let printed = if tcx.is_closure_like(def_id) {
@@ -299,11 +392,12 @@ pub(crate) fn unprinted_identity<'tcx>(
 pub(crate) fn unprinted_ty_identity<'tcx>(
     tcx: TyCtxt<'tcx>,
     shared: &SharedCrates,
+    def_path: &dyn Fn(DefId) -> String,
     name: &str,
     ty: Ty<'tcx>,
     found: &mut Vec<Ty<'tcx>>,
 ) -> Option<FxHasher> {
-    let mut visitor = UnprintedIdentity::new(tcx, shared, name, ty.has_param(), found)?;
+    let mut visitor = UnprintedIdentity::new(tcx, shared, def_path, name, ty.has_param(), found)?;
     ty.visit_with(&mut visitor);
     visitor.hasher
 }
@@ -320,8 +414,14 @@ struct UnprintedIdentity<'a, 'tcx> {
     closures: bool,
     /// The crates whose items the path prints alike, when it may name one.
     shared: Option<&'a SharedCrates>,
+    /// Prints the path of an item as the key does.
+    def_path: &'a dyn Fn(DefId) -> String,
     /// The hash of the crates found so far; `None` before the first.
     hasher: Option<FxHasher>,
+    /// The items of the local crate found before the first crate, when the local crate prints
+    /// its items like another: their places tell apart two paths that name the same items of
+    /// both crates in other places.
+    local_items: u32,
     /// Receives each closure-like type found.
     found: &'a mut Vec<Ty<'tcx>>,
 }
@@ -383,6 +483,7 @@ impl<'a, 'tcx> UnprintedIdentity<'a, 'tcx> {
     fn new(
         tcx: TyCtxt<'tcx>,
         shared: &'a SharedCrates,
+        def_path: &'a dyn Fn(DefId) -> String,
         name: &str,
         has_param: bool,
         found: &'a mut Vec<Ty<'tcx>>,
@@ -394,7 +495,9 @@ impl<'a, 'tcx> UnprintedIdentity<'a, 'tcx> {
             tcx,
             closures,
             shared,
+            def_path,
             hasher: None,
+            local_items: 0,
             found,
         })
     }
@@ -405,10 +508,42 @@ impl<'a, 'tcx> UnprintedIdentity<'a, 'tcx> {
         }
     }
 
-    /// Hashes the identity of the crate of `did` when its items print like those of another.
+    /// Hashes the identity of the crate of `did` when its items print like those of another and
+    /// the path of `did` starts with that name, and the place of `did` when the local crate
+    /// prints its items like another, once the hash covers a crate; and visits the types of the
+    /// impl of `did`, if any, by which the compiler prints its path (`<dep::Thing as Size>::size`):
+    /// one crate may implement a trait for two types that print alike.
     fn visit_def(&mut self, did: DefId) {
-        if let Some(&id) = self.shared.and_then(|shared| shared.ids.get(&did.krate)) {
-            self.hasher.get_or_insert_default().write_u64(id);
+        let Some(shared) = self.shared else {
+            return;
+        };
+        if let Some(&id) = shared.ids.get(&did.krate)
+            && shared.names_alike(did, self.def_path)
+        {
+            let local_items = self.local_items;
+            self.hasher
+                .get_or_insert_with(|| {
+                    let mut hasher = FxHasher::default();
+                    for _ in 0..local_items {
+                        hasher.write_u64(LOCAL_ITEM);
+                    }
+                    hasher
+                })
+                .write_u64(id);
+        } else if shared.local && did.is_local() {
+            match &mut self.hasher {
+                Some(hasher) => hasher.write_u64(LOCAL_ITEM),
+                None => self.local_items += 1,
+            }
+        }
+        if let Some(impl_did) = self.tcx.impl_of_assoc(self.tcx.typeck_root_def_id(did)) {
+            self.tcx.type_of(impl_did).skip_binder().visit_with(self);
+            if let Some(trait_ref) = self.tcx.impl_opt_trait_ref(impl_did) {
+                let trait_ref = trait_ref.skip_binder();
+                self.visit_def(trait_ref.def_id);
+                // The first argument is the type of the impl.
+                self.visit_args(&trait_ref.args.as_slice()[1..]);
+            }
         }
     }
 
@@ -699,10 +834,34 @@ pub(crate) fn apply_cached_summary(node: &mut FunctionNode, cached: &CachedFunct
 
 #[cfg(test)]
 mod tests {
-    use super::{distinct_end, path_end_hash};
+    use super::{distinct_end, path_end_hash, starts_a_path};
     use rustc_hash::FxHasher;
     use std::hash::Hasher;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_crate_name_starts_a_path_only_as_its_first_segment() {
+        for (text, expected) in [
+            ("log::x", true),
+            ("<log::X as T>::f", true),
+            ("Vec<log::X>", true),
+            ("f::<u8, log::X>", true),
+            ("&log::X", true),
+            ("&'a log::X", true),
+            ("(u8, log::X)", true),
+            ("[log::X; 2]", true),
+            ("*const log::X", true),
+            ("{closure@log::f::{closure#0}}", true),
+            ("a::log::x", false),
+            ("catalog::x", false),
+            ("read_start_log::x", false),
+            ("x::log::{closure#0}", false),
+            ("élog::x", false),
+            ("log", false),
+        ] {
+            assert_eq!(starts_a_path(text, "log::"), expected, "`{text}`");
+        }
+    }
 
     /// The hashes in keys hold their values from one build of HeapGuard to the next, which
     /// `diff` needs to pair the functions of two reports (kyle-elliott/heapguard#71): a newer

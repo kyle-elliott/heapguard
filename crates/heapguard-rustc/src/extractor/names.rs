@@ -18,9 +18,10 @@
 //! with the arguments of its parent (kyle-elliott/heapguard#38).
 //!
 //! The compiler prints the items of two crates of one name (two versions of a crate) by the same
-//! paths; [`Names::instance_key`] adds the identity of their crates to the key, not to the name
-//! (kyle-elliott/heapguard#66). A key holds nothing that a build of HeapGuard or the `-C metadata`
-//! of a crate changes (kyle-elliott/heapguard#71).
+//! paths, and those of a local module by the same paths as the crate of its name;
+//! [`Names::instance_key`] adds the identity of their crates to the key, not to the name
+//! (kyle-elliott/heapguard#66, kyle-elliott/heapguard#73). A key holds nothing that a build of
+//! HeapGuard or the `-C metadata` of a crate changes (kyle-elliott/heapguard#71).
 
 mod sysroot;
 
@@ -189,8 +190,15 @@ impl<'tcx> Names<'tcx> {
     /// [`Names::instance_key`] does.
     pub(crate) fn append_unprinted_ty(&self, name: &mut String, from: usize, ty: Ty<'tcx>) {
         let mut unprinted = Vec::new();
-        let mut hasher =
-            unprinted_ty_identity(self.tcx, &self.shared, &name[from..], ty, &mut unprinted);
+        let def_path = |did| self.def_path(did);
+        let mut hasher = unprinted_ty_identity(
+            self.tcx,
+            &self.shared,
+            &def_path,
+            &name[from..],
+            ty,
+            &mut unprinted,
+        );
         self.name_by_path(name, from, &unprinted, &mut hasher);
         if let Some(hasher) = hasher {
             push_identity_hash(name, hasher.finish());
@@ -207,8 +215,16 @@ impl<'tcx> Names<'tcx> {
         args: GenericArgs<'tcx>,
     ) -> Option<u64> {
         let mut unprinted = Vec::new();
-        let mut hasher =
-            unprinted_identity(self.tcx, &self.shared, name, def_id, args, &mut unprinted);
+        let def_path = |did| self.def_path(did);
+        let mut hasher = unprinted_identity(
+            self.tcx,
+            &self.shared,
+            &def_path,
+            name,
+            def_id,
+            args,
+            &mut unprinted,
+        );
         self.name_by_path(name, 0, &unprinted, &mut hasher);
         hasher.as_ref().map(FxHasher::finish)
     }
