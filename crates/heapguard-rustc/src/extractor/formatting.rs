@@ -78,8 +78,8 @@ pub(super) fn writes_formatter_writer<'tcx>(
 /// The calls of the writer that the call of `func` with `args` in `body` makes when `func` is
 /// `fmt::write`: `write_str` and `write_char` ([`FORMATTER_WRITER_METHODS`]) of each type that
 /// `facts` know the writer, a `&mut dyn fmt::Write`, was coerced from, or of the trait object on
-/// the writer when they do not. A type parameter stays a trait method of a type parameter, and a
-/// trait object a dynamic dispatch, as their calls would be.
+/// the writer when they do not. A type parameter makes a condition of the caller, and a trait
+/// object a dynamic dispatch, as their calls would.
 pub(super) fn fmt_write_writer_calls<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,

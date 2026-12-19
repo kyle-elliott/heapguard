@@ -45,8 +45,8 @@ use heapguard_models::{
     EffectSummary, ModelLookup,
 };
 use heapguard_report::{
-    DEFAULT_MAX_FN_TARGETS, ReportKeys, RuleMatches, TraitImplSummary, UnresolvedTraitMethod,
-    WorkspaceChaIndex,
+    CachedCondition, CachedFunctionSummary, DEFAULT_MAX_FN_TARGETS, ReportKeys, RuleMatches,
+    TraitImplSummary, UnresolvedTraitMethod, WorkspaceChaIndex,
 };
 use in_place::InPlaceItems;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -54,7 +54,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
 use rustc_hir::{CoroutineKind, CoroutineSource};
 use rustc_middle::ty::{
-    Instance, InstanceKind, List, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
+    Instance, InstanceKind, ParamEnv, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
 };
 use rustc_span::Span;
 use std::borrow::Cow;
@@ -263,6 +263,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
         extractor.discover_local_crate(config.dependency);
         extractor.run_worklist();
         extractor.mark_unwalked_local_nodes();
+        extractor.fold_unsettled_conditions();
         mark_cold_only_closures(tcx, &mut extractor.graph, &extractor.local_nodes);
         let solver_config = SolverConfig {
             include_unwind_paths: config.include_unwind_paths,
@@ -372,10 +373,13 @@ struct MirExtractor<'cfg, 'tcx> {
     max_recursion: usize,
     include_drops: bool,
     graph: CallGraph,
-    /// Fast lookup from an unspecialized `Instance` and the type parameters that its caller knows
-    /// to need no drop ([`drops::caller_drop_free_params`]) to its `NodeId` (avoids hashing ids
-    /// on repeated calls).
-    instance_nodes: FxHashMap<(Instance<'tcx>, &'tcx List<Ty<'tcx>>), NodeId>,
+    /// Fast lookup from an unspecialized `Instance` and the environment of its caller (empty for
+    /// a monomorphic one) to its `NodeId` (avoids hashing ids on repeated calls).
+    instance_nodes: FxHashMap<(Instance<'tcx>, ParamEnv<'tcx>), NodeId>,
+    /// The nodes of the summaries of other crates with conditions that wait for the walk to
+    /// settle them with the arguments of their instance, with the conditions of their file
+    /// ([`MirExtractor::settle_conditions`]).
+    pending_settles: FxHashMap<NodeId, (&'cfg CachedFunctionSummary, &'cfg [CachedCondition])>,
     modeled_meta: FxHashMap<NodeId, ModeledCallMeta>,
     visited: FxHashSet<NodeId>,
     worklist: VecDeque<WorkItem<'tcx>>,
@@ -422,6 +426,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             include_drops: config.include_drops,
             graph: CallGraph::new(),
             instance_nodes: FxHashMap::default(),
+            pending_settles: FxHashMap::default(),
             modeled_meta: FxHashMap::default(),
             visited: FxHashSet::default(),
             worklist: VecDeque::new(),
@@ -491,7 +496,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             let node_id = self.register_instance(inst, env, false, None);
             self.inherited_default_nodes
                 .push((trait_method, impl_def_id, node_id));
-            if !self.graph.node(node_id).is_model_derived {
+            if !self.graph.node(node_id).is_model_derived
+                || self.pending_settles.contains_key(&node_id)
+            {
                 self.enqueue(
                     node_id,
                     inst,
@@ -712,9 +719,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
     }
 
     /// The node of `instance` under `typing_env`, a local root when `is_local`, or of its 1-CFA
-    /// specialization `spec` with its id. A polymorphic instance whose caller knows more of
-    /// its type parameters to need no drop than its declaration gets a node for those facts, which
-    /// is no local root either. Any other instance that stands for a local definition
+    /// specialization `spec` with its id. A polymorphic instance has a node for each environment
+    /// of its callers (soundness: the walk of its body resolves what the bounds of the
+    /// environment tell, `I::Item = u32`, so a caller with other bounds must not share it). An
+    /// instance that stands for a local definition under its declared environment
     /// ([`MirExtractor::definition_node`]) shares its node; another polymorphic instance of a
     /// local definition gets a node that is no local root ([`MirExtractor::is_reported`]). A new
     /// node gets the effects of the rule that describes the instance without its body
@@ -728,27 +736,24 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         spec: Option<(InstanceId, &SpecContext<'tcx>)>,
     ) -> NodeId {
         let specialized = spec.is_some();
-        let drop_free = if specialized {
-            List::empty()
+        let env = if instance.args.has_non_region_param() {
+            typing_env.param_env
         } else {
-            drops::caller_drop_free_params(self.tcx, instance, typing_env)
+            ParamEnv::empty()
         };
         let id = if let Some((id, _)) = spec {
             id
-        } else if let Some(&existing) = self.instance_nodes.get(&(instance, drop_free)) {
+        } else if let Some(&existing) = self.instance_nodes.get(&(instance, env)) {
             return existing;
-        } else if drop_free.is_empty()
-            && let Some(definition) = self.definition_node(instance)
-        {
-            self.instance_nodes
-                .insert((instance, drop_free), definition);
+        } else if let Some(definition) = self.definition_node(instance, env) {
+            self.instance_nodes.insert((instance, env), definition);
             return definition;
         } else {
-            ids::with_drop_free(self.tcx, ids::instance_id(self.tcx, instance), drop_free)
+            ids::with_env(self.tcx, instance, env)
         };
         if let Some(existing) = self.graph.node_of(id) {
             if !specialized {
-                self.instance_nodes.insert((instance, drop_free), existing);
+                self.instance_nodes.insert((instance, env), existing);
             }
             return existing;
         }
@@ -765,14 +770,12 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let walked_generic = generic && rule.is_none();
         let listed_generic =
             walked_generic || (generic && matches!(rule, Some(Bodyless::Cached(..))));
-        // Never mark 1-CFA specialized clones, the nodes of a caller's facts or the instances of a
-        // generic caller as local roots so `CrateReport.functions` counts each local function
-        // exactly once.
-        let is_root =
-            is_local && !specialized && drop_free.is_empty() && self.is_reported(instance);
+        // Never mark 1-CFA specialized clones or the instances of a generic caller as local roots
+        // so `CrateReport.functions` counts each local function exactly once.
+        let is_root = is_local && !specialized && self.is_reported(instance);
         let node_id = self.insert_callee_node(&callee, is_root);
         if !specialized {
-            self.instance_nodes.insert((instance, drop_free), node_id);
+            self.instance_nodes.insert((instance, env), node_id);
         }
         if listed_generic {
             self.generic_instances.push(node_id);
@@ -819,16 +822,20 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             })
     }
 
-    /// The root node of the local definition that `instance` stands for: an instance of a call
-    /// whose arguments are those of the definition up to the regions that the call erases
-    /// (`S::<'_>::copy` of `impl<'a> S<'a>`). The calls share the node of the definition, its
-    /// entry, its diagnostics and the abstract interpretation of its body (kyle-elliott/heapguard#38).
-    fn definition_node(&self, instance: Instance<'tcx>) -> Option<NodeId> {
+    /// The root node of the local definition that `instance` under the environment `env` of its
+    /// caller stands for: an instance of a call whose arguments are those of the definition up to
+    /// the regions that the call erases (`S::<'_>::copy` of `impl<'a> S<'a>`), from a caller
+    /// whose environment is that of the definition (the definition itself, a recursion). The
+    /// calls share the node of the definition, its entry, its diagnostics and the abstract
+    /// interpretation of its body (kyle-elliott/heapguard#38).
+    fn definition_node(&self, instance: Instance<'tcx>, env: ParamEnv<'tcx>) -> Option<NodeId> {
         let InstanceKind::Item(def_id) = instance.def else {
             return None;
         };
         let &node = self.local_nodes.get(&def_id.as_local()?)?;
-        is_definition_up_to_regions(self.tcx, def_id, instance.args).then_some(node)
+        (is_definition_up_to_regions(self.tcx, def_id, instance.args)
+            && env == self.tcx.param_env(def_id))
+        .then_some(node)
     }
 
     /// Gives `item_node`, the node of `item` under `typing_env`, the node of its coroutine body

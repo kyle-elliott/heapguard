@@ -1,0 +1,38 @@
+warning: Unknown · condition limit reached
+  --> $DIR/generic_condition_limit.rs:42:5
+   |
+LL |     x.visit()
+   |     ^^^^^^^^^
+   |
+   = note: allocation witness:
+           visit_256::<T>()
+             └─ <((((((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T))))), (((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))))), ((((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T))))), (((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T))))))), (((((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T))))), (((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))))), ((((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T))))), (((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))))))) as Visit>::visit (condition limit reached)
+   = note: condition: condition limit reached
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+error: Allocation-free violation in `more::<T>` · Unknown · condition limit reached
+  --> $DIR/generic_condition_limit.rs:14:1
+   |
+LL | fn more<T: Clone + Default + PartialEq>(x: &T) -> bool {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           more::<T> (condition limit reached)
+   = note: condition: condition limit reached
+   = note: `#[deny(heap_alloc_free_violation)]` on by default
+
+error: Allocation-free violation in `visit_256::<T>` · Unknown · condition limit reached
+  --> $DIR/generic_condition_limit.rs:38:1
+   |
+LL | / fn visit_256<T>(x: &P256<T>) -> usize
+LL | | where
+LL | |     P256<T>: Visit,
+   | |___________________^
+   |
+   = note: allocation witness:
+           visit_256::<T>()
+             └─ <((((((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T))))), (((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))))), ((((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T))))), (((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T))))))), (((((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T))))), (((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))))), ((((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T))))), (((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))), ((((T, T), (T, T)), ((T, T), (T, T))), (((T, T), (T, T)), ((T, T), (T, T)))))))) as Visit>::visit (condition limit reached)
+   = note: condition: condition limit reached
+
+error: aborting due to 2 previous errors; 1 warning emitted
+

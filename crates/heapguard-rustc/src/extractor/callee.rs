@@ -94,7 +94,8 @@ pub(super) enum Summaries {
     /// Those of an instance of a function of another crate: none for a 1-CFA specialization
     /// (`specialized`) with MIR, which the walk enters; only the summary of the instance itself
     /// for a generic function with MIR, whose summary under its path is the polymorphic one,
-    /// where calls through its type parameters are unknown; else also that of the function.
+    /// which a walk of the instance's body makes precise; else also that of the function, whose
+    /// conditions the instance settles.
     Instance {
         /// The node of the instance is a 1-CFA specialization.
         specialized: bool,
@@ -265,8 +266,9 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         node_id
     }
 
-    /// Gives the node `node_id` the effects of `rule`.
-    pub(super) fn apply_bodyless(&mut self, node_id: NodeId, rule: Bodyless<'_>) {
+    /// Gives the node `node_id` the effects of `rule`. The conditions of a summary of another
+    /// crate wait for the walk to settle them ([`MirExtractor::settle_conditions`]).
+    pub(super) fn apply_bodyless(&mut self, node_id: NodeId, rule: Bodyless<'cfg>) {
         match rule {
             Bodyless::Free => {
                 let node = self.graph.node_mut(node_id);
@@ -277,7 +279,10 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 self.apply_model_lookup(node_id, lookup, &type_ctx);
             }
             Bodyless::Cached(summary, conditions) => {
-                apply_cached_summary(&mut self.graph, node_id, summary, conditions);
+                apply_cached_summary(&mut self.graph, node_id, summary);
+                if !summary.conditions.is_empty() {
+                    self.pending_settles.insert(node_id, (summary, conditions));
+                }
             }
         }
     }

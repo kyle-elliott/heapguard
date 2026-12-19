@@ -1,56 +1,95 @@
 //! The conditions of polymorphic bodies: the calls through their type parameters that only an
-//! instance resolves, which the walk makes [`CallTarget::Condition`]s of the caller.
-//!
-//! [`CallTarget::Condition`]: heapguard_analysis::CallTarget::Condition
+//! instance resolves, which the walk makes [`CallTarget::Condition`]s of the caller; and their
+//! settlement in an instance of another crate's function whose summary has them
+//! ([`MirExtractor::settle_conditions`]): each condition, instantiated with the arguments of the
+//! instance, becomes a call of the instance.
 
-use super::MirExtractor;
+use super::facts::CompanionCallee;
+use super::resolve::{CallSite, CompanionJoin, Resolved};
+use super::{MirExtractor, WorkItem};
 use crate::identity::NameSource;
+use crate::identity::expr::{Instantiated, NoExpr, condition_expr, instantiate_condition};
 use crate::identity::ids::{self, item_id};
-use heapguard_analysis::{Condition, ConditionId, ConditionKind};
+use crate::indirect::LocalIndirectFacts;
+use crate::rustc_util::fold_cached_conditions;
+use heapguard_analysis::{
+    CallTarget, Condition, ConditionKind, FrameName, NameId, NodeId, SourceSpan, WitnessFrame,
+};
+use heapguard_models::{ExtendedEffects, UnresolvedReason};
+use heapguard_report::{CachedCondition, CachedConditionSite, CachedFunctionSummary};
+use rustc_hash::FxHashMap;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{GenericArgs, Instance, Ty};
+use rustc_middle::ty::{GenericArg, GenericArgs, Instance, Ty, Unnormalized};
+use rustc_span::DUMMY_SP;
+
+/// Where a settled condition is in the summary that has it: the edge of its call.
+struct SettleSite {
+    /// The location of the first call of the path of the summary to the condition.
+    span: SourceSpan,
+    /// The frames of the summary between the instance and the call.
+    frames: Option<Box<[WitnessFrame]>>,
+    /// Only cold paths of the summary reach the condition.
+    cold: bool,
+    /// Every normal execution of the summary reaches the condition.
+    must: bool,
+}
 
 impl<'tcx> MirExtractor<'_, 'tcx> {
-    /// The condition of a call of the trait method `method` with the arguments `args`, which no
-    /// instance resolves while they hold type parameters, named `name`.
-    pub(super) fn trait_method_condition(
+    /// The call of the trait method `method` with the arguments `args`, named `name`, which no
+    /// instance resolves while they hold type parameters: a condition of the caller, or an
+    /// unknown (`condition limit reached`) when its types are too large for one.
+    pub(super) fn condition_of_trait_method(
         &mut self,
         method: DefId,
         args: GenericArgs<'tcx>,
-        name: heapguard_analysis::NameId,
-    ) -> ConditionId {
-        let item = Instance::new_raw(method, args);
-        let id = ids::instance_id(self.tcx, item);
+        name: NameId,
+        extended: ExtendedEffects,
+    ) -> Resolved<'tcx> {
+        let id = ids::instance_id(self.tcx, Instance::new_raw(method, args));
         if let Some(existing) = self.graph.conditions.id_of(id) {
-            return existing;
+            return Resolved::condition(existing, name, extended);
         }
+        let kind = ConditionKind::TraitMethod(item_id(self.tcx, method));
+        let expr = match condition_expr(self.tcx, kind, args) {
+            Ok(expr) => Some(expr),
+            Err(NoExpr::Outside) => None,
+            Err(NoExpr::TooLarge) => {
+                return Resolved::unresolved(UnresolvedReason::ConditionLimit, name, extended);
+            }
+        };
         let trait_method = self.intern(NameSource::Item(method));
         let on = args
             .types()
             .next()
             .map_or(name, |self_ty| self.intern(NameSource::Type(self_ty)));
-        let kind = ConditionKind::TraitMethod(item_id(self.tcx, method));
-        self.graph.conditions.intern(id, || Condition {
+        let condition = self.graph.conditions.intern(id, || Condition {
             id,
             kind,
             name,
             trait_method: Some(trait_method),
             on,
-            expr: None,
-        })
+            expr,
+        });
+        Resolved::condition(condition, name, extended)
     }
 
-    /// The condition of the drop of a value of `ty`, whose destructor a type parameter decides,
-    /// and its name (`drop(T)`).
-    pub(super) fn drop_condition(
-        &mut self,
-        ty: Ty<'tcx>,
-    ) -> (ConditionId, heapguard_analysis::NameId) {
+    /// The drop of a value of `ty`, whose destructor a type parameter decides (`drop(T)`): a
+    /// condition of the caller, or an unknown (`condition limit reached`) when `ty` is too large
+    /// for one.
+    pub(super) fn condition_of_drop(&mut self, ty: Ty<'tcx>) -> Resolved<'tcx> {
         let id = ids::drop_glue(self.tcx, ty);
         let name = self.intern(NameSource::DropOf(ty));
+        let extended = ExtendedEffects::empty();
         if let Some(existing) = self.graph.conditions.id_of(id) {
-            return (existing, name);
+            return Resolved::condition(existing, name, extended);
         }
+        let expr = match condition_expr(self.tcx, ConditionKind::Drop, [GenericArg::from(ty)]) {
+            Ok(expr) => Some(expr),
+            Err(NoExpr::Outside) => None,
+            Err(NoExpr::TooLarge) => {
+                return Resolved::unresolved(UnresolvedReason::ConditionLimit, name, extended);
+            }
+        };
         let on = self.intern(NameSource::Type(ty));
         let condition = self.graph.conditions.intern(id, || Condition {
             id,
@@ -58,8 +97,242 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             name,
             trait_method: None,
             on,
-            expr: None,
+            expr,
         });
-        (condition, name)
+        Resolved::condition(condition, name, extended)
     }
+
+    /// Settles the conditions of `summary`, the summary of another crate's function whose
+    /// instance `item` is, with the arguments of the instance: each condition of `conditions`
+    /// (the table of the summary's file) becomes the call that it makes in the instance, at the
+    /// location of the first call of the summary's path to it, with the frames of the summary
+    /// between them: an impl (walked, modeled or summarized), a condition of the instance while
+    /// its arguments hold type parameters, or an unknown (`dyn`, function pointer, a condition
+    /// that does not instantiate). The node then has the summary's own effects and these calls.
+    pub(super) fn settle_conditions(
+        &mut self,
+        item: &WorkItem<'tcx>,
+        summary: &CachedFunctionSummary,
+        conditions: &[CachedCondition],
+    ) {
+        let node = item.node_id;
+        let facts = LocalIndirectFacts {
+            fn_targets: FxHashMap::default(),
+            unsize_types: FxHashMap::default(),
+            static_refs: FxHashMap::default(),
+            tuple_args: FxHashMap::default(),
+            max_fn_targets: 0,
+        };
+        let site = CallSite {
+            caller: item.instance,
+            typing_env: item.typing_env,
+            args: &[],
+            facts: &facts,
+            span: DUMMY_SP,
+            chain: &item.chain,
+            spec_depth: item.spec_depth,
+        };
+        for cached in &summary.conditions {
+            let at = self.settle_site(node, cached);
+            let condition = conditions.get(cached.condition as usize);
+            // The compiler aborts on a type that does not normalize (resolution and drop checks
+            // normalize again): such a condition does not instantiate.
+            let tcx = self.tcx;
+            let instantiated = condition
+                .and_then(|condition| condition.expr.as_ref())
+                .and_then(|expr| {
+                    instantiate_condition(tcx, self.printer.crates(), expr, item.instance.args)
+                })
+                .and_then(|instantiated| match instantiated {
+                    Instantiated::TraitMethod(method, args) => tcx
+                        .try_normalize_erasing_regions(item.typing_env, Unnormalized::new(args))
+                        .ok()
+                        .map(|args| Instantiated::TraitMethod(method, args)),
+                    Instantiated::Drop(ty) => tcx
+                        .try_normalize_erasing_regions(item.typing_env, Unnormalized::new(ty))
+                        .ok()
+                        .map(Instantiated::Drop),
+                });
+            match instantiated {
+                Some(Instantiated::TraitMethod(method, args)) => {
+                    let resolved = self.resolve_fn_def(&site, method, args);
+                    self.settle_call(node, &site, resolved, &at, true, false);
+                }
+                Some(Instantiated::Drop(ty)) => {
+                    for target in self.drop_targets(&site, ty) {
+                        self.settle_call(
+                            node,
+                            &site,
+                            target.resolved,
+                            &at,
+                            target.definite,
+                            target.glue,
+                        );
+                    }
+                }
+                None => {
+                    let name = match condition {
+                        Some(condition) => self.graph.names.intern_owned(&condition.text),
+                        None => self.graph.names.intern_static("condition"),
+                    };
+                    let resolved = Resolved::unresolved(
+                        UnresolvedReason::UninstantiableCondition,
+                        name,
+                        ExtendedEffects::empty(),
+                    );
+                    self.settle_call(node, &site, resolved, &at, true, false);
+                }
+            }
+        }
+        // The solver joins the settled calls to the summary's effects.
+        self.graph.node_mut(node).is_model_derived = false;
+    }
+
+    /// Where the cached condition site `cached` of the summary of the node `node` is.
+    fn settle_site(&mut self, node: NodeId, cached: &CachedConditionSite) -> SettleSite {
+        let (head_span, frames) = cached.witness_tail(&mut self.graph.names);
+        SettleSite {
+            span: head_span.unwrap_or_else(|| self.graph.node(node).span.clone()),
+            frames: (!frames.is_empty()).then(|| frames.into_boxed_slice()),
+            cold: cached.cold,
+            must: cached.must,
+        }
+    }
+
+    /// Records the settled call `resolved` of `node` at `at`, which runs on every path to the
+    /// condition when `definite` and is the drop glue of a value when `glue`, with the companion
+    /// calls of its model; a call that the graph leaves out has only its auxiliary effects.
+    fn settle_call(
+        &mut self,
+        node: NodeId,
+        site: &CallSite<'_, 'tcx>,
+        resolved: Resolved<'tcx>,
+        at: &SettleSite,
+        definite: bool,
+        glue: bool,
+    ) {
+        let Some(name) = resolved.name else {
+            self.merge_omitted_extended(node, resolved.extended);
+            return;
+        };
+        let is_cold = at.cold || self.target_is_cold(&resolved.target);
+        self.add_settle_edge(
+            node,
+            resolved.target,
+            name,
+            at,
+            SettleEdge {
+                always_executed: definite && at.must,
+                is_cold,
+                is_drop: glue,
+                is_unwind: false,
+                unknowns_only: false,
+                extended: resolved.extended,
+                generic_target: resolved.generic_target,
+            },
+        );
+        if resolved.companions.is_empty() {
+            return;
+        }
+        // Without abstract interpretation the buffer operation of the call is not proven free:
+        // its allocation stands for that of its companions unless they join in full.
+        let unknowns_only = resolved.companion_join != CompanionJoin::Full;
+        for companion in &resolved.companions {
+            let companion_resolved = match companion.callee {
+                CompanionCallee::Item(def_id, args) => self.resolve_fn_def(site, def_id, args),
+                CompanionCallee::LazyStaticInit(init_ty) => {
+                    self.resolve_lazy_static_init(site, init_ty)
+                }
+                // The function pointer is an argument of the call, which the summary does not
+                // give.
+                CompanionCallee::FnPointer(_) => Resolved::unresolved(
+                    UnresolvedReason::FunctionPointer,
+                    self.graph.names.intern_static("fn_ptr"),
+                    ExtendedEffects::empty(),
+                ),
+            };
+            let Some(companion_name) = companion_resolved.name else {
+                self.merge_omitted_extended(node, companion_resolved.extended);
+                continue;
+            };
+            let is_cold = is_cold || self.target_is_cold(&companion_resolved.target);
+            self.add_settle_edge(
+                node,
+                companion_resolved.target,
+                companion_name,
+                at,
+                SettleEdge {
+                    always_executed: false,
+                    is_cold,
+                    is_drop: false,
+                    is_unwind: companion.unwind_only,
+                    unknowns_only,
+                    extended: companion_resolved.extended,
+                    generic_target: companion_resolved.generic_target,
+                },
+            );
+        }
+    }
+
+    /// Adds the edge of a settled call of `node` to `target`, named `name`, at `at`.
+    fn add_settle_edge(
+        &mut self,
+        node: NodeId,
+        target: CallTarget,
+        name: NameId,
+        at: &SettleSite,
+        flags: SettleEdge,
+    ) {
+        let callee_name = match target {
+            CallTarget::Unresolved(reason) => FrameName::Unresolved(name, reason),
+            CallTarget::Direct(_) | CallTarget::Indirect(_) | CallTarget::Condition(_) => {
+                FrameName::Fn(name)
+            }
+        };
+        let edge_id = self.graph.add_edge(
+            node,
+            target,
+            at.span.clone(),
+            callee_name,
+            flags.is_drop,
+            flags.is_unwind,
+        );
+        let edge = self.graph.edge_mut(edge_id);
+        edge.always_executed = flags.always_executed;
+        edge.is_cold = flags.is_cold;
+        edge.unknowns_only = flags.unknowns_only;
+        edge.extended_effects |= flags.extended;
+        edge.generic_target = flags.generic_target;
+        edge.summary_frames.clone_from(&at.frames);
+    }
+
+    /// Makes the conditions of the summaries that the walk never settled unknowns of their
+    /// nodes: instances that calls reached only past the recursion limit.
+    pub(super) fn fold_unsettled_conditions(&mut self) {
+        for (node, (summary, conditions)) in std::mem::take(&mut self.pending_settles) {
+            fold_cached_conditions(
+                &mut self.graph,
+                node,
+                summary,
+                conditions,
+                UnresolvedReason::RecursionLimit,
+            );
+        }
+    }
+}
+
+/// The flags of the edge of a settled call.
+#[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the independent boolean flags stored on `CallEdge`"
+)]
+struct SettleEdge {
+    always_executed: bool,
+    is_cold: bool,
+    is_drop: bool,
+    is_unwind: bool,
+    unknowns_only: bool,
+    extended: ExtendedEffects,
+    generic_target: bool,
 }

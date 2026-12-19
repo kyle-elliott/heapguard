@@ -238,6 +238,7 @@ LL | fn marked_generic_allocating_instance<T: Clone>(x: &T) -> T {
                   └─ Vec::clone()
                        └─ allocator::allocate()
    = note: condition: input-dependent
+   = note: `marked_generic_allocating_instance::<T>` is allocation-free if `<T as std::clone::Clone>::clone` is
    = note: `#[deny(heap_alloc_free_violation)]` on by default
 
 error: Allocation-free violation in `marked_async_alloc` · Transitive allocation · 2 call edges
