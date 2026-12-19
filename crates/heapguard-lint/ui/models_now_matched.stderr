@@ -1,0 +1,16 @@
+warning: Transitive allocation · 1 call edge
+  --> $DIR/models_now_matched.rs:22:13
+   |
+LL |     let _ = writeln!(lock, "x = {x}");
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           write_line_to_stderr()
+             └─ <std::io::StderrLock<'_> as std::io::Write>::write_fmt()
+                  └─ <std::io::StderrLock<'_> as std::io::Write>::write_all()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: 1 warning emitted
+

@@ -15,7 +15,8 @@ pub use effects::{EffectSummary, ExtendedEffects, HeapEffects};
 pub use foreign::{TargetLibc, is_pure_c_library_function};
 #[doc(inline)]
 pub use spec::{
-    Model, ModelSpec, ModelTarget, NamePattern, Platform, PureCondition, TyPattern, model_specs,
+    Model, ModelSpec, ModelTarget, NamePattern, Platform, PureCondition, TraitImpls, TyPattern,
+    model_specs,
 };
 #[doc(inline)]
 pub use stdlib::{

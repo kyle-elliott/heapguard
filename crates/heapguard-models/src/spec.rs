@@ -67,22 +67,22 @@ pub enum ModelTarget {
         trait_args: &'static [TyPattern],
     },
     /// Every function defined in the module or below, except the items at the paths of
-    /// `except`, and except the methods of trait impls unless `trait_impls`.
+    /// `except` and the methods of the trait impls that `trait_impls` leaves out.
     Module {
         /// The path of the module.
         path: &'static str,
         /// The items of the module that the spec leaves out.
         except: &'static [&'static str],
-        /// Whether the methods of the trait impls of the module are covered too. A leaf module
-        /// of `core` leaves them out: a `Debug`, `Hash` or `PartialEq` impl of a generic type
-        /// calls the impl of its type argument, and a formatting impl writes into the writer of
-        /// its formatter.
-        trait_impls: bool,
+        /// The trait impls of the module whose methods the spec covers.
+        trait_impls: TraitImpls,
     },
-    /// Every inherent and trait-impl method whose self type matches `self_ty`.
+    /// Every inherent method whose self type matches `self_ty`, and the methods of the trait
+    /// impls for it that `trait_impls` covers.
     TypeMethods {
         /// The self type of the impls.
         self_ty: TyPattern,
+        /// The trait impls whose methods the spec covers.
+        trait_impls: TraitImpls,
     },
     /// Every function defined in `scope` (a module, a crate or a function, for the items that a
     /// body defines) or below whose name matches.
@@ -131,6 +131,21 @@ pub enum TyPattern {
     /// A type parameter of the impl: the impls generic over the type, not those for one type
     /// (`impl<T: Clone, A> Clone for Box<T, A>`, not `impl<A> Clone for Box<OsStr, A>`).
     Param,
+}
+
+/// The trait impls whose methods a [`ModelTarget::Module`] or [`ModelTarget::TypeMethods`]
+/// covers besides the functions and inherent methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraitImpls {
+    /// None. A leaf module of `core` leaves them out: a `Debug`, `Hash` or `PartialEq` impl of a
+    /// generic type calls the impl of its type argument, and a formatting impl writes into the
+    /// writer of its formatter.
+    Excluded,
+    /// Every one.
+    All,
+    /// The impls of the traits at these paths, for any self type (`File` and `&File`). The I/O
+    /// of `std::fs` is in its `Read`, `Write` and `Seek` impls, not in its `Clone` or `Debug`.
+    Only(&'static [&'static str]),
 }
 
 /// A pattern of function names in a [`ModelTarget::Named`].

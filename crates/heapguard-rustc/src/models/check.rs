@@ -6,7 +6,9 @@
 
 use super::index::{Fit, ModelIndex, name_fits};
 use crate::identity::{CrateNames, PathResolver, Resolved};
-use heapguard_models::{Model, ModelSpec, ModelTarget, NamePattern, PureCondition, TyPattern};
+use heapguard_models::{
+    Model, ModelSpec, ModelTarget, NamePattern, PureCondition, TraitImpls, TyPattern,
+};
 use heapguard_report::SelfCheck;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
@@ -202,6 +204,7 @@ impl Checker<'_, '_> {
             | ModelTarget::Crate(path)
             | ModelTarget::TypeMethods {
                 self_ty: TyPattern::Adt(path),
+                ..
             }
             | ModelTarget::InherentMethod {
                 self_ty: TyPattern::Adt(path),
@@ -235,7 +238,11 @@ impl Checker<'_, '_> {
                 self_ty,
                 trait_args,
             } => self.impl_methods(trait_, Symbol::intern(method), self_ty, trait_args),
-            ModelTarget::Module { path, except, .. } => {
+            ModelTarget::Module {
+                path,
+                except,
+                trait_impls,
+            } => {
                 let scopes = self.scope(path)?;
                 // A module that only re-exports (`core::simd`) defines no function.
                 self.named_functions(&scopes, NamePattern::Prefix(""))
@@ -243,10 +250,15 @@ impl Checker<'_, '_> {
                 for item in except {
                     self.resolve(item)?;
                 }
+                self.trait_impls(trait_impls)?;
                 Ok(SmallVec::new())
             }
-            ModelTarget::TypeMethods { self_ty } => {
+            ModelTarget::TypeMethods {
+                self_ty,
+                trait_impls,
+            } => {
                 self.pattern(self_ty)?;
+                self.trait_impls(trait_impls)?;
                 Ok(SmallVec::new())
             }
             ModelTarget::Named { scope, name } => {
@@ -299,6 +311,23 @@ impl Checker<'_, '_> {
             return Err(format!("names `{path}`, which is no module or function"));
         }
         Ok(items)
+    }
+
+    /// Checks that the paths of `trait_impls` name traits.
+    fn trait_impls(&self, trait_impls: TraitImpls) -> Result<(), String> {
+        let TraitImpls::Only(traits) = trait_impls else {
+            return Ok(());
+        };
+        for &path in traits {
+            if !self
+                .resolve(path)?
+                .iter()
+                .any(|&item| self.tcx.def_kind(item) == DefKind::Trait)
+            {
+                return Err(format!("names `{path}`, which is no trait"));
+            }
+        }
+        Ok(())
     }
 
     /// Resolves the paths of `pattern`.

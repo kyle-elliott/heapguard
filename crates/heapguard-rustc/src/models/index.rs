@@ -12,7 +12,7 @@ use super::guard::takes_callback;
 use crate::identity::{PathResolver, Resolved};
 use heapguard_models::{
     ExtendedEffects, Model, ModelSpec, ModelTarget, NamePattern, Platform, PureCondition,
-    TyPattern, model_specs,
+    TraitImpls, TyPattern, model_specs,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
@@ -173,6 +173,7 @@ impl<'a, 'tcx> ModelIndex<'a, 'tcx> {
                 | ModelTarget::Crate(path)
                 | ModelTarget::TypeMethods {
                     self_ty: TyPattern::Adt(path),
+                    ..
                 } => {
                     let krate = first(path);
                     crate_names.insert(krate);
@@ -433,26 +434,56 @@ impl<'a, 'tcx> ModelIndex<'a, 'tcx> {
             } => {
                 let distance = self.distance_below(def_id, path)?;
                 let excepted = except.iter().any(|&item| self.names(item, def_id))
-                    || (!trait_impls && in_trait_impl(tcx, def_id));
+                    || !self.covers_trait_impl(trait_impls, def_id);
                 (!excepted).then_some(Level::Module { distance })
             }
             ModelTarget::Named { scope, name } => {
                 let named = name_fits(name, tcx.opt_item_name(def_id)?.as_str());
                 (named && self.distance_below(def_id, scope).is_some()).then_some(Level::Named)
             }
-            ModelTarget::TypeMethods { self_ty } => {
+            ModelTarget::TypeMethods {
+                self_ty,
+                trait_impls,
+            } => {
                 let impl_id = tcx.impl_of_assoc(def_id)?;
                 let self_ty_of_impl = tcx
                     .type_of(impl_id)
                     .instantiate_identity()
                     .skip_normalization();
-                (self.fit(self_ty, self_ty_of_impl) == Fit::Yes).then_some(Level::TypeMethods)
+                (self.fit(self_ty, self_ty_of_impl) == Fit::Yes
+                    && self.covers_trait_impl(trait_impls, def_id))
+                .then_some(Level::TypeMethods)
             }
             ModelTarget::Item(_)
             | ModelTarget::InherentMethod { .. }
             | ModelTarget::ImplMethod { .. }
             | ModelTarget::Foreign { .. }
             | ModelTarget::LinkSymbol(_) => None,
+        }
+    }
+
+    /// Whether a scoped spec whose trait impls are `trait_impls` covers `def_id`: a function or
+    /// inherent method, or a method of a trait impl that `trait_impls` covers (or an item that
+    /// one defines, a closure).
+    fn covers_trait_impl(&self, trait_impls: TraitImpls, def_id: DefId) -> bool {
+        if trait_impls == TraitImpls::All {
+            return true;
+        }
+        let Some(impl_id) = enclosing_trait_impl(self.tcx, def_id) else {
+            return true;
+        };
+        match trait_impls {
+            TraitImpls::All => true,
+            TraitImpls::Excluded => false,
+            TraitImpls::Only(traits) => {
+                let trait_id = self
+                    .tcx
+                    .impl_trait_ref(impl_id)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .def_id;
+                traits.iter().any(|&path| self.names(path, trait_id))
+            }
         }
     }
 
@@ -681,16 +712,17 @@ fn is_concrete(ty: Ty<'_>) -> bool {
 /// unusual to pay the walk for.
 const MAX_CORE_TYPE_DEPTH: usize = 6;
 
-/// Whether `def_id` is a method of a trait impl or an item that one defines (a closure).
-fn in_trait_impl(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+/// The trait impl that defines `def_id`, a method of the impl or an item that one defines (a
+/// closure).
+fn enclosing_trait_impl(tcx: TyCtxt<'_>, def_id: DefId) -> Option<DefId> {
     let mut current = def_id;
     while let Some(parent) = tcx.opt_parent(current) {
         if matches!(tcx.def_kind(parent), DefKind::Impl { of_trait: true }) {
-            return true;
+            return Some(parent);
         }
         current = parent;
     }
-    false
+    None
 }
 
 /// The modules of `core` whose types run code that their type does not show: an allocator

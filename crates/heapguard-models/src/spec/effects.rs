@@ -3,7 +3,7 @@
 //! `PANIC` effect. A function of another crate gets the effects of the calls that it makes.
 
 use super::TyPattern::Adt;
-use super::{Model, ModelSpec, ModelTarget, NamePattern, item};
+use super::{Model, ModelSpec, ModelTarget, NamePattern, TraitImpls, item};
 use crate::effects::ExtendedEffects;
 
 /// An atomic memory operation.
@@ -19,6 +19,14 @@ const BLOCKING: Model = Model::Extended(ExtendedEffects::BLOCKING);
 const PANIC: Model = Model::Extended(ExtendedEffects::PANIC);
 /// An I/O operation, which can block the thread.
 const IO_BLOCKING: Model = Model::Extended(ExtendedEffects::IO.union(ExtendedEffects::BLOCKING));
+/// The trait impls of the I/O modules and types that do I/O: those of the I/O traits (`File` and
+/// `&File`), not `Clone`, `Debug` or `PartialEq`.
+const IO_TRAITS: TraitImpls = TraitImpls::Only(&[
+    "std::io::Read",
+    "std::io::Write",
+    "std::io::Seek",
+    "std::io::BufRead",
+]);
 
 /// The specs of the extended effects.
 pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
@@ -26,7 +34,7 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "core::sync::atomic",
             except: &[],
-            trait_impls: true,
+            trait_impls: TraitImpls::All,
         },
         ATOMIC,
     ),
@@ -75,7 +83,7 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::fs",
             except: &[],
-            trait_impls: true,
+            trait_impls: IO_TRAITS,
         },
         IO_BLOCKING,
     ),
@@ -83,13 +91,14 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::net",
             except: &[],
-            trait_impls: true,
+            trait_impls: IO_TRAITS,
         },
         IO_BLOCKING,
     ),
     ModelSpec::new(
         ModelTarget::TypeMethods {
             self_ty: Adt("std::process::Command"),
+            trait_impls: IO_TRAITS,
         },
         IO_BLOCKING,
     ),
@@ -97,7 +106,7 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
         ModelTarget::Module {
             path: "std::io::stdio",
             except: &[],
-            trait_impls: true,
+            trait_impls: IO_TRAITS,
         },
         IO_BLOCKING,
     ),
