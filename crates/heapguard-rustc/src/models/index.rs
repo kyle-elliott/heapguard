@@ -787,8 +787,11 @@ fn enclosing_trait_impl(tcx: TyCtxt<'_>, def_id: DefId) -> Option<DefId> {
 }
 
 /// The modules of `core` whose types run code that their type does not show: an allocator
-/// (`alloc`), a formatter over a writer (`fmt`), a waker (`task`).
-const IMPURE_CORE_MODULES: [&str; 3] = ["alloc", "fmt", "task"];
+/// (`alloc`), a formatter over a writer (`fmt`), a waker (`task`); or whose trait impls have
+/// extended effects, which a generic function of `core` that forwards to them shows only when
+/// the walk enters it: the borrow of a `RefCell` panics (`cell`, `PartialEq`, `Clone`), so does an
+/// overflowing `Duration` (`time`, `Sum`, `Add`), and an atomic loads (`sync`, `Debug`).
+const IMPURE_CORE_MODULES: [&str; 6] = ["alloc", "fmt", "task", "cell", "time", "sync"];
 
 /// Whether `ty` is built solely from primitive types and pure `core` types, so any `core` trait
 /// implementation on it lives in `core` and cannot allocate. A type of `core` is pure unless a

@@ -42,10 +42,19 @@ pub enum TextModel {
     Transform,
     /// An I/O, path, environment or process call that allocates its result.
     IoAlloc,
+    /// An I/O, path, environment or process call that allocates its result and frees a buffer of
+    /// its own: the NUL-terminated copy of a path or a name longer than its stack buffer
+    /// (`run_with_cstr_allocating`), the buffer of a failed `getcwd`, a value that it replaces
+    /// (`Command::cwd`, `CommandEnv::set`), the bytes of an argument with a NUL
+    /// (`Command::arg`), the C strings of a spawned command.
+    IoAllocFree,
     /// An I/O, path or environment call that allocates its result, generic over the argument
-    /// that it takes by value and drops (`fs::read(path)`, `Path::join(path)`, `env::var(key)`):
-    /// a `PathBuf` or a `String` frees its bytes.
+    /// that it takes by value and drops (`Path::join(path)`, `PathBuf::push(path)`): a `PathBuf`
+    /// or a `String` frees its bytes.
     IoAllocArg,
+    /// [`TextModel::IoAllocArg`] that also frees the NUL-terminated copy of a long path or name
+    /// (`fs::read(path)`, `env::var(key)`).
+    IoAllocArgFree,
     /// `std::io::stdin` and `std::io::stdout` build their buffered handle in a `OnceLock` on the
     /// first call (a `BufReader` and a `LineWriter`); `stderr()` is unbuffered.
     StdioBuffer,
@@ -123,7 +132,11 @@ impl TextModel {
             )
             .via(&["String::with_capacity", "allocator::allocate"]),
             Self::IoAlloc => io_alloc(),
+            Self::IoAllocFree => io_alloc().frees_buffer(),
             Self::IoAllocArg => io_alloc().with_companion(CompanionKind::ElemDrop { type_args: 1 }),
+            Self::IoAllocArgFree => io_alloc()
+                .frees_buffer()
+                .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             Self::StdioBuffer => SemanticModelSummary::conditional_alloc(
                 CollectionOp::IoAlloc,
                 AbstractSize::Unknown,
@@ -172,7 +185,9 @@ impl TextModel {
             | Self::Format
             | Self::Transform
             | Self::IoAlloc
+            | Self::IoAllocFree
             | Self::IoAllocArg
+            | Self::IoAllocArgFree
             | Self::StdioBuffer
             | Self::EmptyOwned => ContextNeeds::ELEM_LAYOUT,
         }

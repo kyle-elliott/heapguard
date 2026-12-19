@@ -524,6 +524,10 @@ pub struct CallTypeContext {
     /// other than the heap-allocating stdlib unsized types (`str`, `[T]`, `Path`, `OsStr`, `CStr`),
     /// so its MIR (`<B as ToOwned>::to_owned`) should be walked instead.
     pub cow_borrowed_is_unmodeled: bool,
+    /// The call returns a `HashMap` or a `HashSet` whose hasher is a `RandomState` that it builds
+    /// (`new`, `default`, `with_capacity`, `from_iter`, `collect`), not one that it takes
+    /// (`with_hasher`).
+    pub builds_random_state: bool,
 }
 
 impl CallTypeContext {
@@ -661,6 +665,9 @@ bitflags! {
         /// The borrowed type of a `Cow`: [`CallTypeContext::cow_borrowed_is_unmodeled`], and
         /// the layout of the element of a borrowed slice, as [`ContextNeeds::ELEM_LAYOUT`].
         const COW_BORROWED = 1 << 4;
+        /// The hasher of a hash table that the call builds:
+        /// [`CallTypeContext::builds_random_state`].
+        const HASHER = 1 << 5;
     }
 }
 
@@ -804,9 +811,22 @@ impl SemanticModelSummary {
         }
     }
 
-    /// The model of a call that also frees the buffer that its allocation replaces: the old
-    /// table of a rehash.
-    const fn frees_old_buffer(mut self) -> Self {
+    /// The model of a call that builds the `RandomState` of its table when `ctx` says so
+    /// ([`CallTypeContext::builds_random_state`]): its keys are a thread local whose first use
+    /// on a thread reads the random keys of the system (from `/dev/urandom` without the system
+    /// call), and whose access panics once the thread local is destroyed.
+    fn with_hasher_of(mut self, ctx: &CallTypeContext) -> Self {
+        if ctx.builds_random_state {
+            self.extended |= ExtendedEffects::IO
+                .union(ExtendedEffects::BLOCKING)
+                .union(ExtendedEffects::PANIC);
+        }
+        self
+    }
+
+    /// The model of a call that may also free a buffer when it allocates: the old table of a
+    /// rehash, the old block of `Arc::make_mut`, a temporary C string of an I/O call.
+    const fn frees_buffer(mut self) -> Self {
         if self
             .effects
             .may

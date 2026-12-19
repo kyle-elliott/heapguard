@@ -19,6 +19,7 @@ mod formatting;
 mod in_place;
 mod resolve;
 mod shims;
+mod site_panics;
 
 use crate::assume::AssumeRules;
 use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_methods};

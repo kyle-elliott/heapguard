@@ -7,7 +7,7 @@
 
 use super::foreign::target_libc;
 use super::index::{Fit, ModelIndex, name_fits};
-use crate::identity::{CrateNames, PathResolver, Resolved};
+use crate::identity::{CrateNames, PathResolver, Resolved, primitive};
 use heapguard_models::{
     CEffect, Model, ModelSpec, ModelTarget, NamePattern, PureCondition, TraitImpls, TyPattern,
     c_libraries, c_library_functions,
@@ -463,6 +463,10 @@ impl Checker<'_, '_> {
             TyPattern::Str => impls.extend(tcx.incoherent_impls(SimplifiedType::Str)),
             TyPattern::Slice(_) => impls.extend(tcx.incoherent_impls(SimplifiedType::Slice)),
             TyPattern::Array(_) => impls.extend(tcx.incoherent_impls(SimplifiedType::Array)),
+            TyPattern::Prim(name) => {
+                let prim = primitive(name).ok_or_else(|| format!("names no primitive `{name}`"))?;
+                impls.extend(tcx.incoherent_impls(prim));
+            }
             TyPattern::Adt(path) => {
                 for adt in self.resolve(path)? {
                     impls.extend(tcx.inherent_impls(adt));

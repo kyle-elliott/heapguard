@@ -43,7 +43,7 @@ impl SharedModel {
             Self::ArcNew => shared_block(call, CollectionOp::ArcNew),
             Self::RcNew => shared_block(call, CollectionOp::RcNew),
             Self::ArcMakeMut => make_mut(call)
-                .frees_old_buffer()
+                .frees_buffer()
                 .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             Self::RcMakeMut => make_mut(call),
             Self::CowToMut => return cow(call, CollectionOp::CowToMut),

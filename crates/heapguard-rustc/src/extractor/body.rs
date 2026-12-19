@@ -7,6 +7,7 @@ use super::formatting::{
     deferred_formatting_calls, fmt_write_writer_calls, writes_formatter_writer,
 };
 use super::resolve::{CallSite, CompanionJoin, Resolved};
+use super::site_panics::call_site_panics;
 use super::{MirExtractor, WorkItem};
 use crate::assume::Site;
 use crate::cold::cold_call_blocks;
@@ -331,7 +332,17 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             chain: &item.chain,
             spec_depth: item.spec_depth,
         };
-        let resolved = self.resolve_call_target(&site, walk.body, func);
+        let mut resolved = self.resolve_call_target(&site, walk.body, func);
+        if call_site_panics(
+            self.tcx,
+            item.typing_env,
+            item.instance,
+            walk.body,
+            func,
+            args,
+        ) {
+            resolved.extended |= ExtendedEffects::PANIC;
+        }
         let Some(name) = resolved.name else {
             self.merge_omitted_extended(item.node_id, resolved.extended);
             return;

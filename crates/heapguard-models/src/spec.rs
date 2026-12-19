@@ -5,6 +5,7 @@
 //!
 //! Each family of specs is a `const` slice in a file of its own; [`model_specs`] chains them.
 
+mod core_panics;
 mod core_rules;
 mod effects;
 mod pure;
@@ -301,8 +302,8 @@ pub(crate) const fn inherent(self_ty: TyPattern, method: &'static str, model: Mo
 }
 
 /// Every spec, by family: the allocator terminals, the semantic models, the pure functions of
-/// `alloc` and `std`, the rules of `core`, the panic helpers, the calls without an edge and the
-/// extended effects.
+/// `alloc` and `std`, the rules of `core`, the panic helpers, the calls without an edge, the
+/// extended effects and the panics of the pure functions.
 pub fn model_specs() -> impl Iterator<Item = &'static ModelSpec> {
     [
         terminals::TERMINAL_SPECS,
@@ -312,6 +313,8 @@ pub fn model_specs() -> impl Iterator<Item = &'static ModelSpec> {
         core_rules::PANIC_SPECS,
         core_rules::CONSTANT_SPECS,
         effects::EXTENDED_SPECS,
+        core_panics::CORE_PANIC_SPECS,
+        core_panics::INTEGER_PANIC_SPECS,
     ]
     .into_iter()
     .flatten()

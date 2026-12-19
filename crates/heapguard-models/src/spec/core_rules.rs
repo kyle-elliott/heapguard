@@ -241,6 +241,45 @@ pub(super) const PANIC_SPECS: &[ModelSpec] = &[
         },
         Model::Panic,
     ),
+    // The failures of the checks of `core` that ship without MIR: an index range of a slice or
+    // a string out of bounds or off a char boundary, two slices of different lengths in
+    // `copy_from_slice`, the overflow of the `strict_` arithmetic.
+    ModelSpec::new(
+        ModelTarget::Named {
+            scope: "core",
+            name: NamePattern::Exact("slice_index_fail"),
+        },
+        Model::Panic,
+    ),
+    ModelSpec::new(
+        ModelTarget::Named {
+            scope: "core::slice::index",
+            name: NamePattern::Exact("report"),
+        },
+        Model::Panic,
+    ),
+    ModelSpec::new(
+        ModelTarget::Named {
+            scope: "core",
+            name: NamePattern::Exact("slice_error_fail"),
+        },
+        Model::Panic,
+    ),
+    ModelSpec::new(
+        ModelTarget::Named {
+            scope: "core",
+            name: NamePattern::Exact("len_mismatch_fail"),
+        },
+        Model::Panic,
+    ),
+    ModelSpec::new(
+        ModelTarget::Module {
+            path: "core::num::imp::overflow_panic",
+            except: &[],
+            trait_impls: TraitImpls::All,
+        },
+        Model::Panic,
+    ),
     item("std::alloc::handle_alloc_error", Model::Panic),
     item("std::panic::resume_unwind", Model::Panic),
 ];

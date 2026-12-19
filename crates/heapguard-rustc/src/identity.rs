@@ -21,5 +21,5 @@ pub(crate) use crate_names::CrateNames;
 pub(crate) use names::{NameSource, NameTable, PrintedNames};
 pub(crate) use printer::CanonicalPrinter;
 pub(crate) use public_paths::PublicPaths;
-pub(crate) use resolve::{PathResolver, Resolved};
+pub(crate) use resolve::{PathResolver, Resolved, primitive};
 pub(crate) use std_spelling::check_std_spelling;

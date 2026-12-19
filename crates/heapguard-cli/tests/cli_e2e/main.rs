@@ -15,6 +15,7 @@ mod doctor;
 mod foreign;
 mod formatting;
 mod gates;
+mod models;
 mod output;
 mod rules;
 mod target;
