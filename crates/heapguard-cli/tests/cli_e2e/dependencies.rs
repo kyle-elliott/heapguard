@@ -142,9 +142,12 @@ fn cli_cached_mode_summarizes_dependencies_outside_the_workspace() {
 /// kyle-elliott/heapguard#89: `--mode cached` instantiates the conditions of the summary of a
 /// generic function of a dependency with the arguments of each instance, as `--mode deep` walks the
 /// instance: an instance over `u32` is allocation-free, one over `String` (a clone), an iterator
-/// that clones (a step) or a type whose `Drop` allocates allocates. A condition whose type holds a
-/// `dyn` type does not instantiate from the summary. `--max-conditions` makes a generic function
-/// with more conditions unknown, and summarizes the dependencies again.
+/// that clones (a step) or a type whose `Drop` allocates allocates. So do the closure of a generic
+/// function that another generic function calls (`FnOnce::call_once` of a `Fn` closure) and the
+/// clone of a tuple of type parameters, whose shims the compiler builds only for an instance, as
+/// they are allocation-free when their instances are. A condition whose type holds a `dyn` type
+/// does not instantiate from the summary. `--max-conditions` makes a generic function with more
+/// conditions unknown, and summarizes the dependencies again.
 #[test]
 fn cli_cached_mode_settles_the_conditions_of_dependency_summaries() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -189,6 +192,10 @@ pub fn count_cloning(v: &[String]) -> usize { gdep::count_items(Cloning(v.iter()
 pub fn drop_u32(x: u32) { gdep::drop_it(x) }
 pub fn drop_noisy(x: Noisy) { gdep::drop_it(x) }
 pub fn put_logger(l: &Logger, d: Box<dyn Debug>) { gdep::put_all(l, d) }
+pub fn solve_u8(n: usize) -> usize { gdep::solve::<u8>(n) }
+pub fn pick_u32(x: u32) -> u32 { gdep::pick(x) }
+pub fn pair_u32(p: &(u32, u8)) -> (u32, u8) { gdep::pair_clone(p) }
+pub fn pair_string(p: &(u32, String)) -> (u32, String) { gdep::pair_clone(p) }
 ",
         ),
         (
@@ -200,6 +207,10 @@ pub fn count_items<I: IntoIterator>(i: I) -> usize { i.into_iter().count() }
 pub fn drop_it<T>(x: T) { drop(x) }
 pub trait Sink<D> { fn put(&self, d: &D); }
 pub fn put_all<T: Sink<Box<dyn std::fmt::Debug>>>(s: &T, d: Box<dyn std::fmt::Debug>) { s.put(&d) }
+fn call<T>(f: impl FnOnce() -> T) -> T { f() }
+pub fn solve<T: Clone + Default>(n: usize) -> usize { call(|| vec![T::default(); n]).len() }
+pub fn pick<T: Copy>(x: T) -> T { call(|| x) }
+pub fn pair_clone<K: Clone, V: Clone>(p: &(K, V)) -> (K, V) { p.clone() }
 ",
         ),
     ] {
@@ -242,6 +253,10 @@ pub fn put_all<T: Sink<Box<dyn std::fmt::Debug>>>(s: &T, d: Box<dyn std::fmt::De
             ("count_cloning", false),
             ("drop_u32", true),
             ("drop_noisy", false),
+            ("solve_u8", false),
+            ("pick_u32", true),
+            ("pair_u32", true),
+            ("pair_string", false),
         ] {
             let f = entry(&functions, key);
             assert!(

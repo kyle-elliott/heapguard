@@ -57,6 +57,17 @@ struct FactsBuilder<'a, 'tcx> {
 }
 
 impl<'tcx> LocalIndirectFacts<'tcx> {
+    /// No facts: those of the calls of a node without MIR, a settled summary or a shim.
+    pub(crate) fn none() -> Self {
+        Self {
+            fn_targets: FxHashMap::default(),
+            unsize_types: FxHashMap::default(),
+            static_refs: FxHashMap::default(),
+            tuple_args: FxHashMap::default(),
+            max_fn_targets: 0,
+        }
+    }
+
     /// Run a sound 2-pass forward dataflow analysis over `body` seeded with `spec_ctx` and
     /// crate-wide closed static/field flow facts.
     pub(crate) fn compute(

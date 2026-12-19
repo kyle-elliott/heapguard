@@ -17,6 +17,7 @@ mod facts;
 mod formatting;
 mod in_place;
 mod resolve;
+mod shims;
 
 use crate::assume::AssumeRules;
 use crate::cha::{collect_local_trait_impl_summaries, discover_inherited_default_methods};

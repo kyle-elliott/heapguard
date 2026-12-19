@@ -103,7 +103,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             self.settle_conditions(item, summary, conditions);
             return;
         }
-        if self.graph.node(item.node_id).is_model_derived {
+        if self.graph.node(item.node_id).is_model_derived || self.walk_polymorphic_shim(item) {
             return;
         }
         let Some(body) = self.body_of(item) else {
