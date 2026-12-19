@@ -12,7 +12,10 @@ Breaking:
   type that a type parameter decides (`<T as std::clone::Clone>::clone`,
   `<<I as std::iter::IntoIterator>::IntoIter as std::iter::Iterator>::next`,
   `<F as std::ops::Fn<(u32,)>>::call`) or the drop of such a type (`drop(T)`), each with its
-  `text`, `trait_method`, `on`, `witness`, `locations` and `cold`.
+  `text`, `trait_method`, `on`, `witness`, `locations` and `cold`. A summary cache holds each
+  condition once, and each path of a function to its conditions once, and is written without
+  indentation: the summaries of a workspace of 54 members and 357 dependencies take 8% fewer
+  bytes than with 0.2.1.
 - `allocation_free` stays strict: it is false while a function has conditions. The `effects` of
   such a function are its effects when its conditions allocate nothing; it is allocation-free
   under its conditions when they neither allocate nor are incomplete.

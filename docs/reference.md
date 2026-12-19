@@ -107,8 +107,11 @@ crate lists its instances of the generic functions of other workspace crates und
 `--mode deep` walks each instance with the MIR of the dependency. `--mode cached` reads the summary
 of the generic function, whose conditions each instance instantiates with its own type arguments
 (`dep::first_clone::<String>` resolves `<String as Clone>::clone`); a condition whose type the
-summary cannot rebuild for the instance, such as a type that holds a `dyn` type or a closure, is an
-unknown (`condition that the call cannot instantiate`).
+summary cannot rebuild for the instance, such as a type that holds a `dyn` type
+(`<T as Sink<Box<dyn Debug>>>::put`), is an unknown (`condition that the call cannot
+instantiate`). A trait call whose type arguments are a `dyn` type themselves, behind references
+or not (`<T as PartialEq<dyn Any>>::eq`), is a `dyn` call, `unresolved dynamic dispatch`, in the
+generic function; `--mode deep` resolves both in the walked instance.
 
 A body that may allocate or reallocate apart from its conditions (`may` of its `effects` holds
 `ALLOCATE` or `REALLOCATE`; of its `hot_effects` under `--ignore-cold`) is allocating, as a

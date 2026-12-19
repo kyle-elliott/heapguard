@@ -133,7 +133,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             spec_depth: item.spec_depth,
         };
         for cached in &summary.conditions {
-            let at = self.settle_site(node, cached);
+            let at = self.settle_site(node, summary, cached);
             let condition = conditions.get(cached.condition as usize);
             // The compiler aborts on a type that does not normalize (resolution and drop checks
             // normalize again): such a condition does not instantiate.
@@ -188,9 +188,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         self.graph.node_mut(node).is_model_derived = false;
     }
 
-    /// Where the cached condition site `cached` of the summary of the node `node` is.
-    fn settle_site(&mut self, node: NodeId, cached: &CachedConditionSite) -> SettleSite {
-        let (head_span, frames) = cached.witness_tail(&mut self.graph.names);
+    /// Where the cached condition site `cached` of `summary`, the summary of the node `node`, is.
+    fn settle_site(
+        &mut self,
+        node: NodeId,
+        summary: &CachedFunctionSummary,
+        cached: &CachedConditionSite,
+    ) -> SettleSite {
+        let (head_span, frames) = summary.condition_witness_tail(cached, &mut self.graph.names);
         SettleSite {
             span: head_span.unwrap_or_else(|| self.graph.node(node).span.clone()),
             frames: (!frames.is_empty()).then(|| frames.into_boxed_slice()),
