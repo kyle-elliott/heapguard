@@ -361,17 +361,25 @@ impl<'tcx> CanonicalPrinter<'tcx> {
     }
 
     /// Appends the definition path of `module`: the label of its crate and the names of the
-    /// modules down to it.
+    /// modules down to it, or, for a module in the body of a function, the path of that function
+    /// and the names of the modules below it.
     fn write_module(&self, module: DefId, out: &mut String) {
         let tcx = self.tcx;
         let mut modules: SmallVec<[DefId; 8]> = SmallVec::new();
         let mut current = module;
-        while let Some(parent) = tcx.opt_parent(current) {
+        let from = out.len();
+        loop {
+            let Some(parent) = tcx.opt_parent(current) else {
+                self.write_crate(current, out);
+                break;
+            };
             modules.push(current);
+            if tcx.def_kind(parent) != DefKind::Mod {
+                self.print_path(parent, None, out);
+                break;
+            }
             current = parent;
         }
-        let from = out.len();
-        self.write_crate(current, out);
         for &module in modules.iter().rev() {
             if out.len() > from {
                 out.push_str("::");

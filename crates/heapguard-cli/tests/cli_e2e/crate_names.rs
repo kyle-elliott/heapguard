@@ -861,6 +861,40 @@ fn cli_each_function_of_a_crate_has_a_key_of_its_own() {
     );
 }
 
+/// An item of a module in the body of a method prints after the path of that method
+/// (`<Job as Run>::run::steps::Step::size`), as an item of the body itself does, never by the impl
+/// that holds the method.
+#[test]
+fn cli_items_of_modules_in_method_bodies_print_after_the_method() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    write_lib(
+        &root.join("app"),
+        "app",
+        "0.1.0",
+        "[workspace]",
+        "pub trait Run {\n    fn run(&self) -> usize;\n}\n\npub struct Job;\n\n\
+         impl Run for Job {\n    fn run(&self) -> usize {\n        mod steps {\n            \
+         pub struct Step;\n\n            impl Step {\n                \
+         pub fn size(&self) -> usize {\n                    vec![1u8].len()\n                \
+         }\n            }\n        }\n        steps::Step.size()\n    }\n}\n\n\
+         impl Job {\n    pub fn plain(&self) -> usize {\n        mod parts {\n            \
+         pub fn count() -> usize {\n                2\n            }\n        }\n        \
+         parts::count()\n    }\n}\n",
+    );
+    let (functions, report) = app_allocation_free(&root.join("app/Cargo.toml"), "deep");
+    assert_eq!(
+        functions,
+        [
+            ("<Job as Run>::run".to_owned(), false),
+            ("<Job as Run>::run::steps::Step::size".to_owned(), false),
+            ("Job::plain".to_owned(), true),
+            ("Job::plain::parts::count".to_owned(), true),
+        ],
+        "{report}"
+    );
+}
+
 /// The methods of two impls of one trait for one type under specialization, whose headers print
 /// alike, have keys of their own: the most general impl's `fill`, and `fill#1` of the impl that
 /// specializes it, each with its own effects.
