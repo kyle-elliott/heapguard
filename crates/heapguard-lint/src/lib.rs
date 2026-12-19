@@ -223,7 +223,11 @@ impl HeapGuardPass {
 
 /// The configuration of the analysis of the crate under compilation, a workspace member or a
 /// `dependency` ([`ExtractorConfig::dependency`]), from the configuration of the run.
-fn extractor_config(config: &LintRunConfig, dependency: bool) -> ExtractorConfig {
+fn extractor_config(
+    config: &LintRunConfig,
+    dependency: bool,
+    exports_summaries: bool,
+) -> ExtractorConfig {
     let cha_index = config
         .cha_index_path
         .as_ref()
@@ -244,6 +248,7 @@ fn extractor_config(config: &LintRunConfig, dependency: bool) -> ExtractorConfig
             dependencies: !config.workspace_members.is_empty(),
         },
         dependency,
+        exports_summaries,
         cha_index,
     }
 }
@@ -266,11 +271,6 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         if crate_name == "build_script_build" {
             return;
         }
-        let extractor_cfg = extractor_config(&self.config, false);
-        let analysis = CrateAnalysis::analyze_crate(tcx, &extractor_cfg);
-        let names = analysis.renderer();
-
-        let filter = self.config.filter();
         let is_bin = tcx.entry_fn(()).is_some();
         let package = local_package(crate_name);
         let crate_id = CrateId {
@@ -281,6 +281,13 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         let stable_crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
         let report_path = self.config.report_destination(crate_id);
         let cache_path = self.config.cache_destination(crate_id, stable_crate_id);
+        // The other members read the summaries without MIR when the run summarizes the
+        // dependencies.
+        let exports_summaries = cache_path.is_some() && !self.config.workspace_members.is_empty();
+        let extractor_cfg = extractor_config(&self.config, false, exports_summaries);
+        let analysis = CrateAnalysis::analyze_crate(tcx, &extractor_cfg);
+        let names = analysis.renderer();
+        let filter = self.config.filter();
         let report_wanted = report_path.is_some();
 
         let skip_nodes: FxHashSet<NodeId> = if self.config.skip_derive_macros {

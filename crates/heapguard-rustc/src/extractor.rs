@@ -29,7 +29,9 @@ use crate::identity::ids::{self, item_id};
 use crate::identity::{
     CanonicalPrinter, CrateNames, NameSource, NameTable, PathResolver, PrintedNames,
 };
-use crate::indirect::{CrateIndirectIndex, SpecContext, format_spec_suffix};
+use crate::indirect::{
+    CrateIndirectIndex, ParamSpec, SpecContext, format_spec_suffix, placeholder_argument,
+};
 use crate::models::{ModelIndex, UserAllocators};
 use crate::rustc_util::{
     instantiate_ty, is_analyzable_body_owner, is_definition_up_to_regions, polymorphic_instance,
@@ -73,6 +75,10 @@ use std::rc::Rc;
 
 /// Configuration for the rustc MIR extractor & analyzer.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent options of one analysis, each set by a different option of the run"
+)]
 pub struct ExtractorConfig {
     /// The most times that one function may recur on a call chain with larger generic arguments
     /// than each time before (a polymorphic recursion): the walk enters no instance past it.
@@ -101,6 +107,12 @@ pub struct ExtractorConfig {
     /// the models and rules that name its items describe them, as they do for the crates that
     /// call them, and its `#[cold]` functions and `cold_path()` hints mark no cold paths.
     pub dependency: bool,
+    /// The run writes the summaries of the crate for crates that read them without its MIR
+    /// (`--mode cached`): the walk also analyzes each function whose arguments hold function
+    /// pointers with the calls through them as conditions, which the callers in other crates
+    /// settle with the functions that they pass
+    /// ([`FunctionNode::argument_node`](heapguard_analysis::FunctionNode::argument_node)).
+    pub exports_summaries: bool,
     /// The workspace index of trait implementations of `--closed-world`.
     pub cha_index: Option<WorkspaceChaIndex>,
 }
@@ -118,6 +130,7 @@ impl Default for ExtractorConfig {
             contracts: Vec::new(),
             summaries: SummarySources::default(),
             dependency: false,
+            exports_summaries: false,
             cha_index: None,
         }
     }
@@ -281,7 +294,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
         let resolver = PathResolver::new(tcx, &crates, config.dependency);
         let summaries = CrateSummaries::new(tcx, &config.summaries);
         let mut extractor = MirExtractor::new(tcx, config, &resolver, &summaries);
-        extractor.discover_local_crate(config.dependency);
+        extractor.discover_local_crate(config.dependency, config.exports_summaries);
         extractor.run_worklist();
         extractor.mark_unwalked_local_nodes();
         extractor.fold_unsettled_conditions();
@@ -421,8 +434,10 @@ struct MirExtractor<'cfg, 'tcx> {
     modeled_meta: FxHashMap<NodeId, ModeledCallMeta>,
     visited: FxHashSet<NodeId>,
     worklist: VecDeque<WorkItem<'tcx>>,
-    /// The 1-CFA specializations of each node, by the node without them.
-    spec_counts: FxHashMap<InstanceId, usize>,
+    /// The 1-CFA specializations of each node, by the node without them and whether they hold
+    /// the type parameters or argument placeholders of their callers: those of the generic
+    /// callers do not take the places of the monomorphic ones.
+    spec_counts: FxHashMap<(InstanceId, bool), usize>,
     edge_spans: FxHashMap<EdgeId, Span>,
     edge_owners: FxHashMap<EdgeId, LocalDefId>,
     local_nodes: FxHashMap<LocalDefId, NodeId>,
@@ -492,7 +507,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
 
     /// Registers the local functions and walks them, with the inherited default methods of the
     /// local impls unless the crate is a `dependency`.
-    fn discover_local_crate(&mut self, dependency: bool) {
+    fn discover_local_crate(&mut self, dependency: bool, exports_summaries: bool) {
         for local_def_id in self.tcx.hir_body_owners() {
             let def_id = local_def_id.to_def_id();
             if !is_analyzable_body_owner(self.tcx, def_id) {
@@ -517,6 +532,16 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 SpecContext::new(),
                 0,
             );
+            // Other crates call only the functions that they reach.
+            if exports_summaries
+                && matches!(self.tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn)
+                && self
+                    .tcx
+                    .effective_visibilities(())
+                    .is_reachable(local_def_id)
+            {
+                self.register_argument_node(node_id, instance, typing_env);
+            }
         }
         for (&body, &body_node) in &self.local_nodes {
             if self.tcx.def_kind(body) == DefKind::Closure
@@ -553,28 +578,6 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                 );
             }
         }
-    }
-
-    /// The monomorphic instances of other crates' generic functions that the walk entered or
-    /// that a summary describes, of those whose cached polymorphic summary (under the canonical
-    /// path of the function, in the cache of its crate) has conditions.
-    fn conditional_instances(&self) -> Vec<NodeId> {
-        self.generic_instances
-            .iter()
-            .copied()
-            .filter(|&node_id| {
-                let node = self.graph.node(node_id);
-                !node.is_local
-                    && !node.is_polymorphic
-                    && node
-                        .item
-                        .and_then(|item| {
-                            self.summaries
-                                .workspace_summary(item.crate_id(), InstanceId::of_item(item))
-                        })
-                        .is_some_and(|body| !body.conditions.is_empty())
-            })
-            .collect()
     }
 
     /// The canonical path of `def_id` without arguments, printed now: for the few items that a
@@ -830,10 +833,20 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         if is_root || (!specialized && !instance.args.has_non_region_param()) {
             self.note_contract_impl(node_id, instance);
         }
-        if listed_generic {
+        // An instance under argument placeholders only serves the summary of their function.
+        let placeholders = spec.is_some_and(|(_, spec)| {
+            spec.iter().any(|(_, value)| {
+                matches!(value, ParamSpec::ConstFns(fns)
+                    if fns.iter().any(|&inst| placeholder_argument(self.tcx, inst).is_some()))
+            })
+        });
+        if listed_generic && !placeholders {
             self.generic_instances.push(node_id);
         }
-        if walked_generic && let Some((_, spec)) = spec {
+        if walked_generic
+            && !placeholders
+            && let Some((_, spec)) = spec
+        {
             self.report_specs.insert(node_id, spec.clone());
         }
         // A pure function that the walk does not enter panics on the runtime checks of its body.

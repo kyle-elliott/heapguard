@@ -32,7 +32,8 @@ impl<'tcx> LateLintPass<'tcx> for DependencyPass {
         let Some(path) = dependency_summary_path(tcx) else {
             return;
         };
-        let analysis = CrateAnalysis::analyze_crate(tcx, &extractor_config(&self.config, true));
+        let analysis =
+            CrateAnalysis::analyze_crate(tcx, &extractor_config(&self.config, true, true));
         let crate_name = tcx.crate_name(LOCAL_CRATE);
         let id = CrateId {
             crate_name: crate_name.as_str(),

@@ -612,3 +612,152 @@ impl Task {
         }
     }
 }
+
+/// The calls of a function of a dependency through the function pointers of its arguments are
+/// conditions of its summary, which each call settles with the functions that it passes: `apply`
+/// calls its argument, `apply_twice` passes its own on, `count_matching` filters with it (the call
+/// shape of kyle-elliott/heapguard#91), `run_rule` calls the field of its argument, and `check`
+/// passes the method of its type parameter to a private function that calls it. `--mode cached`
+/// reads the functions of `a` as `--mode deep`, which walks the dependency: complete and
+/// allocation-free with `is_even`, allocating with `alloc_pred`, and unknown for an argument
+/// whose functions `a` does not know.
+#[test]
+fn cli_cached_mode_settles_the_function_pointer_arguments_of_a_dependency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    for (dir, manifest, lib) in [
+        (
+            "ws/a",
+            package("a") + "[dependencies]\nargs = { path = \"../../args\" }\n",
+            r"pub struct Even;
+
+impl args::Probe for Even {
+    fn probe(x: u32) -> bool {
+        x % 2 == 0
+    }
+}
+
+fn is_even(x: u32) -> bool {
+    x % 2 == 0
+}
+
+fn is_even_ref(x: &&u32) -> bool {
+    **x % 2 == 0
+}
+
+fn alloc_pred(x: u32) -> bool {
+    vec![x].len() == 1
+}
+
+pub fn apply_even() -> bool {
+    args::apply(is_even, 3)
+}
+
+pub fn apply_twice_even() -> bool {
+    args::apply_twice(is_even, 3)
+}
+
+pub fn count_even(v: &[u32]) -> usize {
+    args::count_matching(v, is_even_ref)
+}
+
+pub fn rule_even() -> bool {
+    args::run_rule(&args::Rule { check: is_even }, 3)
+}
+
+pub fn check_even() -> bool {
+    args::check::<Even>(3)
+}
+
+pub fn apply_alloc() -> bool {
+    args::apply(alloc_pred, 3)
+}
+
+pub fn apply_param(f: fn(u32) -> bool) -> bool {
+    args::apply(f, 3)
+}
+",
+        ),
+        (
+            "args",
+            package("args"),
+            r"pub trait Probe {
+    fn probe(x: u32) -> bool;
+}
+
+pub fn apply(f: fn(u32) -> bool, x: u32) -> bool {
+    f(x)
+}
+
+pub fn apply_twice(f: fn(u32) -> bool, x: u32) -> bool {
+    apply(f, x) && apply(f, x + 1)
+}
+
+pub fn count_matching(v: &[u32], pred: fn(&&u32) -> bool) -> usize {
+    v.iter().filter(pred).count()
+}
+
+pub struct Rule {
+    pub check: fn(u32) -> bool,
+}
+
+pub fn run_rule(rule: &Rule, x: u32) -> bool {
+    (rule.check)(x)
+}
+
+fn probe_with(probe: fn(u32) -> bool, x: u32) -> bool {
+    probe(x)
+}
+
+pub fn check<T: Probe>(x: u32) -> bool {
+    probe_with(T::probe, x)
+}
+",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        fs::write(root.join(dir).join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join(dir).join("src/lib.rs"), lib).unwrap();
+    }
+    let ws = root.join("ws");
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n").unwrap();
+    // (function, complete, allocation-free) in both modes.
+    let expected = [
+        ("apply_even", true, true),
+        ("apply_twice_even", true, true),
+        ("count_even", true, true),
+        ("rule_even", true, true),
+        ("check_even", true, true),
+        ("apply_alloc", true, false),
+        ("apply_param", false, false),
+    ];
+    for mode in ["cached", "deep"] {
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", mode, "--workspace", "--format", "json"])
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .output()
+            .expect("run cargo-heapguard check");
+        assert!(
+            out.status.success(),
+            "`check --mode {mode}` runs:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        for (key, complete, free) in expected {
+            let f = report["crates"][0]["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["key"] == key)
+                .unwrap_or_else(|| panic!("{mode}: no `{key}` in {report}"));
+            assert!(
+                f["effects"]["incomplete"] == !complete && f["allocation_free"] == free,
+                "{mode}: `{key}` is complete: {complete}, allocation-free: {free}: {f}"
+            );
+        }
+    }
+}

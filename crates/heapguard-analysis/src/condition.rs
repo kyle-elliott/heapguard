@@ -26,6 +26,10 @@ pub enum ConditionKind {
     TraitMethod(ItemId),
     /// The destructors of a type: `drop(T)`.
     Drop,
+    /// The calls through the function pointers that argument `i` of the function holds, in
+    /// itself or in the memory that it reaches (`f(x)`, `(rule.check)(x)`): each call settles
+    /// it with the functions of the value that it passes.
+    Argument(u32),
 }
 
 /// A condition of a crate analysis.

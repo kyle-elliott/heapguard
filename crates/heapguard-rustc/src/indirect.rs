@@ -18,8 +18,12 @@ mod statics;
 
 pub(crate) use index::CrateIndirectIndex;
 pub(crate) use local::LocalIndirectFacts;
-pub(crate) use spec::{SpecCall, build_call_spec_context, format_spec_suffix};
+pub(crate) use spec::{
+    SpecCall, argument_fns, argument_placeholder, build_call_spec_context, format_spec_suffix,
+    holds_open_fn_ptr, placeholder_argument,
+};
 
+pub(crate) use reify::is_type_parameter_method;
 use reify::{reified_fns, resolve_fn_def_instance};
 use statics::{OperandStatics, Refers, StaticRefs, operand_statics};
 

@@ -146,7 +146,8 @@ checking it.
 - The features of the run: test-only features in the dependency graph bring test-support code in.
 - The mode: `fast` sees only the MIR that the dependencies export, `cached` their summaries (an
   instance of a generic function instantiates the conditions of its summary; a condition it cannot
-  rebuild stays unknown), `deep` all of their MIR.
+  rebuild stays unknown; a call settles the calls through the function pointers of its arguments
+  with the functions that it passes), `deep` all of their MIR.
 - The version of heapguard: `cargo heapguard --version` names the commit. A `diff` of reports of
   two versions mixes changes of the analysis into changes of the code; produce both with one
   version.
