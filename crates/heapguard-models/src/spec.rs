@@ -8,6 +8,7 @@
 mod core_rules;
 mod effects;
 mod pure;
+mod pure_foreign;
 mod stdlib;
 mod terminals;
 
@@ -311,7 +312,7 @@ pub fn model_specs() -> impl Iterator<Item = &'static ModelSpec> {
         core_rules::PANIC_SPECS,
         core_rules::CONSTANT_SPECS,
         effects::EXTENDED_SPECS,
-        pure::FOREIGN_SPECS,
+        pure_foreign::FOREIGN_SPECS,
     ]
     .into_iter()
     .flatten()
