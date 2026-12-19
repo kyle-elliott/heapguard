@@ -1,5 +1,5 @@
 warning: Heap allocation · 1 byte
-  --> $DIR/models_now_matched.rs:39:25
+  --> $DIR/models_now_matched.rs:40:25
    |
 LL |         f.write_str(if *Box::new(1u8) == 1 { "1" } else { "0" })
    |                         ^^^^^^^^^^^^^
@@ -13,7 +13,7 @@ LL |         f.write_str(if *Box::new(1u8) == 1 { "1" } else { "0" })
    = note: `#[warn(heap_allocation)]` on by default
 
 warning: Transitive allocation · 2 call edges
-  --> $DIR/models_now_matched.rs:45:13
+  --> $DIR/models_now_matched.rs:46:13
    |
 LL |     let _ = writeln!(lock, "{}", BoxedDisplay);
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

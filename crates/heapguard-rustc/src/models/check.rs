@@ -93,11 +93,11 @@ pub(crate) fn check_specs(tcx: TyCtxt<'_>) -> SelfCheck {
     let mut problems = Vec::new();
     let mut checked = 0;
     let mut described: FxHashMap<(u8, DefId), &'static ModelSpec> = FxHashMap::default();
-    for &spec in index.specs() {
+    for (at, &spec) in index.specs().iter().enumerate() {
         if !resolution.is_checked(spec.target) {
             continue;
         }
-        let items = match resolution.items(spec) {
+        let items = match resolution.items(at, spec) {
             Ok(items) => items,
             Err(_) if spec.optional => continue,
             Err(why) => {
@@ -108,6 +108,16 @@ pub(crate) fn check_specs(tcx: TyCtxt<'_>) -> SelfCheck {
         };
         checked += 1;
         for item in items {
+            // A path also names the module of its name (`std::thread::current`).
+            if matches!(tcx.def_kind(item), DefKind::Fn | DefKind::AssocFn)
+                && !index.describes(at, item)
+            {
+                problems.push(format!(
+                    "the spec of {:?} names `{}`, which the index does not match to it",
+                    spec.target,
+                    tcx.def_path_str(item)
+                ));
+            }
             if let Some(other) = described.insert((kind(spec.model), item), spec)
                 && !std::ptr::eq(other, spec)
             {
@@ -217,9 +227,10 @@ impl Checker<'_, '_> {
         !self.resolver.crates_named(first).is_empty()
     }
 
-    /// The items that `spec` describes and that the duplicate and guard checks read (the exact
-    /// items; none for a scoped spec), or why it resolves to nothing.
-    fn items(&self, spec: &ModelSpec) -> Result<SmallVec<[DefId; 2]>, String> {
+    /// The items that `spec`, at `at` of [`ModelIndex::specs`], describes and that the
+    /// duplicate, guard and index checks read (the exact items; none for a scoped spec, whose
+    /// scope must hold a function that the index matches to it), or why it resolves to nothing.
+    fn items(&self, at: usize, spec: &ModelSpec) -> Result<SmallVec<[DefId; 2]>, String> {
         if let Model::Pure(PureCondition::FirstArgAdt(path)) = spec.model {
             self.resolve(path)?;
         }
@@ -245,8 +256,7 @@ impl Checker<'_, '_> {
             } => {
                 let scopes = self.scope(path)?;
                 // A module that only re-exports (`core::simd`) defines no function.
-                self.named_functions(&scopes, NamePattern::Prefix(""))
-                    .map_err(|_| format!("names `{path}`, which defines no function"))?;
+                self.named_functions(at, &scopes, NamePattern::Prefix(""))?;
                 for item in except {
                     self.resolve(item)?;
                 }
@@ -259,11 +269,12 @@ impl Checker<'_, '_> {
             } => {
                 self.pattern(self_ty)?;
                 self.trait_impls(trait_impls)?;
+                self.type_methods(at, self_ty)?;
                 Ok(SmallVec::new())
             }
             ModelTarget::Named { scope, name } => {
                 let scopes = self.scope(scope)?;
-                self.named_functions(&scopes, name)?;
+                self.named_functions(at, &scopes, name)?;
                 Ok(SmallVec::new())
             }
             ModelTarget::Foreign { krate, name } => {
@@ -436,14 +447,21 @@ impl Checker<'_, '_> {
         Ok(items)
     }
 
-    /// Checks that a function below one of `scopes` has a name of `name`.
-    fn named_functions(&self, scopes: &[DefId], name: NamePattern) -> Result<(), String> {
+    /// Checks that a function below one of `scopes` has a name of `name` and that the index
+    /// matches one of them to the spec at `at` of [`ModelIndex::specs`].
+    fn named_functions(
+        &self,
+        at: usize,
+        scopes: &[DefId],
+        name: NamePattern,
+    ) -> Result<(), String> {
         let tcx = self.tcx;
         let crates: FxHashSet<CrateNum> = scopes.iter().map(|scope| scope.krate).collect();
         let mut found = false;
+        let mut matched = false;
         for krate in crates {
             self.definitions.each(krate, |def_id, _, def_name| {
-                if found
+                if matched
                     || !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn)
                     || !def_name.is_some_and(|def_name| name_fits(name, def_name.as_str()))
                 {
@@ -453,16 +471,38 @@ impl Checker<'_, '_> {
                 while let Some(parent) = tcx.opt_parent(current) {
                     if scopes.contains(&parent) {
                         found = true;
+                        matched = self.index.describes(at, def_id);
                         return;
                     }
                     current = parent;
                 }
             });
         }
-        if found {
+        match (found, matched) {
+            (_, true) => Ok(()),
+            (true, false) => Err("covers functions that the index does not match to it".to_owned()),
+            (false, false) => Err(format!("covers no function of {name:?}")),
+        }
+    }
+
+    /// Checks that the index matches an inherent method of the type of `self_ty`, when it has
+    /// one, to the spec at `at` of [`ModelIndex::specs`].
+    fn type_methods(&self, at: usize, self_ty: TyPattern) -> Result<(), String> {
+        let TyPattern::Adt(path) = self_ty else {
+            return Ok(());
+        };
+        let tcx = self.tcx;
+        let mut methods = self
+            .resolve(path)?
+            .into_iter()
+            .flat_map(|adt| tcx.inherent_impls(adt).iter().copied())
+            .flat_map(|impl_id| tcx.associated_item_def_ids(impl_id).iter().copied())
+            .filter(|&item| tcx.def_kind(item) == DefKind::AssocFn)
+            .peekable();
+        if methods.peek().is_none() || methods.any(|method| self.index.describes(at, method)) {
             Ok(())
         } else {
-            Err(format!("names no function of {name:?}"))
+            Err("covers methods that the index does not match to it".to_owned())
         }
     }
 }
