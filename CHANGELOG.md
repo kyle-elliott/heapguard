@@ -104,6 +104,13 @@ Changes:
   `drop(T)`, as for the drop of a `Vec<T>` and the calls that drop elements of a collection: the
   `drop_in_place::<[T]>` of an inlined `Vec::clear` was `drop([T])` in `--mode deep` and
   `drop(T)` in `--mode cached`, so `diff` and the gates spelled one condition two ways.
+- `--mode deep` and `--mode fast` build the dependencies whose MIR they read without MIR inlining
+  (`-Zinline-mir=no`), as the driver analyzes the workspace crates and `--mode cached` every
+  crate: a dependency built with `opt-level` 2 or more no longer inlines calls that the models
+  describe, so `LazyLock::force` in such a dependency runs the initializer of its `static` in
+  `--mode deep` as in `--mode cached` (with `opt-level = 3` for its dependencies, 74 functions of
+  `tokio` become complete, through the model of `File::read` that `mio` calls). The first `deep`
+  or `fast` run after the upgrade rebuilds the dependencies.
 
 ## 0.2.1 (2026-12-19)
 

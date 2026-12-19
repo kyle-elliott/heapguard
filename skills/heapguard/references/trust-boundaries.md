@@ -98,9 +98,8 @@ checking it.
 
 ## What changes the answer
 
-- The profile: `--profile release` drops `cfg(debug_assertions)` code, and the inlining of the
-  profile (also `opt-level` of dependencies in `[profile.*.package."*"]`) changes which calls the
-  MIR holds.
+- The profile: `--profile release` drops `cfg(debug_assertions)` code. Its `opt-level` changes no
+  call of the MIR outside the standard library: every mode reads that MIR without MIR inlining.
 - The features of the run: test-only features in the dependency graph bring test-support code in.
 - The mode: `fast` sees only the MIR that the dependencies export, `cached` their summaries (an
   instance of a generic function instantiates the conditions of its summary; a condition it cannot
@@ -119,7 +118,7 @@ count) that no finding reports, or a finding that the source cannot produce (an 
 `Vec::with_capacity(0)`).
 
 1. Write the smallest crate that shows it, in a scratch directory outside the repository, with the
-   `[profile]` settings and features of the repository (inlining changes results). Give the run its
+   `[profile]` settings and features of the repository (both change results). Give the run its
    own `--target-dir` so it never touches the repository's reports.
 2. Record the command, the output (`inspect --json` for the function), the expected result, and
    `cargo heapguard --version`.

@@ -331,3 +331,81 @@ impl std::fmt::Display for Dyn {
         "the dependency is summarized again under the limit: {count_array}"
     );
 }
+
+
+/// A dependency that builds with `opt-level = 3` would inline `LazyLock::force` into its own
+/// functions, which would hide the call that the model of the lazy initializer describes: `fast`
+/// and `deep` build the dependencies whose MIR they read without MIR inlining, as the driver
+/// analyzes the crates that it compiles, so `--mode deep` sees the initializer that
+/// `--mode cached` sees, and both find the allocation of `x86_conventions`.
+#[test]
+fn cli_deep_mode_reads_an_optimized_dependency_as_cached_mode_does() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    for (dir, manifest, lib) in [
+        (
+            "ws/a",
+            package("a") + "[dependencies]\nconv = { path = \"../../conv\" }\n",
+            "pub fn count(x86: bool) -> usize { conv::count(x86) }\n",
+        ),
+        (
+            "conv",
+            package("conv"),
+            r"use std::sync::LazyLock;
+
+fn x86_conventions() -> Vec<u16> {
+    vec![1, 2]
+}
+
+fn conventions(x86: bool) -> &'static [u16] {
+    static X86: LazyLock<Vec<u16>> = LazyLock::new(x86_conventions);
+    static X64: LazyLock<Vec<u16>> = LazyLock::new(Vec::new);
+    if x86 { &X86 } else { &X64 }
+}
+
+pub fn count(x86: bool) -> usize {
+    conventions(x86).len()
+}
+",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        fs::write(root.join(dir).join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join(dir).join("src/lib.rs"), lib).unwrap();
+    }
+    let ws = root.join("ws");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\"]\n\n[profile.dev.package.conv]\nopt-level = 3\n",
+    )
+    .unwrap();
+    for mode in ["cached", "deep"] {
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", mode, "--workspace", "--format", "json"])
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .output()
+            .expect("run cargo-heapguard check");
+        assert!(
+            out.status.success(),
+            "`check --mode {mode}` runs:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let count = report["crates"][0]["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == "count")
+            .unwrap_or_else(|| panic!("{mode}: no `count` in {report}"));
+        let witness = count["primary_witness"].as_array().unwrap();
+        assert!(
+            count["effects"]["incomplete"] == false
+                && witness.iter().any(|frame| frame == "conv::x86_conventions"),
+            "{mode}: `count` runs the initializer of `X86`: {count}"
+        );
+    }
+}

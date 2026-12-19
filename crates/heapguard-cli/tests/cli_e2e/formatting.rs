@@ -79,9 +79,9 @@ impl Display for Outer {
     );
 }
 
-/// A dependency that builds with `opt-level = 3` inlines `Formatter::write_fmt` into its
-/// `Display`, which then writes to the writer of the formatter itself: like the methods of the
-/// formatter, that write is paid for by the owner of the writer. A panic message that formats
+/// The `Display` of a dependency that builds with `opt-level = 3` writes to the writer of the
+/// formatter: like the methods of the formatter, that write is paid for by the owner of the
+/// writer, also in the MIR that `deep` builds for the dependency. A panic message that formats
 /// such a value passes the gate; `to_string` of it fails, for the `String` that it grows.
 #[test]
 fn cli_inlined_formatter_writes_of_an_optimized_dependency() {
