@@ -54,6 +54,7 @@ pub(crate) fn condition_expr<'tcx>(
     Ok(ConditionExpr {
         kind,
         args: builder.args(args)?,
+        values: Vec::new(),
     })
 }
 

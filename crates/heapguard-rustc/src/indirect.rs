@@ -9,18 +9,21 @@
 //! crate uses only through the operations of [`StaticCellOp`]: it holds the functions of its
 //! initializer and of the writes that the crate index records.
 
+mod calls;
 mod index;
 mod local;
 mod reify;
 mod seed;
 mod spec;
 mod statics;
+mod symbolic;
 
 pub(crate) use index::CrateIndirectIndex;
 pub(crate) use local::LocalIndirectFacts;
-pub(crate) use spec::{
-    SpecCall, argument_fns, argument_placeholder, build_call_spec_context, format_spec_suffix,
-    holds_open_fn_ptr, placeholder_argument,
+pub(crate) use spec::{SpecCall, argument_fns, build_call_spec_context, format_spec_suffix};
+pub(crate) use symbolic::{
+    SymbolicValue, argument_placeholders, has_symbolic_values, keeps_condition_argument,
+    symbolic_value,
 };
 
 pub(crate) use reify::is_type_parameter_method;

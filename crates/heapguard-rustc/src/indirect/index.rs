@@ -2,6 +2,7 @@
 //! struct fields hold, and the memos of the walk: the functions that calls return and the
 //! types that may hold a function pointer.
 
+use super::symbolic::SymbolicReturns;
 use super::{
     FnPtrLattice, LocalIndirectFacts, OperandStatics, ParamSpec, Refers, SpecContext, StaticCellOp,
     StaticRefs, UnsizeLattice, const_static_def_id, extract_const_provenance_facts,
@@ -59,6 +60,8 @@ pub(crate) struct CrateIndirectIndex<'tcx> {
     /// Whether each callee writes no other function behind each of its arguments
     /// ([`spec::keeps_parametric_argument`]).
     kept_args: RefCell<FxHashMap<(TypingEnv<'tcx>, Instance<'tcx>, usize), bool>>,
+    /// The calls of conditions whose return values the walk under argument placeholders keeps.
+    pub(crate) symbolic_returns: SymbolicReturns,
 }
 
 /// The state of [`CrateIndirectIndex::build`] or an on-demand upstream crate scan.
@@ -90,6 +93,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
             returns: RefCell::default(),
             fn_holding: RefCell::default(),
             kept_args: RefCell::default(),
+            symbolic_returns: SymbolicReturns::default(),
         }
     }
 
@@ -115,6 +119,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
             returns: RefCell::default(),
             fn_holding: RefCell::default(),
             kept_args: RefCell::default(),
+            symbolic_returns: SymbolicReturns::default(),
         }
     }
 
@@ -148,7 +153,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
 
     /// Whether `callee` writes no other function behind its argument `arg`
     /// ([`spec::keeps_parametric_argument`]).
-    pub(super) fn keeps_parametric_argument(
+    pub(crate) fn keeps_parametric_argument(
         &self,
         tcx: TyCtxt<'tcx>,
         typing_env: TypingEnv<'tcx>,

@@ -617,10 +617,13 @@ impl Task {
 /// conditions of its summary, which each call settles with the functions that it passes: `apply`
 /// calls its argument, `apply_twice` passes its own on, `count_matching` filters with it (the call
 /// shape of kyle-elliott/heapguard#91), `run_rule` calls the field of its argument, and `check`
-/// passes the method of its type parameter to a private function that calls it. `--mode cached`
-/// reads the functions of `a` as `--mode deep`, which walks the dependency: complete and
-/// allocation-free with `is_even`, allocating with `alloc_pred`, and unknown for an argument
-/// whose functions `a` does not know.
+/// passes the method of its type parameter to a private function that calls it. A value of a type
+/// parameter carries them too: `append_all` (the shape of `quote`'s) iterates a `Filter` of a
+/// function pointer through `IntoIterator::into_iter` and `Iterator::next`, and `run_runner` runs
+/// a function pointer that implements its trait. `--mode cached` reads the functions of `a` as
+/// `--mode deep`, which walks the dependency: complete and allocation-free with `is_even`,
+/// allocating with `alloc_pred`, and unknown for an argument whose functions `a` does not know,
+/// or that a condition may change before another reads them (`step_then_run`).
 #[test]
 fn cli_cached_mode_settles_the_function_pointer_arguments_of_a_dependency() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -679,6 +682,57 @@ pub fn apply_alloc() -> bool {
 pub fn apply_param(f: fn(u32) -> bool) -> bool {
     args::apply(f, 3)
 }
+
+fn alloc_ref(x: &&u32) -> bool {
+    vec![**x].len() == 1
+}
+
+pub fn emit_even(v: &[u32], out: &mut usize) {
+    let pred: fn(&&u32) -> bool = is_even_ref;
+    args::append_all(out, v.iter().filter(pred));
+}
+
+pub fn emit_alloc(v: &[u32], out: &mut usize) {
+    let pred: fn(&&u32) -> bool = alloc_ref;
+    args::append_all(out, v.iter().filter(pred));
+}
+
+pub fn run_runner_even() -> bool {
+    let f: fn(u32) -> bool = is_even;
+    args::run_runner(f, 3)
+}
+
+fn no_alloc() -> usize {
+    0
+}
+
+fn alloc_fn() -> usize {
+    vec![1u8].len()
+}
+
+pub struct Swapper {
+    f: fn() -> usize,
+}
+
+impl Swapper {
+    pub fn set(&mut self, f: fn() -> usize) {
+        self.f = f;
+    }
+}
+
+impl args::Step for Swapper {
+    fn step(&mut self) {
+        self.f = alloc_fn;
+    }
+
+    fn run(&self) -> usize {
+        (self.f)()
+    }
+}
+
+pub fn step_swapper() -> usize {
+    args::step_then_run(Swapper { f: no_alloc })
+}
 ",
         ),
         (
@@ -715,6 +769,37 @@ fn probe_with(probe: fn(u32) -> bool, x: u32) -> bool {
 pub fn check<T: Probe>(x: u32) -> bool {
     probe_with(T::probe, x)
 }
+
+pub trait Emit { fn emit(&self, out: &mut usize); }
+impl Emit for u32 { fn emit(&self, out: &mut usize) { *out += *self as usize; } }
+impl<T: Emit + ?Sized> Emit for &T { fn emit(&self, out: &mut usize) { (**self).emit(out); } }
+
+pub fn append_all<I>(out: &mut usize, iter: I)
+where
+    I: IntoIterator,
+    I::Item: Emit,
+{
+    for x in iter {
+        x.emit(out);
+    }
+}
+
+pub trait Runner { fn run_with(self, x: u32) -> bool; }
+impl Runner for fn(u32) -> bool { fn run_with(self, x: u32) -> bool { self(x) } }
+
+pub fn run_runner<R: Runner>(r: R, x: u32) -> bool {
+    r.run_with(x)
+}
+
+pub trait Step {
+    fn step(&mut self);
+    fn run(&self) -> usize;
+}
+
+pub fn step_then_run<S: Step>(mut s: S) -> usize {
+    s.step();
+    s.run()
+}
 ",
         ),
     ] {
@@ -733,6 +818,10 @@ pub fn check<T: Probe>(x: u32) -> bool {
         ("check_even", true, true),
         ("apply_alloc", true, false),
         ("apply_param", false, false),
+        ("emit_even", true, true),
+        ("emit_alloc", true, false),
+        ("run_runner_even", true, true),
+        ("step_swapper", false, false),
     ];
     for mode in ["cached", "deep"] {
         let out = Command::new(cli_bin())

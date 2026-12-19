@@ -4,7 +4,7 @@
 //! into it, so a crate reads only the summaries of the crates that it calls.
 
 use crate::rustc_util::is_sysroot_crate;
-use heapguard_analysis::{ConditionKind, InstanceId};
+use heapguard_analysis::InstanceId;
 use heapguard_report::{CachedFunctionSummary, ContractViolation, CrateSummaryCache, RuleMatches};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::CrateNum;
@@ -165,9 +165,10 @@ impl<'tcx> CrateSummaries<'tcx> {
     }
 
     /// The nodes of the crate with the stable crate id `crate_id` whose summaries have conditions
-    /// on the function pointers of their arguments ([`ConditionKind::Argument`]), which each call
-    /// settles with the functions that it passes; none when it has none, so a call into the crate
-    /// looks no further.
+    /// that read the function pointers of their arguments (a
+    /// [`ConditionKind::Argument`](heapguard_analysis::ConditionKind::Argument), or a
+    /// condition that gets the value of an argument), which each call settles with the functions
+    /// that it passes; none when it has none, so a call into the crate looks no further.
     pub(crate) fn argument_nodes(&self, crate_id: u64) -> Option<&FxHashSet<InstanceId>> {
         let slot = self.crates.get(&crate_id)?;
         let nodes = slot.argument_nodes.get_or_init(|| {
@@ -179,7 +180,7 @@ impl<'tcx> CrateSummaries<'tcx> {
                     .conditions
                     .get(site.condition as usize)
                     .and_then(|condition| condition.expr.as_ref())
-                    .is_some_and(|expr| matches!(expr.kind, ConditionKind::Argument(_)))
+                    .is_some_and(|expr| expr.argument_indices().next().is_some())
             };
             cache
                 .summaries

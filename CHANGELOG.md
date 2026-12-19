@@ -177,6 +177,18 @@
   more than 32 token types, so 250 of its functions were `unresolved function pointer` in
   `--mode deep` (258 to 8) and as many in `--mode cached`, for 0.2% more instructions on 24
   crates. Another value summarizes the dependencies again.
+- `--mode cached` settles the function pointers that a value of a type parameter carries into a
+  dependency's function: the conditions of its summary record the arguments that they get and
+  the values that other conditions return, so `quote`'s `append_all(iter)` settles the `next` of
+  the iterator that `IntoIterator::into_iter` makes of a `Filter` of a function pointer with that
+  pointer, and a function pointer passed as a type parameter that implements a trait
+  (`run(r: R)` with `R = fn(u32) -> bool`) resolves, as `--mode deep` does. A value that a
+  condition gets behind a borrow stays unknown when the instance that settles the condition may
+  write another function there. On 24 crates of the 500 most downloaded,
+  `unresolved function pointer` falls from 2,059 to 1,518 functions in `--mode cached`
+  (`serde_derive` 106 to 12, `syn` 308 to 8, `prost-derive` 55 to 0, `clap_derive` 28 to 0), each
+  of them now stopping where `--mode deep` stops, for 1.0% more instructions (4.8% in `rayon`);
+  `--mode deep` is unchanged.
 
 ## 0.3.0 (2026-12-19)
 

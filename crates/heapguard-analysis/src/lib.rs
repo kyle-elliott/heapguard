@@ -17,8 +17,8 @@ mod witness;
 
 #[doc(inline)]
 pub use condition::{
-    ArgExpr, Condition, ConditionExpr, ConditionId, ConditionKind, ConditionStore, ConstExpr,
-    FloatWidth, IntWidth, TyExpr, UintWidth,
+    ArgExpr, ArgValue, Condition, ConditionExpr, ConditionId, ConditionKind, ConditionStore,
+    ConstExpr, FloatWidth, IntWidth, TyExpr, UintWidth, ValueExpr,
 };
 #[doc(inline)]
 pub use contract::{
