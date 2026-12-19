@@ -11,7 +11,7 @@ LL |     vec![0u8; n].len()
                        └─ alloc::raw_vec::RawVecInner::with_capacity_in()
                             └─ allocator::allocate()
    = note: condition: capacity exhausted
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
 warning: Transitive allocation · 3 call edges
@@ -28,7 +28,7 @@ LL |         return slow(n);
                             └─ alloc::raw_vec::RawVecInner::with_capacity_in()
                                  └─ allocator::allocate()
    = note: condition: capacity exhausted
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Unknown · FFI boundary
   --> $DIR/allocation_witness_kind.rs:21:14
@@ -58,7 +58,7 @@ LL |     helper(n)
                                  └─ alloc::raw_vec::RawVecInner::with_capacity_in()
                                       └─ allocator::allocate()
    = note: condition: capacity exhausted
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Unknown · FFI boundary
   --> $DIR/allocation_witness_kind.rs:31:14
@@ -99,7 +99,7 @@ LL |         return slow(n);
                             └─ alloc::raw_vec::RawVecInner::with_capacity_in()
                                  └─ allocator::allocate()
    = note: condition: capacity exhausted
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
 
 warning: Heap allocation · 8 bytes
   --> $DIR/allocation_witness_kind.rs:43:6

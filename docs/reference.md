@@ -21,14 +21,20 @@ generic `async fn` (`name::<u32>`) holds the effects of the body of that instanc
 
 ### Cold effects
 
-A **cold** effect runs only on the way to a panic or an `Err` return: `return Err(format!(..))`
-(in an `async fn` too), the error a `?` returns, `Poll::Ready(Err(..))` of a `Future::poll`, the
-closures of `ok_or_else`/`map_err` (a local closure that only cold calls reach is cold as a whole,
-its own diagnostics included), the message of a `panic!`. A call that only a
-`core::hint::cold_path()` reaches is cold, and so are a call of a `#[cold]` function and the effects
-of its body, in crates outside the standard library. The standard library's `#[cold]` functions and
-hints are not: they mark the amortized growth of collections and the large-input branch of the
-sort, which a hot path pays.
+A **cold** effect runs only on the way to a panic, an abort or an `Err` return: `return
+Err(format!(..))` (in an `async fn` too), the error a `?` returns, `Poll::Ready(Err(..))` of a
+`Future::poll`, the closures of `ok_or_else`/`map_err` (a local closure that only cold calls reach
+is cold as a whole, its own diagnostics included), the message of a `panic!`, the handling of a
+failed allocation (`handle_alloc_error`, the `Err` of `try_reserve`). This holds in every crate,
+the standard library and the dependencies included.
+
+The workspace can mark more paths cold: a call that only a `core::hint::cold_path()` of a
+workspace crate reaches is cold, and so are a call of a `#[cold]` function of the workspace and the
+effects of its body. The `#[cold]` functions and `cold_path()` hints of the dependencies and of the
+standard library are not: they weigh branches for the optimizer, not failures, and mark paths that
+a hot path pays, such as the growth of a hash table (hashbrown's `#[cold]` `reserve_rehash`, behind
+`HashMap::insert`, `entry` and `extend`), the growth of a `Vec`, or the large-input branch of the
+sort. To leave out such a call, make it from a `#[cold]` function of your own.
 
 Cold diagnostics carry the note `cold path`, the JSON report marks them `"cold": true` and gives
 each function `hot_allocation_free`. `--ignore-cold` (`ignore_cold = true` in `heapguard.toml`)

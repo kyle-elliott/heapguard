@@ -81,11 +81,14 @@ checking it.
   define through the workspace's implementations only. A crate outside the workspace that
   implements such a trait is not seen. `--open-trait` keeps a trait open. Traits of dependencies
   stay open.
-- **Cold paths.** A cold effect runs only on the way to a panic or an `Err` return (`return
-  Err(..)`, `?`, `map_err`/`ok_or_else` closures, `Poll::Ready(Err(..))`, panic messages), or in
-  a `#[cold]` function outside the standard library. `--ignore-cold` drops cold effects from the
-  report, `--deny-alloc` and the assertions. Check the `cold` flag of a finding you rely on: a
-  path that is cold for heapguard may run on every call in your program.
+- **Cold paths.** A cold effect runs only on the way to a panic, an abort or an `Err` return
+  (`return Err(..)`, `?`, `map_err`/`ok_or_else` closures, `Poll::Ready(Err(..))`, panic
+  messages, a failed allocation), or in a `#[cold]` function or behind a `core::hint::cold_path()`
+  of the workspace. The `#[cold]` functions and hints of dependencies and of the standard library
+  do not count: the growth of a `HashMap` behind hashbrown's `#[cold]` `reserve_rehash` is hot.
+  `--ignore-cold` drops cold effects from the report, `--deny-alloc` and the assertions. Check the
+  `cold` flag of a finding you rely on: a `#[cold]` function of the workspace is cold for
+  heapguard even when it runs on every call in your program.
 - **What the analysis leaves out by default.** `#[derive]` implementations (`--include-derives`)
   and panic/unwind cleanup (`--include-unwind`).
 - **The foreign functions that use no heap** (above) are a list, not analyzed: the C library

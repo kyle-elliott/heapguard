@@ -50,7 +50,7 @@ LL |         let err = Err(format!("bad: {b}"));
                        └─ String::push_str()
                             └─ allocator::allocate()
    = note: condition: input-dependent
-   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function
+   = note: cold path: runs only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace
    = note: `#[warn(heap_conditional_allocation)]` on by default
 
 warning: Heap allocation · 8 bytes

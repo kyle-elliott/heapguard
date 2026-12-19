@@ -22,6 +22,7 @@ use heapguard_models::{
 use heapguard_report::{CachedCondition, CachedFunctionSummary};
 use rustc_abi::ExternAbi;
 use rustc_hir::def::DefKind;
+use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
 use rustc_middle::ty::{Instance, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::Symbol;
@@ -253,11 +254,8 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let def_id = callee.instance.def_id();
         let span = to_source_span(self.tcx, self.tcx.def_span(def_id));
         let is_generic = callee.is_generic();
-        // Calls into a `#[cold]` function are cold. Not those of the standard library: its cold
-        // functions are the amortized growth of collections (`finish_grow`), which a hot path
-        // pays; its panics are cold anyway, as diverging calls.
-        let is_cold =
-            callee.sysroot.is_none() && callee.attrs.flags.contains(CodegenFnAttrFlags::COLD);
+        let is_cold = callee.attrs.flags.contains(CodegenFnAttrFlags::COLD)
+            && self.honors_cold_hints(def_id.krate);
         let item = item_id(self.tcx, def_id);
         let node_id = self
             .graph
@@ -269,6 +267,19 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         node.local_extended = callee.extended;
         node.is_cold = is_cold;
         node_id
+    }
+
+    /// Whether the `#[cold]` functions and the `core::hint::cold_path()` branches of the crate
+    /// `krate` are cold: those of a crate of the workspace, where the user marks the paths that a
+    /// hot-path gate leaves out. Those of the dependencies and of the standard library only weigh
+    /// branches for the optimizer, hashbrown's `#[cold]` growth of every hash table among them, so
+    /// their calls are cold only on the way to a panic or an `Err` return ([`crate::cold`]).
+    pub(super) fn honors_cold_hints(&self, krate: CrateNum) -> bool {
+        if krate == LOCAL_CRATE {
+            self.local_in_workspace
+        } else {
+            self.summaries.is_workspace_crate(krate)
+        }
     }
 
     /// Gives the node `node_id` the effects of `rule`. The conditions of a summary of another

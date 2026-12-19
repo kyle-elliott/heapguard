@@ -55,7 +55,7 @@
 | `condition` | `condition: capacity exhausted (16/16)`, `condition: iterator-dependent`, `condition: input-dependent`, `condition: unresolved dynamic dispatch`, `condition: generic target of an indirect call`, ... or `null` |
 | `size` | `allocation size: 8 bytes` when known |
 | `call_edges` | Calls between the expression and the allocation |
-| `cold` | Allocates or reallocates (an unknown: reaches its unknown effect; a deallocation: runs) only on the way to a panic or an `Err` return, or in a `#[cold]` function. Every allocation and unknown diagnostic of a `hot_allocation_free` function is cold. A call that allocates only on cold paths and reaches an unknown on a hot one is a cold allocation, and a `heap_unknown_effect` under `--ignore-cold` |
+| `cold` | Allocates or reallocates (an unknown: reaches its unknown effect; a deallocation: runs) only on the way to a panic or an `Err` return, or in a `#[cold]` function of the workspace. Every allocation and unknown diagnostic of a `hot_allocation_free` function is cold. A call that allocates only on cold paths and reaches an unknown on a hot one is a cold allocation, and a `heap_unknown_effect` under `--ignore-cold` |
 | `witness`, `witness_locations` | Frames and locations from the function to the allocation (an allocation diagnostic) or to the unknown call (`heap_unknown_effect`): a frame for each call, a recursive one too (`index` at the recursive call, then `index` at the clone), and no call twice |
 
 ## `hotspots --format json`

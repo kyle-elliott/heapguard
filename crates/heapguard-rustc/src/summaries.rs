@@ -138,6 +138,14 @@ impl<'tcx> CrateSummaries<'tcx> {
         self.get(crate_id, id)
     }
 
+    /// True if `krate` is a crate of the workspace: its summaries are those of a workspace member
+    /// or of an explicit file.
+    pub(crate) fn is_workspace_crate(&self, krate: CrateNum) -> bool {
+        self.crates
+            .get(&self.tcx.stable_crate_id(krate).as_u64())
+            .is_some_and(|slot| slot.in_workspace)
+    }
+
     /// The summaries of the crate with the stable crate id `crate_id`, read now if they were not.
     pub(crate) fn of_crate(&self, crate_id: u64) -> Option<&CrateSummaryCache> {
         let slot = self.crates.get(&crate_id)?;

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `--ignore-cold` no longer trusts the `#[cold]` functions and `core::hint::cold_path()` hints of
+  the dependencies and of the standard library: they weigh branches for the optimizer, they mark
+  no failure. Growing a `HashMap` or `HashSet` on `insert`, `entry` or `extend` (hashbrown's
+  `#[cold]` `reserve_rehash`) is a hot allocation, as growing a `Vec` is, and so are the growth of
+  a `SmallVec`, the lazy initializations and the lock slow paths that dependencies mark `#[cold]`:
+  an `--ignore-cold` gate on them fails. Panics, aborts and `Err` returns stay cold in every crate,
+  and the `#[cold]` functions and `cold_path()` hints of the workspace still mark cold paths; the
+  note of a cold diagnostic says so (`or in a #[cold] function of the workspace`) (#99).
+
 ## 0.3.0 (2026-12-19)
 
 Generic functions have conditional verdicts: the calls through their type parameters are
