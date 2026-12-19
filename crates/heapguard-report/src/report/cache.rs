@@ -22,10 +22,10 @@ use std::path::{Path, PathBuf};
 pub const MAX_WORKSPACE_CHA_TARGETS: usize = 256;
 
 /// The most frames of the path of a summary to one of its conditions that the summary keeps
-/// ([`CachedConditionSite::witness_frames`]): the function with the location of its call, and
-/// its callee with the location of its own call. The frames of these paths are the bulk of the
-/// conditions in a summary file: measured on a workspace of 411 crates, 2 frames grow its
-/// summaries by 14% and every frame by 21%.
+/// ([`CachedConditionPath`]): the function with the location of its call, and its callee with
+/// the location of its own call. The frames of these paths are the bulk of the conditions in a
+/// summary file: measured on a workspace of 411 crates, 2 frames grow its summaries by 14% and
+/// every frame by 21%.
 pub const MAX_CACHED_CONDITION_FRAMES: usize = 2;
 
 /// Serializable cross-crate summary cache used by `--mode cached` and `--closed-world`.
@@ -277,6 +277,10 @@ pub struct CachedFunctionSummary {
     /// unknown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<CachedConditionSite>,
+    /// The paths of the summary to its conditions, each once: the conditions of a function share
+    /// a few calls ([`CachedConditionSite::path`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub condition_paths: Vec<CachedConditionPath>,
 }
 
 /// A condition that the summaries of a crate refer to ([`CrateSummaryCache::conditions`]).
@@ -291,32 +295,49 @@ pub struct CachedCondition {
     pub text: String,
 }
 
-/// The path of a summary to one of its conditions ([`CachedFunctionSummary::conditions`]).
+/// A condition of a summary ([`CachedFunctionSummary::conditions`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedConditionSite {
     /// The index of the condition in [`CrateSummaryCache::conditions`] of the same file.
     pub condition: u32,
+    /// The index of the path of the summary to the condition in
+    /// [`CachedFunctionSummary::condition_paths`].
+    pub path: u32,
     /// The call edges between the function and the condition.
     pub call_edges: usize,
     /// Every path to the condition runs only on the way to a panic or an `Err` return, or in a
     /// `#[cold]` function.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub cold: bool,
     /// Every normal execution of the function reaches the condition.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub must: bool,
-    /// The first frames of the path, at most [`MAX_CACHED_CONDITION_FRAMES`]; the condition
-    /// follows them.
-    pub witness_frames: Vec<String>,
-    /// The source location (`file:line:col`) of each frame of `witness_frames`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub witness_locations: Vec<Option<String>>,
 }
 
-impl CachedConditionSite {
-    /// The path to splice below the frame of the function in a crate that calls it, its names in
-    /// `names` (see [`CachedFunctionSummary::witness_tail`]).
-    pub fn witness_tail(&self, names: &mut NameStore) -> (Option<SourceSpan>, Vec<WitnessFrame>) {
-        witness_tail(&self.witness_frames, &self.witness_locations, names)
-    }
+/// The first frames of the path of a summary to a condition, at most
+/// [`MAX_CACHED_CONDITION_FRAMES`] with the function; the condition follows them
+/// ([`CachedFunctionSummary::condition_paths`]). The function itself is the frame of the caller
+/// that splices the path, so only the location of its call is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CachedConditionPath {
+    /// The source location (`file:line:col`) where the function makes the call of the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// The frames after the function, when its call does not call the condition itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<String>,
+    /// The source location of each frame of `frames`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<Option<String>>,
+}
+
+/// Whether `value` is false: a flag that a JSON document leaves out then.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature of `skip_serializing_if`"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The conditions of the summaries of one crate as its cache holds them, each once.
@@ -426,33 +447,85 @@ impl CachedFunctionSummary {
             predicate,
             unknown,
             conditions: Vec::new(),
+            condition_paths: Vec::new(),
         };
         match conditions {
-            Some(table) => {
-                cached.conditions = sum
-                    .conditions
-                    .iter()
-                    .map(|site| {
-                        let mut frames = result.condition_witness(graph, node, site);
-                        // The last frame is the condition, which the table names.
-                        frames.pop();
-                        frames.truncate(MAX_CACHED_CONDITION_FRAMES);
-                        let (witness_frames, witness_locations) =
-                            super::frame_entries(&frames, names);
-                        CachedConditionSite {
-                            condition: table.index_of(graph, names, site.condition),
-                            call_edges: site.call_edges as usize,
-                            cold: site.cold,
-                            must: site.must,
-                            witness_frames,
-                            witness_locations,
-                        }
-                    })
-                    .collect();
-            }
+            Some(table) => cached.add_conditions(node, graph, result, sum, names, table),
             None => cached.fold_conditions(node, graph, result, sum, names),
         }
         cached
+    }
+
+    /// Adds the conditions of `sum`, the summary of `node`, each with its index in `table` and its
+    /// path, which the conditions that share it share.
+    fn add_conditions(
+        &mut self,
+        node: NodeId,
+        graph: &CallGraph,
+        result: &AnalysisResult,
+        sum: &FunctionSummary,
+        names: &NameRenderer<'_>,
+        table: &mut CachedConditions,
+    ) {
+        let mut paths: FxHashMap<CachedConditionPath, u32> = FxHashMap::default();
+        self.conditions = sum
+            .conditions
+            .iter()
+            .map(|site| {
+                let mut frames = result.condition_witness(graph, node, site);
+                // The last frame is the condition, which the table names.
+                frames.pop();
+                frames.truncate(MAX_CACHED_CONDITION_FRAMES);
+                let (frame_names, mut locations) = super::frame_entries(&frames, names);
+                let location = if locations.is_empty() {
+                    None
+                } else {
+                    locations.remove(0)
+                };
+                let path = CachedConditionPath {
+                    location,
+                    frames: frame_names.into_iter().skip(1).collect(),
+                    locations,
+                };
+                let next = u32::try_from(paths.len()).unwrap_or(u32::MAX);
+                let path = *paths.entry(path).or_insert(next);
+                CachedConditionSite {
+                    condition: table.index_of(graph, names, site.condition),
+                    path,
+                    call_edges: site.call_edges as usize,
+                    cold: site.cold,
+                    must: site.must,
+                }
+            })
+            .collect();
+        let mut condition_paths: Vec<_> = paths.into_iter().collect();
+        condition_paths.sort_unstable_by_key(|&(_, index)| index);
+        self.condition_paths = condition_paths.into_iter().map(|(path, _)| path).collect();
+    }
+
+    /// The path of the summary to its condition `site` to splice below the frame of the function
+    /// in a crate that calls it, its names in `names` (see [`Self::witness_tail`]): the location
+    /// of the call of the function, and the frames after it.
+    pub fn condition_witness_tail(
+        &self,
+        site: &CachedConditionSite,
+        names: &mut NameStore,
+    ) -> (Option<SourceSpan>, Vec<WitnessFrame>) {
+        let Some(path) = self.condition_paths.get(site.path as usize) else {
+            return (None, Vec::new());
+        };
+        let location = |location: Option<&String>| location.and_then(|l| parse_location(l));
+        let tail = path
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| WitnessFrame {
+                name: FrameName::Fn(names.intern_owned(name)),
+                span: location(path.locations.get(idx).and_then(Option::as_ref)),
+                note: None,
+            })
+            .collect();
+        (location(path.location.as_ref()), tail)
     }
 
     /// Makes the conditions of `sum`, the summary of `node`, an unknown of the summary: a caller
@@ -612,4 +685,5 @@ impl CrateSummaryCache {
     }
 }
 
-json::json_file_methods!(CrateSummaryCache, WorkspaceChaIndex);
+json::json_file_methods!(compact: CrateSummaryCache);
+json::json_file_methods!(WorkspaceChaIndex);

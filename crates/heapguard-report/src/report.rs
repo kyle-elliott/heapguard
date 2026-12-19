@@ -18,9 +18,10 @@ use std::path::Path;
 mod cache;
 
 pub use cache::{
-    CachedCondition, CachedConditionSite, CachedConditions, CachedFunctionSummary, CachedUnknown,
-    CrateSummaryCache, MAX_CACHED_CONDITION_FRAMES, MAX_WORKSPACE_CHA_TARGETS, TraitImplSummary,
-    UnresolvedTraitMethod, WorkspaceChaIndex, open_trait_matches,
+    CachedCondition, CachedConditionPath, CachedConditionSite, CachedConditions,
+    CachedFunctionSummary, CachedUnknown, CrateSummaryCache, MAX_CACHED_CONDITION_FRAMES,
+    MAX_WORKSPACE_CHA_TARGETS, TraitImplSummary, UnresolvedTraitMethod, WorkspaceChaIndex,
+    open_trait_matches,
 };
 
 /// Structured expression-level diagnostic entry.

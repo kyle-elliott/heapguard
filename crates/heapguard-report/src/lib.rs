@@ -33,12 +33,12 @@ pub use diff::{
 pub use json::JsonFileError;
 #[doc(inline)]
 pub use report::{
-    CachedCondition, CachedConditionSite, CachedConditions, CachedFunctionSummary, CachedUnknown,
-    CrateReport, CrateSummaryCache, ExprReportEntry, FunctionEffects, FunctionMatch,
-    FunctionReportEntry, MAX_CACHED_CONDITION_FRAMES, MAX_WORKSPACE_CHA_TARGETS, ReportCondition,
-    ReportKeys, ReportNodes, RuleFlag, RuleMatches, TraitImplSummary, UnknownWitness,
-    UnresolvedTraitMethod, WorkspaceChaIndex, WorkspaceReport, normalize_path_text,
-    open_trait_matches, spell_type_text,
+    CachedCondition, CachedConditionPath, CachedConditionSite, CachedConditions,
+    CachedFunctionSummary, CachedUnknown, CrateReport, CrateSummaryCache, ExprReportEntry,
+    FunctionEffects, FunctionMatch, FunctionReportEntry, MAX_CACHED_CONDITION_FRAMES,
+    MAX_WORKSPACE_CHA_TARGETS, ReportCondition, ReportKeys, ReportNodes, RuleFlag, RuleMatches,
+    TraitImplSummary, UnknownWitness, UnresolvedTraitMethod, WorkspaceChaIndex, WorkspaceReport,
+    normalize_path_text, open_trait_matches, spell_type_text,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;
@@ -427,6 +427,7 @@ decode_instruction()
                 call_edges: 0,
                 predicate: AbstractPredicate::Never,
                 conditions: Vec::new(),
+                condition_paths: Vec::new(),
                 unknown: None,
             },
         };
@@ -457,6 +458,7 @@ decode_instruction()
                     call_edges: 0,
                     predicate: AbstractPredicate::Unknown,
                     conditions: Vec::new(),
+                    condition_paths: Vec::new(),
                     unknown: None,
                 },
             }],

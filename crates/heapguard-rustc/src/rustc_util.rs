@@ -471,7 +471,7 @@ pub(crate) fn fold_cached_conditions(
     else {
         return;
     };
-    let condition = condition_unknown(graph, site, conditions, reason);
+    let condition = condition_unknown(graph, cached, site, conditions, reason);
     let node = graph.node_mut(node_id);
     if node.local_unknown.as_ref().is_none_or(|unknown| {
         (condition.cold, condition.call_edges) < (unknown.cold, unknown.call_edges)
@@ -486,16 +486,17 @@ pub(crate) fn fold_cached_conditions(
     }
 }
 
-/// The condition `site` of a summary, whose conditions are `conditions`, as an unknown for
-/// `reason` of the node of the summary: the path of the summary, then the call through the type
-/// parameters.
+/// The condition `site` of the summary `cached`, whose conditions are `conditions`, as an unknown
+/// for `reason` of the node of the summary: the path of the summary, then the call through the
+/// type parameters.
 fn condition_unknown(
     graph: &mut CallGraph,
+    cached: &CachedFunctionSummary,
     site: &CachedConditionSite,
     conditions: &[CachedCondition],
     reason: UnresolvedReason,
 ) -> LocalUnknownFact {
-    let (head_span, mut witness_tail) = site.witness_tail(&mut graph.names);
+    let (head_span, mut witness_tail) = cached.condition_witness_tail(site, &mut graph.names);
     if let Some(condition) = conditions.get(site.condition as usize) {
         let name = graph.names.intern_owned(&condition.text);
         witness_tail.push(WitnessFrame::named(FrameName::Unresolved(name, reason)));

@@ -497,6 +497,7 @@ pub(crate) fn collect_local_trait_impl_summaries<'tcx>(
                                 call_edges: 0,
                                 predicate: AbstractPredicate::UnresolvedDynamicDispatch,
                                 conditions: Vec::new(),
+                                condition_paths: Vec::new(),
                                 unknown: None,
                             },
                         });

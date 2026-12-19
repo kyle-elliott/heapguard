@@ -118,10 +118,11 @@ jq -r '.crates[] | .crate_name as $c | .functions[] | select(.conditions)
 # One function, by its key
 jq '.crates[].functions[] | select(.key == "scan::count_keywords")' "$R"
 
-# The functions that are not allocation-free outside cold paths (they may allocate, are unknown or
-# have conditions), with crate
+# The functions that may allocate outside cold paths, with crate
 jq -r '.crates[] | .crate_name as $c | .functions[]
-       | select(.hot_allocation_free | not) | "\($c)\t\(.key)"' "$R"
+       | select((.hot_effects // .effects).may | split(" | ")
+                | any(. == "ALLOCATE" or . == "REALLOCATE"))
+       | "\($c)\t\(.key)"' "$R"
 
 # Hot allocation diagnostics per file, most first
 jq '[.crates[].diagnostics[] | select((.cold | not) and

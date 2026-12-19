@@ -2,8 +2,19 @@
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};
+
+/// How [`save`] writes a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// Indented, for the documents that people read: reports, the configuration of a run.
+    Pretty,
+    /// Without whitespace, for the summary caches, which only the lint reads: indentation would
+    /// make up about a third of their bytes.
+    Compact,
+}
 
 /// A JSON file that could not be read or written.
 #[derive(Debug)]
@@ -72,9 +83,16 @@ impl std::error::Error for JsonFileError {
     }
 }
 
-/// Implements `load_json` and `save_json` for each JSON document type of the list.
+/// Implements `load_json` and `save_json` for each JSON document type of the list, which
+/// `save_json` writes indented, or without whitespace after `compact:`.
 macro_rules! json_file_methods {
+    (compact: $($doc:ty),+ $(,)?) => {$(
+        $crate::json::json_file_methods!(@impl $doc, Compact);
+    )+};
     ($($doc:ty),+ $(,)?) => {$(
+        $crate::json::json_file_methods!(@impl $doc, Pretty);
+    )+};
+    (@impl $doc:ty, $layout:ident) => {
         impl $doc {
             /// Reads the JSON file of `path`.
             ///
@@ -91,10 +109,10 @@ macro_rules! json_file_methods {
             ///
             /// When the directory or the file cannot be written.
             pub fn save_json(&self, path: &std::path::Path) -> Result<(), $crate::JsonFileError> {
-                $crate::json::save(self, path)
+                $crate::json::save(self, path, $crate::json::Layout::$layout)
             }
         }
-    )+};
+    };
 }
 pub(crate) use json_file_methods;
 
@@ -115,8 +133,12 @@ pub(crate) fn load<T: DeserializeOwned>(path: &Path) -> Result<T, JsonFileError>
     })
 }
 
-/// Writes `value` to `path` as pretty JSON, creating the directory of the file.
-pub(crate) fn save<T: Serialize>(value: &T, path: &Path) -> Result<(), JsonFileError> {
+/// Writes `value` to `path` as JSON in the layout `layout`, creating the directory of the file.
+pub(crate) fn save<T: Serialize>(
+    value: &T,
+    path: &Path,
+    layout: Layout,
+) -> Result<(), JsonFileError> {
     let write_error = |source| JsonFileError::Write {
         path: path.to_owned(),
         source,
@@ -126,11 +148,22 @@ pub(crate) fn save<T: Serialize>(value: &T, path: &Path) -> Result<(), JsonFileE
     {
         fs::create_dir_all(parent).map_err(write_error)?;
     }
-    let json = serde_json::to_string_pretty(value).map_err(|source| JsonFileError::Encode {
-        path: path.to_owned(),
-        source,
+    let mut writer = io::BufWriter::new(fs::File::create(path).map_err(write_error)?);
+    match layout {
+        Layout::Pretty => serde_json::to_writer_pretty(&mut writer, value),
+        Layout::Compact => serde_json::to_writer(&mut writer, value),
+    }
+    .map_err(|source| {
+        if source.is_io() {
+            write_error(io::Error::from(source))
+        } else {
+            JsonFileError::Encode {
+                path: path.to_owned(),
+                source,
+            }
+        }
     })?;
-    fs::write(path, json).map_err(write_error)
+    writer.flush().map_err(write_error)
 }
 
 /// Loads every `*.json` file in `dir`, returning the first read/parse error.
