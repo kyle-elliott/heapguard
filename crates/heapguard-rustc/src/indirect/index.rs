@@ -123,6 +123,14 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
         self.max_fn_targets
     }
 
+    /// Whether the facts of a body keep a reified method of a type parameter as the method
+    /// itself ([`ReifiedFns::Method`](super::reify::ReifiedFns::Method)): those of the walk,
+    /// whose calls through it resolve under the environment of the body that reifies it. The
+    /// scans of the index record values that other bodies read under theirs.
+    pub(super) fn keeps_type_parameter_methods(&self) -> bool {
+        self.allow_external
+    }
+
     /// Whether a value of `ty` may hold a function pointer.
     pub(crate) fn may_hold_fn_ptr(
         &self,
@@ -212,6 +220,19 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
             .get(&(adt_did, field_idx))
             .and_then(FnPtrLattice::known)
             .map(<[_]>::to_vec)
+    }
+
+    /// Whether field `field_idx` of the local struct `adt_did` holds only the functions that the
+    /// crate writes into it.
+    pub(super) fn closes_local_field(&self, adt_did: DefId, field_idx: usize) -> bool {
+        adt_did.is_local()
+            && self
+                .tables
+                .borrow()
+                .field_fns
+                .get(&(adt_did, field_idx))
+                .and_then(FnPtrLattice::known)
+                .is_some()
     }
 
     /// The concrete types behind the `dyn` value of a closed struct field.
@@ -639,7 +660,7 @@ impl<'tcx> IndexBuilder<'tcx> {
                 op,
                 _,
             ) if is_direct_fn_ptr_ty(tcx, declared) => {
-                if let Some(fns) = reified_fns(tcx, scanned.typing_env, source_ty(op)) {
+                if let Some(fns) = reified_fns(tcx, scanned.typing_env, source_ty(op), false) {
                     Self::join_table_fns(
                         tcx,
                         &mut self.tables.field_fns,

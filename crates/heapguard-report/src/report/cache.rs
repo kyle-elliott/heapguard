@@ -714,9 +714,11 @@ impl CrateSummaryCache {
             {
                 continue;
             }
-            if result.summaries.contains_key(&node.id) {
+            // Other crates read the summary under the functions of the arguments of each call.
+            let source = node.argument_node.unwrap_or(node.id);
+            if result.summaries.contains_key(&source) {
                 let entry = CachedFunctionSummary::from_node_summary(
-                    node.id,
+                    source,
                     graph,
                     result,
                     names,

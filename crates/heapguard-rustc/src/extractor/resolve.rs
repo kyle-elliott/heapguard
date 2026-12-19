@@ -10,15 +10,16 @@ use crate::cha::{VisibleChaTargets, resolve_local_cha_targets, resolve_visible_c
 use crate::identity::NameSource;
 use crate::identity::ids::{self, item_id};
 use crate::indirect::{
-    LocalIndirectFacts, MAX_SPEC_DEPTH, MAX_SPECS_PER_NODE, SpecCall, SpecContext,
-    build_call_spec_context, extract_const_provenance_facts, filter_compatible_fn_targets,
-    lazy_static_init_fns,
+    LocalIndirectFacts, MAX_SPEC_DEPTH, MAX_SPECS_PER_NODE, ParamSpec, SpecCall, SpecContext,
+    argument_fns, build_call_spec_context, extract_const_provenance_facts,
+    filter_compatible_fn_targets, is_type_parameter_method, lazy_static_init_fns,
+    placeholder_argument,
 };
 use crate::rustc_util::{
     apply_cached_summary, fold_cached_conditions, identity_instance_env, instantiate_ty,
     instantiated_fn_sig, is_intrinsic, operand_plain_local, resolve_env,
 };
-use heapguard_analysis::{CallTarget, ConditionId, InstanceId, NameId, NodeId};
+use heapguard_analysis::{CallTarget, ConditionId, ConditionKind, InstanceId, NameId, NodeId};
 use heapguard_models::{
     AbstractSize, CollectionOp, CompanionKind, CompanionTiming, ExtendedEffects, Model,
     UnresolvedReason,
@@ -220,7 +221,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             }
             Operand::RuntimeChecks(_) => None,
         };
-        self.resolve_fn_candidates(site, known, call_sig)
+        self.resolve_fn_candidates(site, known, Some(call_sig))
     }
 
     /// The call of the `fn() -> T` initializer of the `LazyLock<T, fn() -> T>` that the first
@@ -241,20 +242,40 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             )
         });
         let init_site = CallSite { args: &[], ..*site };
-        self.resolve_fn_candidates(&init_site, known.as_deref(), init_ty.fn_sig(self.tcx))
+        self.resolve_fn_candidates(&init_site, known.as_deref(), Some(init_ty.fn_sig(self.tcx)))
     }
 
-    /// A call through a function pointer of the signature `call_sig` that may reach `known`.
-    fn resolve_fn_candidates(
+    /// A call through a function pointer of the signature `call_sig`, when it is known, that may
+    /// reach `known`.
+    pub(super) fn resolve_fn_candidates(
         &mut self,
         site: &CallSite<'_, 'tcx>,
         known: Option<&[Instance<'tcx>]>,
-        call_sig: ty::PolyFnSig<'tcx>,
+        call_sig: Option<ty::PolyFnSig<'tcx>>,
     ) -> Resolved<'tcx> {
+        // The function pointers of an argument of a function whose callers settle them: a
+        // condition of the function, which a value that may also be another function leaves
+        // unknown.
+        if let Some(fns) = known
+            && let Some(param) = fns
+                .iter()
+                .find_map(|&inst| placeholder_argument(self.tcx, inst))
+        {
+            return match fns {
+                [placeholder] => self.condition_of_argument(*placeholder, param),
+                _ => Resolved::unresolved(
+                    UnresolvedReason::FunctionPointer,
+                    self.graph.names.intern_static("fn_ptr"),
+                    ExtendedEffects::empty(),
+                ),
+            };
+        }
         // The functions of the signature of the call; all of them when none has it, as a call
         // through an ABI-compatible signature may reach any.
         let candidates = known.map(|fns| {
-            let matched = filter_compatible_fn_targets(self.tcx, fns, call_sig);
+            let matched = call_sig.map_or_else(Vec::new, |call_sig| {
+                filter_compatible_fn_targets(self.tcx, fns, call_sig)
+            });
             if matched.is_empty() {
                 fns.to_vec()
             } else {
@@ -263,6 +284,16 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         });
 
         match candidates.as_deref() {
+            // The method of a type parameter that the caller reified: the call resolves as a
+            // call of the method in the caller, a condition unless class hierarchy analysis
+            // closes its trait.
+            Some(&[inst]) if is_type_parameter_method(self.tcx, inst) => {
+                return self.resolve_fn_def(site, inst.def_id(), inst.args);
+            }
+            Some(matched)
+                if matched
+                    .iter()
+                    .any(|&inst| is_type_parameter_method(self.tcx, inst)) => {}
             Some([inst]) => {
                 let env = instance_env(self.tcx, *inst, site.typing_env);
                 let mut resolved = self.finalize_resolved_instance(site, *inst, env);
@@ -672,13 +703,24 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
 
         let (spec, next_spec_depth) = self.specialize(site, callee_inst, callee_env);
         let is_local = callee_inst.def_id().is_local();
+        let callee_env = spec.as_ref().map_or(callee_env, |spec| spec.env);
         let callee_node = self.register_instance(
             callee_inst,
             callee_env,
             is_local,
-            spec.as_ref().map(|(ctx, id)| (*id, ctx)),
+            spec.as_ref().map(|spec| (spec.id, &spec.ctx)),
         );
-        let spec_ctx = spec.map_or_else(SpecContext::new, |(ctx, _)| ctx);
+        let spec_ctx = match spec {
+            Some(spec) => {
+                // Its calls through the values of the caller's type parameters are the caller's
+                // conditions.
+                if spec.polymorphic {
+                    self.graph.node_mut(callee_node).is_polymorphic = true;
+                }
+                spec.ctx
+            }
+            None => SpecContext::new(),
+        };
         let node = self.graph.node(callee_node);
         // The summary of another crate with conditions waits, like a body, for the walk to
         // settle them with the arguments of the instance.
@@ -766,15 +808,15 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         resolved
     }
 
-    /// The 1-CFA specialization of the call of `callee_inst` at `site` with the id of its node,
-    /// and the specialization depth of the callee; none past the specialization depth or the
-    /// specializations of one node.
+    /// The 1-CFA specialization of the call of `callee_inst` at `site`, and the specialization
+    /// depth of the callee; none past the specialization depth or the specializations of one
+    /// node.
     fn specialize(
         &mut self,
         site: &CallSite<'_, 'tcx>,
         callee_inst: Instance<'tcx>,
         callee_env: TypingEnv<'tcx>,
-    ) -> (Option<(SpecContext<'tcx>, InstanceId)>, usize) {
+    ) -> (Option<Specialization<'tcx>>, usize) {
         let none = (None, site.spec_depth);
         if site.spec_depth >= MAX_SPEC_DEPTH {
             return none;
@@ -782,35 +824,127 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let InstanceKind::Item(did) = callee_inst.def else {
             return none;
         };
-        if !self.tcx.is_mir_available(did) || self.tcx.is_foreign_item(did) {
+        if self.tcx.is_foreign_item(did) {
             return none;
         }
-        let candidate_spec = build_call_spec_context(
-            self.tcx,
-            &SpecCall {
-                caller_instance: site.caller,
-                caller_env: site.typing_env,
-                callee_inst,
-                callee_env,
-                callee_body: self.tcx.optimized_mir(did),
-                args: site.args,
-                facts: site.facts,
-                index: &self.indirect_index,
-                call_span: site.span,
-            },
-        );
+        let candidate_spec = if self.tcx.is_mir_available(did) {
+            build_call_spec_context(
+                self.tcx,
+                &SpecCall {
+                    caller_instance: site.caller,
+                    caller_env: site.typing_env,
+                    callee_inst,
+                    callee_env,
+                    callee_body: self.tcx.optimized_mir(did),
+                    args: site.args,
+                    facts: site.facts,
+                    index: &self.indirect_index,
+                    call_span: site.span,
+                },
+            )
+        } else {
+            self.summary_argument_spec(site, callee_inst)
+        };
         if candidate_spec.is_empty() {
             return none;
         }
-        let base = ids::with_env(self.tcx, callee_inst, callee_env.param_env);
+        // Values that hold the caller's type parameters (the method of a type parameter that it
+        // reified) mean what the caller's environment tells about them: the callee is a
+        // polymorphic body under that environment. The calls of the callee through the argument
+        // placeholders of the caller are the caller's conditions.
+        let polymorphic = candidate_spec.iter().any(|(_, value)| match value {
+            ParamSpec::ConstFns(fns) => fns.iter().any(|&inst| {
+                inst.args.has_param() || placeholder_argument(self.tcx, inst).is_some()
+            }),
+            ParamSpec::UnsizeConcrete(ty) => ty.has_param(),
+        });
+        let env = if polymorphic {
+            site.typing_env
+        } else {
+            callee_env
+        };
+        let base = ids::with_env(self.tcx, callee_inst, env.param_env);
         let id = ids::specialized(self.tcx, base, &candidate_spec);
         if self.graph.node_of(id).is_none() {
-            let count = self.spec_counts.entry(base).or_default();
+            let count = self.spec_counts.entry((base, polymorphic)).or_default();
             if *count >= MAX_SPECS_PER_NODE {
                 return none;
             }
             *count += 1;
         }
-        (Some((candidate_spec, id)), site.spec_depth + 1)
+        let spec = Specialization {
+            ctx: candidate_spec,
+            id,
+            env,
+            polymorphic,
+        };
+        (Some(spec), site.spec_depth + 1)
     }
+
+    /// The values that the call at `site` passes to the arguments of `callee_inst`, a function of
+    /// another crate without MIR, whose calls through them are conditions of its summary
+    /// ([`ConditionKind::Argument`]): the functions of each, when they are known.
+    fn summary_argument_spec(
+        &self,
+        site: &CallSite<'_, 'tcx>,
+        callee_inst: Instance<'tcx>,
+    ) -> SpecContext<'tcx> {
+        let mut spec = SpecContext::new();
+        let crate_id = self
+            .tcx
+            .stable_crate_id(callee_inst.def_id().krate)
+            .as_u64();
+        let Some(argument_nodes) = self.summaries.argument_nodes(crate_id) else {
+            return spec;
+        };
+        let id = InstanceId::of_item(item_id(self.tcx, callee_inst.def_id()));
+        if !argument_nodes.contains(&id) {
+            return spec;
+        }
+        let Some(cache) = self.summaries.of_crate(crate_id) else {
+            return spec;
+        };
+        let Some(summary) = cache.summaries.get(&id) else {
+            return spec;
+        };
+        for site_condition in &summary.conditions {
+            let Some(ConditionKind::Argument(index)) = cache
+                .conditions
+                .get(site_condition.condition as usize)
+                .and_then(|condition| condition.expr.as_ref())
+                .map(|expr| expr.kind)
+            else {
+                continue;
+            };
+            let param = index as usize + 1;
+            if spec.iter().any(|&(known, _)| known == param) {
+                continue;
+            }
+            if let Some(arg) = site.args.get(index as usize)
+                && let Some(fns) = argument_fns(
+                    self.tcx,
+                    (site.caller, site.typing_env),
+                    &arg.node,
+                    site.facts,
+                    site.span,
+                )
+            {
+                spec.push((param, ParamSpec::ConstFns(fns)));
+            }
+        }
+        spec.sort_unstable_by_key(|&(param, _)| param);
+        spec
+    }
+}
+
+/// A 1-CFA specialization of a callee ([`MirExtractor::specialize`]).
+struct Specialization<'tcx> {
+    /// The values of the parameters.
+    ctx: SpecContext<'tcx>,
+    /// The id of the node.
+    id: InstanceId,
+    /// The typing environment of the node.
+    env: TypingEnv<'tcx>,
+    /// Some value holds the caller's type parameters or argument placeholders.
+    polymorphic: bool,
 }

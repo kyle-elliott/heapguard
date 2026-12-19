@@ -251,6 +251,8 @@ pub(crate) fn instantiate_condition<'tcx>(
             [ArgExpr::Type(ty)] => Some(Instantiated::Drop(builder.ty(ty)?)),
             _ => None,
         },
+        // The values of the call settle it, not the arguments of the instance.
+        ConditionKind::Argument(_) => None,
     }
 }
 

@@ -629,10 +629,13 @@ summarizes each function bottom-up over the strongly connected components of tha
   `Option` of one, and a mutable borrow of it (`mem::replace(&mut self.cb, f)`) makes it unknown;
   a field of a type parameter (`f: P`) resolves through the value that holds it. `--mode deep`
   reads the fields of a dependency from the writes of that crate, as `--mode cached` does in its
-  analysis. A method of a type parameter made a function pointer (`<T as Job>::execute`) holds the
-  method of each impl of the trait when Rust privacy closes the trait. A generic function that such
-  a pointer reaches under its own declaration gives its conditions as
-  `generic target of an indirect call`.
+  analysis. A method of a type parameter made a function pointer (`T::Token::peek` passed to a
+  function that calls it) resolves where the generic function that makes it, or a function that
+  it passes it to, calls it: as a call of the method there, a condition of the generic function
+  that each instance settles (unless the trait is closed, see below). Stored into a field that
+  other functions read (`<T as Job>::execute` in a `JobRef`), it holds the method of each impl of
+  the trait when Rust privacy closes the trait. A generic function that such a pointer reaches
+  under its own declaration gives its conditions as `generic target of an indirect call`.
 - **Formatting**: an argument of `format_args!` (`write!`, `format!`, `println!`, ...), and a
   value that `#[derive(Debug)]` or a debug builder (`debug_struct`, `debug_list`, ...) formats
   as a `&dyn Debug`, runs the formatting trait implementation of its type: `write!(f, "{}", x)`
@@ -747,8 +750,13 @@ summarizes each function bottom-up over the strongly connected components of tha
   stands only for its own functions, not for those of another crate of the same name. A generic
   function has the summary of its body, with its conditions, which a crate that calls an instance
   instantiates with the arguments of the instance, and the summaries of the instances that its own
-  crate analyzed. The summaries of a crate hold each condition once, and the witness of a condition
-  to its first two frames. Summaries hold nothing that a later build of HeapGuard reads: Cargo
+  crate analyzed. A function whose arguments hold function pointers by their type
+  (`f: fn(u32) -> bool`, a `&Rule` with a `fn` field) has the calls through them as conditions of
+  its summary, which a crate that calls it settles with the functions that it passes, also through
+  the functions that pass the argument on; a call that passes functions that it does not know
+  leaves them `unresolved function pointer`, as the report of the function itself does. The
+  summaries of a crate hold each condition once, and the witness of a condition to its first two
+  frames. Summaries hold nothing that a later build of HeapGuard reads: Cargo
   builds a dependency again for a new build of HeapGuard, another toolchain, and other options
   that change a summary (`--max-recursion`, `--max-fn-targets`, `--max-conditions`,
   `--include-unwind`, `--custom-allocator`, `--assume-alloc-free`, `--contract`). A rule of the

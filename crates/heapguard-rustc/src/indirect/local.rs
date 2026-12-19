@@ -12,7 +12,7 @@ use super::{
     classify_forwarding_call, extract_const_provenance_facts, extract_static_def_id,
     is_const_table_accessor, join_fn_known, join_fn_lattice, join_map_from_key,
     join_unsize_coercion, join_unsize_known, join_unsize_known_slice, operand_statics,
-    place_field_target, reified_fns,
+    place_field_target, placeholder_argument, reified_fns,
 };
 use crate::rustc_util::{
     instantiate_ty, is_formatter_adt, is_plain_or_deref_place, operand_plain_local, resolve_env,
@@ -436,7 +436,12 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 _,
             ) => {
                 let inst_ty = self.operand_ty(op);
-                if let Some(fns) = reified_fns(self.tcx, self.typing_env, inst_ty) {
+                if let Some(fns) = reified_fns(
+                    self.tcx,
+                    self.typing_env,
+                    inst_ty,
+                    self.crate_index.keeps_type_parameter_methods(),
+                ) {
                     join_fn_known(
                         &mut self.facts.fn_targets,
                         local,
@@ -662,14 +667,20 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         ) {
             // The field and the local that `src` reads both hold every function that `src` may
             // hold: the smaller set is the closer one (the instances that a specialization of
-            // the body passes, not the generic functions of every write of the field).
+            // the body passes, not the generic functions of every write of the field). The
+            // field is closer than an argument placeholder, which stands for any value.
             if let Some(field_fns) = self.crate_index.get_field_fns(self.tcx, adt_did, fidx)
                 && self
                     .facts
                     .fn_targets
                     .get(&src.local)
                     .and_then(FnPtrLattice::known)
-                    .is_none_or(|fns| fns.len() > field_fns.len())
+                    .is_none_or(|fns| {
+                        fns.len() > field_fns.len()
+                            || fns
+                                .iter()
+                                .any(|&inst| placeholder_argument(self.tcx, inst).is_some())
+                    })
             {
                 join_fn_known(&mut self.facts.fn_targets, local, &field_fns, max_fns);
                 resolved_fn_from_field = true;

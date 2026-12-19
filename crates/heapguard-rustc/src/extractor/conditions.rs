@@ -5,23 +5,27 @@
 //! instance, becomes a call of the instance, which [`MirExtractor::record_bodyless_call`] records
 //! as the calls of the polymorphic shims are ([`super::shims`]).
 
+use super::chain::CallChain;
 use super::facts::CompanionCallee;
 use super::resolve::{CallSite, CompanionJoin, Resolved};
 use super::{MirExtractor, WorkItem};
 use crate::identity::NameSource;
 use crate::identity::expr::{Instantiated, NoExpr, condition_expr, instantiate_condition};
 use crate::identity::ids::{self, item_id};
-use crate::indirect::LocalIndirectFacts;
-use crate::rustc_util::fold_cached_conditions;
+use crate::indirect::{
+    LocalIndirectFacts, ParamSpec, SpecContext, argument_placeholder, holds_open_fn_ptr,
+};
+use crate::rustc_util::{fold_cached_conditions, instantiated_fn_sig};
 use heapguard_analysis::{
-    CallTarget, Condition, ConditionKind, NameId, NodeId, SourceSpan, WitnessFrame,
+    CallTarget, Condition, ConditionExpr, ConditionKind, InstanceId, NameId, NodeId, SourceSpan,
+    WitnessFrame,
 };
 use heapguard_models::{ExtendedEffects, UnresolvedReason};
 use heapguard_report::{CachedCondition, CachedConditionSite, CachedFunctionSummary};
 use rustc_attr_ir::LangItem;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{
-    GenericArg, GenericArgs, Instance, Ty, TyKind, TypeVisitableExt, Unnormalized,
+    GenericArg, GenericArgs, Instance, Ty, TyKind, TypeVisitableExt, TypingEnv, Unnormalized,
 };
 use rustc_span::DUMMY_SP;
 
@@ -75,6 +79,106 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             expr,
         });
         Resolved::condition(condition, name, extended)
+    }
+
+    /// The call through the function pointers of parameter `param` (the index of its MIR local)
+    /// of the function whose placeholder `placeholder` is ([`argument_placeholder`]): a condition
+    /// of that function, which each of its calls settles with the functions that it passes.
+    ///
+    /// [`argument_placeholder`]: crate::indirect::argument_placeholder
+    pub(super) fn condition_of_argument(
+        &mut self,
+        placeholder: Instance<'tcx>,
+        param: usize,
+    ) -> Resolved<'tcx> {
+        let id = ids::fn_value(self.tcx, placeholder);
+        let extended = ExtendedEffects::empty();
+        let name = self
+            .graph
+            .names
+            .intern_owned(&format!("fn_ptr of argument {param}"));
+        if let Some(existing) = self.graph.conditions.id_of(id) {
+            return Resolved::condition(existing, name, extended);
+        }
+        let Ok(index) = u32::try_from(param - 1) else {
+            return Resolved::unresolved(UnresolvedReason::FunctionPointer, name, extended);
+        };
+        let kind = ConditionKind::Argument(index);
+        let condition = self.graph.conditions.intern(id, || Condition {
+            id,
+            kind,
+            name,
+            trait_method: None,
+            on: name,
+            expr: Some(ConditionExpr {
+                kind,
+                args: Vec::new(),
+            }),
+        });
+        Resolved::condition(condition, name, extended)
+    }
+
+    /// Registers and walks the node of the function `instance`, whose node is `node_id`, with the
+    /// calls through the function pointers of its arguments as conditions
+    /// ([`FunctionNode::argument_node`](heapguard_analysis::FunctionNode::argument_node)), when an argument holds a function pointer by its type
+    /// that the caller chooses ([`holds_open_fn_ptr`]): a placeholder stands for the value of each
+    /// such argument ([`argument_placeholder`]).
+    pub(super) fn register_argument_node(
+        &mut self,
+        node_id: NodeId,
+        instance: Instance<'tcx>,
+        typing_env: TypingEnv<'tcx>,
+    ) {
+        let sig = instantiated_fn_sig(self.tcx, instance);
+        let spec: SpecContext<'tcx> = sig
+            .inputs()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &ty)| holds_open_fn_ptr(self.tcx, typing_env, ty, &self.indirect_index))
+            .map(|(index, _)| {
+                let param = index + 1;
+                let placeholder = argument_placeholder(instance, param);
+                (param, ParamSpec::ConstFns(vec![placeholder]))
+            })
+            .collect();
+        if spec.is_empty() {
+            return;
+        }
+        let base = ids::with_env(self.tcx, instance, typing_env.param_env);
+        let id = ids::specialized(self.tcx, base, &spec);
+        let argument_node = self.register_instance(instance, typing_env, true, Some((id, &spec)));
+        self.graph.node_mut(argument_node).is_polymorphic = true;
+        self.graph.node_mut(node_id).argument_node = Some(argument_node);
+        self.enqueue(
+            argument_node,
+            instance,
+            typing_env,
+            CallChain::root(instance),
+            spec,
+            0,
+        );
+    }
+
+    /// The monomorphic instances of other crates' generic functions that the walk entered or
+    /// that a summary describes, of those whose cached polymorphic summary (under the canonical
+    /// path of the function, in the cache of its crate) has conditions.
+    pub(super) fn conditional_instances(&self) -> Vec<NodeId> {
+        self.generic_instances
+            .iter()
+            .copied()
+            .filter(|&node_id| {
+                let node = self.graph.node(node_id);
+                !node.is_local
+                    && !node.is_polymorphic
+                    && node
+                        .item
+                        .and_then(|item| {
+                            self.summaries
+                                .workspace_summary(item.crate_id(), InstanceId::of_item(item))
+                        })
+                        .is_some_and(|body| !body.conditions.is_empty())
+            })
+            .collect()
     }
 
     /// The drop of a value of `ty`, whose destructor a type parameter decides (`drop(T)`): a
@@ -140,6 +244,13 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         for cached in &summary.conditions {
             let at = self.settle_site(node, summary, cached);
             let condition = conditions.get(cached.condition as usize);
+            if let Some(ConditionKind::Argument(index)) =
+                condition.and_then(|condition| condition.expr.as_ref().map(|expr| expr.kind))
+            {
+                let resolved = self.settle_argument(item, &site, index as usize);
+                self.record_bodyless_call(node, &site, resolved, &at, true, false);
+                continue;
+            }
             // The compiler aborts on a type that does not normalize (resolution and drop checks
             // normalize again): such a condition does not instantiate.
             let tcx = self.tcx;
@@ -199,6 +310,28 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         }
         // The solver joins the settled calls to the summary's effects.
         self.graph.node_mut(node).is_model_derived = false;
+    }
+
+    /// The calls of the instance of `item` through the function pointers of its argument
+    /// `index`: those of the functions of the value that the call passes there, which its
+    /// specialization holds ([`MirExtractor::specialize`]); unknown without them.
+    fn settle_argument(
+        &mut self,
+        item: &WorkItem<'tcx>,
+        site: &CallSite<'_, 'tcx>,
+        index: usize,
+    ) -> Resolved<'tcx> {
+        let fns = item.spec_ctx.iter().find_map(|(param, value)| match value {
+            ParamSpec::ConstFns(fns) if *param == index + 1 => Some(fns.as_slice()),
+            _ => None,
+        });
+        // The signature of the calls when the argument is a function pointer itself.
+        let call_sig = instantiated_fn_sig(self.tcx, item.instance)
+            .inputs()
+            .get(index)
+            .filter(|ty| ty.is_fn_ptr())
+            .map(|ty| ty.fn_sig(self.tcx));
+        self.resolve_fn_candidates(site, fns, call_sig)
     }
 
     /// Where the cached condition site `cached` of `summary`, the summary of the node `node`, is.

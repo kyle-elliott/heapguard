@@ -263,9 +263,16 @@ pub struct FunctionNode {
     #[serde(default)]
     pub is_generic: bool,
     /// Some argument of the instance is a generic parameter: a polymorphic body, whose calls
-    /// through the parameters are its conditions, which each instance resolves.
+    /// through the parameters are its conditions, which each instance resolves. Also a node
+    /// whose function pointer arguments are its conditions ([`FunctionNode::argument_node`]).
     #[serde(default)]
     pub is_polymorphic: bool,
+    /// The node of the function whose calls through the function pointers of its arguments are
+    /// conditions ([`ConditionKind::Argument`](crate::ConditionKind::Argument)), which each
+    /// caller settles with the functions that it passes: the summary that other crates read.
+    /// The node itself, which the report shows, has them as unknowns.
+    #[serde(default)]
+    pub argument_node: Option<NodeId>,
     /// The effects of the function itself, without its calls.
     pub local_effects: EffectSummary,
     /// Explicit hot-path subset of `local_effects` for cached cross-crate summaries (preserves
@@ -422,6 +429,7 @@ impl CallGraph {
             is_cold: false,
             is_generic: false,
             is_polymorphic: false,
+            argument_node: None,
             local_effects: EffectSummary::bottom(),
             local_hot_effects: None,
             cached_call_edges: None,

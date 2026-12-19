@@ -4,9 +4,9 @@
 //! into it, so a crate reads only the summaries of the crates that it calls.
 
 use crate::rustc_util::is_sysroot_crate;
-use heapguard_analysis::InstanceId;
+use heapguard_analysis::{ConditionKind, InstanceId};
 use heapguard_report::{CachedFunctionSummary, ContractViolation, CrateSummaryCache, RuleMatches};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::CrateNum;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::OutFileName;
@@ -60,6 +60,9 @@ struct CrateSlot {
     /// an explicit file, not of a dependency.
     in_workspace: bool,
     summaries: OnceCell<Option<CrateSummaryCache>>,
+    /// The nodes whose summaries have conditions on the function pointers of their arguments
+    /// ([`ConditionKind::Argument`]), found at the first lookup.
+    argument_nodes: OnceCell<FxHashSet<InstanceId>>,
 }
 
 /// The summaries of the crates that the local crate depends on, by the stable crate id of each.
@@ -93,6 +96,7 @@ impl<'tcx> CrateSummaries<'tcx> {
                     krate,
                     in_workspace: member_files.contains_key(&crate_id),
                     summaries: OnceCell::new(),
+                    argument_nodes: OnceCell::new(),
                 };
                 (crate_id, slot)
             })
@@ -158,6 +162,33 @@ impl<'tcx> CrateSummaries<'tcx> {
                 None => None,
             })
             .as_ref()
+    }
+
+    /// The nodes of the crate with the stable crate id `crate_id` whose summaries have conditions
+    /// on the function pointers of their arguments ([`ConditionKind::Argument`]), which each call
+    /// settles with the functions that it passes; none when it has none, so a call into the crate
+    /// looks no further.
+    pub(crate) fn argument_nodes(&self, crate_id: u64) -> Option<&FxHashSet<InstanceId>> {
+        let slot = self.crates.get(&crate_id)?;
+        let nodes = slot.argument_nodes.get_or_init(|| {
+            let Some(cache) = self.of_crate(crate_id) else {
+                return FxHashSet::default();
+            };
+            let is_argument = |site: &heapguard_report::CachedConditionSite| {
+                cache
+                    .conditions
+                    .get(site.condition as usize)
+                    .and_then(|condition| condition.expr.as_ref())
+                    .is_some_and(|expr| matches!(expr.kind, ConditionKind::Argument(_)))
+            };
+            cache
+                .summaries
+                .iter()
+                .filter(|(_, summary)| summary.conditions.iter().any(is_argument))
+                .map(|(&id, _)| id)
+                .collect()
+        });
+        (!nodes.is_empty()).then_some(nodes)
     }
 
     /// The summary of the node `id` in the summaries of the crate with the stable crate id

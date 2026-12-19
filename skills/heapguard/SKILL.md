@@ -74,8 +74,9 @@ Options that change the answer:
 
 - `--mode deep` reads the MIR of the dependencies; gates and audits use it. `cached` (the default)
   reads summaries of the dependencies, whose generic functions each instance completes with its
-  own types (a condition that it cannot rebuild stays unknown); `fast` sees only the MIR that the
-  dependencies export. Both report more unknown effects.
+  own types (a condition that it cannot rebuild stays unknown) and whose calls through function
+  pointer arguments each call completes with the functions that it passes; `fast` sees only the
+  MIR that the dependencies export. Both report more unknown effects.
 - `--profile release` analyzes the code that ships, without `cfg(debug_assertions)` code, so
   analyze the profile of the product. Its `opt-level` inlines nothing into the MIR that heapguard
   reads, outside the standard library.

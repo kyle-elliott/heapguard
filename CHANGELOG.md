@@ -157,6 +157,14 @@
   runs the initializer of each of them; HeapGuard 0.3.0 ran only the initializer of the last
   `static` that the function assigned, and a reference that may also point to another `LazyLock`
   is unknown (#101).
+- `--mode cached` settles the calls of a dependency's function through the function pointers of
+  its arguments with the functions that each call passes (`apply(is_even, 3)`, a `&Rule` whose
+  public `fn` field the function calls, `v.iter().filter(pred)` inside the dependency), also
+  through the functions of the dependency that pass the argument on, as `--mode deep` does; a
+  call that passes functions that it does not know leaves them `unresolved function pointer`. A
+  function pointer to the method of a type parameter that a generic function passes on
+  (`T::Token::peek` in `syn`'s `Lookahead1::peek`) resolves as a call of the method, a condition
+  of the generic function that each instance settles, in every mode (#91).
 
 ## 0.3.0 (2026-12-19)
 

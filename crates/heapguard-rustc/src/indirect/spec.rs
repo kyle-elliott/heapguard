@@ -19,6 +19,7 @@ use rustc_middle::ty::{
     TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
 };
 use rustc_span::{Span, Spanned};
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 
 /// One call whose callee the walk may specialize.
@@ -162,7 +163,12 @@ pub(crate) fn format_spec_suffix<'tcx>(
                     .iter()
                     .map(|inst| {
                         let mut name = String::new();
-                        printer.write_instance(inst.def_id(), inst.args, &mut name);
+                        if let InstanceKind::Virtual(_, param) = inst.def {
+                            // An argument placeholder ([`argument_placeholder`]).
+                            let _ = write!(name, "arg:{param}");
+                        } else {
+                            printer.write_instance(inst.def_id(), inst.args, &mut name);
+                        }
                         name
                     })
                     .collect();
@@ -450,4 +456,86 @@ pub(super) fn may_hold_fn_ptr<'tcx>(
         }
     }
     false
+}
+
+/// The value of parameter `param` (the index of its MIR local) of `owner` as an obligation: the
+/// placeholder of the function pointers that a caller passes there, which a call through it
+/// makes a condition of `owner` ([`ConditionKind::Argument`]). Rust makes no virtual instance of
+/// a function that is no trait method, so no function pointer value is one.
+///
+/// [`ConditionKind::Argument`]: heapguard_analysis::ConditionKind::Argument
+pub(crate) fn argument_placeholder(owner: Instance<'_>, param: usize) -> Instance<'_> {
+    Instance {
+        def: InstanceKind::Virtual(owner.def_id(), param),
+        args: owner.args,
+    }
+}
+
+/// The parameter whose placeholder `inst` is ([`argument_placeholder`]).
+pub(crate) fn placeholder_argument(tcx: TyCtxt<'_>, inst: Instance<'_>) -> Option<usize> {
+    match inst.def {
+        InstanceKind::Virtual(def_id, param) if tcx.trait_of_assoc(def_id).is_none() => Some(param),
+        _ => None,
+    }
+}
+
+/// Whether a value of `ty`, or the memory that it points to, holds a function pointer by its type
+/// alone that its holder chooses: unlike [`may_hold_fn_ptr`], a type parameter, a type that this
+/// cannot tell or a `dyn` value does not, nor a field of a local struct that holds only the
+/// functions that the crate writes into it ([`CrateIndirectIndex::closes_local_field`]), nor a
+/// private field of a type of another crate, which only that crate's functions write and read
+/// (the vtable of a `Waker`).
+pub(crate) fn holds_open_fn_ptr<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+    index: &CrateIndirectIndex<'tcx>,
+) -> bool {
+    let mut seen = FxHashSet::default();
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match ty.kind() {
+            TyKind::FnPtr(..) => return true,
+            TyKind::Ref(_, inner, _)
+            | TyKind::RawPtr(inner, _)
+            | TyKind::Slice(inner)
+            | TyKind::Array(inner, _)
+            | TyKind::Pat(inner, _) => pending.push(*inner),
+            TyKind::Tuple(tys) => pending.extend(tys.iter()),
+            TyKind::Adt(adt, args) => {
+                for (field_idx, field) in adt.all_fields().enumerate() {
+                    if (adt.is_struct() && index.closes_local_field(adt.did(), field_idx))
+                        || (!adt.did().is_local() && !field.vis.is_public())
+                    {
+                        continue;
+                    }
+                    if let Ok(field_ty) =
+                        tcx.try_normalize_erasing_regions(typing_env, field.ty(tcx, *args))
+                    {
+                        pending.push(field_ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The function pointers of the argument `arg` of a call with the facts `facts` of the caller,
+/// when they are known: the values of the [`ConditionKind::Argument`] conditions of the summary
+/// of the callee.
+///
+/// [`ConditionKind::Argument`]: heapguard_analysis::ConditionKind::Argument
+pub(crate) fn argument_fns<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    (caller_instance, caller_env): (Instance<'tcx>, TypingEnv<'tcx>),
+    arg: &Operand<'tcx>,
+    facts: &LocalIndirectFacts<'tcx>,
+    span: Span,
+) -> Option<Vec<Instance<'tcx>>> {
+    operand_const_fns(tcx, caller_instance, caller_env, arg, facts, span).map(Cow::into_owned)
 }

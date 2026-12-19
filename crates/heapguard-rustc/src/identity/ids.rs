@@ -5,7 +5,7 @@
 //! type, the impl of the closed-world index). The hash is that of `TyCtxt::type_id_hash`, so it is
 //! the same in every crate of a run.
 
-use crate::indirect::ParamSpec;
+use crate::indirect::{ParamSpec, placeholder_argument};
 use crate::rustc_util::is_definition_up_to_regions;
 use heapguard_analysis::{InstanceId, ItemId};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
@@ -27,6 +27,8 @@ const TAG_DROP_GLUE: u8 = 3;
 const TAG_CHA: u8 = 4;
 /// The family of the id of an inherited default method ([`inherited`]).
 const TAG_INHERITED: u8 = 5;
+/// The family of the id of the function pointers of an argument ([`fn_value`]).
+const TAG_ARGUMENT: u8 = 6;
 /// The kind of a parameter that a `dyn Trait` of a known type specializes.
 const SPEC_UNSIZE: u8 = 0;
 /// The kind of a parameter that a closed set of functions specializes.
@@ -107,7 +109,7 @@ pub(crate) fn specialized<'tcx>(
             ParamSpec::ConstFns(fns) => {
                 hasher.write_u8(SPEC_FNS);
                 let mut ids: Vec<InstanceId> =
-                    fns.iter().map(|&inst| instance_id(tcx, inst)).collect();
+                    fns.iter().map(|&inst| fn_value(tcx, inst)).collect();
                 ids.sort_unstable();
                 ids.dedup();
                 hasher.write_u64(ids.len() as u64);
@@ -128,6 +130,23 @@ pub(crate) fn drop_glue<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> InstanceId {
     tcx.with_stable_hashing_context(|mut hcx| {
         hcx.while_hashing_spans(false, |hcx| ty.stable_hash(hcx, &mut hasher));
     });
+    finish(hasher)
+}
+
+/// The id of the function that the function pointer value `inst` points to ([`instance_id`]), or
+/// of the function pointers that the argument whose placeholder it is holds
+/// ([`argument_placeholder`]): the id of their condition.
+///
+/// [`argument_placeholder`]: crate::indirect::argument_placeholder
+pub(crate) fn fn_value<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> InstanceId {
+    let id = instance_id(tcx, inst);
+    let Some(param) = placeholder_argument(tcx, inst) else {
+        return id;
+    };
+    let mut hasher = StableHasher::new();
+    hasher.write_u8(TAG_ARGUMENT);
+    write_halves(&mut hasher, id.0);
+    hasher.write_u64(param as u64);
     finish(hasher)
 }
 
