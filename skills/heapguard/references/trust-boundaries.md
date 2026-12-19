@@ -42,7 +42,8 @@ binding crate or in any other (`errno`'s `errno_location`, linked to `__errno_lo
 - No heap: the SIMD kernels of `blake3`, the stack pointer read of `psm` (`stacker`), the zstd
   functions that compute, read a frame or set a parameter (`ZSTD_compressBound`, `ZSTD_isError`,
   `ZSTD_CCtx_setParameter`), Python's C API that reads (`Py_IncRef`, `PyType_IsSubtype`,
-  `PyErr_Fetch`, `PyEval_SaveThread`), OpenSSL getters (`OPENSSL_sk_num`, `BN_cmp`), and on Linux
+  `PyErr_Fetch`, `PyEval_SaveThread`), OpenSSL getters (`OPENSSL_sk_num`, `BN_cmp`), AWS-LC's AES
+  and ChaCha20 primitives and `CRYPTO_memcmp` (by its versioned symbols), and on Linux
   with glibc or musl the C library functions that wrap system calls (`syscall`, `read`,
   `getsockopt`, `epoll_ctl`, `prctl`, `fcntl`, `ioctl`, `isatty`, ...), that map pages (`mmap`,
   `munmap`, `madvise`: memory of the operating system, not of the heap) or that compute on memory
@@ -60,7 +61,8 @@ Everything else stays unknown: C library functions that may allocate (`sysconf`,
 `localtime_r`, `getaddrinfo`, `strdup`, `opendir`), every C library function on Windows, macOS and
 the BSDs, zstd's streaming compression (`ZSTD_compressStream2`: a sequence producer callback),
 `Py_DecRef` (the type's deallocator), `PyGILState_Release`, calls of Python code
-(`PyObject_Call`, `PyLong_AsLong`), and `aws-lc-sys` (symbols prefixed with its version).
+(`PyObject_Call`, `PyLong_AsLong`), and AWS-LC functions with an error path or a method table
+(`EVP_PKEY_bits`, `RAND_bytes`).
 
 ## Conditions of generic functions
 

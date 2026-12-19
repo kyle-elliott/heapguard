@@ -1,7 +1,7 @@
 # The functions of OpenSSL's `libcrypto` and `libssl`, which `openssl-sys` links: the system's
 # library or the one that `openssl-src` builds. LibreSSL exports the same names; its functions
-# were not reviewed. `aws-lc-sys` links its functions by symbols with a prefix of its version
-# (`aws_lc_0_41_0_EVP_PKEY_bits`), which no entry names, so they stay unknown.
+# were not reviewed. AWS-LC's functions are `aws-lc.toml`: `aws-lc-sys` links them by symbols with a
+# prefix of its version (`aws_lc_0_48_0_EVP_PKEY_bits`), which these entries do not match.
 #
 # OpenSSL allocates through `CRYPTO_malloc` and frees through `CRYPTO_free` (`crypto/mem.c`):
 # `malloc` and `free` of the C library, or the functions that the application set with

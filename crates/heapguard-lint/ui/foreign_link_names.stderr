@@ -1,5 +1,5 @@
 warning: Unknown · FFI boundary
-  --> $DIR/foreign_link_names.rs:42:14
+  --> $DIR/foreign_link_names.rs:51:14
    |
 LL |     unsafe { renamed::read(fd, (&raw mut byte).cast(), 1) };
    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -12,7 +12,7 @@ LL |     unsafe { renamed::read(fd, (&raw mut byte).cast(), 1) };
    = note: `#[warn(heap_unknown_effect)]` on by default
 
 warning: Unknown · FFI boundary
-  --> $DIR/foreign_link_names.rs:48:14
+  --> $DIR/foreign_link_names.rs:57:14
    |
 LL |     unsafe { rust_abi::getpid() }
    |              ^^^^^^^^^^^^^^^^^^
@@ -23,5 +23,17 @@ LL |     unsafe { rust_abi::getpid() }
                   └─ rust_abi::getpid (FFI)
    = note: condition: FFI boundary
 
-warning: 2 warnings emitted
+warning: Unknown · FFI boundary
+  --> $DIR/foreign_link_names.rs:67:14
+   |
+LL |     unsafe { aws_lc::CRYPTO_memcmp(a.as_ptr(), b.as_ptr(), a.len().min(b.len())) }
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           compare()
+             └─ aws_lc::CRYPTO_memcmp()
+                  └─ aws_lc::CRYPTO_memcmp (FFI)
+   = note: condition: FFI boundary
+
+warning: 3 warnings emitted
 

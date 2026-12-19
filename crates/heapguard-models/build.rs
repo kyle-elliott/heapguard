@@ -16,6 +16,9 @@ const DATA_DIR: &str = "data/c-libraries";
 /// The name of the generated file in `OUT_DIR`.
 const OUT_FILE: &str = "c_libraries.rs";
 
+/// The placeholder of the version of a library in its `symbol-prefix`.
+const VERSION_PLACEHOLDER: &str = "{version}";
+
 /// A data file: one C library.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -29,6 +32,10 @@ struct Library {
     /// The prefix of the symbol versions of the library (`GLIBC_`).
     #[serde(default)]
     symbol_versions: Option<String>,
+    /// The prefix of the symbols of the library, around the placeholder of its version
+    /// (`aws_lc_{version}_`).
+    #[serde(default)]
+    symbol_prefix: Option<String>,
     /// The source that the entries were reviewed against.
     source: String,
     /// The entries.
@@ -132,18 +139,24 @@ fn main() {
         }
     }
     functions.sort_by(|a, b| a.symbol.cmp(b.symbol));
-    for pair in functions.windows(2) {
-        let (a, b) = (&libraries[pair[0].library], &libraries[pair[1].library]);
-        assert!(
-            pair[0].symbol != pair[1].symbol
-                || (a.targets != b.targets
-                    && a.targets != Targets::Any
-                    && b.targets != Targets::Any),
-            "`{}` is in {} and in {} for one target",
-            pair[0].symbol,
-            a.name,
-            b.name
-        );
+    for (at, function) in functions.iter().enumerate() {
+        let a = &libraries[function.library];
+        for other in functions[at + 1..]
+            .iter()
+            .take_while(|other| other.symbol == function.symbol)
+        {
+            let b = &libraries[other.library];
+            assert!(
+                a.symbol_prefix != b.symbol_prefix
+                    || (a.targets != b.targets
+                        && a.targets != Targets::Any
+                        && b.targets != Targets::Any),
+                "`{}` is in {} and in {} for one target",
+                function.symbol,
+                a.name,
+                b.name
+            );
+        }
     }
     let out = Path::new(&env::var("OUT_DIR").expect("Cargo sets OUT_DIR")).join(OUT_FILE);
     fs::write(&out, generate(&libraries, &functions))
@@ -157,6 +170,17 @@ fn validate(library: &Library, path: &Path) {
     assert!(!library.crates.is_empty(), "{at}: `crates` is empty");
     assert!(!library.source.trim().is_empty(), "{at}: `source` is empty");
     assert!(!library.functions.is_empty(), "{at}: no `functions`");
+    if let Some(prefix) = &library.symbol_prefix {
+        let parts: Vec<&str> = prefix.split(VERSION_PLACEHOLDER).collect();
+        assert!(
+            parts.len() == 2
+                && parts.iter().all(|part| {
+                    part.bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                }),
+            "{at}: `symbol-prefix` `{prefix}` is no C symbol with one `{VERSION_PLACEHOLDER}`"
+        );
+    }
     for entry in &library.functions {
         assert!(
             !entry.reviewed.trim().is_empty(),
@@ -203,10 +227,19 @@ fn generate(libraries: &[Library], functions: &[Function<'_>]) -> String {
             Targets::Any => "CLibraryTargets::Any",
             Targets::GlibcOrMusl => "CLibraryTargets::GlibcOrMusl",
         };
+        let symbol_prefix = library.symbol_prefix.as_deref().map_or_else(
+            || "None".to_owned(),
+            |prefix| {
+                let (head, tail) = prefix
+                    .split_once(VERSION_PLACEHOLDER)
+                    .expect("a validated prefix");
+                format!("Some(CSymbolPrefix {{ head: {head:?}, tail: {tail:?} }})")
+            },
+        );
         let _ = writeln!(
             out,
             "const LIBRARY_{index}: CLibrary = CLibrary {{ name: {:?}, crates: &{:?}, \
-             targets: {targets}, symbol_versions: {:?} }};",
+             targets: {targets}, symbol_versions: {:?}, symbol_prefix: {symbol_prefix} }};",
             library.name, library.crates, library.symbol_versions,
         );
     }

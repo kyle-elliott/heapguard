@@ -13,8 +13,8 @@ mod types;
 pub use effects::{EffectSummary, ExtendedEffects, HeapEffects};
 #[doc(inline)]
 pub use foreign::{
-    CEffect, CFunction, CLibrary, CLibraryTargets, TargetLibc, c_libraries, c_library_function,
-    c_library_functions,
+    CEffect, CFunction, CLibrary, CLibraryTargets, CSymbolPrefix, TargetLibc, c_libraries,
+    c_library_function, c_library_functions,
 };
 #[doc(inline)]
 pub use spec::{

@@ -1,0 +1,56 @@
+# The functions of AWS-LC, which `aws-lc-sys` builds from the C source that it bundles (`aws-lc/`)
+# and links by symbols with a prefix of its version
+# (`#[link_name = "\u{1}aws_lc_0_48_0_AES_ecb_encrypt"]`, with a leading `_` on Apple and 32-bit
+# Windows, whose C symbols carry one). Not built for FIPS: the service indicator of a FIPS build
+# (`crypto/fipsmodule/service_indicator/internal.h`) is a no-op here.
+#
+# AWS-LC allocates through `OPENSSL_malloc` and frees through `OPENSSL_free` (`crypto/mem.c`):
+# `malloc` and `free` of the C library, or the functions that the application set
+# (`CRYPTO_set_mem_functions`, the weak `OPENSSL_memory_alloc` and `OPENSSL_memory_free`).
+
+name = "AWS-LC"
+crates = ["aws_lc_sys"]
+targets = "any"
+symbol-prefix = "aws_lc_{version}_"
+source = "AWS-LC as `aws-lc-sys` 0.48.0 bundles it; the same bodies in `aws-lc-sys` 0.41.0"
+
+[[functions]]
+effect = "heap-free"
+reviewed = """
+Compute on the caller's buffers and keys: `crypto/fipsmodule/aes/aes.c` `AES_set_encrypt_key` \
+(`aes_hw_set_encrypt_key`, `vpaes_set_encrypt_key` or `aes_nohw_set_encrypt_key`; \
+`SET_DIT_AUTO_RESET` sets a flag of the CPU on AArch64); `crypto/fipsmodule/aes/mode_wrappers.c` \
+`AES_ecb_encrypt` (`AES_encrypt`, `AES_decrypt`), `AES_cbc_encrypt` (`aes_hw_cbc_encrypt`, \
+`aes_nohw_cbc_encrypt`, `CRYPTO_cbc128_encrypt` of `crypto/fipsmodule/modes/cbc.c`), \
+`AES_cfb128_encrypt` (`CRYPTO_cfb128_encrypt` of `crypto/fipsmodule/modes/cfb.c`); \
+`crypto/chacha/chacha.c` `CRYPTO_chacha_20`; `crypto/mem.c` `CRYPTO_memcmp`, `OPENSSL_cleanse` \
+(`OPENSSL_memset` and a compiler barrier, `SecureZeroMemory` on Windows).
+"""
+symbols = [
+    "AES_cbc_encrypt", "AES_cfb128_encrypt", "AES_ecb_encrypt", "AES_set_encrypt_key",
+    "CRYPTO_chacha_20", "CRYPTO_memcmp", "OPENSSL_cleanse",
+]
+
+[[functions]]
+effect = "heap-free"
+reviewed = """
+Constants and fields: `crypto/fipsmodule/self_check/fips.c` `FIPS_mode`; \
+`crypto/fipsmodule/ec/ec.c` `EC_GROUP_get_curve_name` (`group->curve_name`); \
+`crypto/fipsmodule/evp/evp.c` `EVP_PKEY_up_ref` (`CRYPTO_refcount_inc`, an atomic increment); \
+`crypto/cipher_extra/e_chacha20poly1305.c` `EVP_aead_chacha20_poly1305` (a static table); \
+`crypto/fipsmodule/cipher/e_aes.c` `EVP_aead_aes_128_gcm_tls12` (`DEFINE_METHOD_FUNCTION` of \
+`crypto/fipsmodule/delocate.h`: `CRYPTO_once` fills a static table).
+"""
+symbols = [
+    "EC_GROUP_get_curve_name", "EVP_PKEY_up_ref", "EVP_aead_aes_128_gcm_tls12",
+    "EVP_aead_chacha20_poly1305", "FIPS_mode",
+]
+
+[[functions]]
+effect = "frees"
+reviewed = """
+`crypto/mem.c` `OPENSSL_free`: the `free_impl` of `CRYPTO_set_mem_functions`, else the weak \
+`OPENSSL_memory_free`, else `OPENSSL_cleanse` of the block and `sdallocx` (jemalloc, \
+when it is linked) or `free`.
+"""
+symbols = ["OPENSSL_free"]
