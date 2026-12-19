@@ -12,7 +12,10 @@ mod types;
 #[doc(inline)]
 pub use effects::{EffectSummary, ExtendedEffects, HeapEffects};
 #[doc(inline)]
-pub use foreign::{TargetLibc, is_pure_c_library_function};
+pub use foreign::{
+    CEffect, CFunction, CLibrary, CLibraryTargets, TargetLibc, c_libraries, c_library_function,
+    c_library_functions,
+};
 #[doc(inline)]
 pub use spec::{
     Model, ModelSpec, ModelTarget, NamePattern, Platform, PureCondition, TraitImpls, TyPattern,

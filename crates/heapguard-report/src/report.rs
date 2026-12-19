@@ -191,6 +191,14 @@ impl FunctionReportEntry {
             .filter(move |condition| !(ignore_cold && condition.cold))
     }
 
+    /// Returns true if the function may allocate from a foreign allocator (Python's): the
+    /// `FOREIGN_ALLOC` extended effect, no allocation of the heap.
+    #[must_use]
+    pub const fn allocates_from_foreign_allocator(&self) -> bool {
+        self.extended_effects
+            .contains(ExtendedEffects::FOREIGN_ALLOC)
+    }
+
     /// The heap effects that an allocation-free check under `ignore_cold` reads: those outside
     /// cold paths under `ignore_cold`, else all.
     #[must_use]

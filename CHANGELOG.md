@@ -55,6 +55,17 @@
   each crate and each function that changed, by verdict and by the end of the witness of its
   change. `mise run release-prep <version>` bumps the version in every file that names it and
   turns `## Unreleased` into the section of the release (#93).
+- The C library functions that HeapGuard knows are reviewed data files of the repository, one per
+  library, each entry citing the source it was checked against, and now cover zstd, Python's C API
+  as `pyo3-ffi` declares it and functions of OpenSSL besides the C library of Linux, `blake3` and
+  `psm`: a call of `ZSTD_compressBound` is complete and allocation-free instead of unknown at
+  `FFI boundary`, one of `ZSTD_createCCtx` a conditional allocation through `malloc` (C `malloc`
+  counts as the heap), one of `ZSTD_freeCCtx` a deallocation. A function that allocates from
+  Python's allocator (`PyTuple_New`, `PyLong_FromLong`) is complete and allocates nothing from the
+  heap, and carries the new extended effect `FOREIGN_ALLOC` (`Foreign alloc` on the effect card);
+  allocation-free assertions pass on it, and fail on it with `--deny-foreign-alloc`
+  (`deny_foreign_alloc` in `heapguard.toml`). `cargo heapguard doctor` checks the data against the
+  specs and the crates that bind the libraries (#92).
 
 ## 0.3.0 (2026-12-19)
 

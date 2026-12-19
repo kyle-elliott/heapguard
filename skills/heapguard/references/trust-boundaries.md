@@ -34,16 +34,31 @@ walks the instance) and `condition limit reached` (more than `--max-conditions`)
 effect is neither allocation-free nor allocating. Gates fail on it. `--no-unknown` hides unknown
 diagnostics from the report and from `--deny-alloc`; it removes no unknown from a function.
 
-Foreign code is an unknown (`FFI boundary`), except the functions that heapguard knows to use no
-heap: the SIMD kernels of `blake3`, the stack pointer read of `psm` (`stacker`), and on Linux
-with glibc or musl the C library functions that wrap system calls (`syscall`, `read`, `getsockopt`,
-`epoll_ctl`, `prctl`, `fcntl`, `ioctl`, `isatty`, ...), that map pages (`mmap`, `munmap`,
-`madvise`: memory of the operating system, not of the heap) or that compute on memory
-(`pthread_self`, `__errno_location`, `sigemptyset`, `memchr`). They match by the symbol that an
-`extern "C"` declaration links to (its `#[link_name]`, else its name), in `libc` or in any other
-crate (`errno`'s `errno_location`, linked to `__errno_location`). A C library function that may
-allocate (`sysconf`, `dlsym`, `localtime_r`, `getaddrinfo`, `strdup`, `opendir`) stays unknown, and
-so does every C library function on Windows, macOS and the BSDs.
+Foreign code is an unknown (`FFI boundary`), except the functions of C libraries that heapguard
+describes as reviewed data (`crates/heapguard-models/data/c-libraries`). They match by the symbol
+that a declaration links to (its `#[link_name]`, else its name), with any ABI but Rust's, in the
+binding crate or in any other (`errno`'s `errno_location`, linked to `__errno_location`):
+
+- No heap: the SIMD kernels of `blake3`, the stack pointer read of `psm` (`stacker`), the zstd
+  functions that compute, read a frame or set a parameter (`ZSTD_compressBound`, `ZSTD_isError`,
+  `ZSTD_CCtx_setParameter`), Python's C API that reads (`Py_IncRef`, `PyType_IsSubtype`,
+  `PyErr_Fetch`, `PyEval_SaveThread`), OpenSSL getters (`OPENSSL_sk_num`, `BN_cmp`), and on Linux
+  with glibc or musl the C library functions that wrap system calls (`syscall`, `read`,
+  `getsockopt`, `epoll_ctl`, `prctl`, `fcntl`, `ioctl`, `isatty`, ...), that map pages (`mmap`,
+  `munmap`, `madvise`: memory of the operating system, not of the heap) or that compute on memory
+  (`pthread_self`, `__errno_location`, `sigemptyset`, `memchr`).
+- The heap through `malloc` (a conditional allocation, witness ending in `malloc()`) or `free`:
+  `ZSTD_createCCtx`, `ZSTD_decompressStream`, `ZSTD_freeCCtx`, `BN_new`, `CRYPTO_free`. C `malloc`
+  is the heap heapguard reports on.
+- Python's allocator (`PyTuple_New`, `PyLong_FromLong`, `PyList_Append`, `PyTuple_Size`): complete,
+  no heap allocation, and the `FOREIGN_ALLOC` extended effect. Assertions pass on it unless
+  `--deny-foreign-alloc`.
+
+Everything else stays unknown: C library functions that may allocate (`sysconf`, `dlsym`,
+`localtime_r`, `getaddrinfo`, `strdup`, `opendir`), every C library function on Windows, macOS and
+the BSDs, zstd's streaming compression (`ZSTD_compressStream2`: a sequence producer callback),
+`Py_DecRef` (the type's deallocator), `PyGILState_Release`, calls of Python code
+(`PyObject_Call`, `PyLong_AsLong`), and `aws-lc-sys` (symbols prefixed with its version).
 
 ## Conditions of generic functions
 
@@ -103,11 +118,11 @@ checking it.
   heapguard even when it runs on every call in your program.
 - **What the analysis leaves out by default.** `#[derive]` implementations (`--include-derives`)
   and panic/unwind cleanup (`--include-unwind`).
-- **The foreign functions that use no heap** (above) are a list, not analyzed: the C library
-  functions are chosen by what they do in glibc and musl (a system call, a conversion on the
-  stack, or a read of the caller's memory or of the state of the C library, with no allocation
-  known). Their calls keep the `FFI` extended effect. The handler of a signal that `raise` or
-  `kill` sends is outside the analysis.
+- **The functions of C libraries** (above) are reviewed data, not analyzed: each entry cites the
+  file and function of the library's source it was checked against (glibc and musl, zstd,
+  CPython, OpenSSL). Their calls keep the `FFI` extended effect. The handler of a signal that
+  `raise` or `kill` sends is outside the analysis, and so is what Python's allocator runs itself
+  (a collection of cycles in CPython 3.11 and earlier), which `FOREIGN_ALLOC` stands for.
 - **Spawn hooks.** `thread::spawn` runs the hooks that the unstable `thread::add_spawn_hook`
   registers (libtest registers one); its model does not see what they run.
 

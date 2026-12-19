@@ -2,12 +2,15 @@
 //! crate loads: every spec resolves to items (a toolchain move leaves none dead), no two specs of
 //! one kind describe one item, no exact pure spec describes a function that takes a callback, and
 //! the signature guard refuses each function that a purity rule covers and whose signature takes a
-//! callback.
+//! callback, and the data of the C libraries agrees with the specs and with the crates that bind
+//! them.
 
+use super::foreign::{c_library_function, target_libc};
 use super::index::{Fit, ModelIndex, name_fits};
 use crate::identity::{CrateNames, PathResolver, Resolved};
 use heapguard_models::{
-    Model, ModelSpec, ModelTarget, NamePattern, PureCondition, TraitImpls, TyPattern,
+    CEffect, Model, ModelSpec, ModelTarget, NamePattern, PureCondition, TraitImpls, TyPattern,
+    c_libraries, c_library_functions,
 };
 use heapguard_report::SelfCheck;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -177,6 +180,95 @@ pub(crate) fn check_signature_guard(tcx: TyCtxt<'_>) -> SelfCheck {
     }
     SelfCheck {
         name: "signature guard".to_owned(),
+        checked,
+        problems,
+    }
+}
+
+/// The self-check of the data of the C libraries on the target of `tcx`
+/// ([`c_library_functions`]): no exact spec names a function of the data (a `LinkSymbol` spec of
+/// its symbol, a `Foreign` spec of a crate of its library by its name), which would describe it
+/// twice; no spec that matches a declaration of a loaded crate that links to a function of the
+/// data contradicts it, as the spec wins (a model, or a purity of a function that uses the heap or
+/// a foreign allocator; the purity of the module `std::sys::io::error` agrees with the declaration
+/// of `__errno_location` in it); and the data of a library whose crate the toolchain loads
+/// (`libc`, which `std` depends on) matches a declaration of that crate, so a toolchain whose
+/// crate links its functions to other symbols does not leave the data dead. `checked` counts the
+/// functions of the data on the target and the declarations of the loaded crates that link to
+/// one.
+pub(crate) fn check_c_library_data(tcx: TyCtxt<'_>) -> SelfCheck {
+    let crates = CrateNames::new(tcx);
+    let resolver = PathResolver::new(tcx, &crates, false);
+    let index = ModelIndex::new(tcx, &resolver);
+    let libc = target_libc(tcx);
+    let mut checked = 0;
+    let mut problems = Vec::new();
+    for function in c_library_functions()
+        .iter()
+        .filter(|function| function.library.holds_on(libc))
+    {
+        checked += 1;
+        for spec in index.specs() {
+            let names = match spec.target {
+                ModelTarget::LinkSymbol(symbol) => symbol == function.symbol,
+                ModelTarget::Foreign { krate, name } => {
+                    name == function.symbol && function.library.crates.contains(&krate)
+                }
+                _ => false,
+            };
+            if names {
+                problems.push(format!(
+                    "the data of `{}` and the spec of {:?} describe `{}`",
+                    function.library.name, spec.target, function.symbol
+                ));
+            }
+        }
+    }
+    let mut bound: FxHashSet<&'static str> = FxHashSet::default();
+    for &krate in tcx.crates(()) {
+        let crate_name = tcx.crate_name(krate);
+        for module in tcx.foreign_modules(krate).values() {
+            for &item in &module.foreign_items {
+                if tcx.def_kind(item) != DefKind::Fn {
+                    continue;
+                }
+                let Some(function) = c_library_function(tcx, item) else {
+                    continue;
+                };
+                checked += 1;
+                if function.library.crates.contains(&crate_name.as_str()) {
+                    bound.insert(function.library.name);
+                }
+                let instance = Instance::new_raw(item, GenericArgs::identity_for_item(tcx, item));
+                if index.model(instance).is_some()
+                    || (function.effect != CEffect::HeapFree && index.has_purity_rule(item))
+                {
+                    problems.push(format!(
+                        "a spec contradicts the data of `{}` on `{}`",
+                        function.library.name,
+                        tcx.def_path_str(item)
+                    ));
+                }
+            }
+        }
+    }
+    for library in c_libraries()
+        .iter()
+        .filter(|library| library.holds_on(libc))
+    {
+        let loaded = library
+            .crates
+            .iter()
+            .any(|name| !resolver.crates_named(name).is_empty());
+        if loaded && !bound.contains(library.name) {
+            problems.push(format!(
+                "the data of `{}` matches no declaration of {:?}",
+                library.name, library.crates
+            ));
+        }
+    }
+    SelfCheck {
+        name: "C library data".to_owned(),
         checked,
         problems,
     }

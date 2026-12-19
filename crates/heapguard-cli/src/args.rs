@@ -307,6 +307,12 @@ pub(crate) struct CheckArgs {
     #[arg(long)]
     pub(crate) deny_alloc: bool,
 
+    /// Fail an allocation-free assertion (`--assert-alloc-free`, its prefix form and the
+    /// in-source markers) also on a function that may allocate from a foreign allocator, such as
+    /// Python's (the `FOREIGN_ALLOC` effect), which the assertion does not count otherwise.
+    #[arg(long)]
+    pub(crate) deny_foreign_alloc: bool,
+
     #[command(flatten)]
     pub(crate) filter: FilterArgs,
 }
@@ -317,6 +323,7 @@ impl CheckArgs {
     pub(crate) fn merge_file_config(&mut self, mut cfg: HeapGuardFileConfig) {
         self.filter.merge_file_config(&cfg);
         self.deny_alloc |= cfg.deny_alloc;
+        self.deny_foreign_alloc |= cfg.deny_foreign_alloc;
         extend_unique(
             &mut self.assert_alloc_free,
             mem::take(&mut cfg.assert_alloc_free),

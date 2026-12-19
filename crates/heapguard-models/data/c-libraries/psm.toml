@@ -1,0 +1,17 @@
+# The reads of the stack pointer and of the stack direction of `psm`, which `stacker` calls: assembly
+# of each architecture, which `psm` declares `extern "sysv64"` on x86-64 and `extern "C"`,
+# `extern "fastcall"` or `extern "aapcs"` elsewhere.
+
+name = "psm"
+crates = ["psm"]
+targets = "any"
+source = "psm 0.1.32, `src/arch/`"
+
+[[functions]]
+effect = "heap-free"
+reviewed = """
+`src/arch/x86_64.s` `rust_psm_stack_pointer` (`leaq 8(%rsp), %rax`) and \
+`rust_psm_stack_direction` (`movb $STACK_DIRECTION_DESCENDING, %al`), and the same register move \
+or constant in the assembly of each other architecture (`src/arch/*.s`, `*.asm`): no call.
+"""
+symbols = ["rust_psm_stack_direction", "rust_psm_stack_pointer"]

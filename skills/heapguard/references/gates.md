@@ -14,6 +14,7 @@ only when the user asks.
 | `/// @heapguard:alloc_free` or `#[doc(alias = "heapguard::alloc_free")]` on a function | That function, on every `check` |
 | `--deny-alloc` / `deny_alloc = true` | Any allocation or unknown diagnostic of the analyzed crates |
 | `--contract <method>=alloc-free` / `[contracts]` | Every impl of the trait method in the workspace (the `dyn` calls of the method assume it) |
+| `--deny-foreign-alloc` / `deny_foreign_alloc = true` | With the assertions above, also an allocation from a foreign allocator (`FOREIGN_ALLOC`: Python's), which they pass otherwise |
 
 ## Names
 
@@ -110,5 +111,5 @@ directory. Unknown keys are errors. Keys: `mode`, `closed_world`, `open_traits`,
 `target`, `features`, `all_features`, `no_default_features`, `include_derives`, `include_unwind`,
 `max_recursion`, `max_fn_targets`, `max_conditions`, `custom_allocators`, `assume_alloc_free`,
 `contracts` (a table: `"log::Log::log" = "alloc-free"`), `assert_alloc_free`,
-`assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`, `ignore_cold`. Command-line flags add to
-the lists of the file.
+`assert_alloc_free_prefix`, `deny_alloc`, `deny_foreign_alloc`, `no_unknown`, `ignore_cold`.
+Command-line flags add to the lists of the file.

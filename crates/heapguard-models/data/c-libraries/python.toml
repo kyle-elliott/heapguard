@@ -1,0 +1,103 @@
+# The functions of Python's C API, as `pyo3-ffi` declares them, in CPython (which `pyo3-ffi` links
+# by these names; it links PyPy's functions by other symbols, `PyPyTuple_New`, which stay unknown).
+#
+# Python allocates its objects from its own allocator: `PyObject_Malloc` and `PyMem_Malloc`
+# (`Objects/obmalloc.c`), which serve small blocks from arenas of their own and larger ones from
+# the C heap, and which an embedding application may replace (`PyMem_SetAllocator`). An
+# allocation of it is no allocation of the Rust heap: a call that allocates from it is complete
+# and carries the `FOREIGN_ALLOC` effect. That effect includes what the allocator itself runs: in
+# CPython 3.11 and earlier, the allocation of an object that the garbage collector tracks (a
+# tuple, a dict, a capsule from 3.13) may run a collection of cycles at once
+# (`Modules/gcmodule.c` `_PyObject_GC_Alloc`: `collect_generations`), which runs the finalizers of
+# unreachable objects; from 3.12 the allocation only schedules it (`Python/gc.c`
+# `_PyObject_GC_Link`: `_Py_ScheduleGC`). The functions that raise a built-in exception on a bad
+# argument (`PyErr_BadInternalCall`, `PyErr_SetString` of `PyExc_IndexError`) allocate it from
+# Python's allocator. They follow the contract of the C API that no exception is set at the call,
+# else setting one releases the pending one.
+#
+# Not here, and so unknown: `Py_DecRef` (the deallocator of the type when the count drops to zero:
+# `Objects/object.c` `_Py_Dealloc` calls `tp_dealloc`, which a class of `pyo3` implements in Rust
+# and a class of Python with `__del__`), `PyGILState_Release` (`PyThreadState_Clear` of the thread
+# state that `PyGILState_Ensure` created releases its objects), `PyGILState_Ensure` and
+# `PyEval_RestoreThread` (CPython 3.13 and earlier exit a thread that attaches while the
+# interpreter finalizes: `PyThread_exit_thread` runs its thread-local destructors), the calls of
+# Python code (`PyObject_Call`, `PyObject_GetAttr`, `PyObject_RichCompare`, `PyLong_AsLong` and
+# `PyFloat_AsDouble` through `__index__` and `__float__`, `PySet_New` of an iterable),
+# `PyUnicode_FromStringAndSize` and the encodings (invalid UTF-8 calls the error handler `strict`
+# from the registry of `codecs`, which a program may replace), and `PyErr_Restore` and
+# `PyErr_SetString` (an exception of a class of Python).
+
+name = "Python"
+crates = ["pyo3_ffi"]
+targets = "any"
+source = "CPython 3.9.21, 3.13.11 and 3.14.0 (`pyo3-ffi` 0.30 supports CPython 3.9 and later)"
+
+[[functions]]
+effect = "heap-free"
+reviewed = """
+Reads of objects and of the thread state, the same in the three versions: `Objects/object.c` \
+`Py_IncRef` (`Py_XINCREF`); `Objects/typeobject.c` `PyType_GetFlags` (`tp_flags`), \
+`PyType_IsSubtype` (`is_subtype_with_mro`: the `tp_mro` tuple, else \
+`type_is_subtype_base_chain`); `Objects/abstract.c` `PySequence_Check` (the slots of the type); \
+`Objects/bytearrayobject.c` `PyByteArray_AsString`; `Objects/dictobject.c` `PyDict_Next` \
+(`_PyDict_Next`: the entries of the table); `Objects/exceptions.c` `PyException_GetTraceback`, \
+`PyException_GetCause` (a new reference; from 3.14 under the lock of the object); \
+`Python/errors.c` `PyErr_Occurred`, `PyErr_Fetch` (`_PyErr_Fetch` moves the current exception \
+out), `PyErr_GivenExceptionMatches` (a tuple, `PyType_IsSubtype`); `Python/pylifecycle.c` \
+`Py_IsInitialized`.
+"""
+symbols = [
+    "PyByteArray_AsString", "PyDict_Next", "PyErr_Fetch", "PyErr_GivenExceptionMatches",
+    "PyErr_Occurred", "PyException_GetCause", "PyException_GetTraceback", "PySequence_Check",
+    "PyType_GetFlags", "PyType_IsSubtype", "Py_IncRef", "Py_IsInitialized",
+]
+
+[[functions]]
+effect = "heap-free"
+reviewed = """
+Releases the lock of the interpreter: 3.9 `Python/ceval.c` `PyEval_SaveThread` \
+(`_PyThreadState_Swap`, `drop_gil` of `Python/ceval_gil.h`); 3.13 and 3.14 \
+`Python/ceval_gil.c` `PyEval_SaveThread` (`Python/pystate.c` `_PyThreadState_Detach`: \
+`detach_thread` suspends the critical sections and releases the lock, `drop_gil`): mutexes and \
+condition variables, no allocation.
+"""
+symbols = ["PyEval_SaveThread"]
+
+[[functions]]
+effect = "foreign-allocator"
+allocator = "Python"
+reviewed = """
+Allocate a new object from Python's allocator, or return a cached one: `Objects/tupleobject.c` \
+`PyTuple_New` (`tuple_alloc`: a free list or `PyObject_GC_NewVar`), `Objects/dictobject.c` \
+`PyDict_New` (`new_dict`), `Objects/longobject.c` `PyLong_FromLong`, \
+`PyLong_FromUnsignedLongLong`, `PyLong_FromSsize_t` (the small integers, else `_PyLong_New`), \
+`Objects/floatobject.c` `PyFloat_FromDouble` (a free list or `PyObject_Malloc`), \
+`Objects/complexobject.c` `PyComplex_FromDoubles` (`PyComplex_FromCComplex`: \
+`PyObject_Malloc`), `Objects/bytesobject.c` `PyBytes_FromStringAndSize` (`_PyBytes_FromSize`; \
+`SystemError` for a negative size), `Objects/capsule.c` `PyCapsule_New` (`PyObject_New`, from \
+3.13 `PyObject_GC_New`; `ValueError` for a null pointer), `Objects/listobject.c` \
+`PyList_Append` (`app1`, from 3.13 `_PyList_AppendTakeRef`: `list_resize` with \
+`PyMem_Realloc`; `SystemError` for a bad argument).
+"""
+symbols = [
+    "PyBytes_FromStringAndSize", "PyCapsule_New", "PyComplex_FromDoubles", "PyDict_New",
+    "PyFloat_FromDouble", "PyList_Append", "PyLong_FromLong", "PyLong_FromSsize_t",
+    "PyLong_FromUnsignedLongLong", "PyTuple_New",
+]
+
+[[functions]]
+effect = "foreign-allocator"
+allocator = "Python"
+reviewed = """
+Read an object, and allocate only the built-in exception of a bad argument: \
+`Objects/tupleobject.c` `PyTuple_Size`, `PyTuple_GetItem`, `Objects/listobject.c` \
+`PyList_Size`, `PyList_GetItem`, `Objects/dictobject.c` `PyDict_Size`, `Objects/setobject.c` \
+`PySet_Size` (`PyErr_BadInternalCall`: `SystemError`; `IndexError` out of range), \
+`Objects/bytesobject.c` `PyBytes_AsString` (`PyErr_Format` of `TypeError`), \
+`Objects/typeobject.c` `PyType_GetSlot` (`PyErr_BadInternalCall` for a bad slot, in 3.9 also for \
+a static type).
+"""
+symbols = [
+    "PyBytes_AsString", "PyDict_Size", "PyList_GetItem", "PyList_Size", "PySet_Size",
+    "PyTuple_GetItem", "PyTuple_Size", "PyType_GetSlot",
+]

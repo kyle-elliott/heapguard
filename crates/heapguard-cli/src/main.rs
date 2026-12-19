@@ -227,7 +227,10 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
                 "in-source alloc_free assertion",
                 c,
                 func,
-                filter.ignore_cold,
+                AllocFreeGate {
+                    ignore_cold: filter.ignore_cold,
+                    deny_foreign_alloc: args.deny_foreign_alloc,
+                },
                 &mut reported,
             ) {
                 failed = true;
@@ -259,7 +262,10 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
                 "allocation-free assertion",
                 krate,
                 func,
-                filter.ignore_cold,
+                AllocFreeGate {
+                    ignore_cold: filter.ignore_cold,
+                    deny_foreign_alloc: args.deny_foreign_alloc,
+                },
                 &mut reported,
             ) {
                 failed = true;
@@ -304,22 +310,47 @@ fn cmd_check(mut args: CheckArgs) -> Result<ExitCode> {
     })
 }
 
+/// What an allocation-free assertion requires of a function.
+#[derive(Debug, Clone, Copy)]
+struct AllocFreeGate {
+    /// Cold effects do not count (`--ignore-cold`).
+    ignore_cold: bool,
+    /// An allocation of a foreign allocator counts (`--deny-foreign-alloc`).
+    deny_foreign_alloc: bool,
+}
+
+impl AllocFreeGate {
+    /// Whether `func` passes the assertion: it is allocation-free, and allocates from no foreign
+    /// allocator when those count.
+    const fn passes(self, func: &FunctionReportEntry) -> bool {
+        func.is_allocation_free(self.ignore_cold)
+            && !(self.deny_foreign_alloc && func.allocates_from_foreign_allocator())
+    }
+
+    /// Whether `func` passes the assertion when its conditions do not allocate: allocation-free
+    /// under its conditions, and allocates from no foreign allocator when those count.
+    const fn passes_if_conditions(self, func: &FunctionReportEntry) -> bool {
+        func.is_allocation_free_if_conditions(self.ignore_cold)
+            && !(self.deny_foreign_alloc && func.allocates_from_foreign_allocator())
+    }
+}
+
 /// Checks one function of `krate` that an allocation-free assertion (`--assert-alloc-free`, its
-/// prefix form or an in-source marker) names, and prints the effect card of each failure once
-/// (`reported`, by crate and function key), after the name of the `assertion`; false if it may
-/// allocate or is unknown. A generic function that is allocation-free under its conditions holds
-/// when each monomorphic instance of it that the workspace analyzed is allocation-free
-/// ([`WorkspaceReport::instances_of`]); it prints its conditions. An allocation-free function
-/// that rests on trait contracts prints them.
+/// prefix form or an in-source marker) names under `gate`, and prints the effect card of each
+/// failure once (`reported`, by crate and function key), after the name of the `assertion`; false
+/// if it may allocate, is unknown, or allocates from a foreign allocator that `gate` denies. A
+/// generic function that passes under its conditions holds when each monomorphic instance of it
+/// that the workspace analyzed passes ([`WorkspaceReport::instances_of`]); it prints its
+/// conditions. An allocation-free function that rests on trait contracts prints them.
 fn holds_alloc_free<'a>(
     report: &'a WorkspaceReport,
     assertion: &str,
     krate: &'a CrateReport,
     func: &'a FunctionReportEntry,
-    ignore_cold: bool,
+    gate: AllocFreeGate,
     reported: &mut FxHashSet<(CrateId<'a>, &'a str)>,
 ) -> bool {
-    if func.is_allocation_free(ignore_cold) {
+    if gate.passes(func) {
         if !func.contracts.is_empty() {
             eprintln!(
                 "heapguard: `{}::{}` is allocation-free under {}",
@@ -331,18 +362,18 @@ fn holds_alloc_free<'a>(
         return true;
     }
     let label = report.crate_label(krate);
-    if !func.is_allocation_free_if_conditions(ignore_cold) {
+    if !gate.passes_if_conditions(func) {
         if reported.insert((krate.id(), &func.key)) {
             eprintln!("heapguard: FAILED {assertion} for `{label}::{}`:", func.key);
             eprintln!("{}", render_effect_card(&label, func));
         }
         return false;
     }
-    let conditions = conditions_phrase(func.checked_conditions(ignore_cold));
+    let conditions = conditions_phrase(func.checked_conditions(gate.ignore_cold));
     let instances = report.instances_of(func);
     let failing: Vec<_> = instances
         .iter()
-        .filter(|(_, instance)| !instance.is_allocation_free(ignore_cold))
+        .filter(|(_, instance)| !gate.passes(instance))
         .collect();
     if failing.is_empty() {
         eprintln!(

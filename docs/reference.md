@@ -53,9 +53,9 @@ only on a cold path and reaches an unknown effect on a hot one is a cold allocat
 A call whose effects HeapGuard cannot resolve is a `heap_unknown_effect`, and the function that
 makes it has `effects.incomplete`: a `dyn` call that neither the local code, the privacy of the
 trait, `--closed-world` nor a [trait contract](#trait-contracts) resolves, a function pointer that
-no immutable static table holds,
-foreign code other than the [foreign functions that use no heap](#the-analysis) (condition
-`FFI boundary`), a function of a dependency without MIR in `--mode fast` (condition
+no immutable static table holds, foreign code other than the
+[functions of C libraries that HeapGuard describes](#the-analysis) (condition `FFI boundary`), a
+function of a dependency without MIR in `--mode fast` (condition
 `opaque external call`; `--mode cached` reads the summary of the dependency), a call past the
 recursion limit, or a [condition](#conditions-of-generic-functions) that no instance decides:
 `generic target of an indirect call`, `condition that the call cannot instantiate` and
@@ -170,6 +170,7 @@ shows its first 32, and `call_edges` counts all of its calls.
 | `/// @heapguard:alloc_free` or `#[doc(alias = "heapguard::alloc_free")]` on a function | That function, on every `check` |
 | `--deny-alloc`, `deny_alloc` | Every allocation and unknown diagnostic of the analyzed crates |
 | `--contract <method>=<effect>`, `[contracts]` | Every impl of the trait method in the workspace ([Trait contracts](#trait-contracts)) |
+| `--deny-foreign-alloc`, `deny_foreign_alloc` | With the assertions above, also an allocation from a foreign allocator (`FOREIGN_ALLOC`: Python's), which they pass otherwise |
 
 `--assert-alloc-free` names one function by its whole path as the report's `key` shows it
 (`parser::Frame::decode`, `<Heap as Source>::size`), optionally after its crate name
@@ -401,6 +402,7 @@ Effects:
     Panic:             May
     I/O:               None
     FFI:               None
+    Foreign alloc:     None
 
 Primary allocation witness:
     solver::solve()
@@ -596,35 +598,70 @@ summarizes each function bottom-up over the strongly connected components of tha
   mutability, or a local table that a mutable borrow may rewrite stays `heap_unknown_effect`, and
   so does a table of more than `--max-fn-targets` functions (64 by default; `max_fn_targets` in
   `heapguard.toml`).
-- **Foreign functions that use no heap**: a call of a foreign function is `heap_unknown_effect`
-  (`FFI boundary`), except the SIMD kernels of `blake3`, the reads of the stack pointer and of the
-  stack direction of `psm` (`rust_psm_stack_pointer`, which `stacker` calls), and, on Linux with
-  glibc or musl, a list of the functions of the C library, chosen by what they do in glibc and
-  musl (not analyzed). A function of the list matches by the symbol that its `extern "C"` or
-  `extern "system"` declaration links to, its `#[link_name]` or else its name, whichever crate
-  declares it: `libc`, or `errno`, which declares `__errno_location` as `errno_location`. A symbol
-  of a version of glibc (`cfgetispeed@GLIBC_2.2.5`, as `libc` links it) matches as the function. A
-  declaration that links a listed name to another symbol (`#[link_name = "my_read"] fn read`), or
-  that has another ABI (`extern "Rust"`), stays unknown, and so does a `libc` function on a 32-bit
-  target where `libc` links it to its symbol for a 64-bit `time_t` (`__fstat64_time64` of glibc
-  with `_TIME_BITS=64`, `__fstat_time64` of musl 1.2). The list:
-  - the wrappers of system calls: `syscall`, `read`, `write`, `close`, `socket`, `accept4`,
+- **Functions of C libraries**: a call of a foreign function is `heap_unknown_effect`
+  (`FFI boundary`), except the functions of the C libraries that HeapGuard describes as data:
+  files of the repository (`crates/heapguard-models/data/c-libraries/<library>.toml`), each entry
+  reviewed against the source of its library, not analyzed. An entry names the symbols of its
+  functions, the source that it was checked against (the file and the function) and one effect:
+  - `heap-free`: no heap. The SIMD kernels of `blake3`; the reads of the stack pointer and of the
+    stack direction of `psm` (`rust_psm_stack_pointer`, which `stacker` calls); the functions of
+    zstd that compute, read a frame or set a parameter (`ZSTD_compressBound`, `ZSTD_isError`,
+    `ZSTD_getFrameContentSize`, `ZSTD_CCtx_setParameter`); the functions of Python's C API that
+    read (`Py_IncRef`, `PyType_IsSubtype`, `PyErr_Fetch`) or release the lock of the interpreter
+    (`PyEval_SaveThread`); getters of OpenSSL (`OPENSSL_sk_num`, `BN_cmp`); and, on Linux with
+    glibc or musl, functions of the C library, chosen by what they do in glibc and musl: the
+    wrappers of system calls (`syscall`, `read`, `write`, `close`, `socket`, `accept4`,
     `recvmsg`, `getsockopt`, `setsockopt`, `epoll_ctl`, `epoll_wait`, `prctl`, `fcntl`, `ioctl`,
-    `isatty`, `sigaction`, `clock_gettime`, `getpid`, `stat`, `kill`, ...;
-  - the functions that map, unmap or advise pages (`mmap`, `munmap`, `madvise`, `mprotect`,
-    `mremap`, `mlock`, ...): they take memory of the operating system, not of the heap, so they
-    have no heap effect;
-  - the functions that compute on the caller's memory or read the state of the thread
-    (`pthread_self`, `__errno_location`, `sigemptyset`, `memchr`, `strlen`, ...).
+    `isatty`, `sigaction`, `clock_gettime`, `getpid`, `stat`, `kill`, ...), the functions that
+    map, unmap or advise pages (`mmap`, `munmap`, `madvise`, `mprotect`, `mremap`, `mlock`, ...:
+    memory of the operating system, not of the heap), and the functions that compute on the
+    caller's memory or read the state of the thread (`pthread_self`, `__errno_location`,
+    `sigemptyset`, `memchr`, `strlen`, ...). A signal that `raise` or `kill` sends runs its
+    handler outside the analysis, as a signal at any other point does.
+  - `allocates`: may allocate from the heap, through `malloc` of the C library or the allocator
+    that the caller gave the library (`ZSTD_customMem`, `CRYPTO_set_mem_functions`), and may free
+    what it allocated before: a conditional allocation whose witness ends in `malloc()`
+    (`ZSTD_createCCtx`, `ZSTD_decompressStream`, `ZSTD_compress`, `BN_new`). The heap of a C
+    library is the heap that HeapGuard reports on: `malloc` is the allocator of Rust's `System`,
+    and `libc::malloc` is an allocator terminal too.
+  - `frees`: may free to the heap (`ZSTD_freeCCtx`, `ZSTD_CCtx_reset`, `CRYPTO_free`): a
+    deallocation, whose witness ends in `free()`.
+  - `foreign-allocator`: allocates from an allocator that manages memory of its own and is not the
+    heap, Python's (`PyObject_Malloc`, `PyMem_Malloc`): `PyTuple_New`, `PyDict_New`,
+    `PyLong_FromLong`, `PyBytes_FromStringAndSize`, `PyList_Append`, and the functions that
+    allocate only the built-in exception of a bad argument (`PyTuple_Size`, `PyTuple_GetItem`,
+    `PyBytes_AsString`). Such a call is complete, allocates nothing from the heap, and carries the
+    `FOREIGN_ALLOC` extended effect, which also stands for what that allocator runs itself: in
+    CPython 3.11 and earlier the allocation of an object that the garbage collector tracks may
+    collect cycles and run the finalizers of unreachable objects. An allocation-free assertion
+    passes on it; with `--deny-foreign-alloc` it fails.
 
-  A signal that `raise` or `kill` sends runs its handler outside the analysis, as a signal at any
-  other point does. Every other C library function stays unknown, among them those that allocate or
-  may allocate: `sysconf` (in glibc, `_SC_TZNAME_MAX` may load the time zone), `dlsym`,
-  `localtime_r`, `strerror_r`, `getcwd`, `getaddrinfo`, `strdup`, `opendir`, `closedir`, `fopen`,
-  `setenv`, `qsort`, `pthread_create`, the `printf` family, and the name service (`getpwnam_r`).
-  On other targets (Windows, macOS, the BSDs) every C library function stays unknown. These calls
-  keep the `FFI` extended effect. Trust a call whose arguments rule out the heap with
+  A function matches by the symbol that its declaration links to, its `#[link_name]` or else its
+  name, whichever crate declares it and with any ABI but Rust's: `libc`, or `errno`, which declares
+  `__errno_location` as `errno_location`, or a crate's own `extern "C"` block. A symbol of a
+  version of glibc (`cfgetispeed@GLIBC_2.2.5`, as `libc` links it) matches as the function. A
+  declaration that links a known name to another symbol (`#[link_name = "my_read"] fn read`), or
+  that has the Rust ABI (`extern "Rust"`), stays unknown, and so does a `libc` function on a 32-bit
+  target where `libc` links it to its symbol for a 64-bit `time_t` (`__fstat64_time64` of glibc
+  with `_TIME_BITS=64`, `__fstat_time64` of musl 1.2). The functions of the C library hold on
+  Linux with glibc or musl; on other targets (Windows, macOS, the BSDs) every C library function
+  stays unknown. The other libraries hold on every target. Python's functions are CPython's, which
+  `pyo3-ffi` links by these names (it links PyPy's by others, which stay unknown). Every function
+  without an entry stays unknown, among them those that may allocate or run code that the data
+  does not see: in the C library `sysconf` (in glibc, `_SC_TZNAME_MAX` may load the time zone),
+  `dlsym`, `localtime_r`, `strerror_r`, `getcwd`, `getaddrinfo`, `strdup`, `opendir`, `closedir`,
+  `fopen`, `setenv`, `qsort`, `pthread_create`, the `printf` family and the name service
+  (`getpwnam_r`); in zstd the compression of a context whose parameters the caller set
+  (`ZSTD_compressStream2`, `ZSTD_endStream`: it calls the sequence producer that the caller may
+  register); in Python's C API `Py_DecRef` (the deallocator of the type, which a class of `pyo3`
+  implements in Rust), `PyGILState_Ensure`, `PyGILState_Release`, `PyEval_RestoreThread` and the
+  calls of Python code (`PyObject_Call`, `PyObject_GetAttr`, `PyLong_AsLong`); and the functions of
+  `aws-lc-sys`, which links them by symbols with a prefix of its version. These calls keep the
+  `FFI` extended effect. Trust a call whose arguments rule out the heap with
   `--assume-alloc-free` (`'sysconf@src/pool.rs:42'` for a `sysconf(_SC_PAGESIZE)`).
+  `cargo heapguard doctor` checks the data on its toolchain: no spec of HeapGuard contradicts it,
+  and the data of a library whose crate the toolchain loads (`libc`) matches a declaration of that
+  crate.
 - **Cross-crate summary caching**: per-crate summaries, keyed by the identity of each function in
   the compiler during the run (the hash of its definition path, and of its arguments for an
   instance; the same across `pub use` re-exports), let `--mode cached` resolve calls into other
@@ -777,8 +814,8 @@ sets the options of every command; unknown keys are errors. Its keys: `mode`, `c
 `open_traits`, `profile`, `target`, `features`, `all_features`, `no_default_features`,
 `include_derives`, `include_unwind`, `max_recursion`, `max_fn_targets`, `max_conditions`,
 `custom_allocators`, `assume_alloc_free`, `contracts` (a table), `assert_alloc_free`,
-`assert_alloc_free_prefix`, `deny_alloc`, `no_unknown`, `ignore_cold`. Command-line options add to
-its lists.
+`assert_alloc_free_prefix`, `deny_alloc`, `deny_foreign_alloc`, `no_unknown`, `ignore_cold`.
+Command-line options add to its lists.
 
 When the lint runs through `cargo dylint` rather than `cargo heapguard`, it reads `[heapguard_lint]`
 of `dylint.toml`:

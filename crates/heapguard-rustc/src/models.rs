@@ -1,16 +1,20 @@
 //! The models of the callees of a crate analysis: the specs of `heapguard-models` resolved to the
 //! items of the loaded crates ([`ModelIndex`]), the signature guard of the purity rules
 //! ([`guard`]), the facts of a call that a semantic model reads ([`call_type_context`]), the
-//! self-check of the specs ([`check_specs`]), and the allocators that the user names
-//! (`--custom-allocator`, [`UserAllocators`]).
+//! function of a C library that a foreign item links to ([`c_library_function`]), the
+//! self-checks of the specs and of the data of the C libraries ([`check_specs`],
+//! [`check_c_library_data`]), and the allocators that the user names (`--custom-allocator`,
+//! [`UserAllocators`]).
 
 mod check;
 mod context;
+mod foreign;
 mod guard;
 mod index;
 
-pub(crate) use check::{check_signature_guard, check_specs};
+pub(crate) use check::{check_c_library_data, check_signature_guard, check_specs};
 pub(crate) use context::call_type_context;
+pub(crate) use foreign::c_library_function;
 pub(crate) use index::{ModelIndex, is_pure_core_type};
 
 use crate::identity::CanonicalPrinter;

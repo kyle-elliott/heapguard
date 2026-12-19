@@ -2,8 +2,9 @@
 //! and trait methods (a `fmt` is the formatting implementation of a type that only writes to the
 //! formatter, whose writer the owner of the formatter pays for), the clocks, the iteration of path
 //! components and their display, the synchronization primitives and the platform layer
-//! (`std::sys::pal`), the I/O errors of the platform and the C math library, and the conditional
-//! rules of `std`.
+//! (`std::sys::pal`), the I/O errors of the platform and the C math library, the conditional
+//! rules of `std`, and the marker of the allocator shim that `alloc` declares as a foreign
+//! function.
 
 use super::TyPattern::{Adt, Ref};
 use super::{
@@ -885,4 +886,13 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
     )
     .on(Platform::Unix),
     ModelSpec::new(ModelTarget::Crate("std_detect"), PURE),
+    // The marker that `alloc` calls before each allocation to keep the allocator shim required,
+    // a foreign function of the Rust ABI.
+    ModelSpec::new(
+        ModelTarget::Foreign {
+            krate: "alloc",
+            name: "__rust_no_alloc_shim_is_unstable_v2",
+        },
+        PURE,
+    ),
 ];

@@ -11,5 +11,9 @@ description = "Allocation effect lattice, allocator terminals, and standard libr
 bitflags.workspace = true
 serde.workspace = true
 
+[build-dependencies]
+serde.workspace = true
+toml = "1"
+
 [lints]
 workspace = true

@@ -13,21 +13,33 @@ const MISSING_TOOLCHAIN: &str = "nightly-1999-01-01";
 /// A target that no toolchain has a standard library for.
 const MISSING_TARGET: &str = "heapguard-unknown-none";
 
-/// Asserts that the self-check of `report` ran and that each of its checks covered items and found
-/// no problem: the rules of HeapGuard that depend on the toolchain hold on it.
+/// The checks of the self-check: the rules of HeapGuard that depend on the toolchain, and the data
+/// of the C libraries against the specs and the crates that bind them (kyle-elliott/heapguard#92).
+const SELF_CHECKS: [&str; 4] = [
+    "std spelling",
+    "model specs",
+    "signature guard",
+    "C library data",
+];
+
+/// Asserts that the self-check of `report` ran each of [`SELF_CHECKS`] and that each covered items
+/// and found no problem: the rules of HeapGuard that depend on the toolchain hold on it.
 fn assert_self_check_passed(name: &str, report: &serde_json::Value) {
     let run = &report["self_check"];
     let checks = run["checks"].as_array();
     assert!(
         run["error"].is_null()
             && checks.is_some_and(|checks| {
-                !checks.is_empty()
+                checks
+                    .iter()
+                    .map(|check| check["name"].as_str())
+                    .eq(SELF_CHECKS.map(Some))
                     && checks.iter().all(|check| {
                         check["checked"].as_u64().is_some_and(|n| n > 0)
                             && check["problems"].as_array().is_some_and(Vec::is_empty)
                     })
             }),
-        "{name}: the self-check must pass with 0 problems: {report:#}"
+        "{name}: the self-check must run {SELF_CHECKS:?} and pass with 0 problems: {report:#}"
     );
 }
 

@@ -1,0 +1,46 @@
+# The functions of OpenSSL's `libcrypto` and `libssl`, which `openssl-sys` links: the system's
+# library or the one that `openssl-src` builds. LibreSSL exports the same names; its functions
+# were not reviewed. `aws-lc-sys` links its functions by symbols with a prefix of its version
+# (`aws_lc_0_41_0_EVP_PKEY_bits`), which no entry names, so they stay unknown.
+#
+# OpenSSL allocates through `CRYPTO_malloc` and frees through `CRYPTO_free` (`crypto/mem.c`):
+# `malloc` and `free` of the C library, or the functions that the application set with
+# `CRYPTO_set_mem_functions`, the allocator of the library.
+
+name = "OpenSSL"
+crates = ["openssl_sys"]
+targets = "any"
+source = "OpenSSL 1.1.1s (`openssl-src` 111.24.0) and 3.6.3 (`openssl-src` 300.6.1)"
+
+[[functions]]
+effect = "heap-free"
+reviewed = """
+Reads of the caller's objects, the same in both versions: `crypto/stack/stack.c` \
+`OPENSSL_sk_num`, `OPENSSL_sk_value`; `crypto/asn1/asn1_lib.c` `ASN1_STRING_length`; \
+`crypto/asn1/a_int.c` `ASN1_INTEGER_cmp` (`ASN1_STRING_cmp`: `memcmp`); `crypto/bn/bn_lib.c` \
+`BN_cmp`; `crypto/bio/bio_meth.c` (1.1.1) and `crypto/bio/bio_lib.c` (3.6) `BIO_get_data`; \
+`crypto/dsa/dsa_lib.c` `DSA_get0_pqg` (3.6: `crypto/ffc/ffc_params.c` \
+`ossl_ffc_params_get0_pqg`); `crypto/evp/evp_lib.c` `EVP_CIPHER_CTX_get0_cipher` (3.x only).
+"""
+symbols = [
+    "ASN1_INTEGER_cmp", "ASN1_STRING_length", "BIO_get_data", "BN_cmp", "DSA_get0_pqg",
+    "EVP_CIPHER_CTX_get0_cipher", "OPENSSL_sk_num", "OPENSSL_sk_value",
+]
+
+[[functions]]
+effect = "allocates"
+reviewed = """
+Allocate through `CRYPTO_malloc` (and raise an error on a failed allocation, which allocates the \
+error state of the thread): `crypto/mem.c` `CRYPTO_malloc`; `crypto/bn/bn_lib.c` `BN_new` \
+(`OPENSSL_zalloc`); `crypto/bn/bn_ctx.c` `BN_CTX_new` (3.6: `BN_CTX_new_ex`, `OPENSSL_zalloc`); \
+`crypto/evp/digest.c` `EVP_MD_CTX_new` (`OPENSSL_zalloc`).
+"""
+symbols = ["BN_CTX_new", "BN_new", "CRYPTO_malloc", "EVP_MD_CTX_new"]
+
+[[functions]]
+effect = "frees"
+reviewed = """
+Free through `CRYPTO_free`: `crypto/mem.c` `CRYPTO_free`; `crypto/stack/stack.c` \
+`OPENSSL_sk_free` (the array and the stack, not the elements).
+"""
+symbols = ["CRYPTO_free", "OPENSSL_sk_free"]

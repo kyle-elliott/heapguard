@@ -169,6 +169,7 @@ pub fn contracts_phrase(contracts: &[Contract]) -> String {
 ///     Panic:             May
 ///     I/O:               None
 ///     FFI:               None
+///     Foreign alloc:     None
 /// ```
 ///
 /// A generic function with conditions (the calls through its type parameters that each instance
@@ -272,6 +273,11 @@ pub fn render_effect_card(crate_label: &str, func: &FunctionReportEntry) -> Stri
         out,
         "    FFI:               {}",
         flag_label(ExtendedEffects::FFI)
+    );
+    let _ = writeln!(
+        out,
+        "    Foreign alloc:     {}",
+        flag_label(ExtendedEffects::FOREIGN_ALLOC)
     );
     if !func.is_allocation_free(false) && func.is_allocation_free(true) {
         let _ = writeln!(out, "    Cold paths only:   {COLD_PATH_NOTE}");

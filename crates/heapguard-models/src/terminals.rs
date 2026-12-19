@@ -23,7 +23,8 @@ pub enum AllocatorTerminalKind {
     GlobalAlloc,
     /// A method of the `Allocator` trait.
     AllocatorTrait,
-    /// `malloc`, `calloc`, `realloc` or `free` of the C library.
+    /// `malloc`, `calloc`, `realloc` or `free` of the C library, or a function of a C library
+    /// that allocates or frees through them ([`CEffect`](crate::CEffect)).
     ForeignAlloc,
     /// A function that the user named as an allocator.
     CustomAllocator,
