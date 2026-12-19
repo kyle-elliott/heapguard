@@ -3,8 +3,8 @@
 use crate::config::HeapGuardFileConfig;
 use crate::{AnalysisMode, DiffFormat, HotspotsFormat, OutputFormat};
 use clap::{Args, ValueEnum};
-use heapguard_analysis::DEFAULT_MAX_CONDITIONS;
-use heapguard_report::{Contract, DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter};
+use heapguard_analysis::{Contract, DEFAULT_MAX_CONDITIONS};
+use heapguard_report::{DEFAULT_MAX_FN_TARGETS, DEFAULT_MAX_RECURSION, DiagnosticFilter};
 use std::fmt::Display;
 use std::mem;
 use std::path::PathBuf;

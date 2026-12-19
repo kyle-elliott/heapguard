@@ -39,6 +39,8 @@
   warning. A contract, and a rule of `--assume-alloc-free` or `--custom-allocator`, names an item
   of a crate by its public path in the analysis of that crate too (`tracing_core::Subscriber`,
   defined as `tracing_core::subscriber::Subscriber`), so the summaries of a dependency follow it.
+  A summary names the contracts that it rests on by their key and effect, so a summary cache read
+  under other contracts names them right.
 
 ## 0.3.0 (2026-12-19)
 

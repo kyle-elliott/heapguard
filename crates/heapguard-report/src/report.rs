@@ -2,14 +2,14 @@
 //! index of trait implementations.
 
 use crate::config::SCHEMA_VERSION;
-use crate::contract::{Contract, ContractViolation};
+use crate::contract::ContractViolation;
 use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::{ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
-    AllocationSite, AnalysisResult, CallEdge, CallGraph, ConditionKind, ConditionSite, ContractId,
-    FunctionNode, FunctionSummary, ItemId, NameRenderer, NodeId, SourceSpan, UnknownSite,
-    WitnessFrame, site_priority,
+    AllocationSite, AnalysisResult, CallEdge, CallGraph, ConditionKind, ConditionSite, Contract,
+    ContractId, FunctionNode, FunctionSummary, ItemId, NameRenderer, NodeId, SourceSpan,
+    UnknownSite, WitnessFrame, site_priority,
 };
 use heapguard_models::{EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;
@@ -223,8 +223,6 @@ pub struct ReportNodes<'a> {
     /// The monomorphic instances of other crates' generic functions with conditions that the
     /// crate analyzed.
     pub conditional_instances: &'a [NodeId],
-    /// The trait contracts of the run, by their [`ContractId`].
-    pub contracts: &'a [Contract],
 }
 
 /// The effects of a local function as its report entry and its allocation-free assertions see
@@ -444,7 +442,6 @@ impl CrateReport {
             asserted_alloc_free: asserted_alloc_free_nodes,
             async_bodies,
             conditional_instances,
-            contracts,
         } = nodes;
         let local = || {
             graph
@@ -466,7 +463,6 @@ impl CrateReport {
             result,
             names,
             keys,
-            contracts,
         };
         let functions: Vec<FunctionReportEntry> = local()
             .map(|(node, function)| {
@@ -551,7 +547,6 @@ struct Entries<'a> {
     result: &'a AnalysisResult,
     names: &'a NameRenderer<'a>,
     keys: &'a dyn ReportKeys,
-    contracts: &'a [Contract],
 }
 
 impl Entries<'_> {
@@ -608,15 +603,14 @@ impl Entries<'_> {
     /// The contracts that the effects of `function` and of its coroutine body rest on, each once.
     fn contracts(&self, function: &FunctionEffects<'_>) -> Vec<Contract> {
         let mut contracts = Vec::new();
-        for id in function
+        for &id in function
             .summary
             .contracts
             .iter()
             .chain(function.body_contracts)
         {
-            if let Some(contract) = self.contracts.get(id.index())
-                && !contracts.contains(contract)
-            {
+            let contract = self.graph.contracts.get(id);
+            if !contracts.contains(contract) {
                 contracts.push(contract.clone());
             }
         }

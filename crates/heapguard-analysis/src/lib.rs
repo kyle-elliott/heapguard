@@ -21,7 +21,9 @@ pub use condition::{
     FloatWidth, IntWidth, TyExpr, UintWidth,
 };
 #[doc(inline)]
-pub use contract::{ContractEffect, ContractId, UnknownContractEffect};
+pub use contract::{
+    Contract, ContractEffect, ContractError, ContractId, ContractTable, UnknownContractEffect,
+};
 #[doc(inline)]
 pub use domain::{
     AbstractEnv, AbstractValue, AbstractVec, BinArithOp, CfgInterpretOutput,

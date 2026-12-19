@@ -1,105 +1,12 @@
-//! The trait contracts of a run (`[contracts]` of `heapguard.toml`, `--contract`): the trait
-//! method that each names and the effect that it states, and the impls that break one.
+//! The impls of trait methods with a contract (`[contracts]` of `heapguard.toml`, `--contract`)
+//! that break it, as the reports and the summaries record them.
 
 use crate::diagnostic::write_witness_tree_lines;
 use crate::report::{FunctionEffects, WorkspaceReport, witness_entries};
-use heapguard_analysis::{
-    ContractEffect, FunctionNode, NameRenderer, UnknownContractEffect, WitnessStore,
-};
+use heapguard_analysis::{Contract, FunctionNode, NameRenderer, WitnessStore};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
-use std::fmt::{self, Write as _};
-
-/// A trait contract: every impl of the trait method `method` (of each method of the trait
-/// `method`) has the effect `effect`, and a `dyn` call of the method that the analysis cannot
-/// resolve otherwise takes that effect.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Contract {
-    /// The trait method or the trait as the user names it: its canonical path or the end of one
-    /// after `::` (`log::Log::log`, `Log::log`, `tracing_core::Subscriber`), without generic
-    /// arguments.
-    pub method: String,
-    /// The effect of every impl of the method.
-    pub effect: ContractEffect,
-}
-
-impl Contract {
-    /// The contract that every impl of `method` has `effect`.
-    ///
-    /// # Errors
-    ///
-    /// When `method` is empty or holds generic arguments or a call site: a contract names a
-    /// trait method by its path.
-    pub fn new(method: &str, effect: ContractEffect) -> Result<Self, ContractError> {
-        let method = method.trim();
-        if method.is_empty() || method.contains(['<', '>', '@']) {
-            return Err(ContractError::InvalidMethod(method.to_owned()));
-        }
-        Ok(Self {
-            method: method.to_owned(),
-            effect,
-        })
-    }
-
-    /// The contract of `text`, `METHOD=EFFECT` (`log::Log::log=alloc-free`).
-    ///
-    /// # Errors
-    ///
-    /// When `text` holds no `=`, or names no trait method or no effect.
-    pub fn parse(text: &str) -> Result<Self, ContractError> {
-        let (method, effect) = text
-            .rsplit_once('=')
-            .ok_or_else(|| ContractError::MissingEffect(text.trim().to_owned()))?;
-        Self::new(
-            method,
-            effect.parse().map_err(ContractError::UnknownEffect)?,
-        )
-    }
-}
-
-impl fmt::Display for Contract {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "`{}` ({})", self.method, self.effect)
-    }
-}
-
-/// Why a text names no [`Contract`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ContractError {
-    /// The text has no `=` between the trait method and the effect.
-    MissingEffect(String),
-    /// The trait method is empty, or holds generic arguments or a call site.
-    InvalidMethod(String),
-    /// The effect is neither `alloc-free` nor `may-allocate`.
-    UnknownEffect(UnknownContractEffect),
-}
-
-impl fmt::Display for ContractError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingEffect(text) => write!(
-                f,
-                "contract `{text}` names no effect: write `TRAIT_METHOD=alloc-free` or \
-                 `TRAIT_METHOD=may-allocate`"
-            ),
-            Self::InvalidMethod(method) => write!(
-                f,
-                "contract `{method}` names no trait method: write its path without generic \
-                 arguments (`log::Log::log`)"
-            ),
-            Self::UnknownEffect(_) => f.write_str("invalid contract effect"),
-        }
-    }
-}
-
-impl std::error::Error for ContractError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::UnknownEffect(err) => Some(err),
-            Self::MissingEffect(_) | Self::InvalidMethod(_) => None,
-        }
-    }
-}
+use std::fmt::Write as _;
 
 /// An impl method of a trait method with a contract that breaks the contract: under
 /// `alloc-free`, it may allocate or reallocate, or has an unknown effect (under its conditions,
@@ -216,50 +123,5 @@ impl WorkspaceReport {
             .filter(|v| seen.insert((&v.crate_name, &v.function, &v.contract)))
             .map(|v| (v, workspace.contains(v.crate_name.as_str())))
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Contract, ContractError};
-    use heapguard_analysis::{ContractEffect, UnknownContractEffect};
-
-    #[test]
-    fn a_contract_names_a_trait_method_and_an_effect() {
-        for (name, text, parsed) in [
-            (
-                "method",
-                "log::Log::log=alloc-free",
-                Ok(("log::Log::log", ContractEffect::AllocFree)),
-            ),
-            (
-                "trait with spaces",
-                " Subscriber = may-allocate ",
-                Ok(("Subscriber", ContractEffect::MayAllocate)),
-            ),
-            (
-                "no effect",
-                "log::Log::log",
-                Err(ContractError::MissingEffect("log::Log::log".into())),
-            ),
-            (
-                "generic arguments",
-                "<T as log::Log>::log=alloc-free",
-                Err(ContractError::InvalidMethod("<T as log::Log>::log".into())),
-            ),
-            (
-                "unknown effect",
-                "log::Log::log=free",
-                Err(ContractError::UnknownEffect(UnknownContractEffect(
-                    "free".into(),
-                ))),
-            ),
-        ] {
-            let expected = parsed.map(|(method, effect)| Contract {
-                method: method.into(),
-                effect,
-            });
-            assert_eq!(Contract::parse(text), expected, "{name}");
-        }
     }
 }

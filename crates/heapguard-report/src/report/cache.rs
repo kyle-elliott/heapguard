@@ -7,8 +7,9 @@ use crate::contract::ContractViolation;
 use crate::crate_id::{CrateId, cache_file_crate_id};
 use crate::json;
 use heapguard_analysis::{
-    AnalysisResult, CallGraph, ConditionExpr, ConditionId, ContractId, FrameName, FunctionSummary,
-    InstanceId, ItemId, NameRenderer, NameStore, NodeId, SourceSpan, WitnessFrame,
+    AnalysisResult, CallGraph, ConditionExpr, ConditionId, Contract, ContractId, ContractTable,
+    FrameName, FunctionSummary, InstanceId, ItemId, NameRenderer, NameStore, NodeId, SourceSpan,
+    WitnessFrame,
 };
 use heapguard_models::{AbstractPredicate, EffectSummary, ExtendedEffects, UnresolvedReason};
 use rustc_hash::FxHashMap;
@@ -287,10 +288,11 @@ pub struct CachedFunctionSummary {
     /// a few calls ([`CachedConditionSite::path`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub condition_paths: Vec<CachedConditionPath>,
-    /// The trait contracts that `effects` rest on, by their index in the contracts of the run,
-    /// which the options of the summaries hold ([`FunctionSummary::contracts`]).
+    /// The trait contracts that `effects` rest on ([`FunctionSummary::contracts`]), each by its
+    /// key and its effect, so a crate that reads the summary under other contracts still names
+    /// them ([`Self::contract_ids`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub contracts: Vec<ContractId>,
+    pub contracts: Vec<Contract>,
 }
 
 /// A condition that the summaries of a crate refer to ([`CrateSummaryCache::conditions`]).
@@ -410,6 +412,15 @@ impl CachedUnknown {
 }
 
 impl CachedFunctionSummary {
+    /// The ids of the contracts that the summary rests on in the graph of the reading crate,
+    /// whose contracts are `table`: those of its run, else added to it.
+    pub fn contract_ids(&self, table: &mut ContractTable) -> Box<[ContractId]> {
+        self.contracts
+            .iter()
+            .map(|contract| table.intern(contract))
+            .collect()
+    }
+
     /// The cached summary of the function of `node`, whose witnesses are in `result` and whose
     /// names `names` renders. Its conditions refer to `conditions`; without them (the summary of
     /// an impl that a `dyn` call reaches without type arguments) they are an unknown of the
@@ -462,7 +473,11 @@ impl CachedFunctionSummary {
             unknown,
             conditions: Vec::new(),
             condition_paths: Vec::new(),
-            contracts: sum.contracts.to_vec(),
+            contracts: sum
+                .contracts
+                .iter()
+                .map(|&id| graph.contracts.get(id).clone())
+                .collect(),
         };
         match conditions {
             Some(table) => cached.add_conditions(node, graph, result, sum, names, table),
@@ -704,3 +719,66 @@ impl CrateSummaryCache {
 
 json::json_file_methods!(compact: CrateSummaryCache);
 json::json_file_methods!(WorkspaceChaIndex);
+
+#[cfg(test)]
+mod tests {
+    use super::CachedFunctionSummary;
+    use heapguard_analysis::{
+        CallGraph, CallTarget, CompilerNames, Contract, ContractEffect, ContractTable, FrameName,
+        InstanceId, NameRenderer, SolverConfig, SourceSpan, solve,
+    };
+
+    /// The names of a graph whose names are all static.
+    struct NoCompilerNames;
+
+    impl CompilerNames for NoCompilerNames {
+        fn write_name(&self, _: u32, _: &mut String) {
+            unreachable!("the test names every node with a static text");
+        }
+    }
+
+    /// kyle-elliott/heapguard#90: a summary names the contracts that its effects rest on by their
+    /// key and effect, so a crate that reads it under other contracts names the same ones: the
+    /// one of its run, at whatever index, else one that it adds.
+    #[test]
+    fn a_summary_names_its_contracts_under_the_contracts_of_any_reader() {
+        let contract = |text: &str| Contract::parse(text).unwrap();
+        let log = contract("log::Log::log=alloc-free");
+        let subscriber = contract("tracing_core::Subscriber=alloc-free");
+        let other = contract("other::Trait=may-allocate");
+        let mut graph = CallGraph::new();
+        graph.contracts = ContractTable::new(vec![log.clone(), subscriber.clone()]);
+        let name = graph.names.intern_static("emit");
+        let emit = graph.get_or_insert_node(InstanceId([1, 1]), name, None, true);
+        let event = graph.names.intern_static("tracing_core::Subscriber::event");
+        let id = graph.contracts.intern(&subscriber);
+        graph.add_edge(
+            emit,
+            CallTarget::Contract(id, ContractEffect::AllocFree),
+            SourceSpan::default(),
+            FrameName::Contract(event, ContractEffect::AllocFree),
+            false,
+            false,
+        );
+        let result = solve(&graph, &SolverConfig::default());
+        let names = NameRenderer::new(&graph.names, &NoCompilerNames);
+        let written = CachedFunctionSummary::from_node_summary(emit, &graph, &result, &names, None);
+        let read: CachedFunctionSummary =
+            serde_json::from_str(&serde_json::to_string(&written).unwrap()).unwrap();
+        for (reader, contracts) in [
+            (
+                "states it at another index",
+                vec![subscriber.clone(), other.clone()],
+            ),
+            ("does not state it", vec![log.clone(), other.clone()]),
+        ] {
+            let mut table = ContractTable::new(contracts);
+            let ids = read.contract_ids(&mut table);
+            assert_eq!(
+                ids.iter().map(|&id| table.get(id)).collect::<Vec<_>>(),
+                [&subscriber],
+                "a reader that {reader}"
+            );
+        }
+    }
+}

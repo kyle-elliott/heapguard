@@ -40,17 +40,18 @@ use contracts::Contracts;
 use facts::has_alloc_free_marker;
 pub(crate) use facts::safe_layout_of;
 use heapguard_analysis::{
-    AnalysisResult, CallGraph, CompilerNames, ContractId, DEFAULT_MAX_CONDITIONS, EdgeId,
-    FrameName, InstanceId, ItemId, LocalEffectFact, NameId, NameRenderer, NameText, NodeId,
-    SolverConfig, WitnessFrame, has_crate_marks, solve, write_resolved_marks,
+    AnalysisResult, CallGraph, CompilerNames, Contract, ContractId, ContractTable,
+    DEFAULT_MAX_CONDITIONS, EdgeId, FrameName, InstanceId, ItemId, LocalEffectFact, NameId,
+    NameRenderer, NameText, NodeId, SolverConfig, WitnessFrame, has_crate_marks, solve,
+    write_resolved_marks,
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
     EffectSummary, MAX_COMPANIONS, ModelLookup,
 };
 use heapguard_report::{
-    CachedCondition, CachedFunctionSummary, Contract, ContractViolation, DEFAULT_MAX_FN_TARGETS,
-    ReportKeys, RuleMatches, TraitImplSummary, UnresolvedTraitMethod, WorkspaceChaIndex,
+    CachedCondition, CachedFunctionSummary, ContractViolation, DEFAULT_MAX_FN_TARGETS, ReportKeys,
+    RuleMatches, TraitImplSummary, UnresolvedTraitMethod, WorkspaceChaIndex,
 };
 use in_place::InPlaceItems;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -87,7 +88,8 @@ pub struct ExtractorConfig {
     /// The rules of `--assume-alloc-free`: functions, instances and call sites that the user
     /// trusts not to allocate.
     pub assume_alloc_free: Vec<String>,
-    /// The trait contracts of the run, in the order that their [`ContractId`]s number them.
+    /// The trait contracts of the run, in the order that the [`ContractId`]s of each graph
+    /// number them first.
     pub contracts: Vec<Contract>,
     /// Where the summaries of other crates are.
     pub summaries: SummarySources,
@@ -164,8 +166,6 @@ pub struct CrateAnalysis<'tcx> {
     /// matched in the crate and in the analyses that the summaries it read rest on, each analyzed
     /// crate once.
     pub rule_matches: Vec<RuleMatches>,
-    /// The contracts of the run, by their [`ContractId`].
-    contracts: Vec<Contract>,
     /// The nodes of the impl methods of contracted trait methods that the analysis checks, with
     /// the contract and the method of each ([`CrateAnalysis::contract_violations`]).
     contract_impls: Vec<(NodeId, ContractId, DefId)>,
@@ -346,7 +346,6 @@ impl<'tcx> CrateAnalysis<'tcx> {
             report_specs: extractor.report_specs,
             rule_matches,
             rule_matches_by_crate,
-            contracts: extractor.contracts.into_contracts(),
             contract_impls: extractor.contract_impls,
             dependency_contract_violations,
         }
@@ -463,7 +462,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
             max_recursion: config.max_recursion,
             include_drops: config.include_drops,
             local_in_workspace: !config.dependency,
-            graph: CallGraph::new(),
+            graph: CallGraph::with_contracts(ContractTable::new(config.contracts.clone())),
             instance_nodes: FxHashMap::default(),
             pending_settles: FxHashMap::default(),
             modeled_meta: FxHashMap::default(),

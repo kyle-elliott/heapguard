@@ -2,8 +2,7 @@
 
 use crate::AnalysisMode;
 use anyhow::{Context, Result};
-use heapguard_analysis::ContractEffect;
-use heapguard_report::Contract;
+use heapguard_analysis::{Contract, ContractEffect};
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 use std::fs;

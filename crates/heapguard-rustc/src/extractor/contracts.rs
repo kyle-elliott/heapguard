@@ -8,9 +8,11 @@ use super::resolve::Resolved;
 use super::{CrateAnalysis, MirExtractor};
 use crate::identity::CanonicalPrinter;
 use crate::rules::{CalleeNames, RuleBuckets, RuleCallee, RulePath};
-use heapguard_analysis::{CallTarget, ContractEffect, ContractId, NameId, NameRenderer, NodeId};
+use heapguard_analysis::{
+    CallTarget, Contract, ContractEffect, ContractId, NameId, NameRenderer, NodeId,
+};
 use heapguard_models::ExtendedEffects;
-use heapguard_report::{Contract, ContractViolation, FunctionEffects, RuleFlag, RuleMatches};
+use heapguard_report::{ContractViolation, FunctionEffects, RuleFlag, RuleMatches};
 use rustc_hash::FxHashMap;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{Instance, InstanceKind, TyCtxt};
@@ -19,7 +21,7 @@ use rustc_middle::ty::{Instance, InstanceKind, TyCtxt};
 #[derive(Debug, Default)]
 pub(super) struct Contracts {
     /// Each contract with its path and its matches, in the order of the run: its index is its
-    /// [`ContractId`].
+    /// [`ContractId`] in the graph, whose contracts start with those of the run.
     rules: Vec<ContractRule>,
     /// The contracts by the name of the method or the trait that each ends in.
     by_name: RuleBuckets,
@@ -127,11 +129,6 @@ impl Contracts {
             matches: rule.matches,
         })
     }
-
-    /// The contracts of the run, by their [`ContractId`].
-    pub(super) fn into_contracts(self) -> Vec<Contract> {
-        self.rules.into_iter().map(|rule| rule.contract).collect()
-    }
 }
 
 impl<'tcx> MirExtractor<'_, 'tcx> {
@@ -198,7 +195,7 @@ impl CrateAnalysis<'_> {
                 }
                 let function = FunctionEffects::of(&self.result, node_id, &self.async_bodies)?;
                 let violation = ContractViolation::of(
-                    &self.contracts[contract.index()],
+                    self.graph.contracts.get(contract),
                     node,
                     &function,
                     &self.result.witnesses,

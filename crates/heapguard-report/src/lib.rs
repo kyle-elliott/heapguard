@@ -19,7 +19,7 @@ pub use config::{
     LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION, SELF_CHECK_ENV, SUMMARY_OPTIONS_ENV,
 };
 #[doc(inline)]
-pub use contract::{Contract, ContractError, ContractViolation};
+pub use contract::ContractViolation;
 #[doc(inline)]
 pub use crate_id::{CrateId, TargetKind};
 #[doc(inline)]
@@ -58,8 +58,8 @@ mod tests {
     use super::*;
     use crate::summary::MAX_LISTED_CONDITIONS;
     use heapguard_analysis::{
-        AllocationSite, CompilerNames, FrameName, InstanceId, ItemId, NameRenderer, NameStore,
-        SourceSpan, Witness, WitnessFrame, WitnessId, WitnessStore,
+        AllocationSite, CompilerNames, Contract, FrameName, InstanceId, ItemId, NameRenderer,
+        NameStore, SourceSpan, Witness, WitnessFrame, WitnessId, WitnessStore,
     };
     use heapguard_models::{
         AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects,
