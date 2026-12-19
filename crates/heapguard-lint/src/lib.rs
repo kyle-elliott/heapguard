@@ -23,11 +23,12 @@ mod dependency;
 use contracts::LocalViolation;
 use crate_id::{local_package, local_target_kind};
 use dependency::DependencyPass;
-use heapguard_analysis::{ConditionKind, NameRenderer, NodeId};
+use heapguard_analysis::{ConditionKind, NameRenderer, NodeId, WitnessStore};
 use heapguard_report::{
-    CrateId, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
-    ProjectedDiagnostic, ReportNodes, SELF_CHECK_ENV, SUMMARY_OPTIONS_ENV, WorkspaceChaIndex,
-    project_extended_site, project_site, project_unknown_site, select_diagnostic_sites,
+    CrateId, CrateReport, CrateSummaryCache, DiagnosticFilter, FunctionEffects, LintCategory,
+    LintRunConfig, ProjectedDiagnostic, ReportNodes, SELF_CHECK_ENV, SUMMARY_OPTIONS_ENV,
+    WorkspaceChaIndex, project_extended_site, project_site, project_unknown_site,
+    select_diagnostic_sites,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, SummarySources, project_to_user_span};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
@@ -375,35 +376,8 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                         }
                         None => function,
                     };
-                    // Where cold paths are left out, a cold allocation does not fail the check: a
-                    // hot unknown does. A function without a site (more conditions than it keeps)
-                    // fails through its unknown.
-                    let hot_unknown = function.unknown_site.filter(|unknown| {
-                        filter.ignore_cold
-                            && !unknown.cold
-                            && function.primary_site.is_some_and(|site| site.cold)
-                    });
-                    let witnesses = &analysis.result.witnesses;
-                    // A function that fails through its foreign allocation alone shows its path
-                    // to the allocator.
-                    let foreign = if function.is_allocation_free(filter.ignore_cold) {
-                        function
-                            .extended_sites
-                            .iter()
-                            .find(|site| filter.denies(site.effect))
-                    } else {
-                        None
-                    };
-                    let site = match (foreign, hot_unknown, function.primary_site) {
-                        (Some(site), _, _) => Some(project_extended_site(site, witnesses, &names)),
-                        (None, Some(unknown), _) => {
-                            Some(project_unknown_site(unknown, witnesses, &names))
-                        }
-                        (None, None, Some(site)) => Some(project_site(site, witnesses, &names)),
-                        (None, None, None) => function
-                            .unknown_site
-                            .map(|unknown| project_unknown_site(unknown, witnesses, &names)),
-                    };
+                    let site =
+                        violation_site(&function, filter, &analysis.result.witnesses, &names);
                     let projected = if let Some(mut p) = site {
                         p.headline =
                             format!("Allocation-free violation in `{name}` · {}", p.headline);
@@ -584,6 +558,37 @@ fn emit_diagnostic(
     let lint = lint_for_category(projected.category);
     cx.tcx
         .emit_node_span_lint(lint, hir_id, span, HeapGuardDiag(projected, None));
+}
+
+/// The site that the allocation-free violation of `function` shows under `filter`, its names in
+/// `names`: the path to an allocation of a foreign allocator that `filter` denies when that alone
+/// fails the check; where cold paths are left out, a hot unknown behind a cold allocation, as a
+/// cold allocation does not fail the check; else the primary site; else the unknown, for a
+/// function without a site (more conditions than it keeps).
+fn violation_site(
+    function: &FunctionEffects<'_>,
+    filter: DiagnosticFilter,
+    witnesses: &WitnessStore,
+    names: &NameRenderer<'_>,
+) -> Option<ProjectedDiagnostic> {
+    if function.is_allocation_free(filter.ignore_cold)
+        && let Some(site) = function
+            .extended_sites
+            .iter()
+            .find(|site| filter.denies(site.effect))
+    {
+        return Some(project_extended_site(site, witnesses, names));
+    }
+    let hot_unknown = function.unknown_site.filter(|unknown| {
+        filter.ignore_cold && !unknown.cold && function.primary_site.is_some_and(|site| site.cold)
+    });
+    match (hot_unknown, function.primary_site) {
+        (Some(unknown), _) => Some(project_unknown_site(unknown, witnesses, names)),
+        (None, Some(site)) => Some(project_site(site, witnesses, names)),
+        (None, None) => function
+            .unknown_site
+            .map(|unknown| project_unknown_site(unknown, witnesses, names)),
+    }
 }
 
 /// The note of the violation of the marker of the generic function `name`, whose effects are

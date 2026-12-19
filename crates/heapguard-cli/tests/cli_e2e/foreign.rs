@@ -400,3 +400,75 @@ pub fn new_object<T: Alloc>() -> *mut u8 {
         "`--deny-foreign-alloc` must fail the marker on `object` with its witness:\n{stderr}"
     );
 }
+
+/// kyle-elliott/heapguard#92: an `alloc-free` trait contract means what an allocation-free
+/// assertion means. An impl that allocates from Python's allocator keeps it, and under
+/// `--deny-foreign-alloc` breaks it, with the path to the allocator: a `dyn` call that assumes the
+/// contract would otherwise hide the foreign allocation from the denying assertion.
+#[test]
+fn cli_deny_foreign_alloc_breaks_alloc_free_contracts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"maker\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"unsafe extern "C" {
+    pub fn PyTuple_New(size: isize) -> *mut u8;
+    pub fn PyErr_GetRaisedException() -> *mut u8;
+}
+
+pub trait Make {
+    fn make(&self) -> *mut u8;
+}
+
+pub struct Tuple;
+
+impl Make for Tuple {
+    fn make(&self) -> *mut u8 {
+        unsafe { PyTuple_New(2) }
+    }
+}
+
+pub fn make_it(maker: &dyn Make) -> *mut u8 {
+    maker.make()
+}
+"#,
+    )
+    .unwrap();
+    let check = |args: &[&str]| {
+        Command::new(cli_bin())
+            .args(["check", "--mode", "deep", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .args([
+                "--contract",
+                "Make::make=alloc-free",
+                "--assert-alloc-free",
+                "make_it",
+            ])
+            .args(args)
+            .output()
+            .expect("run cargo-heapguard check")
+    };
+    let out = check(&[]);
+    assert!(
+        out.status.success(),
+        "Python's allocator keeps the contract:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let denied = check(&["--deny-foreign-alloc"]);
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        !denied.status.success()
+            && stderr.lines().any(|line| {
+                line.starts_with("heapguard: FAILED contract in `maker`: `<Tuple as Make>::make` (")
+                    && line.ends_with("it allocates from a foreign allocator")
+            })
+            && stderr.contains("Python (foreign allocator)"),
+        "`--deny-foreign-alloc` must break the contract with the path to the allocator:\n{stderr}"
+    );
+}

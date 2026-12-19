@@ -170,7 +170,7 @@ shows its first 32, and `call_edges` counts all of its calls.
 | `/// @heapguard:alloc_free` or `#[doc(alias = "heapguard::alloc_free")]` on a function | That function, on every `check` |
 | `--deny-alloc`, `deny_alloc` | Every allocation and unknown diagnostic of the analyzed crates |
 | `--contract <method>=<effect>`, `[contracts]` | Every impl of the trait method in the workspace ([Trait contracts](#trait-contracts)) |
-| `--deny-foreign-alloc`, `deny_foreign_alloc` | With the assertions above, in-source markers included, also an allocation from a foreign allocator (`FOREIGN_ALLOC`: Python's), which they pass otherwise; the failure shows the path to the allocator |
+| `--deny-foreign-alloc`, `deny_foreign_alloc` | With the assertions above, in-source markers and `alloc-free` contracts included, also an allocation from a foreign allocator (`FOREIGN_ALLOC`: Python's), which they pass otherwise; the failure shows the path to the allocator |
 
 `--assert-alloc-free` names one function by its whole path as the report's `key` shows it
 (`parser::Frame::decode`, `<Heap as Source>::size`), optionally after its crate name
@@ -331,6 +331,8 @@ contract of a method comes before that of its trait, and the command line before
 
 - `alloc-free`: every impl is allocation-free: it neither allocates nor reallocates and has no
   unknown effect (it may deallocate). A `dyn` call of the method may deallocate, nothing else.
+  Under `--deny-foreign-alloc` an impl that allocates from a foreign allocator breaks it too
+  (`it allocates from a foreign allocator`), as it fails an allocation-free assertion.
 - `may-allocate`: an impl may allocate, reallocate and deallocate. A `dyn` call of the method is a
   known allocation (`Potential allocation · trait contract`), not an unknown, and no impl breaks
   the contract.

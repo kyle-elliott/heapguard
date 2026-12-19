@@ -9,8 +9,7 @@ use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
     AllocationSite, AnalysisResult, CallEdge, CallGraph, ConditionKind, ConditionSite, Contract,
     ContractId, ExtendedSite, FunctionNode, FunctionSummary, ItemId, NameRenderer, NodeId,
-    SourceSpan,
-    UnknownSite, WitnessFrame, site_priority,
+    SourceSpan, UnknownSite, WitnessFrame, site_priority,
 };
 use heapguard_models::{EffectSummary, ExtendedEffects};
 use rustc_hash::FxHashMap;

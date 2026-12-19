@@ -4,8 +4,8 @@
 
 use heapguard_analysis::NameRenderer;
 use heapguard_report::{
-    ContractViolation, DiagnosticFilter, FunctionEffects, ProjectedDiagnostic, project_site,
-    project_unknown_site,
+    ContractViolation, DiagnosticFilter, FunctionEffects, ProjectedDiagnostic,
+    project_extended_site, project_site, project_unknown_site,
 };
 use heapguard_rustc::CrateAnalysis;
 use rustc_hir::def_id::LocalDefId;
@@ -30,7 +30,7 @@ pub(crate) fn checked_violations(
     let mut local = Vec::new();
     let mut entries = Vec::new();
     for breach in analysis.contract_violations(names) {
-        if filter.ignore_cold && breach.violation.cold {
+        if !breach.violation.is_kept_by(filter) {
             continue;
         }
         if let Some(owner) = breach.local
@@ -42,6 +42,12 @@ pub(crate) fn checked_violations(
                 function
                     .unknown_site
                     .map(|unknown| project_unknown_site(unknown, witnesses, names))
+            } else if breach.violation.foreign_alloc {
+                function
+                    .extended_sites
+                    .iter()
+                    .find(|site| filter.denies(site.effect))
+                    .map(|site| project_extended_site(site, witnesses, names))
             } else {
                 function
                     .primary_site
@@ -62,7 +68,7 @@ pub(crate) fn checked_violations(
             .dependency_contract_violations
             .values()
             .flatten()
-            .filter(|violation| !(filter.ignore_cold && violation.cold))
+            .filter(|violation| violation.is_kept_by(filter))
             .cloned(),
     );
     (local, entries)
