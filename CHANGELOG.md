@@ -95,8 +95,8 @@ Other changes:
   in any analyzed crate``), and so does a pattern of `--open-trait` that names no trait method of
   an unresolved call under `--closed-world`.
 - `cargo heapguard doctor` also checks the models of the standard library on the toolchain: each
-  names items that exist (`model specs`), and no rule that a function never allocates describes a
-  function that takes a callback (`signature guard`).
+  names items that exist and that the analysis matches to it (`model specs`), and no rule that a
+  function never allocates describes a function that takes a callback (`signature guard`).
 
 ## 0.1.4 (2026-12-19)
 

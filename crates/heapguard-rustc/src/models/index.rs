@@ -117,8 +117,9 @@ pub(crate) struct ModelIndex<'a, 'tcx> {
     by_name: FxHashMap<Symbol, SmallVec<[SpecId; 2]>>,
     /// The `LinkSymbol` specs by their symbol.
     by_symbol: FxHashMap<Symbol, SmallVec<[SpecId; 1]>>,
-    /// The scoped specs (`Module`, `TypeMethods`, `Named`, `Crate`) by the name of the crate that
-    /// defines the functions they describe.
+    /// The scoped specs (`Module`, `TypeMethods`, `Named`, `Crate`) by the first segment of their
+    /// path: the name of the crate that defines the functions they describe, or `std` for the
+    /// functions of `core` and `alloc` that `std` re-exports ([`ModelIndex::each_match`]).
     scoped: FxHashMap<Symbol, SmallVec<[SpecId; 4]>>,
     /// The loaded crates whose functions a spec may describe: the sysroot crates and the crates
     /// that a spec names. A function of another crate has no spec unless it is foreign or has a
@@ -303,8 +304,17 @@ impl<'a, 'tcx> ModelIndex<'a, 'tcx> {
 
     /// The specs that match the item `def_id`.
     fn compute_facts(&self, def_id: DefId) -> CalleeFacts {
-        let tcx = self.tcx;
         let mut facts = CalleeFacts::default();
+        self.each_match(def_id, |id, level, by_self_ty| {
+            self.add(&mut facts, id, level, by_self_ty);
+        });
+        facts
+    }
+
+    /// Calls `f` with each spec that matches the item `def_id`, its level, and whether only the
+    /// instances whose self type its pattern names match.
+    fn each_match(&self, def_id: DefId, mut f: impl FnMut(SpecId, Level, bool)) {
+        let tcx = self.tcx;
         let in_spec_crate = self.spec_crates.contains(&def_id.krate);
         let foreign = tcx.is_foreign_item(def_id);
         let symbol = if self.by_symbol.is_empty() {
@@ -314,28 +324,41 @@ impl<'a, 'tcx> ModelIndex<'a, 'tcx> {
         };
         // A function of a crate without specs (the user's) has none.
         if !in_spec_crate && !foreign && symbol.is_none() {
-            return facts;
+            return;
         }
         if let Some(bucket) = tcx.opt_item_name(def_id).and_then(|n| self.by_name.get(&n)) {
             for &id in bucket {
                 if let Some(by_self_ty) = self.matches_exact(self.specs[usize::from(id)], def_id) {
-                    self.add(&mut facts, id, Level::Exact, by_self_ty);
+                    f(id, Level::Exact, by_self_ty);
                 }
             }
         }
         if let Some(bucket) = symbol.and_then(|symbol| self.by_symbol.get(&symbol)) {
             for &id in bucket {
-                self.add(&mut facts, id, Level::Exact, false);
+                f(id, Level::Exact, false);
             }
         }
-        if in_spec_crate && let Some(bucket) = self.scoped.get(&tcx.crate_name(def_id.krate)) {
-            for &id in bucket {
+        if !in_spec_crate {
+            return;
+        }
+        let krate = tcx.crate_name(def_id.krate);
+        // A scope spelled in `std` (`std::io::BufWriter::flush_buf`) names the items that `std`
+        // re-exports from `core` and `alloc`, which define them.
+        let facade = matches!(krate, sym::core | sym::alloc).then_some(sym::std);
+        for key in std::iter::once(krate).chain(facade) {
+            for &id in self.scoped.get(&key).into_iter().flatten() {
                 if let Some(level) = self.matches_scoped(self.specs[usize::from(id)], def_id) {
-                    self.add(&mut facts, id, level, false);
+                    f(id, level, false);
                 }
             }
         }
-        facts
+    }
+
+    /// Whether the spec at `index` of [`ModelIndex::specs`] matches the item `def_id`.
+    pub(crate) fn describes(&self, index: usize, def_id: DefId) -> bool {
+        let mut found = false;
+        self.each_match(def_id, |id, _, _| found |= usize::from(id) == index);
+        found
     }
 
     /// Adds the spec `id` that matched at `level` to `facts`: its extended effects join, a model
@@ -426,7 +449,9 @@ impl<'a, 'tcx> ModelIndex<'a, 'tcx> {
     fn matches_scoped(&self, spec: &ModelSpec, def_id: DefId) -> Option<Level> {
         let tcx = self.tcx;
         match spec.target {
-            ModelTarget::Crate(_) => Some(Level::Crate),
+            ModelTarget::Crate(name) => {
+                (tcx.crate_name(def_id.krate).as_str() == name).then_some(Level::Crate)
+            }
             ModelTarget::Module {
                 path,
                 except,
