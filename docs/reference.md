@@ -387,12 +387,14 @@ renamed, removed or added function or those of a crate that only one report hold
 `unpaired_before` and `unpaired_after` of the crate and of the totals, and the table shows them
 under the crate as `unpaired functions` when there are any: their changes are not listed.
 
-`diff` reads reports of schema 3 and of schema 2 (HeapGuard 0.2). A report of schema 2 records no
+`diff` reads reports of schema 3 and of schema 2 (HeapGuard 0.2). A report of schema 2 lists no
 conditions: it holds the calls through type parameters as unknowns, and marks a generic function
-whose only unknowns they are with `"incomplete_reason": "type_parameter"`. Against it, `diff`
-compares no conditions, and neither the completeness nor the allocation freedom of such a function,
-so the diff of an upgrade lists the changes of the other functions only. A report of schema 1
-(HeapGuard 0.1) fails the diff: write the baseline again with this version.
+whose only unknowns they are with `"incomplete_reason": "type_parameter"`. Against it, a function
+that it records complete had no condition, so each condition that the function has now is new
+(`new conditions`); the conditions of a function that it records incomplete do not compare, and
+neither do the completeness and the allocation freedom of a `type_parameter` function, so the diff
+of an upgrade does not list every generic function. A report of schema 1 (HeapGuard 0.1) fails
+the diff: write the baseline again with this version.
 
 ### SARIF
 

@@ -92,11 +92,12 @@ the conditions that the function gained and lost (absent when empty). A function
 | `lost_conditions` | `improvements` | `fewer conditions` | Lost conditions and gained none |
 | `fewer_allocation_sites` | `improvements` | `fewer alloc sites` | Fewer allocation diagnostics |
 
-Both reports have `schema_version` 3, or one has 2 (HeapGuard 0.2): that report records no
-conditions, so none compare, and a function that it marks `"incomplete_reason": "type_parameter"`
-(a generic function whose only unknowns are calls through its type parameters) compares neither in
-completeness nor in allocation freedom. `diff` fails on a report of schema 1 (HeapGuard 0.1):
-write it again.
+Both reports have `schema_version` 3, or one has 2 (HeapGuard 0.2), which lists no conditions: a
+function that it records complete had none, so each condition of the function in the other report
+is new or lost; the conditions of a function that it records incomplete do not compare, and a
+function that it marks `"incomplete_reason": "type_parameter"` (a generic function whose only
+unknowns are calls through its type parameters) compares neither in completeness nor in
+allocation freedom. `diff` fails on a report of schema 1 (HeapGuard 0.1): write it again.
 
 ## jq recipes
 
