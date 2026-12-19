@@ -6,6 +6,10 @@
   keeps its name in keys and witnesses (`count::<hashbrown::HashMap<u32, u32>>`) instead of a
   label with its version or registry directory, which changed with `cargo update`; the standard
   library's own copy is `hashbrown@std` (#83).
+- Functions that a macro expands from the same tokens, such as the two methods that clap's derive
+  writes from one field, each get a diagnostic at the shared span, in the terminal and in the JSON
+  report; only one of them had one. Against a report of 0.2.0, `diff` lists the others as functions
+  that gained allocation sites (#88).
 
 ## 0.2.0 (2026-12-19)
 

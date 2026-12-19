@@ -114,16 +114,19 @@ pub fn register_lints(sess: &Session, lint_store: &mut LintStore) {
     lint_store.register_late_lint_pass(Box::new(|_| Box::new(HeapGuardPass::new())));
 }
 
-/// The user span of an expression: `check_expr` emits the diagnostic of that span at it.
+/// The user span of an expression and the local function whose body holds it: `check_expr` emits
+/// the diagnostic of that function at that span at the expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct AnchorKey {
+    owner: LocalDefId,
     lo: BytePos,
     hi: BytePos,
 }
 
 impl AnchorKey {
-    fn of(span: Span) -> Self {
+    fn of(owner: LocalDefId, span: Span) -> Self {
         Self {
+            owner,
             lo: span.lo(),
             hi: span.hi(),
         }
@@ -145,8 +148,9 @@ struct HeapGuardPass {
     config: LintRunConfig,
     /// The expression diagnostics ([`select_diagnostic_sites`]), in source order.
     pending: Vec<PendingDiagnostic>,
-    /// The index in `pending` of the diagnostic at each user span: there is one per span, so a
-    /// macro expansion (`format!()`, `vec![]`) reports once at its invocation.
+    /// The index in `pending` of the diagnostic of each function at each user span: there is one
+    /// per function and span, so a macro expansion (`format!()`, `vec![]`) reports once at its
+    /// invocation in each function that it expands into.
     pending_at: FxHashMap<AnchorKey, usize>,
     /// Violations of in-source `alloc_free` markers to emit in `check_crate_post`.
     alloc_free_violations: Vec<(LocalDefId, Span, ProjectedDiagnostic)>,
@@ -281,7 +285,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| !entry.span.is_dummy())
-                .map(|(index, entry)| (AnchorKey::of(entry.span), index))
+                .map(|(index, entry)| (AnchorKey::of(entry.owner, entry.span), index))
                 .collect();
         }
 
@@ -378,10 +382,11 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         if proj.is_dummy() {
             return;
         }
-        if let Some(&index) = self.pending_at.get(&AnchorKey::of(proj))
+        if let Some(&index) = self
+            .pending_at
+            .get(&AnchorKey::of(expr.hir_id.owner.def_id, proj))
             && let entry = &mut self.pending[index]
             && !entry.emitted
-            && entry.owner == expr.hir_id.owner.def_id
         {
             entry.emitted = true;
             emit_diagnostic(cx, expr.hir_id, entry.span, &entry.projected);

@@ -1,0 +1,42 @@
+warning: Potential allocation · input-dependent
+  --> $DIR/functions_at_one_span.rs:34:22
+   |
+LL | twice!(make, remake, String::from("one"));
+   |                      ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           make()
+             └─ <std::string::String as std::convert::From<&str>>::from()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Potential allocation · input-dependent
+  --> $DIR/functions_at_one_span.rs:34:22
+   |
+LL | twice!(make, remake, String::from("one"));
+   |                      ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           remake()
+             └─ <std::string::String as std::convert::From<&str>>::from()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Potential allocation · input-dependent
+  --> $DIR/functions_at_one_span.rs:36:51
+   |
+LL | twice_first_allowed!(make_allowed, remake_warned, String::from("two"));
+   |                                                   ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           remake_warned()
+             └─ <std::string::String as std::convert::From<&str>>::from()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: 3 warnings emitted
+

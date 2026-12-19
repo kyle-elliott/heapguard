@@ -3,8 +3,8 @@
 
 use crate::config::DiagnosticFilter;
 use heapguard_analysis::{
-    AllocationSite, AnalysisResult, CallEdge, CallGraph, NameRenderer, Witness, WitnessStore,
-    site_priority,
+    AllocationSite, AnalysisResult, CallEdge, CallGraph, NameRenderer, NodeId, Witness,
+    WitnessStore, site_priority,
 };
 use heapguard_models::{AbstractPredicate, AbstractSize, AllocationKind};
 use rustc_hash::FxHashMap;
@@ -168,11 +168,13 @@ pub(crate) enum CategoryBucket {
 
 /// The allocation sites that become the expression diagnostics of a crate, in the terminal and in
 /// the reports alike: of the call edges that `in_scope` keeps, those whose site `filter` allows,
-/// one per source span, in the order of the first edge of each span in `graph`.
+/// one per calling function and source span, in the order of the first edge of each in `graph`.
 ///
-/// The edges of a macro expansion share the span of its invocation (`format!`, `vec![]`); the site
-/// that comes first by [`site_priority`] stands for the span, the first edge on a tie. A site
-/// without a location has no span to share and stays a diagnostic of its own.
+/// The edges of a macro expansion share the span of its invocation (`format!`, `vec![]`); in each
+/// function, the site that comes first by [`site_priority`] stands for the span, the first edge on
+/// a tie. Functions that a macro expands from the same tokens (a derive that writes two methods
+/// from one field) each keep a diagnostic at the span. A site without a location has no span to
+/// share and stays a diagnostic of its own.
 #[must_use]
 pub fn select_diagnostic_sites<'a>(
     graph: &'a CallGraph,
@@ -180,7 +182,8 @@ pub fn select_diagnostic_sites<'a>(
     filter: DiagnosticFilter,
     in_scope: impl Fn(&CallEdge) -> bool,
 ) -> Vec<(&'a CallEdge, &'a AllocationSite)> {
-    let mut slot_of_span: FxHashMap<(&str, u32, u32), usize> = FxHashMap::default();
+    // The slot in `selected` of each calling function at each span.
+    let mut slot_of: FxHashMap<(NodeId, &str, u32, u32), usize> = FxHashMap::default();
     let mut selected: Vec<(&CallEdge, &AllocationSite)> = Vec::new();
     for edge in graph.edges() {
         if !in_scope(edge) {
@@ -196,12 +199,13 @@ pub fn select_diagnostic_sites<'a>(
             selected.push((edge, site));
             continue;
         }
-        let span = (
+        let at = (
+            edge.caller,
             site.span.file.as_str(),
             site.span.byte_start,
             site.span.byte_end,
         );
-        match slot_of_span.entry(span) {
+        match slot_of.entry(at) {
             Entry::Occupied(slot) => {
                 let best = &mut selected[*slot.get()];
                 if site_priority(site) < site_priority(best.1) {
