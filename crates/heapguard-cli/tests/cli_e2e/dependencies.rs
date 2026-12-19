@@ -761,3 +761,89 @@ pub fn check<T: Probe>(x: u32) -> bool {
         }
     }
 }
+
+/// A trait of a dependency that a public supertrait in a private module seals (`pub trait
+/// Sealed` in `mod private`) has only the impls of that crate: `--mode deep` resolves a `dyn`
+/// call of it through them in the dependency's code, as `--mode cached` does in the analysis of
+/// the dependency, so `total` is complete in both modes.
+#[test]
+fn cli_deep_mode_closes_a_sealed_trait_of_a_dependency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    for (dir, manifest, lib) in [
+        (
+            "ws/a",
+            package("a") + "[dependencies]\nshapes = { path = \"../../shapes\" }\n",
+            "pub fn total(s: &[Box<dyn shapes::Shape>]) -> u32 { shapes::total_area(s) }\n",
+        ),
+        (
+            "shapes",
+            package("shapes"),
+            r"mod private {
+    pub trait Sealed {}
+}
+
+pub trait Shape: private::Sealed {
+    fn area(&self) -> u32;
+}
+
+pub struct Square(pub u32);
+
+impl private::Sealed for Square {}
+
+impl Shape for Square {
+    fn area(&self) -> u32 {
+        self.0 * self.0
+    }
+}
+
+pub struct Unit;
+
+impl private::Sealed for Unit {}
+
+impl Shape for Unit {
+    fn area(&self) -> u32 {
+        1
+    }
+}
+
+pub fn total_area(shapes: &[Box<dyn Shape>]) -> u32 {
+    shapes.iter().map(|s| s.area()).sum()
+}
+",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        fs::write(root.join(dir).join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join(dir).join("src/lib.rs"), lib).unwrap();
+    }
+    let ws = root.join("ws");
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n").unwrap();
+    for mode in ["cached", "deep"] {
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", mode, "--workspace", "--format", "json"])
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .output()
+            .expect("run cargo-heapguard check");
+        assert!(
+            out.status.success(),
+            "`check --mode {mode}` runs:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let total = report["crates"][0]["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == "total")
+            .unwrap_or_else(|| panic!("{mode}: no `total` in {report}"));
+        assert!(
+            total["effects"]["incomplete"] == false && total["allocation_free"] == true,
+            "{mode}: `total` is complete and allocation-free: {total}"
+        );
+    }
+}
