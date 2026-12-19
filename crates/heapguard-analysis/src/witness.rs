@@ -55,8 +55,8 @@ pub struct Witness {
     pub frames: Vec<WitnessFrame>,
     /// Number of real user/library call edges traversed before reaching the allocation model/terminal.
     pub call_edges: usize,
-    /// The witness of the callee whose frames follow the first frame, when this witness extends
-    /// one ([`WitnessStore::prepend_frame`]).
+    /// The witness of the callee whose frames follow the frames of the call, when this witness
+    /// extends one ([`WitnessStore::prepend_frames`]).
     pub rest: Option<WitnessId>,
 }
 
@@ -120,19 +120,19 @@ impl WitnessStore {
         }
     }
 
-    /// A witness of the call `caller_frame` into a callee whose witness is `callee_witness`: the
-    /// caller frame, then the first `max_depth` frames of the callee witness, with one more call
-    /// edge when `increment_edge`. Each call keeps its frame, a recursive one too.
-    pub fn prepend_frame(
+    /// A witness of the call `call_frames` into a callee whose witness is `callee_witness`: the
+    /// frames of the call (the caller, and the frames of a summary between the caller and the
+    /// callee), then the first `max_depth` frames of the callee witness, with one more call edge
+    /// when `increment_edge`. Each call keeps its frame, a recursive one too.
+    pub fn prepend_frames(
         &mut self,
-        caller_frame: WitnessFrame,
+        call_frames: impl IntoIterator<Item = WitnessFrame>,
         callee_witness: WitnessId,
         increment_edge: bool,
         max_depth: usize,
     ) -> WitnessId {
         let existing = &self.witnesses[callee_witness.0 as usize];
-        let mut frames = Vec::with_capacity((existing.frames.len() + 1).min(max_depth + 1));
-        frames.push(caller_frame);
+        let mut frames: Vec<WitnessFrame> = call_frames.into_iter().collect();
         frames.extend(existing.frames.iter().take(max_depth).cloned());
         let call_edges = existing.call_edges + usize::from(increment_edge);
         self.push(frames, call_edges, Some(callee_witness))

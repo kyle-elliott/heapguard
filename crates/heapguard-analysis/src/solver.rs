@@ -555,7 +555,6 @@ fn unknown_through_edge(
             (condition.cold, condition.call_edges as usize) < (unknown.cold, unknown.call_edges)
         }
     };
-    let caller_frame = WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone());
     if condition_first {
         let (target, condition) = condition?;
         let cold = !hot_site || condition.cold;
@@ -563,8 +562,14 @@ fn unknown_through_edge(
         if !UnknownSite::comes_before(UnknownSite::priority_of(cold, call_edges), best) {
             return None;
         }
-        let (witness, call_edges) =
-            generic_target_witness(graph, summaries, target, caller_frame, witnesses, config)?;
+        let (witness, call_edges) = generic_target_witness(
+            graph,
+            summaries,
+            target,
+            call_frames(caller_name, edge),
+            witnesses,
+            config,
+        )?;
         return Some(UnknownSite {
             witness,
             condition: AbstractPredicate::UnresolvedGenericTarget,
@@ -587,8 +592,8 @@ fn unknown_through_edge(
     {
         site.witness
     } else {
-        witnesses.prepend_frame(
-            caller_frame,
+        witnesses.prepend_frames(
+            call_frames(caller_name, edge),
             unknown.witness,
             true,
             config.max_witness_depth,
@@ -681,6 +686,21 @@ fn evaluate_edge(
     Some(site)
 }
 
+/// The frames of the call `edge` of the caller named `caller_name` before its callee: the caller
+/// at the call, then the frames of a summary between the caller and the callee
+/// ([`CallEdge::summary_frames`]).
+fn call_frames(caller_name: NameId, edge: &CallEdge) -> impl Iterator<Item = WitnessFrame> + '_ {
+    std::iter::once(WitnessFrame::with_span(
+        FrameName::Fn(caller_name),
+        edge.span.clone(),
+    ))
+    .chain(
+        edge.summary_frames
+            .iter()
+            .flat_map(|frames| frames.iter().cloned()),
+    )
+}
+
 /// The site of a call without a known callee, named `target`, unknown for `reason`.
 fn unresolved_site(
     edge: &CallEdge,
@@ -690,10 +710,11 @@ fn unresolved_site(
     witnesses: &mut WitnessStore,
 ) -> AllocationSite {
     let w_id = witnesses.insert(
-        vec![
-            WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone()),
-            WitnessFrame::named(FrameName::Unresolved(target, reason)),
-        ],
+        call_frames(caller_name, edge)
+            .chain(std::iter::once(WitnessFrame::named(FrameName::Unresolved(
+                target, reason,
+            ))))
+            .collect(),
         1,
     );
     AllocationSite {
@@ -828,8 +849,8 @@ fn evaluate_direct_callee(
     let (base_witness, total_edges) = if let Some(witness) = cycle_free {
         (witness, witnesses.get(witness).call_edges)
     } else if let Some(ps) = callee_primary {
-        let witness = witnesses.prepend_frame(
-            caller_frame,
+        let witness = witnesses.prepend_frames(
+            call_frames(caller_name, edge),
             ps.witness,
             counts_edge,
             config.max_witness_depth,
@@ -840,7 +861,7 @@ fn evaluate_direct_callee(
             graph,
             summaries,
             callee_id,
-            caller_frame.clone(),
+            call_frames(caller_name, edge),
             witnesses,
             config,
         )
@@ -848,7 +869,9 @@ fn evaluate_direct_callee(
         (witness, call_edges)
     } else {
         let witness = witnesses.insert(
-            vec![caller_frame, WitnessFrame::named(FrameName::Fn(target))],
+            call_frames(caller_name, edge)
+                .chain(std::iter::once(WitnessFrame::named(FrameName::Fn(target))))
+                .collect(),
             usize::from(counts_edge),
         );
         (witness, usize::from(counts_edge))
