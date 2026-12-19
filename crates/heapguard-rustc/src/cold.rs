@@ -10,6 +10,15 @@
 //! whose return place the coroutine transform wraps in `Poll::Ready`. That holds in every crate,
 //! the standard library and the dependencies included.
 //!
+//! The paths follow the variant that a local holds into a `match` on it, and into the `?` of it
+//! (`Try::branch`): a switch on the variant of a local takes only the arm of the variant that it
+//! holds. So a call whose result a local holds as `Err` until a `match` re-wraps it on its `Err`
+//! arm is cold, as in `serde_json`: `let value = match peek { .. _ =>
+//! Err(self.peek_invalid_type(..)) }; match value { Ok(value) => Ok(value), Err(err) =>
+//! Err(self.fix_position(err)) }`. The paths follow no local that a mutable borrow or a raw
+//! pointer of the whole local exposes: a write through the pointer changes its value under
+//! another name.
+//!
 //! The crates of the workspace can mark more paths cold: in their bodies a call that only a
 //! `core::hint::cold_path()` reaches is cold, and so is a call of one of their `#[cold]` functions
 //! (`MirExtractor::honors_cold_hints`). The hints of the dependencies and of the standard library
@@ -18,16 +27,18 @@
 //! slice longer than 20 elements to the branch that allocates the sort's buffer, both on the path
 //! that succeeds.
 
-use crate::rustc_util::{SysrootCrate, normal_predecessors};
+use crate::rustc_util::{SysrootCrate, normal_predecessors, operand_plain_local};
 use heapguard_analysis::{CallGraph, NodeId};
+use rustc_abi::VariantIdx;
 use rustc_attr_ir::LangItem;
 use rustc_hash::FxHashMap;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::mir::{
-    self, AggregateKind, BasicBlock, Body, Operand, Place, Rvalue, StatementKind, TerminatorKind,
+    self, AggregateKind, BasicBlock, BasicBlockData, Body, BorrowKind, InlineAsmOperand, Operand,
+    Place, Rvalue, StatementKind, SwitchTargets, TerminatorKind,
 };
 use rustc_middle::ty::{self, TyCtxt, TyKind};
-use rustc_span::{Symbol, sym};
+use rustc_span::{Spanned, Symbol, sym};
 
 /// How many calls reach a local closure, and how many of them are not cold.
 #[derive(Clone, Copy, Default)]
@@ -99,6 +110,12 @@ enum Exit {
     /// Every path diverges or returns the value currently held in `local` (followed back across
     /// temporary moves such as `_tmp = Result::Err(..); drop(..); _0 = move _tmp; return`).
     PendingReturn(mir::Local),
+    /// Every path is cold when `local` holds `variant` here: a switch on the variant of `local`
+    /// follows only the arm of that variant, the one arm that is cold.
+    ColdIf {
+        local: mir::Local,
+        variant: VariantIdx,
+    },
     /// Every path diverges or returns `Err`.
     Cold,
 }
@@ -109,7 +126,7 @@ impl Exit {
     fn meet(self, other: Self) -> Self {
         match (self, other) {
             (Self::Cold, x) | (x, Self::Cold) => x,
-            (Self::PendingReturn(a), Self::PendingReturn(b)) if a == b => Self::PendingReturn(a),
+            (a, b) if a == b => a,
             _ => Self::Hot,
         }
     }
@@ -119,6 +136,11 @@ impl Exit {
 /// that a `core::hint::cold_path()` of the body marks are cold too.
 #[must_use]
 pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, cold_hints: bool) -> Vec<bool> {
+    let paths = Paths {
+        tcx,
+        body,
+        exposed: exposed_locals(body),
+    };
     let blocks = &body.basic_blocks;
     // The greatest fixed point: a loop whose only exits are cold is cold.
     let mut entry = vec![Exit::Cold; blocks.len()];
@@ -129,9 +151,9 @@ pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, cold_hints: 
             if data.is_cleanup {
                 continue;
             }
-            let mut state = before_terminator(tcx, body, &data.terminator.kind, &entry);
+            let mut state = paths.before_terminator(data, &entry);
             for stmt in data.statements.iter().rev() {
-                state = before_statement(tcx, body, &stmt.kind, state);
+                state = paths.before_statement(&stmt.kind, state);
             }
             let next = entry[bb.as_usize()].meet(state);
             if next != entry[bb.as_usize()] {
@@ -155,7 +177,7 @@ pub fn cold_call_blocks<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, cold_hints: 
                     || cold_from_entry
                         .as_ref()
                         .is_some_and(|flags| flags[bb.as_usize()])
-                    || before_terminator(tcx, body, &data.terminator.kind, &entry) == Exit::Cold)
+                    || paths.before_terminator(data, &entry) == Exit::Cold)
         })
         .collect()
 }
@@ -232,117 +254,333 @@ fn is_cold_path_hint<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, func: &Operand<
         })
 }
 
-/// The exit state before `kind` runs, from the entry states of its normal successors.
-fn before_terminator<'tcx>(
+/// The paths of a body from each program point to its exits.
+struct Paths<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    kind: &TerminatorKind<'tcx>,
-    entry: &[Exit],
-) -> Exit {
-    let at = |bb: &BasicBlock| entry[bb.as_usize()];
-    match kind {
-        TerminatorKind::Return => Exit::PendingReturn(mir::RETURN_PLACE),
-        TerminatorKind::Unreachable
-        | TerminatorKind::UnwindResume
-        | TerminatorKind::UnwindTerminate(_) => Exit::Cold,
-        TerminatorKind::Goto { target, .. }
-        | TerminatorKind::Drop { target, .. }
-        | TerminatorKind::Assert { target, .. } => at(target),
-        TerminatorKind::FalseEdge { real_target, .. }
-        | TerminatorKind::FalseUnwind { real_target, .. } => at(real_target),
-        TerminatorKind::SwitchInt { targets, .. } => targets
-            .all_targets()
-            .iter()
-            .map(at)
-            .fold(Exit::Cold, Exit::meet),
-        TerminatorKind::Call {
-            func,
-            destination,
-            target,
-            ..
-        } => {
-            // A call that never returns (a panic) ends the path.
-            let Some(target) = target else {
-                return Exit::Cold;
-            };
-            let after = at(target);
-            if let Exit::PendingReturn(watched) = after
-                && is_local_place(destination, watched)
-            {
-                // `?` returns the residual: the error of the callee, converted.
-                return if is_from_residual(tcx, body, func) {
-                    Exit::Cold
-                } else {
-                    Exit::Hot
-                };
-            }
-            after
-        }
-        TerminatorKind::InlineAsm { targets, .. } => {
-            targets.iter().map(at).fold(Exit::Cold, Exit::meet)
-        }
-        TerminatorKind::TailCall { .. }
-        | TerminatorKind::Yield { .. }
-        | TerminatorKind::CoroutineDrop => Exit::Hot,
-    }
+    body: &'a Body<'tcx>,
+    /// The locals that a pointer may change under another name, by local
+    /// ([`exposed_locals`]): the paths follow the value of none of them.
+    exposed: Vec<bool>,
 }
 
-fn before_statement<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    kind: &StatementKind<'tcx>,
-    after: Exit,
-) -> Exit {
-    let Exit::PendingReturn(watched) = after else {
-        return after;
-    };
-    match kind {
-        StatementKind::Assign(assign) if assign.0.local == watched => {
-            let (place, rvalue) = &**assign;
-            if !place.projection.is_empty() {
-                // A field of the watched value; the discriminant written after it decides.
-                return after;
-            }
-            match rvalue {
-                Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
-                    if src.projection.is_empty() =>
-                {
-                    Exit::PendingReturn(src.local)
+impl<'tcx> Paths<'_, 'tcx> {
+    /// `Exit::PendingReturn(local)`, unless a pointer may change the value of `local`.
+    fn pending_return(&self, local: mir::Local) -> Exit {
+        if self.exposed[local.as_usize()] {
+            Exit::Hot
+        } else {
+            Exit::PendingReturn(local)
+        }
+    }
+
+    /// `Exit::ColdIf` `local` holds `variant`, unless a pointer may change the value of `local`.
+    fn cold_if(&self, local: mir::Local, variant: VariantIdx) -> Exit {
+        if self.exposed[local.as_usize()] {
+            Exit::Hot
+        } else {
+            Exit::ColdIf { local, variant }
+        }
+    }
+
+    /// The exit state before the terminator of `data` runs, from the entry states of its normal
+    /// successors.
+    fn before_terminator(&self, data: &BasicBlockData<'tcx>, entry: &[Exit]) -> Exit {
+        let at = |bb: &BasicBlock| entry[bb.as_usize()];
+        match &data.terminator.kind {
+            TerminatorKind::Return => self.pending_return(mir::RETURN_PLACE),
+            TerminatorKind::Unreachable
+            | TerminatorKind::UnwindResume
+            | TerminatorKind::UnwindTerminate(_) => Exit::Cold,
+            TerminatorKind::Goto { target, .. }
+            | TerminatorKind::Drop { target, .. }
+            | TerminatorKind::Assert { target, .. } => at(target),
+            TerminatorKind::FalseEdge { real_target, .. }
+            | TerminatorKind::FalseUnwind { real_target, .. } => at(real_target),
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let every_arm = targets
+                    .all_targets()
+                    .iter()
+                    .map(at)
+                    .fold(Exit::Cold, Exit::meet);
+                if every_arm != Exit::Hot {
+                    return every_arm;
                 }
-                Rvalue::Aggregate(aggregate, operands) => match **aggregate {
-                    AggregateKind::Adt(adt, variant, ..) => {
-                        let variant = tcx.adt_def(adt).variant(variant);
-                        if is_result_err(tcx, adt, variant.name) {
+                switched_local(data, discr)
+                    .map_or(Exit::Hot, |local| self.cold_arm(local, targets, entry))
+            }
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target,
+                ..
+            } => {
+                // A call that never returns (a panic) ends the path.
+                let Some(target) = target else {
+                    return Exit::Cold;
+                };
+                match at(target) {
+                    Exit::PendingReturn(watched) if is_local_place(destination, watched) => {
+                        // `?` returns the residual: the error of the callee, converted.
+                        if self.calls_lang_item(func, LangItem::TryTraitFromResidual) {
                             Exit::Cold
-                        } else if tcx.is_lang_item(variant.def_id, LangItem::PollReady)
-                            && let [Operand::Copy(src) | Operand::Move(src)] =
-                                operands.raw.as_slice()
-                            && src.projection.is_empty()
-                        {
-                            // A future completes with the value it wraps: an error when it is
-                            // `Err`.
-                            Exit::PendingReturn(src.local)
                         } else {
                             Exit::Hot
                         }
                     }
-                    _ => Exit::Hot,
-                },
-                _ => Exit::Hot,
+                    Exit::ColdIf { local, variant } if is_local_place(destination, local) => {
+                        self.before_call_into(func, args, local, variant)
+                    }
+                    after => after,
+                }
+            }
+            TerminatorKind::InlineAsm { targets, .. } => {
+                targets.iter().map(at).fold(Exit::Cold, Exit::meet)
+            }
+            TerminatorKind::TailCall { .. }
+            | TerminatorKind::Yield { .. }
+            | TerminatorKind::CoroutineDrop => Exit::Hot,
+        }
+    }
+
+    /// The state before a switch on the variant of `local` whose arms are not all cold: cold if
+    /// `local` holds the one variant whose arm is cold, else hot.
+    fn cold_arm(&self, local: mir::Local, targets: &SwitchTargets, entry: &[Exit]) -> Exit {
+        let TyKind::Adt(adt, _) = self.body.local_decls[local].ty.kind() else {
+            return Exit::Hot;
+        };
+        if !adt.is_enum() {
+            return Exit::Hot;
+        }
+        let mut cold = None;
+        for (variant, discr) in adt.discriminants(self.tcx) {
+            let arm = entry[targets.target_for_value(discr.val).as_usize()];
+            if arm == Exit::Cold || arm == (Exit::ColdIf { local, variant }) {
+                if cold.is_some() {
+                    return Exit::Hot;
+                }
+                cold = Some(variant);
             }
         }
-        StatementKind::SetDiscriminant {
-            place,
-            variant_index,
-        } if is_local_place(place, watched) => match body.local_decls[watched].ty.kind() {
-            TyKind::Adt(adt, _)
-                if is_result_err(tcx, adt.did(), adt.variant(*variant_index).name) =>
-            {
-                Exit::Cold
+        cold.map_or(Exit::Hot, |variant| self.cold_if(local, variant))
+    }
+
+    /// The state before a call that writes `local`, after which every path is cold when `local`
+    /// holds `variant`. `?` writes the residual variant (`Err`, `None`, `Break`) with
+    /// `FromResidual::from_residual`, and `Try::branch` breaks when the value it takes holds it.
+    fn before_call_into(
+        &self,
+        func: &Operand<'tcx>,
+        args: &[Spanned<Operand<'tcx>>],
+        local: mir::Local,
+        variant: VariantIdx,
+    ) -> Exit {
+        if self.residual_variant(local) != Some(variant) {
+            return Exit::Hot;
+        }
+        if self.calls_lang_item(func, LangItem::TryTraitFromResidual) {
+            return Exit::Cold;
+        }
+        if self.calls_lang_item(func, LangItem::TryTraitBranch)
+            && let [arg] = args
+            && let Some(src) = operand_plain_local(&arg.node)
+            && let Some(residual) = self.residual_variant(src)
+        {
+            return self.cold_if(src, residual);
+        }
+        Exit::Hot
+    }
+
+    /// The variant of the value of `local` that `?` returns: `Err` of a `Result`, `None` of an
+    /// `Option`, `Break` of a `ControlFlow`.
+    fn residual_variant(&self, local: mir::Local) -> Option<VariantIdx> {
+        let TyKind::Adt(adt, _) = self.body.local_decls[local].ty.kind() else {
+            return None;
+        };
+        adt.variants()
+            .iter_enumerated()
+            .find(|(_, variant)| {
+                [
+                    LangItem::ResultErr,
+                    LangItem::OptionNone,
+                    LangItem::ControlFlowBreak,
+                ]
+                .into_iter()
+                .any(|item| self.tcx.is_lang_item(variant.def_id, item))
+            })
+            .map(|(index, _)| index)
+    }
+
+    /// Whether `func` is the function of the lang item `item`.
+    fn calls_lang_item(&self, func: &Operand<'tcx>, item: LangItem) -> bool {
+        matches!(
+            func.ty(self.body, self.tcx).kind(),
+            TyKind::FnDef(def_id, _) if self.tcx.is_lang_item(*def_id, item)
+        )
+    }
+
+    /// The exit state before the statement `kind` runs, from the state `after` it.
+    fn before_statement(&self, kind: &StatementKind<'tcx>, after: Exit) -> Exit {
+        match after {
+            Exit::PendingReturn(watched) => self.before_statement_returning(kind, watched, after),
+            Exit::ColdIf { local, variant } => match kind {
+                StatementKind::Assign(assign) if assign.0.local == local => {
+                    let (place, rvalue) = &**assign;
+                    if !place.projection.is_empty() {
+                        // A field of the value; its variant stays.
+                        return after;
+                    }
+                    match rvalue {
+                        Rvalue::Aggregate(aggregate, _) => match **aggregate {
+                            AggregateKind::Adt(_, written, ..) if written == variant => Exit::Cold,
+                            _ => Exit::Hot,
+                        },
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
+                            if src.projection.is_empty() =>
+                        {
+                            self.cold_if(src.local, variant)
+                        }
+                        _ => Exit::Hot,
+                    }
+                }
+                StatementKind::SetDiscriminant {
+                    place,
+                    variant_index,
+                } if is_local_place(place, local) => {
+                    if *variant_index == variant {
+                        Exit::Cold
+                    } else {
+                        Exit::Hot
+                    }
+                }
+                _ => after,
+            },
+            Exit::Hot | Exit::Cold => after,
+        }
+    }
+
+    /// The exit state before the statement `kind` runs, when every path after it returns the
+    /// value of `watched` (`after`).
+    fn before_statement_returning(
+        &self,
+        kind: &StatementKind<'tcx>,
+        watched: mir::Local,
+        after: Exit,
+    ) -> Exit {
+        let tcx = self.tcx;
+        match kind {
+            StatementKind::Assign(assign) if assign.0.local == watched => {
+                let (place, rvalue) = &**assign;
+                if !place.projection.is_empty() {
+                    // A field of the watched value; the discriminant written after it decides.
+                    return after;
+                }
+                match rvalue {
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)
+                        if src.projection.is_empty() =>
+                    {
+                        self.pending_return(src.local)
+                    }
+                    Rvalue::Aggregate(aggregate, operands) => match **aggregate {
+                        AggregateKind::Adt(adt, variant, ..) => {
+                            let variant = tcx.adt_def(adt).variant(variant);
+                            if is_result_err(tcx, adt, variant.name) {
+                                Exit::Cold
+                            } else if tcx.is_lang_item(variant.def_id, LangItem::PollReady)
+                                && let [Operand::Copy(src) | Operand::Move(src)] =
+                                    operands.raw.as_slice()
+                                && src.projection.is_empty()
+                            {
+                                // A future completes with the value it wraps: an error when it
+                                // is `Err`.
+                                self.pending_return(src.local)
+                            } else {
+                                Exit::Hot
+                            }
+                        }
+                        _ => Exit::Hot,
+                    },
+                    _ => Exit::Hot,
+                }
             }
-            _ => Exit::Hot,
-        },
-        _ => after,
+            StatementKind::SetDiscriminant {
+                place,
+                variant_index,
+            } if is_local_place(place, watched) => match self.body.local_decls[watched].ty.kind() {
+                TyKind::Adt(adt, _)
+                    if is_result_err(tcx, adt.did(), adt.variant(*variant_index).name) =>
+                {
+                    Exit::Cold
+                }
+                _ => Exit::Hot,
+            },
+            _ => after,
+        }
+    }
+}
+
+/// The locals that a pointer may change under another name, by local: those that a mutable
+/// borrow or a raw pointer of the whole local exposes, and those that inline assembly writes. A
+/// borrow of a field cannot change the variant of an enum; a shared borrow, its value.
+fn exposed_locals(body: &Body<'_>) -> Vec<bool> {
+    let mut exposed = vec![false; body.local_decls.len()];
+    for data in body.basic_blocks.iter() {
+        for stmt in &data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind
+                && let Rvalue::Ref(_, BorrowKind::Mut { .. }, place) | Rvalue::RawPtr(_, place) =
+                    &assign.1
+                && place.projection.is_empty()
+            {
+                exposed[place.local.as_usize()] = true;
+            }
+        }
+        if let TerminatorKind::InlineAsm { operands, .. } = &data.terminator.kind {
+            for operand in operands {
+                if let InlineAsmOperand::Out {
+                    place: Some(place), ..
+                }
+                | InlineAsmOperand::InOut {
+                    out_place: Some(place),
+                    ..
+                } = operand
+                {
+                    exposed[place.local.as_usize()] = true;
+                }
+            }
+        }
+    }
+    exposed
+}
+
+/// The local whose variant the switch on `discr` that ends `data` reads: `_d =
+/// discriminant(local)` in the block, with no write of `local` between it and the switch.
+fn switched_local(data: &BasicBlockData<'_>, discr: &Operand<'_>) -> Option<mir::Local> {
+    let read = operand_plain_local(discr)?;
+    let statements = &data.statements;
+    let at = statements.iter().rposition(
+        |stmt| matches!(&stmt.kind, StatementKind::Assign(assign) if assign.0.local == read),
+    )?;
+    let StatementKind::Assign(assign) = &statements[at].kind else {
+        return None;
+    };
+    let (dest, Rvalue::Discriminant(place)) = &**assign else {
+        return None;
+    };
+    let local = place.local;
+    (dest.projection.is_empty()
+        && place.projection.is_empty()
+        && !statements[at + 1..]
+            .iter()
+            .any(|stmt| writes_local(&stmt.kind, local)))
+    .then_some(local)
+}
+
+/// Whether the statement `kind` writes the whole local `local` or its variant.
+fn writes_local(kind: &StatementKind<'_>, local: mir::Local) -> bool {
+    match kind {
+        StatementKind::Assign(assign) => assign.0.local == local,
+        StatementKind::SetDiscriminant { place, .. } => place.local == local,
+        _ => false,
     }
 }
 
@@ -352,11 +590,4 @@ fn is_local_place(place: &Place<'_>, local: mir::Local) -> bool {
 
 fn is_result_err(tcx: TyCtxt<'_>, adt: DefId, variant: Symbol) -> bool {
     variant == sym::Err && tcx.is_diagnostic_item(sym::Result, adt)
-}
-
-fn is_from_residual<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, func: &Operand<'tcx>) -> bool {
-    match func.ty(body, tcx).kind() {
-        TyKind::FnDef(def_id, _) => tcx.is_lang_item(*def_id, LangItem::TryTraitFromResidual),
-        _ => false,
-    }
 }

@@ -115,3 +115,76 @@ pub fn count_word(m: &mut std::collections::HashMap<u64, u32>, word: u64) {
 pub fn push_vec(v: &mut Vec<u32>, x: u32) {
     v.push(x);
 }
+
+// kyle-elliott/heapguard#99: a `match` on a local takes the arm of the variant that the local
+// holds, so an error that a local holds until a `match` or `?` returns it is cold, as in
+// serde_json's `deserialize_number`. A local that may hold `Ok`, or that a pointer may change,
+// stays hot.
+
+fn describe(b: u8) -> String {
+    format!("not a digit: {b}")
+}
+
+fn located(err: String) -> String {
+    err
+}
+
+/// `value` holds the `Err` of `describe` until the `match` re-wraps it: the call is cold.
+pub fn number(b: u8) -> Result<u8, String> {
+    let value = match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        _ => Err(describe(b)),
+    };
+    match value {
+        Ok(value) => Ok(value),
+        Err(err) => Err(located(err)),
+    }
+}
+
+/// `?` returns the `Err` that `value` holds: the call is cold.
+pub fn digit(b: u8) -> Result<u8, String> {
+    let value = if b.is_ascii_digit() {
+        Ok(b - b'0')
+    } else {
+        Err(describe(b))
+    };
+    Ok(value?)
+}
+
+/// `value` holds `Ok` after the call when `b` is a digit: the call is hot.
+pub fn overwritten(b: u8) -> Result<u8, String> {
+    let mut value = Err(describe(b));
+    if b.is_ascii_digit() {
+        value = Ok(b - b'0');
+    }
+    match value {
+        Ok(value) => Ok(value),
+        Err(err) => Err(located(err)),
+    }
+}
+
+fn recover(value: &mut Result<u8, String>) {
+    *value = Ok(0);
+}
+
+/// `recover` may change `value` through its pointer: the call is hot.
+pub fn recovered(b: u8) -> Result<u8, String> {
+    let mut value = if b.is_ascii_digit() {
+        Ok(b - b'0')
+    } else {
+        Err(describe(b))
+    };
+    recover(&mut value);
+    match value {
+        Ok(value) => Ok(value),
+        Err(err) => Err(located(err)),
+    }
+}
+
+/// A pointer writes `Ok` into the value that the function returns: the call is hot.
+pub fn replaced(b: u8) -> Result<u8, String> {
+    let mut value = Err(describe(b));
+    let slot = &mut value;
+    *slot = Ok(b);
+    value
+}
