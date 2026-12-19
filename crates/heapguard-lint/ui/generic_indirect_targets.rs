@@ -2,7 +2,8 @@
 //! (the hand-rolled vtable of `bytes`): their conditions are over their own type parameters, which
 //! the call does not give, so they are unknowns of the call (`generic target of an indirect
 //! call`), from a monomorphic caller and from a polymorphic one whose type parameter has the same
-//! name and index alike.
+//! name and index alike. A caller that holds the table (`main`) resolves the instance that it
+//! holds.
 
 use std::marker::PhantomData;
 

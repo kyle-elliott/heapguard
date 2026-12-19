@@ -6,11 +6,20 @@ use super::{
     operand_const_fns, operand_unsize_ty,
 };
 use crate::identity::CanonicalPrinter;
-use crate::rustc_util::{instantiate_ty, is_formatter_adt, operand_plain_local};
+use crate::rustc_util::{
+    instantiate_ty, instantiated_fn_sig, is_formatter_adt, operand_plain_local,
+};
+use rustc_attr_ir::LangItem;
 use rustc_hash::FxHashSet;
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{self, Body, Operand};
-use rustc_middle::ty::{Instance, Ty, TyCtxt, TyKind, TypingEnv, Unnormalized};
+use rustc_middle::ty::{
+    self, Instance, InstanceKind, Ty, TyCtxt, TyKind, TypeSuperVisitable, TypeVisitable,
+    TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
+};
 use rustc_span::{Span, Spanned};
+use std::ops::ControlFlow;
 
 /// One call whose callee the walk may specialize.
 #[derive(Clone, Copy)]
@@ -172,6 +181,198 @@ fn is_dyn_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
             ty.peel_refs().kind(),
             TyKind::Adt(adt, _) if is_formatter_adt(tcx, adt.did())
         )
+}
+
+/// Whether the safe generic function `callee` writes into the memory behind its argument `arg`
+/// only function pointers that the memory already holds, by parametricity: the function pointers
+/// of the argument are values of type parameters of its declared type, and the function receives
+/// no other value of those parameters, returns none, and has no bound on them that makes one.
+///
+/// A function generic in a parameter `P` can write a value of `P` only when it has one: a bound
+/// that makes one (`P: Default`, `I: Iterator<Item = P>`), another argument or a `'static` bound
+/// (`dyn Any` downcasts to a type that it names) would give it one, and a returned value that may
+/// hold a function pointer (`Wrapper<'_, P>`, `&mut P`) would let a later call write through it.
+/// The bounds of the `Fn*` traits, auto traits, `Sized`, `Copy` and `Clone` make no value that
+/// the memory does not hold. A parameter whose argument holds no function pointer (the `I` of
+/// `Filter<I, P>` for a slice iterator) puts none there, whatever its bounds. This trusts that the
+/// function casts no pointer to the memory to another type in `unsafe` code and that no
+/// specialization of a trait singles out a function pointer type, as a generic function cannot
+/// name one otherwise.
+pub(super) fn keeps_parametric_argument<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    index: &CrateIndirectIndex<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    callee: Instance<'tcx>,
+    arg: usize,
+) -> bool {
+    let InstanceKind::Item(def_id) = callee.def else {
+        return false;
+    };
+    if !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
+        return false;
+    }
+    let sig = tcx.fn_sig(def_id).instantiate_identity().skip_binder();
+    let Some(&declared) = sig.inputs().get(arg) else {
+        return false;
+    };
+    if !sig.safety().is_safe() {
+        return false;
+    }
+    let Some(params) = fn_ptr_params(tcx, index, typing_env, callee, declared) else {
+        return false;
+    };
+    if params.is_empty() {
+        return true;
+    }
+    let params = params.as_slice();
+    let is_param =
+        |ty: Ty<'tcx>| matches!(ty.kind(), TyKind::Param(p) if params.contains(&p.index));
+    let other_inputs = sig
+        .inputs()
+        .iter()
+        .enumerate()
+        .any(|(other, &input)| other != arg && mentions(input, params));
+    if other_inputs
+        || index.may_hold_fn_ptr(tcx, typing_env, instantiated_fn_sig(tcx, callee).output())
+    {
+        return false;
+    }
+    let clauses = tcx.clauses_of(def_id).instantiate_identity(tcx).clauses;
+    clauses.into_iter().all(|clause| {
+        let clause = clause.skip_normalization();
+        if !mentions(clause, params) {
+            return true;
+        }
+        match clause.kind().skip_binder() {
+            ty::ClauseKind::Trait(pred) => {
+                is_param(pred.self_ty())
+                    && is_inert_trait(tcx, pred.def_id())
+                    && !pred
+                        .trait_ref
+                        .args
+                        .iter()
+                        .skip(1)
+                        .any(|a| mentions(a, params))
+            }
+            // `<P as FnOnce<A>>::Output == R`: what a call of `P` returns.
+            ty::ClauseKind::Projection(pred) => {
+                let term = pred.projection_term;
+                is_param(term.self_ty())
+                    && tcx
+                        .fn_trait_kind_from_def_id(term.trait_def_id(tcx))
+                        .is_some()
+                    && !term.args.iter().skip(1).any(|a| mentions(a, params))
+                    && !mentions(pred.term, params)
+            }
+            ty::ClauseKind::TypeOutlives(ty::OutlivesClause(_, region)) => !region.is_static(),
+            ty::ClauseKind::WellFormed(_) => true,
+            _ => false,
+        }
+    })
+}
+
+/// The type parameters of `declared`, a declared argument type of `callee`, whose arguments may
+/// hold a function pointer, when the rest of `declared` holds none; none when a part of
+/// `declared` may hold one (a function pointer type, a projection).
+fn fn_ptr_params<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    index: &CrateIndirectIndex<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    callee: Instance<'tcx>,
+    declared: Ty<'tcx>,
+) -> Option<Vec<u32>> {
+    let declared_env = TypingEnv::non_body_analysis(tcx, callee.def_id());
+    let mut params = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut pending = vec![declared];
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match ty.kind() {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::FnDef(..) => {}
+            // A trait object of a trait of the parameters (`dyn Make<P>`) may make a value of one;
+            // another one reaches its functions through its vtable (`UnsizeLattice`).
+            TyKind::Dynamic(..) if !ty.has_type_flags(ty::TypeFlags::HAS_TY_PARAM) => {}
+            TyKind::Param(param) => {
+                let actual = callee.args.type_at(param.index as usize);
+                if !params.contains(&param.index) && index.may_hold_fn_ptr(tcx, typing_env, actual)
+                {
+                    params.push(param.index);
+                }
+            }
+            TyKind::Ref(_, inner, _)
+            | TyKind::RawPtr(inner, _)
+            | TyKind::Slice(inner)
+            | TyKind::Array(inner, _)
+            | TyKind::Pat(inner, _) => pending.push(*inner),
+            TyKind::Tuple(tys) => pending.extend(tys.iter()),
+            TyKind::Adt(adt, args) => {
+                pending.extend(args.types());
+                for field in adt.all_fields() {
+                    let field_ty = field.ty(tcx, *args);
+                    pending.push(
+                        tcx.try_normalize_erasing_regions(declared_env, field_ty)
+                            .ok()?,
+                    );
+                }
+            }
+            TyKind::Alias(..) => {
+                match tcx.try_normalize_erasing_regions(declared_env, Unnormalized::new(ty)) {
+                    Ok(normalized) if normalized != ty => pending.push(normalized),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(params)
+}
+
+/// Whether a bound of a type parameter by the trait `trait_def_id` makes no value of it: the
+/// `Fn*` traits call it, auto traits and `Sized` have no method, `Copy` and `Clone` copy a value.
+fn is_inert_trait(tcx: TyCtxt<'_>, trait_def_id: DefId) -> bool {
+    tcx.trait_is_auto(trait_def_id)
+        || tcx.fn_trait_kind_from_def_id(trait_def_id).is_some()
+        || matches!(
+            tcx.as_lang_item(trait_def_id),
+            Some(
+                LangItem::Sized
+                    | LangItem::MetaSized
+                    | LangItem::PointeeSized
+                    | LangItem::Copy
+                    | LangItem::Clone
+                    | LangItem::Tuple
+            )
+        )
+}
+
+/// Whether `value` mentions one of the type parameters of the indices `params`.
+fn mentions<'tcx>(value: impl TypeVisitable<TyCtxt<'tcx>>, params: &[u32]) -> bool {
+    value.visit_with(&mut MentionsParams(params)).is_break()
+}
+
+/// Breaks at a mention of one of the type parameters of its indices.
+struct MentionsParams<'a>(&'a [u32]);
+
+impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for MentionsParams<'_> {
+    type Result = ControlFlow<()>;
+
+    fn visit_ty(&mut self, ty: Ty<'tcx>) -> Self::Result {
+        if let TyKind::Param(param) = ty.kind()
+            && self.0.contains(&param.index)
+        {
+            return ControlFlow::Break(());
+        }
+        ty.super_visit_with(self)
+    }
 }
 
 /// Whether a value of `ty`, or the memory that it points to, may hold a function pointer: a

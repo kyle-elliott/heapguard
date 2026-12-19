@@ -11,7 +11,7 @@ use super::{
     ParamSpec, SpecCall, UnsizeLattice, build_call_spec_context, classify_forwarding_call,
     extract_const_provenance_facts, extract_static_def_id, is_const_table_accessor, join_fn_known,
     join_fn_lattice, join_map_from_key, join_unsize_coercion, join_unsize_known,
-    join_unsize_known_slice, operand_static_def_id, place_field_target, resolve_fn_def_instance,
+    join_unsize_known_slice, operand_static_def_id, place_field_target, reified_fns,
 };
 use crate::rustc_util::{
     instantiate_ty, is_formatter_adt, is_plain_or_deref_place, operand_plain_local, resolve_env,
@@ -185,9 +185,12 @@ impl Visitor<'_> for UseCounts {
 impl<'tcx> FactsBuilder<'_, 'tcx> {
     /// The locals that hold a mutable borrow whose one use is an argument of a call that writes
     /// no other function behind it: the receiver of a standard accessor (`Iterator::next` of a
-    /// slice iterator), which moves within the memory that it reads, or a closure, whose
-    /// captures only its own body writes, while no other argument holds a closure of its type
-    /// to put in its place (`mem::swap`).
+    /// slice iterator), which moves within the memory that it reads, the pointer of
+    /// `<fn(..) as FnMut>::call_mut`, which only calls it, an argument whose functions a safe
+    /// generic callee sees only as values of its type parameters (the `&mut self.predicate`
+    /// that `Filter::next` passes to `find`, [`CrateIndirectIndex::keeps_parametric_argument`]),
+    /// or a closure, whose captures only its own body writes, while no other argument holds a
+    /// closure of its type to put in its place (`mem::swap`).
     fn receiver_borrows(&self) -> FxHashSet<mir::Local> {
         let mut uses = UseCounts(vec![0; self.body.local_decls.len()]);
         uses.visit_body(self.body);
@@ -246,7 +249,8 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         index: usize,
     ) -> bool {
         let tcx = self.tcx;
-        let borrowed = self.operand_ty(&args[index].node).peel_refs();
+        let arg_ty = self.operand_ty(&args[index].node);
+        let borrowed = arg_ty.peel_refs();
         if matches!(borrowed.kind(), TyKind::Closure(..)) {
             return args.iter().enumerate().all(|(other, arg)| {
                 other == index
@@ -256,14 +260,32 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                         .any(|t| t == borrowed.into())
             });
         }
-        if index > 0 {
+        // Only a mutable borrow of a function pointer can have another function written behind
+        // it: a shared one that the callee could write through (`&Cell<fn()>`) stays forgotten.
+        let parametric = matches!(
+            arg_ty.kind(),
+            TyKind::Ref(_, pointee, Mutability::Mut) | TyKind::RawPtr(pointee, Mutability::Mut)
+                if self.may_hold_fn_ptr(*pointee)
+        );
+        if index > 0 && !parametric {
             return false;
         }
         let Some((def_id, fn_args)) = self.fn_def(func) else {
             return false;
         };
-        self.resolve(def_id, fn_args)
-            .is_some_and(|callee| is_const_table_accessor(tcx, callee))
+        let Some(callee) = self.resolve(def_id, fn_args) else {
+            return false;
+        };
+        if index == 0
+            && (is_const_table_accessor(tcx, callee)
+                || matches!(callee.def, InstanceKind::Shim(ty::ShimKind::FnPtr(_, self_ty)) if self_ty.is_fn_ptr()))
+        {
+            return true;
+        }
+        parametric
+            && self
+                .crate_index
+                .keeps_parametric_argument(tcx, self.typing_env, callee, index)
     }
 
     /// The function item that `func` names, instantiated for the caller.
@@ -413,11 +435,11 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                 _,
             ) => {
                 let inst_ty = self.operand_ty(op);
-                if let Some(inst) = resolve_fn_def_instance(self.tcx, self.typing_env, inst_ty) {
+                if let Some(fns) = reified_fns(self.tcx, self.typing_env, inst_ty) {
                     join_fn_known(
                         &mut self.facts.fn_targets,
                         local,
-                        &[inst],
+                        fns.as_slice(),
                         self.facts.max_fn_targets,
                     );
                 } else {
@@ -623,7 +645,17 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             self.typing_env,
             src,
         ) {
-            if let Some(field_fns) = self.crate_index.get_field_fns(self.tcx, adt_did, fidx) {
+            // The field and the local that `src` reads both hold every function that `src` may
+            // hold: the smaller set is the closer one (the instances that a specialization of
+            // the body passes, not the generic functions of every write of the field).
+            if let Some(field_fns) = self.crate_index.get_field_fns(self.tcx, adt_did, fidx)
+                && self
+                    .facts
+                    .fn_targets
+                    .get(&src.local)
+                    .and_then(FnPtrLattice::known)
+                    .is_none_or(|fns| fns.len() > field_fns.len())
+            {
                 join_fn_known(&mut self.facts.fn_targets, local, &field_fns, max_fns);
                 resolved_fn_from_field = true;
             }

@@ -132,6 +132,21 @@
   pointer exposes is not followed, also not into the value that a function returns:
   `let slot = &mut value; *slot = Ok(..); value` made the `Err` that `value` held before cold
   (#99).
+- A function pointer whose value the analysis sees resolves to its functions instead of
+  `unresolved function pointer` (#91): a local or an argument that holds a function item, at each
+  call site and through the generic functions that take it by value or by `&mut`
+  (`let pred: fn(&&u32) -> bool = is_even; v.iter().filter(pred).count()`), a field of the promoted
+  table that a generic function returns as a `&'static` reference, and the method of a type
+  parameter made a pointer when Rust privacy closes its trait. The task vtable of `tokio` and the
+  `JobRef` of `rayon` reach generic functions under their own declarations, so those calls now
+  stop at `generic target of an indirect call` instead of an unseen pointer. `--mode deep` reads
+  the private function pointer fields of a dependency from the writes of that crate as
+  `--mode cached` does, so the `Searcher` of `memchr` that `aho-corasick` calls resolves in both
+  modes. A pointer whose value is not visible (the `Waker` that a caller passes) stays unknown. On
+  21 crates of the 500 most downloaded, `unresolved function pointer` falls from 3,466 to 1,136
+  functions in `--mode deep` and from 3,775 to 2,131 in `--mode cached`; most of them now stop at
+  a generic target (44 to 1,663 in deep), and the incomplete functions fall from 4,875 to 4,817 in
+  deep and stay at 5,182 in cached, for 0.5% more instructions.
 
 ## 0.3.0 (2026-12-19)
 

@@ -1,5 +1,5 @@
 warning: Heap allocation · sizeof(T)
-  --> $DIR/generic_indirect_targets.rs:20:29
+  --> $DIR/generic_indirect_targets.rs:21:29
    |
 LL |         data: Box::into_raw(Box::new(value)).cast(),
    |                             ^^^^^^^^^^^^^^^
@@ -13,7 +13,7 @@ LL |         data: Box::into_raw(Box::new(value)).cast(),
    = note: `#[warn(heap_allocation)]` on by default
 
 warning: Unknown · generic target of an indirect call
-  --> $DIR/generic_indirect_targets.rs:27:14
+  --> $DIR/generic_indirect_targets.rs:28:14
    |
 LL |     unsafe { (shared.drop)(shared.data) }
    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -27,7 +27,7 @@ LL |     unsafe { (shared.drop)(shared.data) }
    = note: `#[warn(heap_unknown_effect)]` on by default
 
 warning: Unknown · generic target of an indirect call
-  --> $DIR/generic_indirect_targets.rs:33:14
+  --> $DIR/generic_indirect_targets.rs:34:14
    |
 LL |     unsafe { (shared.drop)(shared.data) }
    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -40,7 +40,7 @@ LL |     unsafe { (shared.drop)(shared.data) }
    = note: condition: generic target of an indirect call
 
 warning: Transitive allocation · 1 call edge
-  --> $DIR/generic_indirect_targets.rs:37:18
+  --> $DIR/generic_indirect_targets.rs:38:18
    |
 LL |     let shared = share(String::new());
    |                  ^^^^^^^^^^^^^^^^^^^^
@@ -54,36 +54,8 @@ LL |     let shared = share(String::new());
    = note: allocation size: 24 bytes
    = note: `#[warn(heap_transitive_allocation)]` on by default
 
-warning: Unknown · generic target of an indirect call
-  --> $DIR/generic_indirect_targets.rs:38:5
-   |
-LL |     release_generic::<u8>(&shared, PhantomData);
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: allocation witness:
-           main()
-             └─ release_generic::<u8>()
-                  └─ owned_drop::<T>()
-                       └─ std::mem::drop::<std::boxed::Box<T>>()
-                            └─ drop(T) (generic target of an indirect call)
-   = note: condition: generic target of an indirect call
-
-warning: Unknown · generic target of an indirect call
-  --> $DIR/generic_indirect_targets.rs:39:5
-   |
-LL |     release(&shared);
-   |     ^^^^^^^^^^^^^^^^
-   |
-   = note: allocation witness:
-           main()
-             └─ release()
-                  └─ owned_drop::<T>()
-                       └─ std::mem::drop::<std::boxed::Box<T>>()
-                            └─ drop(T) (generic target of an indirect call)
-   = note: condition: generic target of an indirect call
-
 error: Allocation-free violation in `release` · Unknown · generic target of an indirect call
-  --> $DIR/generic_indirect_targets.rs:26:1
+  --> $DIR/generic_indirect_targets.rs:27:1
    |
 LL | fn release(shared: &Shared) {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -97,7 +69,7 @@ LL | fn release(shared: &Shared) {
    = note: `#[deny(heap_alloc_free_violation)]` on by default
 
 error: Allocation-free violation in `release_generic::<T>` · Unknown · generic target of an indirect call
-  --> $DIR/generic_indirect_targets.rs:32:1
+  --> $DIR/generic_indirect_targets.rs:33:1
    |
 LL | fn release_generic<T>(shared: &Shared, _marker: PhantomData<T>) {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -109,5 +81,5 @@ LL | fn release_generic<T>(shared: &Shared, _marker: PhantomData<T>) {
                        └─ drop(T) (generic target of an indirect call)
    = note: condition: generic target of an indirect call
 
-error: aborting due to 2 previous errors; 6 warnings emitted
+error: aborting due to 2 previous errors; 4 warnings emitted
 
