@@ -14,7 +14,7 @@ only when the user asks.
 | `/// @heapguard:alloc_free` or `#[doc(alias = "heapguard::alloc_free")]` on a function | That function, on every `check` |
 | `--deny-alloc` / `deny_alloc = true` | Any allocation or unknown diagnostic of the analyzed crates |
 | `--contract <method>=alloc-free` / `[contracts]` | Every impl of the trait method in the workspace (the `dyn` calls of the method assume it) |
-| `--deny-foreign-alloc` / `deny_foreign_alloc = true` | With the assertions above, also an allocation from a foreign allocator (`FOREIGN_ALLOC`: Python's), which they pass otherwise |
+| `--deny-foreign-alloc` / `deny_foreign_alloc = true` | With the assertions above, in-source markers included, also an allocation from a foreign allocator (`FOREIGN_ALLOC`: Python's), which they pass otherwise; the failure shows the path to the allocator |
 
 ## Names
 
@@ -49,8 +49,9 @@ Primary allocation witness:
 ```
 
 The first frame's location is the call to change. An incomplete function also prints the path to
-its unknown call. The exit code is 1 when any gate fails; the run checks every gate before it
-exits.
+its unknown call, and under `--deny-foreign-alloc` a function that allocates from a foreign
+allocator the path to it (`Foreign allocation witness:`, ending in `Python (foreign allocator)`).
+The exit code is 1 when any gate fails; the run checks every gate before it exits.
 
 A function that is allocation-free under a trait contract passes and names it
 (``heapguard: `app::log_it` is allocation-free under the trait contract `log::Log::log`

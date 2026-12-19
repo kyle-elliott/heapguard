@@ -8,7 +8,8 @@ use crate::diagnostic::{ProjectedDiagnostic, project_site};
 use crate::json::{self, JsonFileError};
 use heapguard_analysis::{
     AllocationSite, AnalysisResult, CallEdge, CallGraph, ConditionKind, ConditionSite, Contract,
-    ContractId, FunctionNode, FunctionSummary, ItemId, NameRenderer, NodeId, SourceSpan,
+    ContractId, ExtendedSite, FunctionNode, FunctionSummary, ItemId, NameRenderer, NodeId,
+    SourceSpan,
     UnknownSite, WitnessFrame, site_priority,
 };
 use heapguard_models::{EffectSummary, ExtendedEffects};
@@ -20,9 +21,9 @@ mod cache;
 
 pub use cache::{
     CachedCondition, CachedConditionPath, CachedConditionSite, CachedConditions,
-    CachedFunctionSummary, CachedUnknown, CrateSummaryCache, MAX_CACHED_CONDITION_FRAMES,
-    MAX_WORKSPACE_CHA_TARGETS, TraitImplSummary, UnresolvedTraitMethod, WorkspaceChaIndex,
-    open_trait_matches,
+    CachedExtendedWitness, CachedFunctionSummary, CachedUnknown, CrateSummaryCache,
+    MAX_CACHED_CONDITION_FRAMES, MAX_WORKSPACE_CHA_TARGETS, TraitImplSummary,
+    UnresolvedTraitMethod, WorkspaceChaIndex, open_trait_matches,
 };
 
 /// Structured expression-level diagnostic entry.
@@ -96,6 +97,10 @@ pub struct FunctionReportEntry {
     /// The shortest witness to a call whose effects are unknown, when `effects.incomplete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_witness: Option<UnknownWitness>,
+    /// The shortest witness to a call of each witnessed effect of `extended_effects`: an
+    /// allocation of a foreign allocator (`FOREIGN_ALLOC`), whose last frame names the allocator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extended_witnesses: Vec<ExtendedWitness>,
     /// The conditions of a generic function: the calls through its type parameters that each
     /// instance resolves (`<T as std::clone::Clone>::clone`, `drop(T)`). `effects` are the
     /// effects of the function when none of them allocates or is unknown; `allocation_free` is
@@ -153,6 +158,20 @@ pub struct ReportCondition {
     pub cold: bool,
 }
 
+/// The shortest path from a function to a call of one of its witnessed extended effects
+/// ([`FunctionReportEntry::extended_witnesses`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtendedWitness {
+    /// The effect (`FOREIGN_ALLOC`).
+    pub effect: ExtendedEffects,
+    /// The frames, from the function to the call.
+    pub frames: Vec<String>,
+    /// The source location of each frame (see `ExprReportEntry::witness_locations`).
+    pub locations: Vec<Option<String>>,
+    /// Only cold paths reach the call.
+    pub cold: bool,
+}
+
 /// The shortest path from a function to a call whose effects are unknown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnknownWitness {
@@ -189,14 +208,6 @@ impl FunctionReportEntry {
         self.conditions
             .iter()
             .filter(move |condition| !(ignore_cold && condition.cold))
-    }
-
-    /// Returns true if the function may allocate from a foreign allocator (Python's): the
-    /// `FOREIGN_ALLOC` extended effect, no allocation of the heap.
-    #[must_use]
-    pub const fn allocates_from_foreign_allocator(&self) -> bool {
-        self.extended_effects
-            .contains(ExtendedEffects::FOREIGN_ALLOC)
     }
 
     /// The heap effects that an allocation-free check under `ignore_cold` reads: those outside
@@ -250,6 +261,9 @@ pub struct FunctionEffects<'a> {
     pub primary_site: Option<&'a AllocationSite>,
     /// The shortest path to an unknown call of the function, else of its coroutine body.
     pub unknown_site: Option<&'a UnknownSite>,
+    /// The shortest path to a call of each witnessed extended effect of the function, else of
+    /// its coroutine body ([`FunctionSummary::extended_sites`]).
+    pub extended_sites: Vec<&'a ExtendedSite>,
     /// The conditions of the function and of its coroutine body, each with the node whose site
     /// it is.
     pub conditions: Vec<(NodeId, ConditionSite)>,
@@ -275,6 +289,7 @@ impl<'a> FunctionEffects<'a> {
             extended_effects: summary.extended_effects,
             primary_site: summary.primary_site.as_ref(),
             unknown_site: summary.unknown_site.as_ref(),
+            extended_sites: summary.extended_sites.iter().collect(),
             conditions: summary
                 .conditions
                 .iter()
@@ -300,6 +315,15 @@ impl<'a> FunctionEffects<'a> {
             }
             if function.unknown_site.is_none() {
                 function.unknown_site = body.unknown_site.as_ref();
+            }
+            for site in &body.extended_sites {
+                if function
+                    .extended_sites
+                    .iter()
+                    .all(|own| own.effect != site.effect)
+                {
+                    function.extended_sites.push(site);
+                }
             }
             // The conditions of the body that the item does not have itself.
             for site in &body.conditions {
@@ -585,6 +609,20 @@ impl Entries<'_> {
                 condition: unknown.condition.short_label().to_owned(),
             }
         });
+        let extended_witnesses = function
+            .extended_sites
+            .iter()
+            .map(|site| {
+                let (frames, locations) =
+                    witness_entries(result.witnesses.get(site.witness), names);
+                ExtendedWitness {
+                    effect: site.effect,
+                    frames,
+                    locations,
+                    cold: site.cold,
+                }
+            })
+            .collect();
         let mut key = names.name(node.name).as_ref().to_owned();
         if let Some(suffix) = keys.key_suffix(node.id) {
             key.push_str(&suffix);
@@ -602,6 +640,7 @@ impl Entries<'_> {
             primary_witness,
             primary_witness_locations,
             unknown_witness,
+            extended_witnesses,
             conditions: self.conditions(&function.conditions),
             contracts: self.contracts(function),
             generic_item: if generic { node.item } else { None },

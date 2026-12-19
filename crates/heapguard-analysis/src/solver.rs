@@ -3,20 +3,27 @@
 
 mod conditions;
 mod contracts;
+mod extended;
 mod leaf;
+mod unknown;
 
 pub use conditions::ConditionSite;
+pub use extended::{ExtendedSite, WITNESSED_EFFECTS};
+pub use unknown::UnknownSite;
 
 use conditions::{
     condition_limit_site, generic_target_witness, give_up_conditions, merge_condition_sites,
     offer_conditions,
 };
 use contracts::RoundContracts;
+use extended::{local_extended_sites, offer_extended_sites};
 use leaf::{contract_site, unresolved_site};
+use unknown::{local_unknown_site, unknown_through_edge, unknowns_of};
 
 use crate::contract::ContractId;
 use crate::graph::{
     CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, NodeId, RefinedCallEffect, SourceSpan,
+    WitnessId,
 };
 use crate::names::{FrameName, NameId};
 use crate::witness::{WitnessFrame, WitnessStore};
@@ -60,40 +67,6 @@ pub struct AllocationSite {
     pub cold: bool,
 }
 
-/// The shortest path from a function to a call whose effects are unknown.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnknownSite {
-    /// The call chain from the function to the unknown call.
-    pub witness: crate::graph::WitnessId,
-    /// Why the effects of the call are unknown, such as unresolved dynamic dispatch.
-    pub condition: AbstractPredicate,
-    /// The call edges between the function and the unknown call.
-    pub call_edges: usize,
-    /// True if the path runs only on the way to a panic or an `Err` return, or in a `#[cold]`
-    /// function.
-    pub cold: bool,
-}
-
-/// The order of unknown sites: lower comes first.
-type UnknownPriority = (bool, usize);
-
-impl UnknownSite {
-    /// The order of an unknown site with `cold` and `call_edges`: hot before cold, then fewer
-    /// call edges.
-    const fn priority_of(cold: bool, call_edges: usize) -> UnknownPriority {
-        (cold, call_edges)
-    }
-
-    const fn priority(&self) -> UnknownPriority {
-        Self::priority_of(self.cold, self.call_edges)
-    }
-
-    /// True if an unknown site of `priority` comes before `best`, if any.
-    fn comes_before(priority: UnknownPriority, best: Option<&Self>) -> bool {
-        best.is_none_or(|best| priority < best.priority())
-    }
-}
-
 /// Per-function interprocedural allocation effect summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionSummary {
@@ -105,6 +78,9 @@ pub struct FunctionSummary {
     pub hot_effects: EffectSummary,
     /// Full extended effect profile (heap + atomics, locks, blocking, panics, I/O, FFI).
     pub extended_effects: ExtendedEffects,
+    /// The shortest path to a call of each witnessed effect of `extended_effects`
+    /// ([`WITNESSED_EFFECTS`]), at most one per effect.
+    pub extended_sites: Box<[ExtendedSite]>,
     /// Representative primary allocation site (shortest witness) for transitive callers.
     pub primary_site: Option<AllocationSite>,
     /// The shortest path to a call whose effects are unknown, when `effects` are incomplete
@@ -196,6 +172,8 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
     // The condition sites of one function in one round, before their merge.
     let mut conditions: Vec<ConditionSite> = Vec::new();
     let mut contracts = RoundContracts::new(graph);
+    // The witnessed extended effects of one function in one round.
+    let mut extended_sites: Vec<ExtendedSite> = Vec::new();
 
     // 1. Initialize every node with its local facts (allocator terminals / stdlib models / caches).
     for node in graph.nodes() {
@@ -226,6 +204,8 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                 let mut best_unknown = summaries[&node_id].unknown_site.clone();
                 conditions.clear();
                 contracts.start(node);
+                extended_sites.clear();
+                extended_sites.extend_from_slice(&summaries[&node_id].extended_sites);
 
                 for &edge_id in graph.outgoing_edges(node_id) {
                     let edge = graph.edge(edge_id);
@@ -235,6 +215,15 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                             new_extended |= callee_sum.extended_effects;
                         }
                     }
+                    offer_extended_sites(
+                        edge,
+                        node.name,
+                        node.is_cold,
+                        &summaries,
+                        &mut witnesses,
+                        config,
+                        &mut extended_sites,
+                    );
                     if edge.is_unwind_path && !config.include_unwind_paths {
                         continue;
                     }
@@ -367,6 +356,10 @@ pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
                     cur.extended_effects = new_extended;
                     changed = true;
                 }
+                if *cur.extended_sites != *extended_sites {
+                    cur.extended_sites = extended_sites.as_slice().into();
+                    changed = true;
+                }
                 if cur.unknown_site != best_unknown {
                     cur.unknown_site = best_unknown;
                     changed = true;
@@ -416,15 +409,13 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
 
     if let Some(fact) = &node.local_fact {
         if !node.local_effects.is_allocation_free() {
-            let mut frames = Vec::with_capacity(1 + fact.witness_tail.len());
-            frames.push(WitnessFrame::with_span(
-                FrameName::Fn(node.name),
-                fact.head_span.as_ref().unwrap_or(&node.span).clone(),
-            ));
-            for tail in &fact.witness_tail {
-                WitnessStore::push_frame_dedup(&mut frames, tail.clone());
-            }
-            let w_id = witnesses.insert(frames, initial_edges);
+            let w_id = local_witness(
+                node,
+                fact.head_span.as_ref(),
+                &fact.witness_tail,
+                initial_edges,
+                witnesses,
+            );
             primary_site = Some(AllocationSite {
                 kind: fact.kind,
                 effects: node.local_effects,
@@ -441,11 +432,7 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
             });
         }
     } else if !node.has_body && !node.is_model_derived && node.local_effects.incomplete {
-        let frames = vec![WitnessFrame::with_span(
-            FrameName::Fn(node.name),
-            node.span.clone(),
-        )];
-        let w_id = witnesses.insert(frames, 0);
+        let w_id = local_witness(node, None, &[], 0, witnesses);
         primary_site = Some(AllocationSite {
             kind: AllocationKind::Unknown,
             effects: node.local_effects,
@@ -472,6 +459,7 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
         effects: node.local_effects,
         hot_effects: node_hot,
         extended_effects: node.base_extended_effects(),
+        extended_sites: local_extended_sites(node, witnesses),
         primary_site,
         unknown_site,
         conditions: Box::default(),
@@ -479,174 +467,6 @@ fn local_summary(node: &FunctionNode, witnesses: &mut WitnessStore) -> FunctionS
         is_model_derived: node.is_model_derived,
         is_cached_summary: node.cached_call_edges.is_some(),
     }
-}
-
-/// The unknown site of a function's own unknown effects: the unknown that its summary of another
-/// crate holds apart from a known allocation ([`FunctionNode::local_unknown`]), else its primary
-/// site, which is the unknown, cold when its hot paths have no unknown effect.
-fn local_unknown_site(
-    node: &FunctionNode,
-    primary_site: Option<&AllocationSite>,
-    witnesses: &mut WitnessStore,
-) -> Option<UnknownSite> {
-    let Some(unknown) = &node.local_unknown else {
-        return primary_site.map(|site| UnknownSite {
-            witness: site.witness,
-            condition: site.condition.clone(),
-            call_edges: site.call_edges,
-            cold: !site.hot_effects.incomplete,
-        });
-    };
-    let mut frames = Vec::with_capacity(1 + unknown.witness_tail.len());
-    frames.push(WitnessFrame::with_span(
-        FrameName::Fn(node.name),
-        unknown.head_span.as_ref().unwrap_or(&node.span).clone(),
-    ));
-    for tail in &unknown.witness_tail {
-        WitnessStore::push_frame_dedup(&mut frames, tail.clone());
-    }
-    Some(UnknownSite {
-        witness: witnesses.insert(frames, unknown.call_edges),
-        condition: unknown.condition.clone(),
-        call_edges: unknown.call_edges,
-        cold: unknown.cold,
-    })
-}
-
-/// The unknown site of a caller through `edge`, whose site `site` is incomplete, when it comes
-/// before `best`. A call that does not `carry` the conditions of its callees reaches them as
-/// unknowns.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the call, its site, the caller and the solver state that the unknown reads"
-)]
-fn unknown_through_edge(
-    edge: &CallEdge,
-    site: &AllocationSite,
-    caller_name: NameId,
-    carries: bool,
-    graph: &CallGraph,
-    summaries: &FxHashMap<NodeId, FunctionSummary>,
-    witnesses: &mut WitnessStore,
-    config: &SolverConfig,
-    best: Option<&UnknownSite>,
-) -> Option<UnknownSite> {
-    if let CallTarget::Unresolved(_) | CallTarget::Condition(_) = edge.callee {
-        // The unknown is the callee of the edge.
-        let call_edges = 1;
-        let priority = UnknownSite::priority_of(site.cold, call_edges);
-        return UnknownSite::comes_before(priority, best).then(|| UnknownSite {
-            witness: site.witness,
-            condition: site.condition.clone(),
-            call_edges,
-            cold: site.cold,
-        });
-    }
-    // A site without unknown effects on its hot paths has no hot unknown.
-    let hot_site = site.hot_effects.incomplete;
-    let unknown = edge
-        .callee
-        .targets()
-        .iter()
-        .filter_map(|target| {
-            let callee = summaries.get(target)?;
-            Some((callee, callee.unknown_site.as_ref()?))
-        })
-        .min_by_key(|(_, unknown)| unknown.priority());
-    let condition = if carries {
-        None
-    } else {
-        edge.callee
-            .targets()
-            .iter()
-            .filter_map(|&target| Some((target, summaries.get(&target)?.first_condition()?)))
-            .min_by_key(|(_, condition)| condition.priority())
-    };
-    let condition_first = match (&unknown, &condition) {
-        (_, None) => false,
-        (None, Some(_)) => true,
-        (Some((_, unknown)), Some((_, condition))) => {
-            (condition.cold, condition.call_edges as usize) < (unknown.cold, unknown.call_edges)
-        }
-    };
-    if condition_first {
-        let (target, condition) = condition?;
-        let cold = !hot_site || condition.cold;
-        let call_edges = condition.call_edges as usize + 1;
-        if !UnknownSite::comes_before(UnknownSite::priority_of(cold, call_edges), best) {
-            return None;
-        }
-        let (witness, call_edges) = generic_target_witness(
-            graph,
-            summaries,
-            target,
-            call_frames(caller_name, edge),
-            witnesses,
-            config,
-        )?;
-        return Some(UnknownSite {
-            witness,
-            condition: AbstractPredicate::UnresolvedGenericTarget,
-            call_edges,
-            cold,
-        });
-    }
-    let (callee, unknown) = unknown?;
-    let cold = !hot_site || unknown.cold;
-    let call_edges = unknown.call_edges + 1;
-    if !UnknownSite::comes_before(UnknownSite::priority_of(cold, call_edges), best) {
-        return None;
-    }
-    // The site of a direct call already prepends the caller to the callee's primary witness.
-    let witness = if matches!(edge.callee, CallTarget::Direct(_))
-        && callee
-            .primary_site
-            .as_ref()
-            .is_some_and(|primary| primary.witness == unknown.witness)
-    {
-        site.witness
-    } else {
-        witnesses.prepend_frames(
-            call_frames(caller_name, edge),
-            unknown.witness,
-            true,
-            config.max_witness_depth,
-        )
-    };
-    Some(UnknownSite {
-        witness,
-        condition: unknown.condition.clone(),
-        call_edges,
-        cold,
-    })
-}
-
-/// The site of the unknowns of `site`, the site of a call that joins only its unknowns or reaches
-/// an unknown on a hot path behind a cold allocation, whose shortest path to an unknown is
-/// `unknown`: none when the call is complete. Its kind ranks below every allocation, so the
-/// allocation of a modeled call at the same site stays the witness.
-fn unknowns_of(site: AllocationSite, unknown: Option<&UnknownSite>) -> Option<AllocationSite> {
-    if !site.effects.incomplete {
-        return None;
-    }
-    let effects = EffectSummary::unknown();
-    let hot_effects = if site.hot_effects.incomplete {
-        effects
-    } else {
-        EffectSummary::bottom()
-    };
-    Some(AllocationSite {
-        kind: AllocationKind::Unknown,
-        effects,
-        size: AbstractSize::Unknown,
-        condition: unknown.map_or(AbstractPredicate::Unknown, |u| u.condition.clone()),
-        witness: unknown.map_or(site.witness, |u| u.witness),
-        call_edges: unknown.map_or(site.call_edges, |u| u.call_edges),
-        detail: None,
-        hot_effects,
-        cold: is_cold_site(effects, hot_effects),
-        ..site
-    })
 }
 
 /// True if a site with `effects`, of which `hot_effects` run outside cold paths, is cold: its
@@ -700,6 +520,28 @@ fn evaluate_edge(
     Some(site)
 }
 
+/// The witness of a path of the function of `node` itself, for any effect: the function at
+/// `head_span` (else at its own span), then the frames `tail` below it, which `call_edges` calls
+/// run through: the path of an allocator terminal, a model, a C library function, or a summary of
+/// another crate.
+fn local_witness(
+    node: &FunctionNode,
+    head_span: Option<&SourceSpan>,
+    tail: &[WitnessFrame],
+    call_edges: usize,
+    witnesses: &mut WitnessStore,
+) -> WitnessId {
+    let mut frames = Vec::with_capacity(1 + tail.len());
+    frames.push(WitnessFrame::with_span(
+        FrameName::Fn(node.name),
+        head_span.unwrap_or(&node.span).clone(),
+    ));
+    for frame in tail {
+        WitnessStore::push_frame_dedup(&mut frames, frame.clone());
+    }
+    witnesses.insert(frames, call_edges)
+}
+
 /// The frames of the call `edge` of the caller named `caller_name` before its callee: the caller
 /// at the call, then the frames of a summary between the caller and the callee
 /// ([`CallEdge::summary_frames`]).
@@ -713,6 +555,35 @@ fn call_frames(caller_name: NameId, edge: &CallEdge) -> impl Iterator<Item = Wit
             .iter()
             .flat_map(|frames| frames.iter().cloned()),
     )
+}
+
+/// The witness of the call `edge` of the caller named `caller_name` through `callee`, the witness
+/// of the callee and its call edges, and the call edges of the new witness: the frames of the call,
+/// then those of the callee, the call counted when `counts_edge`. The witness of a callee in the
+/// caller's cycle may run through this call again: the witness from the call on is the call's,
+/// without the cycle.
+fn witness_through_call(
+    edge: &CallEdge,
+    caller_name: NameId,
+    callee: (WitnessId, usize),
+    counts_edge: bool,
+    witnesses: &mut WitnessStore,
+    config: &SolverConfig,
+) -> (WitnessId, usize) {
+    let (callee_witness, callee_edges) = callee;
+    let caller_frame = WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone());
+    if let Some(witness) =
+        witnesses.starting_with(&caller_frame, callee_witness, config.max_witness_depth)
+    {
+        return (witness, witnesses.get(witness).call_edges);
+    }
+    let witness = witnesses.prepend_frames(
+        call_frames(caller_name, edge),
+        callee_witness,
+        counts_edge,
+        config.max_witness_depth,
+    );
+    (witness, if counts_edge { callee_edges + 1 } else { 0 })
 }
 
 fn evaluate_callee(
@@ -832,22 +703,15 @@ fn evaluate_direct_callee(
             || primary.effects.may.allocates_or_reallocates()
             || primary.effects.incomplete
     });
-    let caller_frame = WitnessFrame::with_span(FrameName::Fn(caller_name), edge.span.clone());
-    // The primary witness of a callee in the caller's cycle may run through this call again: the
-    // witness from the call on is the call's, without the cycle.
-    let cycle_free = callee_primary.and_then(|ps| {
-        witnesses.starting_with(&caller_frame, ps.witness, config.max_witness_depth)
-    });
-    let (base_witness, total_edges) = if let Some(witness) = cycle_free {
-        (witness, witnesses.get(witness).call_edges)
-    } else if let Some(ps) = callee_primary {
-        let witness = witnesses.prepend_frames(
-            call_frames(caller_name, edge),
-            ps.witness,
+    let (base_witness, total_edges) = if let Some(ps) = callee_primary {
+        witness_through_call(
+            edge,
+            caller_name,
+            (ps.witness, ps.call_edges),
             counts_edge,
-            config.max_witness_depth,
-        );
-        (witness, if counts_edge { ps.call_edges + 1 } else { 0 })
+            witnesses,
+            config,
+        )
     } else if foreign_conditions
         && let Some((witness, call_edges)) = generic_target_witness(
             graph,

@@ -246,8 +246,8 @@ impl CommonArgs {
     }
 }
 
-/// The options that leave diagnostics out of the report and the gates: flags of `check`, and
-/// options of `heapguard.toml` for every command.
+/// The options that leave diagnostics out of the report and the gates, or that the gates deny
+/// besides the heap: flags of `check`, and options of `heapguard.toml` for every command.
 #[derive(Args, Debug, Clone, Copy, Default)]
 pub(crate) struct FilterArgs {
     /// Exclude `heap_unknown_effect` diagnostics from reports and `--deny-alloc` gates.
@@ -260,6 +260,12 @@ pub(crate) struct FilterArgs {
     /// allocation-free assertions.
     #[arg(long)]
     pub(crate) ignore_cold: bool,
+
+    /// Fail an allocation-free assertion (`--assert-alloc-free`, its prefix form and the
+    /// in-source markers) also on a function that may allocate from a foreign allocator, such as
+    /// Python's (the `FOREIGN_ALLOC` effect), which the assertion does not count otherwise.
+    #[arg(long)]
+    pub(crate) deny_foreign_alloc: bool,
 }
 
 impl FilterArgs {
@@ -267,6 +273,7 @@ impl FilterArgs {
     pub(crate) const fn merge_file_config(&mut self, cfg: &HeapGuardFileConfig) {
         self.no_unknown |= cfg.no_unknown;
         self.ignore_cold |= cfg.ignore_cold;
+        self.deny_foreign_alloc |= cfg.deny_foreign_alloc;
     }
 
     /// The filter that the lint and the gates apply.
@@ -274,6 +281,7 @@ impl FilterArgs {
         DiagnosticFilter {
             ignore_cold: self.ignore_cold,
             no_unknown: self.no_unknown,
+            deny_foreign_alloc: self.deny_foreign_alloc,
         }
     }
 }
@@ -307,12 +315,6 @@ pub(crate) struct CheckArgs {
     #[arg(long)]
     pub(crate) deny_alloc: bool,
 
-    /// Fail an allocation-free assertion (`--assert-alloc-free`, its prefix form and the
-    /// in-source markers) also on a function that may allocate from a foreign allocator, such as
-    /// Python's (the `FOREIGN_ALLOC` effect), which the assertion does not count otherwise.
-    #[arg(long)]
-    pub(crate) deny_foreign_alloc: bool,
-
     #[command(flatten)]
     pub(crate) filter: FilterArgs,
 }
@@ -323,7 +325,6 @@ impl CheckArgs {
     pub(crate) fn merge_file_config(&mut self, mut cfg: HeapGuardFileConfig) {
         self.filter.merge_file_config(&cfg);
         self.deny_alloc |= cfg.deny_alloc;
-        self.deny_foreign_alloc |= cfg.deny_foreign_alloc;
         extend_unique(
             &mut self.assert_alloc_free,
             mem::take(&mut cfg.assert_alloc_free),

@@ -170,7 +170,7 @@ shows its first 32, and `call_edges` counts all of its calls.
 | `/// @heapguard:alloc_free` or `#[doc(alias = "heapguard::alloc_free")]` on a function | That function, on every `check` |
 | `--deny-alloc`, `deny_alloc` | Every allocation and unknown diagnostic of the analyzed crates |
 | `--contract <method>=<effect>`, `[contracts]` | Every impl of the trait method in the workspace ([Trait contracts](#trait-contracts)) |
-| `--deny-foreign-alloc`, `deny_foreign_alloc` | With the assertions above, also an allocation from a foreign allocator (`FOREIGN_ALLOC`: Python's), which they pass otherwise |
+| `--deny-foreign-alloc`, `deny_foreign_alloc` | With the assertions above, in-source markers included, also an allocation from a foreign allocator (`FOREIGN_ALLOC`: Python's), which they pass otherwise; the failure shows the path to the allocator |
 
 `--assert-alloc-free` names one function by its whole path as the report's `key` shows it
 (`parser::Frame::decode`, `<Heap as Source>::size`), optionally after its crate name
@@ -433,6 +433,18 @@ Conditions:
           └─ <I as std::iter::IntoIterator>::into_iter()
 ```
 
+The card of a function that allocates from a foreign allocator shows the shortest path to the
+call, as the allocation witness does, its last frame the allocator:
+
+```text
+Foreign allocation witness:
+    object()  at app/src/lib.rs:3:5
+      └─ pyobj::new_object::<pyobj::Tuple>()  at pyobj/src/lib.rs:19:5
+           └─ <pyobj::Tuple as pyobj::Alloc>::alloc()  at pyobj/src/lib.rs:14:18
+                └─ pyobj::PyTuple_New()  at pyobj/src/lib.rs:2:5
+                     └─ Python (foreign allocator)
+```
+
 `inspect --json` prints the report entries of the matching functions, each as `{crate, package,
 target_kind, is_bin, function}`.
 
@@ -635,7 +647,8 @@ summarizes each function bottom-up over the strongly connected components of tha
     allocate only the built-in exception of a bad argument (`PyTuple_Size`, `PyTuple_GetItem`,
     `PyBytes_AsString`). Such a call is complete, allocates nothing from the heap, and carries the
     `FOREIGN_ALLOC` extended effect. An allocation-free assertion passes on it; with
-    `--deny-foreign-alloc` it fails. These entries hold from CPython 3.12: before, the allocation
+    `--deny-foreign-alloc` it fails, and its failure shows the path to the call, whose last frame
+    is `Python (foreign allocator)`. These entries hold from CPython 3.12: before, the allocation
     of an object that the garbage collector tracks (a tuple, a dict, an exception) may collect
     cycles at once and run the finalizers of unreachable objects, among them the `Drop` of a class
     of `pyo3`, while from 3.12 it only schedules the collection. So they apply only where the crate

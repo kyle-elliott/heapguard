@@ -33,8 +33,8 @@ pub use domain::{
 };
 #[doc(inline)]
 pub use graph::{
-    CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, LocalEffectFact, LocalUnknownFact,
-    NodeId, RefinedCallEffect, SourceSpan, WitnessId,
+    CallEdge, CallGraph, CallTarget, EdgeId, FunctionNode, LocalEffectFact, LocalExtendedFact,
+    LocalUnknownFact, NodeId, RefinedCallEffect, SourceSpan, WitnessId,
 };
 #[doc(inline)]
 pub use identity::{InstanceId, ItemId};
@@ -45,8 +45,9 @@ pub use names::{
 };
 #[doc(inline)]
 pub use solver::{
-    AllocationSite, AnalysisResult, ConditionSite, DEFAULT_MAX_CONDITIONS, FunctionSummary,
-    SitePriority, SolverConfig, UnknownSite, site_priority, solve,
+    AllocationSite, AnalysisResult, ConditionSite, DEFAULT_MAX_CONDITIONS, ExtendedSite,
+    FunctionSummary, SitePriority, SolverConfig, UnknownSite, WITNESSED_EFFECTS, site_priority,
+    solve,
 };
 #[doc(inline)]
 pub use witness::{Witness, WitnessFrame, WitnessStore};

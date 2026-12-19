@@ -23,6 +23,7 @@ fn function(key: &str, effects: EffectSummary, conditions: &[&str]) -> FunctionR
         primary_witness: None,
         primary_witness_locations: None,
         unknown_witness: None,
+        extended_witnesses: Vec::new(),
         conditions: conditions
             .iter()
             .map(|&text| ReportCondition {

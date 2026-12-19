@@ -213,6 +213,24 @@ pub struct LocalUnknownFact {
     pub cold: bool,
 }
 
+/// The path of a function itself to a call that has an extended effect that a report witnesses
+/// ([`WITNESSED_EFFECTS`](crate::WITNESSED_EFFECTS)): the allocator that a function of a C library
+/// allocates from, or the path that a summary of another crate holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalExtendedFact {
+    /// The effect, one flag.
+    pub effect: ExtendedEffects,
+    /// The location in the function where the path continues.
+    pub head_span: Option<SourceSpan>,
+    /// The frames of the path below the function.
+    pub witness_tail: Vec<WitnessFrame>,
+    /// The call edges between the function and the call.
+    pub call_edges: usize,
+    /// True if the path runs only on the way to a panic or an `Err` return, or in a `#[cold]`
+    /// function.
+    pub cold: bool,
+}
+
 /// A node in the instance-sensitive call graph representing one concrete `Instance<'tcx>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
@@ -270,6 +288,10 @@ pub struct FunctionNode {
     /// of another crate that gives them.
     #[serde(default)]
     pub contracts: Box<[ContractId]>,
+    /// The paths of the function itself to the calls of its witnessed extended effects, one per
+    /// effect of `local_extended` that has one.
+    #[serde(default)]
+    pub local_extended_facts: Vec<LocalExtendedFact>,
     /// The location of the definition.
     pub span: SourceSpan,
 }
@@ -407,6 +429,7 @@ impl CallGraph {
             local_fact: None,
             local_unknown: None,
             contracts: Box::default(),
+            local_extended_facts: Vec::new(),
             span: SourceSpan::default(),
         });
         self.outgoing.push(Vec::new());

@@ -1,7 +1,8 @@
 //! Shared compiler-query and MIR helpers internal to `heapguard-rustc`.
 
 use heapguard_analysis::{
-    CallGraph, FrameName, LocalEffectFact, LocalUnknownFact, NodeId, WitnessFrame,
+    CallGraph, FrameName, LocalEffectFact, LocalExtendedFact, LocalUnknownFact, NodeId,
+    WitnessFrame,
 };
 use heapguard_models::{AbstractSize, UnresolvedReason};
 use heapguard_report::{CachedCondition, CachedConditionSite, CachedFunctionSummary};
@@ -452,9 +453,24 @@ pub(crate) fn apply_cached_summary(
         }
     });
     let contracts = cached.contract_ids(&mut graph.contracts);
+    let extended_facts = cached
+        .extended_witnesses
+        .iter()
+        .map(|witness| {
+            let (head_span, witness_tail) = witness.witness_tail(&mut graph.names);
+            LocalExtendedFact {
+                effect: witness.effect,
+                head_span,
+                witness_tail,
+                call_edges: witness.call_edges,
+                cold: witness.cold,
+            }
+        })
+        .collect();
     let node = graph.node_mut(node_id);
     node.contracts = contracts;
     node.local_unknown = unknown;
+    node.local_extended_facts = extended_facts;
     node.is_model_derived = true;
     node.local_effects = cached.effects;
     node.local_hot_effects = cached.hot_effects;

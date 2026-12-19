@@ -290,3 +290,113 @@ fn cli_python_allocator_is_a_foreign_allocation_from_python_3_12() {
         "`--deny-foreign-alloc` must fail the assertion on `pair`:\n{stderr}"
     );
 }
+
+/// kyle-elliott/heapguard#92: an allocation of a foreign allocator has a witness, as an allocation
+/// does: the path from the function to the allocator, through the summary of a dependency and the
+/// condition of a generic function that the instance settles in `--mode cached`. Under
+/// `--deny-foreign-alloc` an in-source marker fails on it, in the lint and in the gate, with that
+/// path.
+#[test]
+fn cli_foreign_allocation_has_a_witness_through_summaries_and_conditions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pyobj\", \"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (name, deps, lib) in [
+        (
+            "pyobj",
+            "",
+            r#"unsafe extern "C" {
+    pub fn PyTuple_New(size: isize) -> *mut u8;
+    pub fn PyErr_GetRaisedException() -> *mut u8;
+}
+
+pub trait Alloc {
+    fn alloc() -> *mut u8;
+}
+
+pub struct Tuple;
+
+impl Alloc for Tuple {
+    fn alloc() -> *mut u8 {
+        unsafe { PyTuple_New(2) }
+    }
+}
+
+pub fn new_object<T: Alloc>() -> *mut u8 {
+    T::alloc()
+}
+"#,
+        ),
+        (
+            "app",
+            "pyobj = { path = \"../pyobj\" }\n",
+            "/// @heapguard:alloc_free\npub fn object() -> *mut u8 {\n    \
+             pyobj::new_object::<pyobj::Tuple>()\n}\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join(name).join("src/lib.rs"), lib).unwrap();
+    }
+    let check = |args: &[&str]| {
+        Command::new(cli_bin())
+            .args(["check", "--mode", "cached", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .args(args)
+            .output()
+            .expect("run cargo-heapguard check")
+    };
+    let out = check(&["--format", "json"]);
+    assert!(
+        out.status.success(),
+        "Python's allocator must not fail the marker:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON report");
+    let object = report["crates"]
+        .as_array()
+        .and_then(|crates| crates.iter().find(|krate| krate["crate_name"] == "app"))
+        .and_then(|app| app["functions"].as_array())
+        .and_then(|functions| functions.iter().find(|f| f["key"] == "object"))
+        .unwrap_or_else(|| panic!("no `object` in {report}"));
+    let frames = object["extended_witnesses"]
+        .as_array()
+        .and_then(|witnesses| {
+            witnesses
+                .iter()
+                .find(|witness| witness["effect"] == "FOREIGN_ALLOC")
+        })
+        .and_then(|witness| witness["frames"].as_array())
+        .unwrap_or_else(|| panic!("`object` has no witness of its foreign allocation: {object}"));
+    assert!(
+        object["allocation_free"] == true
+            && frames.first().is_some_and(|frame| frame == "object")
+            && frames
+                .iter()
+                .any(|frame| frame.as_str().is_some_and(|frame| frame.contains("Alloc")))
+            && frames
+                .last()
+                .is_some_and(|frame| frame == "Python (foreign allocator)"),
+        "the witness leads from `object` through the settled condition to Python's allocator: \
+         {object}"
+    );
+    let denied = check(&["--deny-foreign-alloc"]);
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        !denied.status.success()
+            && stderr.contains("Allocation-free violation in `object` · Foreign allocation")
+            && stderr.contains("Foreign allocation witness:")
+            && stderr.contains("Python (foreign allocator)"),
+        "`--deny-foreign-alloc` must fail the marker on `object` with its witness:\n{stderr}"
+    );
+}
