@@ -19,6 +19,13 @@ const OLDEST_DIFF_SCHEMA: u32 = 2;
 /// HeapGuard 0.3. Schema 2 records them as unknowns.
 const CONDITIONS_SCHEMA: u32 = 3;
 
+/// Whether a report of schema `schema` records the conditions of its function `entry`. Schema 3
+/// lists them. Schema 2 holds the calls through type parameters as unknowns, so a function that
+/// it records complete has none, and one that it records incomplete may hide some.
+const fn records_conditions(schema: u32, entry: &FunctionReportEntry) -> bool {
+    schema >= CONDITIONS_SCHEMA || !entry.effects.incomplete
+}
+
 /// Per-crate before/after aggregate counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrateDiff {
@@ -191,21 +198,24 @@ struct FunctionChange<'a> {
     /// ([`FunctionReportEntry::conditions_not_recorded`]), so its completeness compares.
     completeness_recorded: bool,
     /// The conditions of the candidate that the baseline does not have, by their text; none
-    /// unless both reports record conditions.
+    /// unless both reports record the conditions of the function ([`records_conditions`]).
     conditions_added: Vec<String>,
     /// The conditions of the baseline that the candidate does not have.
     conditions_removed: Vec<String>,
 }
 
 impl<'a> FunctionChange<'a> {
-    /// The change of a function from `before` to `after`, comparing their conditions where
-    /// `conditions_recorded`.
+    /// The change of a function from `before`, in a report of schema `schema_before`, to `after`,
+    /// in a report of schema `schema_after`, comparing their conditions where both reports
+    /// record them.
     fn new(
         before: &'a FunctionReportEntry,
         after: &'a FunctionReportEntry,
         (sites_before, sites_after): (usize, usize),
-        conditions_recorded: bool,
+        (schema_before, schema_after): (u32, u32),
     ) -> Self {
+        let conditions_recorded =
+            records_conditions(schema_before, before) && records_conditions(schema_after, after);
         let mut change = Self {
             before,
             after,
@@ -435,9 +445,10 @@ fn crates_by_id(report: &WorkspaceReport) -> FxHashMap<CrateId<'_>, Vec<&CrateRe
 /// functions of two paired crates pair by key. Each crate counts the functions that pair with
 /// none, and so do those of a crate that only one report holds.
 ///
-/// A baseline of schema 2 (HeapGuard 0.2) records no conditions: the conditions of the
-/// candidate do not compare with it, nor the completeness of a function that it records as
-/// incomplete only through its type parameters
+/// A baseline of schema 2 (HeapGuard 0.2) holds the calls through type parameters as unknowns:
+/// a function that it records complete had no condition, so each condition of the candidate is
+/// new; the conditions of a function that it records incomplete do not compare, nor the
+/// completeness of one that it records incomplete only through its type parameters
 /// ([`FunctionReportEntry::conditions_not_recorded`]).
 ///
 /// # Errors
@@ -448,8 +459,7 @@ pub fn diff_reports(
     before: &WorkspaceReport,
     after: &WorkspaceReport,
 ) -> Result<ReportDiff, UnsupportedSchema> {
-    let conditions_recorded =
-        diff_schema(before, true)?.min(diff_schema(after, false)?) >= CONDITIONS_SCHEMA;
+    let schemas = (diff_schema(before, true)?, diff_schema(after, false)?);
     let before_map = crates_by_id(before);
     let after_map = crates_by_id(after);
 
@@ -489,7 +499,7 @@ pub fn diff_reports(
                     bf,
                     af,
                     (sites(&b_sites, bf), sites(&a_sites, af)),
-                    conditions_recorded,
+                    schemas,
                 );
                 let Some(kind) = FunctionDiffKind::of_change(&change) else {
                     return;

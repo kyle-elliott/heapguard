@@ -81,7 +81,7 @@ fn report(crates: &[(&str, Vec<(FunctionReportEntry, usize)>)]) -> WorkspaceRepo
 }
 
 #[test]
-fn diff_reports_reads_baselines_of_schema_2_without_their_conditions() {
+fn diff_reports_reads_baselines_of_schema_2_by_their_completeness() {
     let free = EffectSummary::bottom();
     let unknown = EffectSummary::unknown();
     let clone = "<T as std::clone::Clone>::clone";
@@ -92,19 +92,22 @@ fn diff_reports_reads_baselines_of_schema_2_without_their_conditions() {
                 (function("first_clone::<T>", free, &[clone]), 0),
                 (function("both::<T>", unknown, &[clone]), 0),
                 (function("caller", free, &[]), 0),
+                (function("clear_all::<T>", free, &["drop(T)"]), 0),
                 (function("added", free, &[]), 0),
             ],
         ),
         ("fresh", vec![(function("new_crate", free, &[]), 0)]),
     ]);
     // The report of HeapGuard 0.2: `first_clone::<T>` is incomplete only through the clone of
-    // `T`, `both::<T>` also through a `dyn` call, and `caller` through a summary.
+    // `T`, `both::<T>` also through a `dyn` call, and `caller` through a summary;
+    // `clear_all::<T>` is complete and allocation-free, as 0.2 saw no drop of its `T`s.
     let mut before = serde_json::to_value(report(&[(
         "demo",
         vec![
             (function("first_clone::<T>", unknown, &[]), 0),
             (function("both::<T>", unknown, &[]), 0),
             (function("caller", unknown, &[]), 0),
+            (function("clear_all::<T>", free, &[]), 0),
             (function("removed", free, &[]), 0),
         ],
     )]))
@@ -120,7 +123,20 @@ fn diff_reports_reads_baselines_of_schema_2_without_their_conditions() {
     let before: WorkspaceReport = serde_json::from_value(before).unwrap();
 
     let diff = diff_reports(&before, &after).unwrap();
-    assert_eq!(diff.regressions, []);
+    let regressions: Vec<_> = diff
+        .regressions
+        .iter()
+        .map(|d| (d.function.as_str(), d.kind, d.conditions_added.as_slice()))
+        .collect();
+    assert_eq!(
+        regressions,
+        [(
+            "clear_all::<T>",
+            FunctionDiffKind::GainedConditions,
+            &["drop(T)".to_owned()][..]
+        )],
+        "a function complete in schema 2 had no condition"
+    );
     let improvements: Vec<_> = diff
         .improvements
         .iter()
@@ -129,7 +145,7 @@ fn diff_reports_reads_baselines_of_schema_2_without_their_conditions() {
     assert_eq!(
         improvements,
         [("caller", FunctionDiffKind::BecameAllocationFree)],
-        "only the function without type parameters changes"
+        "the generic functions that schema 2 records incomplete do not compare"
     );
     let unpaired: Vec<_> = diff
         .crates

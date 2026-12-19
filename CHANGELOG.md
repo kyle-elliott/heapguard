@@ -28,9 +28,12 @@ Breaking:
   generic function with conditions to its instances.
 - `diff` reads reports of schema 3 and of schema 2 (HeapGuard 0.2), and no longer those of schema 1
   (HeapGuard 0.1): their pairing by the spelling of 0.1 and by crate name without package is gone.
-  Against a report of schema 2, which records no conditions, `diff` compares no conditions, and
-  neither the completeness nor the allocation freedom of a function that it marks
-  `incomplete_reason: type_parameter`, so an upgrade lists the changes of the other functions only.
+  Against a report of schema 2, which lists no conditions, a function that it records complete
+  had none, so each condition that it has now is a `new conditions` regression (such as the drop
+  of the elements of a generic collection that 0.2 missed); the conditions of a function that it
+  records incomplete do not compare, nor the completeness and the allocation freedom of a function
+  that it marks `incomplete_reason: type_parameter`, so an upgrade does not list every generic
+  function.
 - Gates: an allocation-free assertion (`--assert-alloc-free`, its prefix form, an in-source
   marker) on a generic function passes when it allocates nothing apart from its conditions and
   every monomorphic instance of it that the run analyzed in the workspace is allocation-free, and
