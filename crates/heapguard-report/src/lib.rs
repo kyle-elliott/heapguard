@@ -6,7 +6,7 @@ mod crate_id;
 mod diagnostic;
 mod diff;
 mod json;
-mod legacy_keys;
+mod key_syntax;
 mod report;
 mod sarif;
 mod self_check;

@@ -72,9 +72,11 @@ An array in rank order (most allocation sites first):
 `free_before`, `alloc_diags_before`, `direct_cond_before`, `unknown_before` and their `_after`),
 and `unpaired_before`/`unpaired_after`: the functions of that side that pair with no function of
 the other: by `key`, and against a report of HeapGuard 0.1 (`schema_version` 1) also by the
-spelling that both versions share (without crate hashes, lifetimes and the default allocator,
-`<impl ..>` paths as methods of their self types, `core::` and `alloc::` as `std::`) where that
-pairs one function with one. Their changes are in neither list; a crate that only one report
+spelling that both versions share (without crate hashes, lifetimes, the default allocator and
+parentheses around `dyn`, `<impl ..>` paths as methods of their self types, `core::` and `alloc::`
+as `std::`), then by that spelling with each path inside brackets by its last segment (0.1 names
+items through re-exports: `serde::Serialize` for `serde_core::Serialize`), each where that pairs
+one function with one. Their changes are in neither list; a crate that only one report
 holds has all of its functions unpaired. Each entry of `regressions` and `improvements` is `{"crate_name",
 "function", "kind", "sites_before", "sites_after", "primary_witness"}`, where `crate_name` is the
 crate as the tables name it (`shared (a1)`, `p (bin)`) and `function` the `key` of the newer

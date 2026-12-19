@@ -1,7 +1,7 @@
 //! The comparison of two workspace reports: regressions and improvements by function.
 
 use crate::crate_id::{CrateId, TargetKind};
-use crate::legacy_keys::pairing_spelling;
+use crate::key_syntax::{KeyForm, spell};
 use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
 use crate::summary::CrateCounts;
 use rustc_hash::FxHashMap;
@@ -222,17 +222,15 @@ impl AddAssign for Unpaired {
     }
 }
 
-/// A function of the baseline crates of a pair, the schema of its report, and whether a function
-/// of the candidate pairs with it.
+/// A function of the baseline crates of a pair, and whether a function of the candidate pairs with
+/// it.
 struct Baseline<'a> {
     entry: &'a FunctionReportEntry,
-    schema_version: u32,
     paired: Cell<bool>,
 }
 
-/// The keys of one side of a crate pair, among the functions that the exact pass of
-/// [`pair_functions`] left, that read alike under [`pairing_spelling`]: none, one, or several,
-/// which pair with none.
+/// The keys of one side of a crate pair, among the functions that the passes before left, that
+/// read alike in one [`KeyForm`]: none, one, or several, which pair with none.
 #[derive(Debug, Clone, Copy, Default)]
 enum Spelled<'a> {
     #[default]
@@ -253,9 +251,10 @@ impl<'a> Spelled<'a> {
 }
 
 /// Pairs the functions of the crates `after` with those of the crates `before`: by key, then,
-/// when one side is a report of schema 1, among the functions left by [`pairing_spelling`] of
-/// their keys where it pairs one key of each side. Calls `pair` with each pair, the function of
-/// `before` first, and returns the counts of the functions left without a partner.
+/// when one side is a report of schema 1, among the functions that are left, by their keys in
+/// [`KeyForm::Pairing`] and then in [`KeyForm::LoosePairing`], where a spelling is that of one
+/// key of each side. Calls `pair` with each pair, the function of `before` first, and returns the
+/// counts of the functions left without a partner.
 fn pair_functions<'a>(
     before: &[&'a CrateReport],
     after: &[&'a CrateReport],
@@ -267,7 +266,6 @@ fn pair_functions<'a>(
             c.functions.iter().map(|entry| {
                 let baseline = Baseline {
                     entry,
-                    schema_version: c.schema_version,
                     paired: Cell::new(false),
                 };
                 (entry.key.as_str(), baseline)
@@ -281,43 +279,17 @@ fn pair_functions<'a>(
                 b.paired.set(true);
                 pair(b.entry, af);
             } else {
-                a_left.push((af, c.schema_version));
+                a_left.push(af);
             }
         }
     }
     let legacy = before.iter().chain(after).any(|c| c.schema_version < 2);
-    if !legacy || b_fns.values().all(|b| b.paired.get()) {
-        return Unpaired {
-            before: b_fns.values().filter(|b| !b.paired.get()).count(),
-            after: a_left.len(),
-        };
-    }
-
-    let mut unpaired_after = a_left.len();
-    if !a_left.is_empty() {
-        let a_left: Vec<_> = a_left
-            .into_iter()
-            .map(|(af, schema_version)| (pairing_spelling(&af.key, schema_version), af))
-            .collect();
-        let b_left: Vec<_> = b_fns
-            .iter()
-            .filter(|(_, b)| !b.paired.get())
-            .map(|(&key, b)| (pairing_spelling(key, b.schema_version), key))
-            .collect();
-        let mut by_spelling: FxHashMap<&str, [Spelled<'a>; 2]> = FxHashMap::default();
-        for (spelling, key) in &b_left {
-            by_spelling.entry(spelling).or_default()[0].add(key);
-        }
-        for (spelling, af) in &a_left {
-            by_spelling.entry(spelling).or_default()[1].add(&af.key);
-        }
-        for (spelling, af) in &a_left {
-            if let [Spelled::One(key), Spelled::One(_)] = by_spelling[spelling.as_str()] {
-                let b = &b_fns[key];
-                b.paired.set(true);
-                pair(b.entry, af);
-                unpaired_after -= 1;
+    if legacy {
+        for form in [KeyForm::Pairing, KeyForm::LoosePairing] {
+            if a_left.is_empty() || b_fns.values().all(|b| b.paired.get()) {
+                break;
             }
+            a_left = pair_by_spelling(&b_fns, a_left, form, &mut pair);
         }
     }
     Unpaired {
@@ -326,8 +298,48 @@ fn pair_functions<'a>(
             .flat_map(|c| &c.functions)
             .filter(|f| !b_fns[f.key.as_str()].paired.get())
             .count(),
-        after: unpaired_after,
+        after: a_left.len(),
     }
+}
+
+/// Pairs the functions `a_left` of the candidate with the functions of `b_fns` that no function
+/// pairs with yet, where their keys in the form `form` are those of one function of each side.
+/// Calls `pair` with each pair and returns the functions of `a_left` left without a partner.
+fn pair_by_spelling<'a>(
+    b_fns: &FxHashMap<&'a str, Baseline<'a>>,
+    a_left: Vec<&'a FunctionReportEntry>,
+    form: KeyForm,
+    pair: &mut impl FnMut(&'a FunctionReportEntry, &'a FunctionReportEntry),
+) -> Vec<&'a FunctionReportEntry> {
+    let a_spelled: Vec<_> = a_left
+        .into_iter()
+        .map(|af| (spell(&af.key, form), af))
+        .collect();
+    let b_spelled: Vec<_> = b_fns
+        .iter()
+        .filter(|(_, b)| !b.paired.get())
+        .map(|(&key, _)| (spell(key, form), key))
+        .collect();
+    let mut by_spelling: FxHashMap<&str, [Spelled<'a>; 2]> = FxHashMap::default();
+    for (spelling, key) in &b_spelled {
+        by_spelling.entry(spelling).or_default()[0].add(key);
+    }
+    for (spelling, af) in &a_spelled {
+        by_spelling.entry(spelling).or_default()[1].add(&af.key);
+    }
+    a_spelled
+        .iter()
+        .filter_map(|(spelling, af)| {
+            if let [Spelled::One(key), Spelled::One(_)] = by_spelling[spelling.as_str()] {
+                let b = &b_fns[key];
+                b.paired.set(true);
+                pair(b.entry, af);
+                None
+            } else {
+                Some(*af)
+            }
+        })
+        .collect()
 }
 
 /// The identity under which [`diff_reports`] pairs the crate `c` with its counterpart: its own,
@@ -660,6 +672,11 @@ mod tests {
                     ("wrap::<core::cell::Cell<u8>>", 0),
                     ("wrap::<alloc::cell::Cell<u8>>", 0),
                     ("removed", 0),
+                    // Regresses with its trait by the last segment of its path.
+                    ("<Frame as serde::Serialize>::serialize", 0),
+                    // Two keys with one last segment of the trait: neither pairs.
+                    ("<Frame as a::Encode>::encode", 0),
+                    ("<Frame as b::Encode>::encode", 0),
                 ],
             )],
         );
@@ -673,6 +690,8 @@ mod tests {
                         ("helper::<std::string::String, dep@dep1::Thing>", 1),
                         ("wrap::<std::cell::Cell<u8>>", 1),
                         ("added", 1),
+                        ("<Frame as serde_core::Serialize>::serialize", 1),
+                        ("<Frame as c::Encode>::encode", 1),
                     ],
                 ),
                 ("fresh", &[("new_crate", 0)]),
@@ -687,12 +706,20 @@ mod tests {
             .collect();
         assert_eq!(
             regressions,
-            [(
-                "<T as std::default::Default>::default",
-                FunctionDiffKind::BecameAllocating,
-                0,
-                1
-            )]
+            [
+                (
+                    "<Frame as serde_core::Serialize>::serialize",
+                    FunctionDiffKind::BecameAllocating,
+                    0,
+                    1
+                ),
+                (
+                    "<T as std::default::Default>::default",
+                    FunctionDiffKind::BecameAllocating,
+                    0,
+                    1
+                )
+            ]
         );
         assert_eq!(diff.improvements, []);
         let unpaired: Vec<_> = diff
@@ -701,10 +728,10 @@ mod tests {
             .chain([&diff.totals])
             .map(|c| (c.crate_name.as_str(), c.unpaired_before, c.unpaired_after))
             .collect();
-        assert_eq!(unpaired, [("demo", 3, 2), ("fresh", 0, 1), ("TOTAL", 3, 3)]);
+        assert_eq!(unpaired, [("demo", 5, 3), ("fresh", 0, 1), ("TOTAL", 5, 4)]);
         let rendered = render_diff(&diff);
         assert!(
-            rendered.contains("  unpaired functions   3 before, 3 after"),
+            rendered.contains("  unpaired functions   5 before, 4 after"),
             "{rendered}"
         );
         assert!(!render_diff(&diff_reports(&after, &after)).contains("unpaired"));
@@ -719,7 +746,7 @@ mod tests {
                 diff.crates[0].unpaired_before,
                 diff.crates[0].unpaired_after
             ),
-            (1, 4)
+            (1, 6)
         );
     }
 }

@@ -599,11 +599,7 @@ impl FunctionMatch {
 /// `core` and `alloc` in `std`.
 #[must_use]
 pub fn normalize_path_text(text: &str) -> String {
-    let text = crate::legacy_keys::without_lifetimes(text);
-    let text = without_whitespace(&text)
-        .replace(",std::alloc::Global", "")
-        .replace(",alloc::alloc::Global", "");
-    crate::legacy_keys::std_spelling(&text).into_owned()
+    crate::key_syntax::spell(text, crate::key_syntax::KeyForm::Query)
 }
 
 /// `text` without whitespace; borrowed when it has none.
