@@ -10,6 +10,20 @@
   an `--ignore-cold` gate on them fails. Panics, aborts and `Err` returns stay cold in every crate,
   and the `#[cold]` functions and `cold_path()` hints of the workspace still mark cold paths; the
   note of a cold diagnostic says so (`or in a #[cold] function of the workspace`) (#99).
+- Keys, witnesses and diagnostics print a constant argument or array length by its value
+  (`<Uint<2> as Encode>::first`, `<[u8; 16] as SerializableState>::serialize`,
+  `From<[u8; 16]>`) instead of the expression that the source writes, which in the impls that a
+  macro generates for several values held the metavariables of the macro
+  (`<Uint<{ nlimbs($bits) }> as Encode>::first`) and gave their methods one key; a constant of
+  another crate printed its definition path (`Uint<crypto_bigint::::uint::U256::{constant#0}>`).
+  A constant that depends on a generic parameter prints its expression as macros expand it
+  (`{ N * 2 }`). The methods of impls of one trait whose headers print alike, such as those for
+  `fn(&u8)` and `for<'a> fn(&'a u8)`, end in `#1`, `#2` as those under specialization do, so each
+  function of a crate has a key of its own; the method of a specializing impl of another crate
+  ends in the mark that its own crate gives it, which other crates left out
+  (`<&mut String as std::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt#1`). The keys that
+  held such a constant change once: in a corpus of 497 crates, the 490 report entries that shared
+  a key have keys of their own (#100).
 
 ## 0.3.0 (2026-12-19)
 

@@ -6,14 +6,19 @@
 //! their impl; closures by the path of their parent instance (`f::<u8>::{closure#0}`), never by
 //! their span. Arguments are types and constants: lifetimes and trailing default arguments
 //! (`std::alloc::Global`) never print. Paths of values take their arguments in turbofish
-//! (`f::<u8>`), types in type syntax (`Vec<u8>`).
+//! (`f::<u8>`), types in type syntax (`Vec<u8>`). A constant prints its value when it has one
+//! (`Uint<2>`, `[u8; 32]`), never the text that the source or a macro writes
+//! (`{ nlimbs($bits) }`); an anonymous constant that depends on generic parameters prints its
+//! expression after macro expansion (`{ N * 2 }`).
 //!
 //! A segment that shares its name with earlier items of its parent in its namespace ends in `#N`
 //! (`_#1`, the second `const _`). In a test target, the items that the test harness adds (the
 //! `static` of each `#[test]` and the harness `main`) end in `#test` instead and do not count, so
 //! the test function `t` and the `main` of a binary keep their names. The methods of impls of one
-//! trait for one type under specialization, whose headers print alike, end in `#N` too: the most
-//! general impl has no mark, the others `#1`, `#2` by their depth in the specialization graph.
+//! trait whose headers print alike end in `#N` too: the first impl has no mark, the others `#1`,
+//! `#2` by their depth in the specialization graph (the most general impl first), then by their
+//! definition. Such impls specialize one another, or coherence accepts them for types that differ
+//! in what does not print (`fn(&u8)` and `for<'a> fn(&'a u8)`).
 //!
 //! For a summary that other crates read ([`CanonicalPrinter::exporting`]), every path prints as
 //! another crate sees it: an item of the analyzed crate by its public path in it, else its
@@ -29,7 +34,11 @@ use rustc_hash::FxHashMap;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_hir::definitions::{DefPathData, DisambiguatedDefPathData};
-use rustc_middle::ty::{self, GenericArg, GenericArgKind, GenericArgs, Ty, TyCtxt, TyKind};
+use rustc_middle::ty::fast_reject::{TreatParams, simplify_type};
+use rustc_middle::ty::{
+    self, GenericArg, GenericArgKind, GenericArgs, Ty, TyCtxt, TyKind, TypeVisitableExt as _,
+    TypingEnv, Unnormalized,
+};
 use rustc_span::hygiene::{AstPass, ExpnKind, MacroKind};
 use rustc_span::sym;
 use smallvec::SmallVec;
@@ -55,9 +64,10 @@ pub(crate) struct CanonicalPrinter<'tcx> {
     /// In a test target, the disambiguators of the items of the test harness, by their parent and
     /// their segment without its disambiguator; found on first need.
     harness: OnceCell<HarnessItems>,
-    /// The mark of each trait impl that takes part in specialization and whose header prints
-    /// like that of another impl of its trait: its place among them (`#N`), none for the first.
-    specialization_marks: RefCell<FxHashMap<DefId, Option<usize>>>,
+    /// The mark of each trait impl whose header prints like that of another impl of its trait
+    /// ([`Self::impl_mark`]): its place among them (`#N`), none for the first; found for all
+    /// impls of a trait and a simplified self type at once.
+    impl_marks: RefCell<FxHashMap<DefId, Option<usize>>>,
     /// The printer prints definition paths now ([`Self::write_definition_path`]).
     by_definition: Cell<bool>,
 }
@@ -98,7 +108,7 @@ impl<'tcx> CanonicalPrinter<'tcx> {
             exported_items: RefCell::default(),
             exporting: Cell::new(false),
             harness: OnceCell::new(),
-            specialization_marks: RefCell::default(),
+            impl_marks: RefCell::default(),
             by_definition: Cell::new(false),
         }
     }
@@ -557,7 +567,7 @@ impl<'tcx> CanonicalPrinter<'tcx> {
                 .instantiate(tcx, impl_args)
                 .skip_normalization();
             self.write_trait_header(trait_ref, out);
-            mark = self.specialization_mark(impl_id, trait_ref.def_id);
+            mark = self.impl_mark(impl_id, trait_ref.def_id);
         } else {
             let self_ty = tcx
                 .type_of(impl_id)
@@ -585,59 +595,76 @@ impl<'tcx> CanonicalPrinter<'tcx> {
         out.push('>');
     }
 
-    /// The mark of the methods of `impl_id`, an impl of `trait_id`, when it takes part in
-    /// specialization (it specializes an impl or an impl specializes it) and its header prints like
-    /// that of another such impl: its place among them by their depth in the specialization graph,
-    /// then by their definition; none for the first.
-    fn specialization_mark(&self, impl_id: DefId, trait_id: DefId) -> Option<usize> {
-        if let Some(&mark) = self.specialization_marks.borrow().get(&impl_id) {
+    /// The mark of the methods of `impl_id`, an impl of `trait_id`, when its header prints like
+    /// that of another impl of `trait_id`: its place among them by their depth in the
+    /// specialization graph, then by their definition; none for the first. Such impls specialize
+    /// one another, or coherence accepts them for types that differ in what does not print
+    /// (`fn(&u8)` and `for<'a> fn(&'a u8)`). Headers that print alike have one simplified self
+    /// type, so the printer prints the headers of the impls of that type only, and marks them all
+    /// at once.
+    fn impl_mark(&self, impl_id: DefId, trait_id: DefId) -> Option<usize> {
+        if let Some(&mark) = self.impl_marks.borrow().get(&impl_id) {
             return mark;
         }
         let tcx = self.tcx;
-        let graph = tcx.specialization_graph_of(trait_id).ok()?;
-        let takes_part = |impl_id: DefId| {
-            graph
-                .parent
-                .get(&impl_id)
-                .is_some_and(|&parent| parent != trait_id)
-                || graph.children.contains_key(&impl_id)
+        let header = |impl_id: DefId| {
+            tcx.impl_trait_ref(impl_id)
+                .instantiate_identity()
+                .skip_normalization()
         };
-        let mark = if takes_part(impl_id) {
-            let depth = |mut impl_id: DefId| {
-                let mut depth = 0usize;
-                while let Some(&parent) = graph.parent.get(&impl_id)
-                    && parent != trait_id
-                {
-                    depth += 1;
-                    impl_id = parent;
-                }
-                depth
+        let impls = tcx.trait_impls_of(trait_id);
+        // The bucket of `trait_impls_of`, which simplifies the self type of each impl like this.
+        let simplified = simplify_type(
+            tcx,
+            header(impl_id).self_ty(),
+            TreatParams::InstantiateWithInfer,
+        );
+        let candidates = match simplified {
+            Some(simplified) => impls
+                .non_blanket_impls()
+                .get(&simplified)
+                .map_or(&[][..], Vec::as_slice),
+            None => impls.blanket_impls(),
+        };
+        let mut headers: Vec<(String, DefId)> = Vec::new();
+        if candidates.len() > 1 {
+            headers.reserve_exact(candidates.len());
+            for &other in candidates {
+                let mut text = String::new();
+                self.write_trait_header(header(other), &mut text);
+                headers.push((text, other));
+            }
+            headers.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        let mut marks = self.impl_marks.borrow_mut();
+        marks.insert(impl_id, None);
+        for alike in headers.chunk_by(|a, b| a.0 == b.0) {
+            if let [(_, other)] = alike {
+                marks.insert(*other, None);
+                continue;
+            }
+            // The impls above `impl_id` in the specialization graph. The graph of a crate holds no
+            // parent for most impls of other crates; their ancestors read it from the metadata of
+            // their crate, so every crate finds the depth that the crate of the impl finds.
+            let trait_def = tcx.trait_def(trait_id);
+            let depth = |impl_id: DefId| {
+                trait_def.ancestors(tcx, impl_id).map_or(0, |ancestors| {
+                    ancestors
+                        .skip(1)
+                        .take_while(|node| !node.is_from_trait())
+                        .count()
+                })
             };
-            let header = |impl_id: DefId| {
-                let mut header = String::new();
-                let trait_ref = tcx
-                    .impl_trait_ref(impl_id)
-                    .instantiate_identity()
-                    .skip_normalization();
-                self.write_trait_header(trait_ref, &mut header);
-                header
-            };
-            let own = header(impl_id);
-            let mut alike: Vec<(usize, DefId)> = tcx
-                .all_impls(trait_id)
-                .filter(|&other| takes_part(other) && header(other) == own)
-                .map(|other| (depth(other), other))
-                .collect();
-            alike.sort_unstable_by_key(|&(depth, other)| (depth, other.krate, other.index));
-            alike
+            let mut places: Vec<(usize, DefId)> = alike
                 .iter()
-                .position(|&(_, other)| other == impl_id)
-                .filter(|&place| place > 0)
-        } else {
-            None
-        };
-        self.specialization_marks.borrow_mut().insert(impl_id, mark);
-        mark
+                .map(|&(_, other)| (depth(other), other))
+                .collect();
+            places.sort_unstable_by_key(|&(depth, other)| (depth, other.krate, other.index));
+            for (place, &(_, other)) in places.iter().enumerate() {
+                marks.insert(other, (place > 0).then_some(place));
+            }
+        }
+        marks[&impl_id]
     }
 
     /// Appends the self type of an inherent impl as the start of a path: an ADT or a foreign type
@@ -734,16 +761,51 @@ impl<'tcx> CanonicalPrinter<'tcx> {
         }
     }
 
-    /// Appends a constant: a `usize` by its value, any other by the compiler's printing.
+    /// Appends a constant: its value when it has one ([`Self::evaluated`]), a `usize` by its
+    /// number; an anonymous constant of the analyzed crate that depends on generic parameters by
+    /// the expression that its HIR holds, on one line; any other by the compiler's printing.
     fn write_const(&self, constant: ty::Const<'tcx>, out: &mut String) {
-        match constant.try_to_target_usize(self.tcx) {
-            Some(value) => {
-                let _ = write!(out, "{value}");
+        let constant = self.evaluated(constant);
+        if let Some(value) = constant.try_to_target_usize(self.tcx) {
+            let _ = write!(out, "{value}");
+        } else if let ty::ConstKind::Alias(_, alias) = constant.kind()
+            && let ty::AliasConstKind::Anon { def_id } = alias.kind
+            && let Some(def_id) = def_id.as_local()
+        {
+            // The compiler prints the source text of the constant, which holds the metavariables
+            // of the macro that writes it (`{ N * $k }`); the HIR holds what the macro expands to.
+            let hir_id = self.tcx.local_def_id_to_hir_id(def_id);
+            let text = rustc_hir_pretty::id_to_string(&self.tcx, hir_id);
+            for (index, word) in text.split_whitespace().enumerate() {
+                if index > 0 {
+                    out.push(' ');
+                }
+                out.push_str(word);
             }
-            None => {
-                let _ = write!(out, "{constant}");
-            }
+        } else {
+            let _ = write!(out, "{constant}");
         }
+    }
+
+    /// `constant` evaluated as the compiler normalizes it when it is an alias with a value: an
+    /// anonymous constant (`{ nlimbs(128) }`, the array length `sizes::U32::USIZE`) or a named one.
+    /// One without generic parameters evaluates without where-clauses; an anonymous constant with
+    /// them under the where-clauses of the item that holds it, which declares them. Any other stays
+    /// as it is: a projection of a parameter has no value.
+    fn evaluated(&self, constant: ty::Const<'tcx>) -> ty::Const<'tcx> {
+        let ty::ConstKind::Alias(_, alias) = constant.kind() else {
+            return constant;
+        };
+        let typing_env = if !constant.has_param() {
+            TypingEnv::fully_monomorphized()
+        } else if let ty::AliasConstKind::Anon { def_id } = alias.kind {
+            TypingEnv::non_body_analysis(self.tcx, def_id)
+        } else {
+            return constant;
+        };
+        self.tcx
+            .try_normalize_erasing_regions(typing_env, Unnormalized::new(constant))
+            .unwrap_or(constant)
     }
 
     /// Appends `{kind@path}` for the closure-like type of `def_id` with `args`.

@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+mod impl_headers;
 mod std_copies;
 
 /// Writes the library crate `name` at `version` to `dir`, with the manifest lines `tail` after its

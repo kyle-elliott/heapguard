@@ -215,7 +215,7 @@ LL |     let _ = write!(s, "{x}");
    = note: allocation witness:
            write_into_string()
              └─ <std::string::String as std::fmt::Write>::write_fmt()
-                  └─ <&mut std::string::String as std::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt()
+                  └─ <&mut std::string::String as std::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt#1()
                        └─ <std::string::String as std::fmt::Write>::write_str()
                             └─ std::string::String::push_str()
                                  └─ Vec::reserve()
