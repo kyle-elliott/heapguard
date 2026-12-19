@@ -1,0 +1,94 @@
+warning: Unknown · trait method of a type parameter
+  --> $DIR/generic_closure_instances.rs:16:9
+   |
+LL |         f(unsafe { &mut *self.0.get() })
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           Slot::<T>::with::<R, impl FnOnce(&mut T) -> R>()
+             └─ <impl FnOnce(&mut T) -> R as std::ops::FnOnce<(&mut T,)>>::call_once (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Unknown · trait method of a type parameter
+  --> $DIR/generic_closure_instances.rs:28:9
+   |
+LL |         self.inner.with(|tasks| f(tasks))
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           Tasks::<S>::with_inner::<F, R>()
+             └─ Slot::<std::vec::Vec<S>>::with::<R, {closure@$DIR/generic_closure_instances.rs:28:25: 28:32}>()
+                  └─ Tasks::<S>::with_inner::<F, R>::{closure#0}()
+                       └─ <F as std::ops::FnOnce<(&mut std::vec::Vec<S>,)>>::call_once (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+
+warning: Transitive allocation · 4 call edges
+  --> $DIR/generic_closure_instances.rs:38:9
+   |
+LL | /         self.with_inner(|tasks| {
+LL | |             tasks.reserve(1);
+LL | |             tasks.len()
+LL | |         })
+   | |__________^
+   |
+   = note: allocation witness:
+           Tasks::<S>::grow()
+             └─ Tasks::<S>::with_inner::<{closure@$DIR/generic_closure_instances.rs:38:25: 38:32}, usize>()
+                  └─ Slot::<std::vec::Vec<S>>::with::<usize, {closure@$DIR/generic_closure_instances.rs:28:25: 28:32}>()
+                       └─ Tasks::<S>::with_inner::<{closure@$DIR/generic_closure_instances.rs:38:25: 38:32}, usize>::{closure#0}()
+                            └─ Tasks::<S>::grow::{closure#0}()
+                                 └─ std::vec::Vec::<S>::reserve()
+                                      └─ RawVec::reserve()
+                                           └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: symbolic (sizeof(S))
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Unknown · trait method of a type parameter
+  --> $DIR/generic_closure_instances.rs:28:33
+   |
+LL |         self.inner.with(|tasks| f(tasks))
+   |                                 ^^^^^^^^
+   |
+   = note: allocation witness:
+           Tasks::<S>::with_inner::<F, R>::{closure#0}()
+             └─ <F as std::ops::FnOnce<(&mut std::vec::Vec<S>,)>>::call_once (trait method of a type parameter)
+   = note: condition: trait method of a type parameter
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/generic_closure_instances.rs:39:13
+   |
+LL |             tasks.reserve(1);
+   |             ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           Tasks::<S>::grow::{closure#0}()
+             └─ std::vec::Vec::<S>::reserve()
+                  └─ RawVec::reserve()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: symbolic (sizeof(S))
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+error: Allocation-free violation in `Tasks::<S>::grow` · Transitive allocation · 4 call edges
+  --> $DIR/generic_closure_instances.rs:37:5
+   |
+LL |     pub fn grow(&self) -> usize {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           Tasks::<S>::grow()
+             └─ Tasks::<S>::with_inner::<{closure@$DIR/generic_closure_instances.rs:38:25: 38:32}, usize>()
+                  └─ Slot::<std::vec::Vec<S>>::with::<usize, {closure@$DIR/generic_closure_instances.rs:28:25: 28:32}>()
+                       └─ Tasks::<S>::with_inner::<{closure@$DIR/generic_closure_instances.rs:38:25: 38:32}, usize>::{closure#0}()
+                            └─ Tasks::<S>::grow::{closure#0}()
+                                 └─ std::vec::Vec::<S>::reserve()
+                                      └─ RawVec::reserve()
+                                           └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: symbolic (sizeof(S))
+   = note: `#[deny(heap_alloc_free_violation)]` on by default
+
+error: aborting due to 1 previous error; 5 warnings emitted
+
