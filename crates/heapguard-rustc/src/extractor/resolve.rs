@@ -50,18 +50,19 @@ pub(super) struct CallSite<'a, 'tcx> {
     pub(super) spec_depth: usize,
 }
 
-/// How the companion calls of a modeled call join the call.
+/// How a companion call of a modeled call joins the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CompanionJoin {
-    /// All their effects, ahead of the call: the model does not allocate, or the companion runs
-    /// where the model allocates (`Arc::make_mut`).
+    /// All its effects, ahead of the call: the model does not allocate, or its allocation cannot
+    /// stand for the companion's (`Arc::make_mut` clones the payload into the block that it
+    /// allocates; `Vec::resize` drops the elements that it removes where it does not allocate).
     Full,
-    /// All their effects when abstract interpretation proves the call allocation-free
-    /// (`Vec::resize`, `Vec::resize_with`, `Vec::extend_from_slice`), otherwise only their
-    /// unknowns.
+    /// All its effects when abstract interpretation proves the call allocation-free (the clones
+    /// of `Vec::resize`, the closure of `Vec::resize_with`, the clones of
+    /// `Vec::extend_from_slice`), otherwise only its unknowns.
     FullIfProvenFree,
-    /// Only their unknowns, after the call: the allocation of the model stands for their
-    /// allocations (the element clones of `Vec::clone`, the steps of the iterator of `collect`).
+    /// Only its unknowns, after the call: the allocation of the model stands for its allocations
+    /// (the element clones of `Vec::clone`, the steps of the iterator of `collect`).
     UnknownsOnly,
 }
 
@@ -77,10 +78,9 @@ pub(super) struct Resolved<'tcx> {
     pub(super) elem_size: AbstractSize,
     /// The auxiliary effects of the call itself.
     pub(super) extended: ExtendedEffects,
-    /// The callbacks, iterator steps, or element clones that a modeled call invokes.
+    /// The callbacks, iterator steps, element clones or element drops that a modeled call
+    /// invokes, each with how it joins the call.
     pub(super) companions: Vec<CompanionCall<'tcx>>,
-    /// How `companions` join the call.
-    pub(super) companion_join: CompanionJoin,
     /// A target is a generic function under its own declaration, which the call reaches
     /// without its type arguments (a function pointer, class hierarchy analysis): its conditions
     /// are unknowns of the call ([`heapguard_analysis::CallEdge::generic_target`]).
@@ -98,7 +98,6 @@ impl Resolved<'_> {
             elem_size: AbstractSize::Unknown,
             extended,
             companions: Vec::new(),
-            companion_join: CompanionJoin::Full,
             generic_target: false,
         }
     }
@@ -715,20 +714,32 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         };
         resolved.op = Some(meta.op);
         resolved.elem_size = meta.elem_size.clone();
-        if meta.companion != CompanionKind::None {
-            // Only a model that may allocate a block can stand for the allocations of its
-            // companions: one that at most reallocates or frees, or an unknown one, counts as
-            // free here, so its companions join in full.
-            let model_free = !node.local_effects.may_allocate();
-            resolved.companion_join = match meta.companion.timing() {
+        // Only a model that may allocate a block can stand for the allocations of its
+        // companions: one that at most reallocates or frees, or an unknown one, counts as free
+        // here, so its companions join in full.
+        let model_free = !node.local_effects.may_allocate();
+        for companion in meta.companions {
+            if companion == CompanionKind::None {
+                continue;
+            }
+            let join = match companion.timing() {
                 CompanionTiming::IfProvenFree if !model_free => CompanionJoin::FullIfProvenFree,
                 CompanionTiming::IfModelFree if !model_free => CompanionJoin::UnknownsOnly,
                 CompanionTiming::IfModelFree
                 | CompanionTiming::IfProvenFree
                 | CompanionTiming::Always => CompanionJoin::Full,
             };
-            resolved.companions =
-                modeled_companion_callees(self.tcx, typing_env, instance, meta.companion);
+            let first = resolved.companions.len();
+            modeled_companion_callees(
+                self.tcx,
+                typing_env,
+                instance,
+                companion,
+                &mut resolved.companions,
+            );
+            for call in &mut resolved.companions[first..] {
+                call.join = join;
+            }
         }
         resolved
     }

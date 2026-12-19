@@ -375,13 +375,20 @@ pub enum CompanionTiming {
     /// Also all its effects when abstract interpretation proves the outer call allocation-free
     /// (`Vec::resize`).
     IfProvenFree,
-    /// Always: the companion runs on the path where the model allocates (`Arc::make_mut` clones
-    /// the shared payload into the block that it allocates).
+    /// Always: the allocation of the model cannot stand for the companion's. The companion runs
+    /// where the model allocates (`Arc::make_mut` clones the shared payload into the block that
+    /// it allocates), or where the model does not (`Vec::resize` drops the elements that it
+    /// removes when it shrinks).
     Always,
 }
 
+/// The companion kinds that one model has at most ([`SemanticModelSummary::companions`]): a
+/// callback or element clone, and the drop of elements, as `Vec::resize_with` calls its closure
+/// when it grows and drops the elements that it removes when it shrinks.
+pub const MAX_COMPANIONS: usize = 2;
+
 /// Describes the user-supplied iterator, closure, or `Clone` companion call invoked internally by
-/// a modeled standard-library operation.
+/// a modeled standard-library operation, or the drops of the elements that it removes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CompanionKind {
     /// No companion user callback or `Clone` call.
@@ -431,6 +438,18 @@ pub enum CompanionKind {
         /// When the walk adds the call.
         timing: CompanionTiming,
     },
+    /// Drops values of the first `type_args` type arguments of the instance: the elements that
+    /// the operation removes (`Vec::clear`, `truncate`, the shrink of `Vec::resize`, the entries
+    /// `(K, V)` of `HashMap::clear`), or the argument that it does not keep (the key that
+    /// `HashMap::insert` gets for a key of the map, the element of `vec![elem; 0]`). The walk adds
+    /// the drop of each of these types that needs one, as for the drop of a value: the
+    /// destructors that it runs, the drop of a type parameter (`drop(T)`, a condition), and the
+    /// free of the heap memory that it owns.
+    ElemDrop {
+        /// How many type arguments of the instance, from the first, the operation drops values
+        /// of.
+        type_args: usize,
+    },
 }
 
 impl CompanionKind {
@@ -439,8 +458,9 @@ impl CompanionKind {
     pub const fn timing(self) -> CompanionTiming {
         match self {
             Self::FnMutArg { timing, .. } | Self::ElemClone { timing, .. } => timing,
-            // The hasher runs where the rehash allocates the new table.
-            Self::HashTableRehash { .. } => CompanionTiming::Always,
+            // The hasher runs where the rehash allocates the new table; the drops run where the
+            // model does not allocate.
+            Self::HashTableRehash { .. } | Self::ElemDrop { .. } => CompanionTiming::Always,
             Self::None
             | Self::IteratorNext
             | Self::IntoIterNext { .. }
@@ -546,8 +566,9 @@ pub struct SemanticModelSummary {
     /// Synthetic internal witness frames appended to explain the underlying allocator path
     /// (e.g., `RawVec::grow_one` -> `allocator::allocate`).
     pub witness_tail: &'static [&'static str],
-    /// Companion user callback / iterator / `Clone` call invoked by this modeled operation.
-    pub companion: CompanionKind,
+    /// The companion user callbacks, iterator steps, element clones and element drops of this
+    /// modeled operation, [`CompanionKind::None`] in the slots that it does not use.
+    pub companions: [CompanionKind; MAX_COMPANIONS],
 }
 
 /// Unified lookup result across Layer 1 (allocator terminals) and Layer 2 (semantic models).
@@ -730,7 +751,7 @@ impl SemanticModelSummary {
             size,
             predicate,
             witness_tail: &[],
-            companion: CompanionKind::None,
+            companions: [CompanionKind::None; MAX_COMPANIONS],
         }
     }
 
@@ -788,9 +809,20 @@ impl SemanticModelSummary {
         self
     }
 
-    /// Attach the companion user callback / iterator / `Clone` contract of this operation.
+    /// Adds a companion user callback / iterator / `Clone` / drop contract of this operation, in
+    /// the first free slot of [`Self::companions`].
     fn with_companion(mut self, companion: CompanionKind) -> Self {
-        self.companion = companion;
+        let slot = self
+            .companions
+            .iter_mut()
+            .find(|slot| **slot == CompanionKind::None);
+        debug_assert!(
+            slot.is_some(),
+            "a model has at most `MAX_COMPANIONS` companions"
+        );
+        if let Some(slot) = slot {
+            *slot = companion;
+        }
         self
     }
 }

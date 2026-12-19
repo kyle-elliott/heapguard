@@ -1,6 +1,7 @@
 //! The facts of types and functions that the walk asks: layouts, drop glue that frees heap
 //! memory, allocation-free markers and the companion calls of modeled calls.
 
+use super::resolve::CompanionJoin;
 use crate::models::is_pure_core_type;
 use crate::rustc_util::{
     assoc_named, instantiated_fn_sig, is_alloc_or_std_crate, is_concrete_monomorphic,
@@ -34,7 +35,8 @@ pub(crate) fn safe_layout_of<'tcx>(
     tcx.layout_of(typing_env.as_query_input(ty)).ok()
 }
 
-/// A callback, iterator step, or element clone invoked by a modeled standard-library call.
+/// A callback, iterator step, element clone or element drop invoked by a modeled standard-library
+/// call.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CompanionCall<'tcx> {
     /// The function that the companion calls.
@@ -45,6 +47,9 @@ pub(super) struct CompanionCall<'tcx> {
     /// The companion runs only while unwinding (the drop of the elements that hashbrown's rehash
     /// leaves when the hasher panics).
     pub(super) unwind_only: bool,
+    /// How the companion joins the modeled call; a call that formatting sets up, which no model
+    /// makes, joins in full.
+    pub(super) join: CompanionJoin,
 }
 
 impl<'tcx> CompanionCall<'tcx> {
@@ -59,6 +64,7 @@ impl<'tcx> CompanionCall<'tcx> {
             callee: CompanionCallee::Item(def_id, args),
             receiver_arg,
             unwind_only: false,
+            join: CompanionJoin::Full,
         }
     }
 }
@@ -74,6 +80,9 @@ pub(super) enum CompanionCallee<'tcx> {
     /// A function pointer of this type that argument `receiver_arg` holds, alone or in an
     /// `Option`.
     FnPointer(Ty<'tcx>),
+    /// The drop of a value of this type, which needs a drop: the calls of its drop glue, as for
+    /// the drop of a local ([`MirExtractor::drop_targets`](super::MirExtractor::drop_targets)).
+    Drop(Ty<'tcx>),
 }
 
 /// `<F as FnOnce<A>>::call_once` of the callable `f_ty` that `instance` takes, with the argument
@@ -105,15 +114,16 @@ fn fn_once_call<'tcx>(
     ))
 }
 
-/// The user-supplied iterator, closure, or element `Clone` calls that a modeled standard-library
-/// operation invokes internally, driven directly by [`CompanionKind`] from `heapguard-models`.
+/// Pushes onto `out` the user-supplied iterator, closure, or element `Clone` calls that a modeled
+/// standard-library operation invokes internally, and the drops of the elements that it removes,
+/// driven directly by [`CompanionKind`] from `heapguard-models`.
 pub(super) fn modeled_companion_callees<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     instance: Instance<'tcx>,
     companion: CompanionKind,
-) -> Vec<CompanionCall<'tcx>> {
-    let mut out = Vec::new();
+    out: &mut Vec<CompanionCall<'tcx>>,
+) {
     match companion {
         CompanionKind::None => {}
         CompanionKind::IteratorNext => {
@@ -193,6 +203,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
                         callee: CompanionCallee::LazyStaticInit(f_ty),
                         receiver_arg: Some(0),
                         unwind_only: false,
+                        join: CompanionJoin::Full,
                     }
                 } else {
                     CompanionCall::item(def_id, args, None)
@@ -224,6 +235,7 @@ pub(super) fn modeled_companion_callees<'tcx>(
                     callee: CompanionCallee::FnPointer(fn_ty),
                     receiver_arg: Some(drop_arg),
                     unwind_only: true,
+                    join: CompanionJoin::Full,
                 });
             }
         }
@@ -254,8 +266,20 @@ pub(super) fn modeled_companion_callees<'tcx>(
                 ));
             }
         }
+        // A type without drop glue (`u8`, a `T: Copy`) adds nothing: `Vec<u8>::clear` stays free.
+        CompanionKind::ElemDrop { type_args } => {
+            for elem_ty in instance.args.types().take(type_args) {
+                if elem_ty.needs_drop(tcx, typing_env) {
+                    out.push(CompanionCall {
+                        callee: CompanionCallee::Drop(elem_ty),
+                        receiver_arg: None,
+                        unwind_only: false,
+                        join: CompanionJoin::Full,
+                    });
+                }
+            }
+        }
     }
-    out
 }
 
 /// The call method of the trait object of a `&dyn Fn(A..)` or `&mut dyn FnMut(A..)` parameter

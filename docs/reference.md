@@ -84,13 +84,14 @@ A generic body calls through its type parameters: a trait method of a type that 
 decides (`s.put(2)` in `fn total<S: Store>(s: &S)`, `<<I as IntoIterator>::IntoIter as
 Iterator>::next` in a `for` loop over an `I: IntoIterator`, `f(1)` of an `F: Fn(u32)`), or the drop
 of such a type (`drop(x)` or the end of the scope of an `x: T`, an `Option<T>` or a `(T, U)`, the
-elements of a `Vec<T>`, the drop glue that `ptr::drop_in_place` runs on `[T]` in the `Drop` of a
-buffer). Each monomorphic instance resolves these calls, so they are the **conditions** of the
-body, not unknowns. The JSON report lists them under `conditions` (`<S as Store>::put`, `drop(T)`),
-each with its witness from the function to the call, and a generic function that calls another
-takes on the conditions of its callee that its own type parameters decide. A call that the privacy
-of the trait or `--closed-world` resolves is no condition, and a drop of a type that needs none
-under the bounds of the body or of its caller (`T: Copy`) has no effect.
+elements of a `Vec<T>` that it drops or that `clear` and `truncate` remove, the drop glue that
+`ptr::drop_in_place` runs on `[T]` in the `Drop` of a buffer). Each monomorphic instance resolves
+these calls, so they are the **conditions** of the body, not unknowns. The JSON report lists them
+under `conditions` (`<S as Store>::put`, `drop(T)`), each with its witness from the function to the
+call, and a generic function that calls another takes on the conditions of its callee that its own
+type parameters decide. A call that the privacy of the trait or `--closed-world` resolves is no
+condition, and a drop of a type that needs none under the bounds of the body or of its caller
+(`T: Copy`) has no effect.
 
 The `effects` of a function with conditions are its effects when none of its conditions allocates
 or is unknown. The function is not allocation-free (`allocation_free` is false), but

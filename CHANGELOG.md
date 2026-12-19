@@ -65,6 +65,15 @@ Changes:
   conditions; `diff` reports `new conditions` (a regression) and `fewer conditions` (an
   improvement), lists the conditions that a function gained and lost
   (`conditions_added`, `conditions_removed`), and counts `free_if_before`/`free_if_after`.
+- The calls that drop elements of a collection run their drop: `clear` and `truncate` of a `Vec`
+  and a `VecDeque`, `clear` of a `HashMap` and a `HashSet`, `Vec::resize` and `resize_with` when
+  they shrink, and the `insert` of a `HashMap`, `HashSet`, `BTreeMap` or `BTreeSet`, which drops
+  the key that it gets for a key of the collection. A destructor that allocates makes such a call
+  allocating, as it does for `pop`; the free of the heap memory of the elements
+  (`Vec<String>::clear`) is a deallocation; in a generic function the drop is the condition
+  `drop(T)`. Their models ran no drop, so `Vec<Noisy>::clear` was allocation-free although
+  `<Noisy as Drop>::drop` allocates. `Vec<u8>::clear` and `String::clear` stay allocation-free
+  (#96).
 
 ## 0.2.1 (2026-12-19)
 

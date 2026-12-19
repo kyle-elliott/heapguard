@@ -21,8 +21,9 @@ pub use spec::{
 #[doc(inline)]
 pub use stdlib::{
     CallTypeContext, CollectTarget, CollectionModel, CollectionOp, CompanionKind, CompanionTiming,
-    ContextNeeds, CountArg, CountRole, ElemCloneSource, ElementLayout, InPlaceCollect, ModelLookup,
-    SemanticModel, SemanticModelSummary, SharedModel, SyncModel, TextModel, VecModel,
+    ContextNeeds, CountArg, CountRole, ElemCloneSource, ElementLayout, InPlaceCollect,
+    MAX_COMPANIONS, ModelLookup, SemanticModel, SemanticModelSummary, SharedModel, SyncModel,
+    TextModel, VecModel,
 };
 #[doc(inline)]
 pub use terminals::{AllocatorTerminal, AllocatorTerminalKind, custom_allocator_terminal};
