@@ -1,5 +1,6 @@
-//! The function of a C library that a foreign item links to ([`c_library_function`]), by the data
-//! of `heapguard-models`.
+//! The function of a C library that a foreign item links to ([`linked_c_function`]), by the data
+//! of `heapguard-models`, before the gate of its entry
+//! ([`ModelIndex::c_library_function`](super::ModelIndex::c_library_function)).
 
 use heapguard_models::{CFunction, TargetLibc};
 use rustc_hir::def_id::DefId;
@@ -12,7 +13,7 @@ use rustc_target::spec::{Env, Os};
 /// function, as `errno` declares `__errno_location` as `errno_location`; a declaration of a Rust
 /// ABI (`extern "Rust"`) links to a Rust function of another crate, no function of a C library.
 /// Any other ABI is one of the library (`psm` declares its functions `extern "sysv64"` on x86-64).
-pub(crate) fn c_library_function(tcx: TyCtxt<'_>, def_id: DefId) -> Option<&'static CFunction> {
+pub(super) fn linked_c_function(tcx: TyCtxt<'_>, def_id: DefId) -> Option<&'static CFunction> {
     let symbol = tcx.codegen_fn_attrs(def_id).symbol_name?;
     if tcx.fn_sig(def_id).skip_binder().abi().is_rustic_abi() {
         return None;
@@ -23,7 +24,7 @@ pub(crate) fn c_library_function(tcx: TyCtxt<'_>, def_id: DefId) -> Option<&'sta
 /// The C library of the target, which decides whether the functions of the C library of Linux
 /// hold ([`TargetLibc`]). It is [`TargetLibc::Other`] on WebAssembly, where the symbol of a
 /// foreign function of an import module is not its name.
-pub(crate) fn target_libc(tcx: TyCtxt<'_>) -> TargetLibc {
+pub(super) fn target_libc(tcx: TyCtxt<'_>) -> TargetLibc {
     let target = &tcx.sess.target;
     if target.os == Os::Linux && matches!(target.env, Env::Gnu | Env::Musl) {
         TargetLibc::GlibcOrMusl

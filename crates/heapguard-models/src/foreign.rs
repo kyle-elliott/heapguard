@@ -5,6 +5,11 @@
 //! is an unknown effect (`FFI boundary`). The pure foreign function of `alloc` is a spec
 //! ([`model_specs`](crate::model_specs)).
 //!
+//! An entry whose effect holds only from some version of its library on requires that the crate
+//! that declares the function also declare a symbol of that version
+//! ([`CFunction::requires_declared`]): the binding crate tells the version it targets, which the
+//! analyzed crate does not.
+//!
 //! A call of such a function keeps the `FFI` extended effect: it still crosses the foreign
 //! function interface, and the data only resolves its heap effects. The heap of a C library is
 //! the heap that HeapGuard reports on: `malloc` of the C library is the allocator of Rust's
@@ -88,6 +93,12 @@ pub struct CFunction {
     pub library: &'static CLibrary,
     /// What it does with the heap.
     pub effect: CEffect,
+    /// A symbol that the crate that declares the function must also declare for the entry to
+    /// apply: one that the library added in the version from which the effect holds, which a
+    /// binding crate declares only when it targets that version (`PyErr_GetRaisedException`,
+    /// which `pyo3-ffi` declares under `cfg(Py_3_12)`). A declaration in a crate without it
+    /// stays unknown.
+    pub requires_declared: Option<&'static str>,
 }
 
 impl CFunction {

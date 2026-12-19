@@ -1,7 +1,9 @@
 //! Generates the tables of the C library functions that HeapGuard knows from the data files of
 //! `data/c-libraries`, one per library: `c_libraries.rs` in `OUT_DIR`, which `src/foreign.rs`
-//! includes. A file that does not parse, an unknown key or effect, an entry without a review, or
-//! a symbol that two entries name for one target stops the build.
+//! includes. A file that does not parse, an unknown key or effect, an entry without a review, a
+//! symbol or a `requires-declared` symbol that is no C identifier, an entry that requires the
+//! declaration of one of its own symbols, or a symbol that two entries name for one target stops
+//! the build.
 
 use serde::Deserialize;
 use std::fmt::Write as _;
@@ -54,6 +56,10 @@ struct Entry {
     /// The foreign allocator of a `foreign-allocator` effect.
     #[serde(default)]
     allocator: Option<String>,
+    /// The symbol that the crate that declares a function must also declare for the entry to
+    /// apply (one that the library added in the version from which the effect holds).
+    #[serde(default)]
+    requires_declared: Option<String>,
     /// Where the functions were checked: the file and the function in the source.
     reviewed: String,
 }
@@ -80,6 +86,8 @@ struct Function<'a> {
     library: usize,
     /// The Rust expression of its effect.
     effect: String,
+    /// The symbol that its declaring crate must declare too.
+    requires_declared: Option<&'a str>,
 }
 
 fn main() {
@@ -119,6 +127,7 @@ fn main() {
                 symbol,
                 library: index,
                 effect: effect.clone(),
+                requires_declared: entry.requires_declared.as_deref(),
             }));
         }
     }
@@ -155,13 +164,14 @@ fn validate(library: &Library, path: &Path) {
             entry.symbols
         );
         assert!(!entry.symbols.is_empty(), "{at}: an entry has no symbols");
-        for symbol in &entry.symbols {
+        for symbol in entry.symbols.iter().chain(&entry.requires_declared) {
+            assert!(is_c_symbol(symbol), "{at}: `{symbol}` is no C symbol");
+        }
+        if let Some(gate) = &entry.requires_declared {
             assert!(
-                !symbol.is_empty()
-                    && symbol
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
-                "{at}: `{symbol}` is no C symbol"
+                !entry.symbols.contains(gate),
+                "{at}: an entry of {:?} requires the declaration of its own `{gate}`",
+                entry.symbols
             );
         }
         let names_allocator = entry
@@ -175,6 +185,14 @@ fn validate(library: &Library, path: &Path) {
             entry.symbols
         );
     }
+}
+
+/// Whether `symbol` is a C identifier, as a symbol of the data must be.
+fn is_c_symbol(symbol: &str) -> bool {
+    !symbol.is_empty()
+        && symbol
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 /// The Rust source of the tables of `libraries`, whose `functions` ascend by symbol.
@@ -204,8 +222,9 @@ fn generate(libraries: &[Library], functions: &[Function<'_>]) -> String {
     for function in functions {
         let _ = writeln!(
             out,
-            "    CFunction {{ symbol: {:?}, library: &LIBRARY_{}, effect: {} }},",
-            function.symbol, function.library, function.effect
+            "    CFunction {{ symbol: {:?}, library: &LIBRARY_{}, effect: {}, \
+             requires_declared: {:?} }},",
+            function.symbol, function.library, function.effect, function.requires_declared
         );
     }
     out.push_str("];\n");

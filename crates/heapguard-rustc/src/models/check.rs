@@ -5,7 +5,7 @@
 //! callback, and the data of the C libraries agrees with the specs and with the crates that bind
 //! them.
 
-use super::foreign::{c_library_function, target_libc};
+use super::foreign::target_libc;
 use super::index::{Fit, ModelIndex, name_fits};
 use crate::identity::{CrateNames, PathResolver, Resolved};
 use heapguard_models::{
@@ -193,9 +193,11 @@ pub(crate) fn check_signature_guard(tcx: TyCtxt<'_>) -> SelfCheck {
 /// a foreign allocator; the purity of the module `std::sys::io::error` agrees with the declaration
 /// of `__errno_location` in it); and the data of a library whose crate the toolchain loads
 /// (`libc`, which `std` depends on) matches a declaration of that crate, so a toolchain whose
-/// crate links its functions to other symbols does not leave the data dead. `checked` counts the
-/// functions of the data on the target and the declarations of the loaded crates that link to
-/// one.
+/// crate links its functions to other symbols does not leave the data dead. A declaration links
+/// to a function of the data as the analysis sees it ([`ModelIndex::c_library_function`]): an
+/// entry that requires another symbol of its crate (`requires-declared`) counts only where that
+/// crate declares it. `checked` counts the functions of the data on the target and the
+/// declarations of the loaded crates that link to one.
 pub(crate) fn check_c_library_data(tcx: TyCtxt<'_>) -> SelfCheck {
     let crates = CrateNames::new(tcx);
     let resolver = PathResolver::new(tcx, &crates, false);
@@ -232,7 +234,7 @@ pub(crate) fn check_c_library_data(tcx: TyCtxt<'_>) -> SelfCheck {
                 if tcx.def_kind(item) != DefKind::Fn {
                     continue;
                 }
-                let Some(function) = c_library_function(tcx, item) else {
+                let Some(function) = index.c_library_function(item) else {
                     continue;
                 };
                 checked += 1;

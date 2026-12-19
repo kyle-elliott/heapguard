@@ -64,7 +64,10 @@
   Python's allocator (`PyTuple_New`, `PyLong_FromLong`) is complete and allocates nothing from the
   heap, and carries the new extended effect `FOREIGN_ALLOC` (`Foreign alloc` on the effect card);
   allocation-free assertions pass on it, and fail on it with `--deny-foreign-alloc`
-  (`deny_foreign_alloc` in `heapguard.toml`). `cargo heapguard doctor` checks the data against the
+  (`deny_foreign_alloc` in `heapguard.toml`). This holds for Python 3.12 and later, where
+  `pyo3-ffi` declares `PyErr_GetRaisedException`; before 3.12 an allocation may run the finalizers
+  of the garbage collector, and the call stays unknown. An entry of the data can require such a
+  symbol of the declaring crate (`requires-declared`). `cargo heapguard doctor` checks the data against the
   specs and the crates that bind the libraries (#92).
 
 ## 0.3.0 (2026-12-19)

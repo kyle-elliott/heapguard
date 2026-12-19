@@ -1,5 +1,5 @@
 warning: Conditional allocation · unknown condition
-  --> $DIR/c_library_data.rs:29:14
+  --> $DIR/c_library_data.rs:30:14
    |
 LL |     unsafe { ZSTD_createCCtx() }
    |              ^^^^^^^^^^^^^^^^^
@@ -12,7 +12,7 @@ LL |     unsafe { ZSTD_createCCtx() }
    = note: `#[warn(heap_conditional_allocation)]` on by default
 
 warning: Unknown · FFI boundary
-  --> $DIR/c_library_data.rs:39:14
+  --> $DIR/c_library_data.rs:40:14
    |
 LL |     unsafe { renamed::ZSTD_compressBound(n) }
    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

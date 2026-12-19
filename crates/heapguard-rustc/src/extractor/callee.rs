@@ -10,7 +10,7 @@ use super::MirExtractor;
 use super::in_place::InPlaceItems;
 use crate::identity::NameSource;
 use crate::identity::ids::item_id;
-use crate::models::{c_library_function, call_type_context};
+use crate::models::call_type_context;
 use crate::rules::RuleCallee;
 use crate::rustc_util::{SysrootCrate, apply_cached_summary};
 use crate::span::to_source_span;
@@ -42,7 +42,8 @@ pub(super) struct Callee<'tcx> {
     sysroot: Option<SysrootCrate>,
     /// The function is a foreign item (`extern "C"`).
     pub(super) is_foreign: bool,
-    /// The function of a C library that the foreign item links to ([`c_library_function`]).
+    /// The function of a C library that the foreign item links to
+    /// ([`ModelIndex::c_library_function`](crate::models::ModelIndex::c_library_function)).
     c_function: Option<&'static CFunction>,
     /// The auxiliary effects of the call itself: atomics, locks, blocking, panics, I/O, FFI, the
     /// allocations of a foreign allocator
@@ -116,7 +117,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
         let mut c_function = None;
         if is_foreign {
             extended |= ExtendedEffects::FFI;
-            c_function = c_library_function(self.tcx, def_id);
+            c_function = self.models.c_library_function(def_id);
             if c_function.is_some_and(|f| matches!(f.effect, CEffect::ForeignAllocator(_))) {
                 extended |= ExtendedEffects::FOREIGN_ALLOC;
             }
