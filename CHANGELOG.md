@@ -74,6 +74,14 @@ Changes:
   `drop(T)`. Their models ran no drop, so `Vec<Noisy>::clear` was allocation-free although
   `<Noisy as Drop>::drop` allocates. `Vec<u8>::clear` and `String::clear` stay allocation-free
   (#96).
+- `Vec::extend`, `Iterator::collect` and `FromIterator::from_iter` drop the iterator that they
+  consume, with the items that it did not yield, and `collect` into a `String` drops each item
+  after it appends its bytes: `v.extend(w.into_iter().take(1))` on a `Vec<Noisy>` allocates through
+  `<Noisy as Drop>::drop` and was allocation-free. In a generic function these drops are the
+  conditions `drop(I)`, `drop(<I as IntoIterator>::IntoIter)` and
+  `drop(<I as Iterator>::Item)`, and the step of the iterator of an `I: IntoIterator` that
+  `extend` and `from_iter` take is the condition
+  `<<I as IntoIterator>::IntoIter as Iterator>::next`, which was missing (#97).
 
 ## 0.2.1 (2026-12-19)
 

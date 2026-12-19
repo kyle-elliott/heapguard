@@ -1,0 +1,153 @@
+warning: Transitive allocation · 2 call edges
+  --> $DIR/consumed_iterator_drops.rs:12:30
+   |
+LL |         std::hint::black_box(vec![1u8; 8]);
+   |                              ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <Noisy as std::ops::Drop>::drop()
+             └─ std::vec::from_elem_global::<u8>()
+                  └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                       └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/consumed_iterator_drops.rs:18:5
+   |
+LL |     v.extend(w.into_iter().take(1));
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           extend_take()
+             └─ <Noisy as std::ops::Drop>::drop()
+                  └─ std::vec::from_elem_global::<u8>()
+                       └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                            └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                 └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/consumed_iterator_drops.rs:23:5
+   |
+LL |     w.into_iter().take(1).collect()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           collect_take()
+             └─ <Noisy as std::ops::Drop>::drop()
+                  └─ std::vec::from_elem_global::<u8>()
+                       └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                            └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                 └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Transitive allocation · 3 call edges
+  --> $DIR/consumed_iterator_drops.rs:28:5
+   |
+LL |     Vec::from_iter(w.into_iter().take(1))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           from_iter_take()
+             └─ <Noisy as std::ops::Drop>::drop()
+                  └─ std::vec::from_elem_global::<u8>()
+                       └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                            └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                 └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Potential allocation · iterator-dependent
+  --> $DIR/consumed_iterator_drops.rs:34:5
+   |
+LL |     i.collect()
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           collect_generic::<I>()
+             └─ <I as std::iter::Iterator>::collect::<std::vec::Vec<u8>>()
+                  └─ FromIterator::from_iter()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: iterator-dependent
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/consumed_iterator_drops.rs:40:5
+   |
+LL |     v.extend(i);
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           extend_generic::<I>()
+             └─ <std::vec::Vec<u8> as std::iter::Extend<u8>>::extend::<I>()
+                  └─ RawVec::reserve()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 1 byte
+
+warning: Potential allocation · iterator-dependent
+  --> $DIR/consumed_iterator_drops.rs:49:5
+   |
+LL |     i.collect()
+   |     ^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           concat_generic::<I>()
+             └─ <I as std::iter::Iterator>::collect::<std::string::String>()
+                  └─ FromIterator::from_iter()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: iterator-dependent
+
+error: Allocation-free violation in `collect_generic::<I>` · Potential allocation · iterator-dependent
+  --> $DIR/consumed_iterator_drops.rs:33:1
+   |
+LL | pub fn collect_generic<I: Iterator<Item = u8>>(i: I) -> Vec<u8> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           collect_generic::<I>()
+             └─ <I as std::iter::Iterator>::collect::<std::vec::Vec<u8>>()
+                  └─ FromIterator::from_iter()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: iterator-dependent
+   = note: conditions of `collect_generic::<I>`: `<I as std::iter::Iterator>::next` and `drop(I)`
+   = note: `#[deny(heap_alloc_free_violation)]` on by default
+
+error: Allocation-free violation in `concat_generic::<I>` · Potential allocation · iterator-dependent
+  --> $DIR/consumed_iterator_drops.rs:45:1
+   |
+LL | / pub fn concat_generic<I: Iterator>(i: I) -> String
+LL | | where
+LL | |     String: FromIterator<I::Item>,
+   | |__________________________________^
+   |
+   = note: allocation witness:
+           concat_generic::<I>()
+             └─ <I as std::iter::Iterator>::collect::<std::string::String>()
+                  └─ FromIterator::from_iter()
+                       └─ RawVec::grow_one()
+                            └─ allocator::allocate()
+   = note: condition: iterator-dependent
+   = note: conditions of `concat_generic::<I>`: `<I as std::iter::Iterator>::next`, `drop(<I as std::iter::Iterator>::Item)` and `drop(I)`
+
+error: Allocation-free violation in `extend_generic::<I>` · Conditional allocation · capacity exhausted
+  --> $DIR/consumed_iterator_drops.rs:39:1
+   |
+LL | pub fn extend_generic<I: IntoIterator<Item = u8>>(v: &mut Vec<u8>, i: I) {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           extend_generic::<I>()
+             └─ <std::vec::Vec<u8> as std::iter::Extend<u8>>::extend::<I>()
+                  └─ RawVec::reserve()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 1 byte
+   = note: conditions of `extend_generic::<I>`: `<<I as std::iter::IntoIterator>::IntoIter as std::iter::Iterator>::next`, `<I as std::iter::IntoIterator>::into_iter` and `drop(<I as std::iter::IntoIterator>::IntoIter)`
+
+error: aborting due to 3 previous errors; 7 warnings emitted
+

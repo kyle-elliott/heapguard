@@ -245,18 +245,31 @@ fn rehash_grow(companion: CompanionKind) -> SemanticModelSummary {
     .with_companion(companion)
 }
 
-/// A `collect` or `from_iter` with `companion`, into a `Vec` when `into_vec`.
+/// A `collect` or `from_iter` with `companion`, the steps of its iterator, into a `Vec` when
+/// `into_vec`, otherwise into a `String` or a `HashMap`. It drops the iterator, its argument 0,
+/// after the last step. A `Vec` keeps the items; a `String` keeps their bytes and drops them, a
+/// `HashMap` drops the key and the old value of a key that it has.
 fn collect(call: &Call<'_>, into_vec: bool, companion: CompanionKind) -> SemanticModelSummary {
+    collect_buffer(call, into_vec)
+        .with_companion(companion)
+        .with_companion(CompanionKind::IterDrop {
+            arg_idx: 0,
+            items: !into_vec,
+        })
+}
+
+/// The buffer of a `collect` or `from_iter` into a `Vec` when `into_vec`, otherwise into a
+/// `String` or a `HashMap`.
+fn collect_buffer(call: &Call<'_>, into_vec: bool) -> SemanticModelSummary {
     if call.zst && into_vec {
-        return SemanticModelSummary::free(CollectionOp::IterCollect).with_companion(companion);
+        return SemanticModelSummary::free(CollectionOp::IterCollect);
     }
     if let Some(in_place) = &call.ctx.in_place_collect {
         // The reuse of the source buffer is an optimization of the current standard library,
         // which it does not promise.
         match in_place.reuse() {
             Some(BufferReuse::Whole) => {
-                return SemanticModelSummary::free(CollectionOp::IterCollect)
-                    .with_companion(companion);
+                return SemanticModelSummary::free(CollectionOp::IterCollect);
             }
             // A destination item that merges several source items can leave no whole element
             // in the buffer: the shrink to zero bytes frees it.
@@ -276,8 +289,7 @@ fn collect(call: &Call<'_>, into_vec: bool, companion: CompanionKind) -> Semanti
                     "from_iter_in_place",
                     "Global::shrink",
                     "allocator::reallocate",
-                ])
-                .with_companion(companion);
+                ]);
             }
             None => {}
         }
@@ -293,5 +305,4 @@ fn collect(call: &Call<'_>, into_vec: bool, companion: CompanionKind) -> Semanti
         "RawVec::grow_one",
         "allocator::allocate",
     ])
-    .with_companion(companion)
 }

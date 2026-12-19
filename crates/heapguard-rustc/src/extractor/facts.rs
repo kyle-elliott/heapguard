@@ -5,7 +5,7 @@ use super::resolve::CompanionJoin;
 use crate::models::is_pure_core_type;
 use crate::rustc_util::{
     assoc_named, instantiated_fn_sig, is_alloc_or_std_crate, is_concrete_monomorphic,
-    normalize_projection,
+    normalize_projection_of_params,
 };
 use heapguard_models::{CompanionKind, ElemCloneSource};
 use rustc_hir::def_id::DefId;
@@ -152,11 +152,17 @@ pub(super) fn modeled_companion_callees<'tcx>(
                         None,
                     ));
                 }
+                // The iterator of a type parameter is a condition (`<<I as IntoIterator>::IntoIter
+                // as Iterator>::next`).
                 if let Some(into_iter_assoc) = assoc_named(tcx, into_iter_trait, "IntoIter")
                     && let Some(iter_trait) = tcx.get_diagnostic_item(sym::Iterator)
                     && let Some(next_fn) = assoc_named(tcx, iter_trait, "next")
-                    && let Some(iter_ty) =
-                        normalize_projection(tcx, typing_env, into_iter_assoc, into_iter_ty)
+                    && let Some(iter_ty) = normalize_projection_of_params(
+                        tcx,
+                        typing_env,
+                        into_iter_assoc,
+                        into_iter_ty,
+                    )
                     && !is_pure_core_type(tcx, iter_ty, 0)
                 {
                     out.push(CompanionCall::item(
@@ -269,16 +275,48 @@ pub(super) fn modeled_companion_callees<'tcx>(
         // A type without drop glue (`u8`, a `T: Copy`) adds nothing: `Vec<u8>::clear` stays free.
         CompanionKind::ElemDrop { type_args } => {
             for elem_ty in instance.args.types().take(type_args) {
-                if elem_ty.needs_drop(tcx, typing_env) {
-                    out.push(CompanionCall {
-                        callee: CompanionCallee::Drop(elem_ty),
-                        receiver_arg: None,
-                        unwind_only: false,
-                        join: CompanionJoin::Full,
-                    });
+                push_drop(tcx, typing_env, elem_ty, out);
+            }
+        }
+        // `<I as IntoIterator>::IntoIter`, and with `items` `<I as IntoIterator>::Item`: of an
+        // `I: Iterator` (`self` of `collect`), `I` and its `Item`.
+        CompanionKind::IterDrop { arg_idx, items } => {
+            let sig = instantiated_fn_sig(tcx, instance);
+            if let Some(&into_iter_ty) = sig.inputs().get(arg_idx)
+                && let Some(into_iter_trait) = tcx.get_diagnostic_item(sym::IntoIterator)
+            {
+                let assocs: &[&str] = if items {
+                    &["IntoIter", "Item"]
+                } else {
+                    &["IntoIter"]
+                };
+                for &name in assocs {
+                    if let Some(assoc) = assoc_named(tcx, into_iter_trait, name)
+                        && let Some(dropped) =
+                            normalize_projection_of_params(tcx, typing_env, assoc, into_iter_ty)
+                    {
+                        push_drop(tcx, typing_env, dropped, out);
+                    }
                 }
             }
         }
+    }
+}
+
+/// Pushes onto `out` the drop of a value of `ty` when `ty` needs one.
+fn push_drop<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+    out: &mut Vec<CompanionCall<'tcx>>,
+) {
+    if ty.needs_drop(tcx, typing_env) {
+        out.push(CompanionCall {
+            callee: CompanionCallee::Drop(ty),
+            receiver_arg: None,
+            unwind_only: false,
+            join: CompanionJoin::Full,
+        });
     }
 }
 

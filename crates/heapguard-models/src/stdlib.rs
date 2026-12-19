@@ -377,8 +377,8 @@ pub enum CompanionTiming {
     IfProvenFree,
     /// Always: the allocation of the model cannot stand for the companion's. The companion runs
     /// where the model allocates (`Arc::make_mut` clones the shared payload into the block that
-    /// it allocates), or where the model does not (`Vec::resize` drops the elements that it
-    /// removes when it shrinks).
+    /// it allocates), where the model does not (`Vec::resize` drops the elements that it removes
+    /// when it shrinks), or on every call (`collect` drops the iterator that it consumes).
     Always,
 }
 
@@ -450,6 +450,18 @@ pub enum CompanionKind {
         /// of.
         type_args: usize,
     },
+    /// Drops the iterator `<I as IntoIterator>::IntoIter` of the `IntoIterator` input that the
+    /// operation consumes, after its last step, with the items that it did not yield
+    /// (`Vec::extend`, `Iterator::collect`, `FromIterator::from_iter`); with `items`, also each
+    /// item that it yields (a `String` that `collect` builds from `String`s keeps their bytes, not
+    /// them; a `HashMap` drops the key and the old value of a key that it has). The walk adds
+    /// these drops as [`CompanionKind::ElemDrop`] does.
+    IterDrop {
+        /// Signature parameter index of the `IntoIterator` input (`self` of `collect`).
+        arg_idx: usize,
+        /// The operation drops the items that it takes from the iterator.
+        items: bool,
+    },
 }
 
 impl CompanionKind {
@@ -459,8 +471,10 @@ impl CompanionKind {
         match self {
             Self::FnMutArg { timing, .. } | Self::ElemClone { timing, .. } => timing,
             // The hasher runs where the rehash allocates the new table; the drops run where the
-            // model does not allocate.
-            Self::HashTableRehash { .. } | Self::ElemDrop { .. } => CompanionTiming::Always,
+            // model does not allocate, or after its allocation.
+            Self::HashTableRehash { .. } | Self::ElemDrop { .. } | Self::IterDrop { .. } => {
+                CompanionTiming::Always
+            }
             Self::None
             | Self::IteratorNext
             | Self::IntoIterNext { .. }
