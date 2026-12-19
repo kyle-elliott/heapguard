@@ -229,13 +229,19 @@ Keys, witnesses and diagnostics name functions and types by their canonical path
 - generic arguments without trailing default arguments (`Vec<u8>`, not
   `Vec<u8, std::alloc::Global>`), and no lifetimes: not in generic arguments, references, bounds,
   nor in the parameter of an `impl Trait` argument (`count::<impl IntoIterator<Item = &u8>>`);
+- a constant argument or array length by its value (`<Uint<2> as Encode>::first`,
+  `<[u8; 32] as State>::serialize`), never by the expression that the source or a macro writes
+  (`{ nlimbs($bits) }`, `[u8; sizes::$n::USIZE]`); one that depends on a generic parameter by its
+  expression as macros expand it (`<Pair<N, { N * 2 }> as Len>::len`);
 - a `dyn` type never in parentheses (`Box<dyn std::any::Any + Send>`), one of `Fn`, `FnMut`,
   `FnOnce` or their async forms with its arguments in parentheses as the source writes them
   (`Box<dyn std::ops::FnMut(u8)>`, `&dyn std::ops::Fn(&u8) -> bool`, no `-> ()`);
 - items of one name in one scope by their place (`_::helper`, `_#1::helper` for the functions of
   two `const _` blocks); in a test target, the items that the test harness adds end in `#test`
-  (`main#test`), so the tests keep their names; the methods of two impls of one trait for one type
-  under specialization end in `#1`, `#2` after that of the most general impl.
+  (`main#test`), so the tests keep their names; the methods of impls of one trait whose headers
+  print alike end in `#1`, `#2` after those of the first: under specialization the most general
+  impl comes first, otherwise the impl defined first (`<fn(&u8) as Name>::name` and
+  `<fn(&u8) as Name>::name#1` for the impls for `fn(&u8)` and `for<'a> fn(&'a u8)`).
 
 A rule (`--assume-alloc-free`, `--custom-allocator`, `--open-trait`) names an item of the analyzed
 crate with or without the name of the crate in front (`decode::table` or

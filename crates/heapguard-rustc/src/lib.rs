@@ -18,6 +18,7 @@ extern crate rustc_attr_ir;
 extern crate rustc_data_structures;
 extern crate rustc_hashes;
 extern crate rustc_hir;
+extern crate rustc_hir_pretty;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
