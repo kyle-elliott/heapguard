@@ -34,7 +34,7 @@ pub use report::{
     FunctionMatch, FunctionReportEntry, MAX_WORKSPACE_CHA_TARGETS, ReportKeys, ReportNodes,
     RuleFlag, RuleMatches, TraitImplSummary, UnknownWitness, UnresolvedTraitMethod,
     WorkspaceChaIndex, WorkspaceReport, checks_through_instances, holds_through_instances,
-    normalize_path_text, open_trait_matches,
+    normalize_path_text, open_trait_matches, spell_type_text,
 };
 #[doc(inline)]
 pub use sarif::to_sarif;

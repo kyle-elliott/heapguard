@@ -602,6 +602,15 @@ pub fn normalize_path_text(text: &str) -> String {
     crate::key_syntax::spell(text, crate::key_syntax::KeyForm::Query)
 }
 
+/// `text`, a type that rustc names by the source of its bounds (the parameter of an `impl Trait`
+/// argument, `impl IntoIterator<Item = &'a u8> + 'static`), as the keys print types: without
+/// lifetimes, the default allocator argument and parentheses around `dyn` types, with the paths of
+/// `core` and `alloc` in `std` (`impl IntoIterator<Item = &u8>`).
+#[must_use]
+pub fn spell_type_text(text: &str) -> String {
+    crate::key_syntax::spell(text, crate::key_syntax::KeyForm::Type)
+}
+
 /// `text` without whitespace; borrowed when it has none.
 fn without_whitespace(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains(char::is_whitespace) {

@@ -1,5 +1,6 @@
 //! A small parser of the paths that keys and the rules of the user spell, and the forms in which
 //! [`spell`] writes them: a path that the user writes as the keys spell it ([`KeyForm::Query`]),
+//! a type that rustc names by the source of its bounds as the keys print it ([`KeyForm::Type`]),
 //! and the keys of two reports as `diff` pairs them across versions of HeapGuard
 //! ([`KeyForm::Pairing`], [`KeyForm::LoosePairing`]).
 //!
@@ -21,6 +22,9 @@ pub(crate) enum KeyForm {
     /// (`&(dyn Any + Send)` as `&dyn Any + Send`), with each path that starts with `core::` or
     /// `alloc::` starting with `std::`.
     Query,
+    /// A type that rustc names by the source of its bounds (the parameter of an `impl Trait`
+    /// argument) as the keys print types: as [`Self::Query`], with whitespace.
+    Type,
     /// A key as `diff` pairs it with a key of another version of HeapGuard: as [`Self::Query`],
     /// with whitespace, and also without what keys of schema 1 and of schema 2 spell otherwise:
     /// - the hash that schema 1 ends a crate name with (`foo#0123456789abcdef`) and the
@@ -41,7 +45,7 @@ pub(crate) enum KeyForm {
 
 /// `text` in the form `form`.
 pub(crate) fn spell(text: &str, form: KeyForm) -> String {
-    let pairing = form != KeyForm::Query;
+    let pairing = matches!(form, KeyForm::Pairing | KeyForm::LoosePairing);
     let nodes = normalize(parse(text, pairing), form, false);
     let mut out = String::with_capacity(text.len());
     write(&nodes, form, 0, &mut out);
@@ -223,7 +227,7 @@ fn is_ident_char(c: char) -> bool {
 /// `nodes`, the nodes of one level of brackets (`in_angle` inside `<` .. `>`), in the form `form`
 /// but for the last segments of [`KeyForm::LoosePairing`], which [`write`] leaves out.
 fn normalize(nodes: Vec<Node<'_>>, form: KeyForm, in_angle: bool) -> Vec<Node<'_>> {
-    let pairing = form != KeyForm::Query;
+    let pairing = matches!(form, KeyForm::Pairing | KeyForm::LoosePairing);
     let mut out: Vec<Node<'_>> = Vec::with_capacity(nodes.len());
     let mut nodes = nodes.into_iter().peekable();
     while let Some(node) = nodes.next() {
@@ -613,6 +617,31 @@ mod tests {
                 let (old, new) = (spell(old, form), spell(new, form));
                 assert_eq!(old == new, alike, "{case}, {form:?}: {old} vs {new}");
             }
+        }
+    }
+
+    #[test]
+    fn types_named_by_their_bounds_read_as_the_keys_print_types() {
+        // (case, name of an `impl Trait` parameter, as a type of a key)
+        let rows = [
+            (
+                "lifetime of a reference in an associated type",
+                "impl IntoIterator<Item = &'e CoreEdge>",
+                "impl IntoIterator<Item = &CoreEdge>",
+            ),
+            (
+                "bound and the lifetimes of a closure signature",
+                "impl Fn(&'a u8) -> &'s LoopScev + 'static",
+                "impl Fn(&u8) -> &LoopScev",
+            ),
+            (
+                "dyn in parentheses",
+                "impl Fn(&(dyn core::any::Any + Send))",
+                "impl Fn(&dyn std::any::Any + Send)",
+            ),
+        ];
+        for (case, text, spelled) in rows {
+            assert_eq!(spell(text, KeyForm::Type), spelled, "{case}");
         }
     }
 
