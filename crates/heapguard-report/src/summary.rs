@@ -1,6 +1,7 @@
 //! The terminal tables of a workspace report: the summary, the hotspots and the effect card, and
-//! the counts and crate names that they and the diff share.
+//! the counts that they and the diff share.
 
+use crate::crate_id::{CrateId, TargetKind};
 use crate::diagnostic::{COLD_PATH_NOTE, CategoryBucket, LintCategory, write_witness_tree_lines};
 use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
 use heapguard_models::ExtendedEffects;
@@ -90,16 +91,6 @@ impl AddAssign for CrateCounts {
         self.funcs += other.funcs;
         self.free += other.free;
         self.diagnostics += other.diagnostics;
-    }
-}
-
-/// The name of a crate in the tables: `name (bin)` for a binary crate when `has_library` says
-/// that the report also holds a library crate of the same name, else `name`.
-pub(crate) fn crate_label(name: &str, is_bin: bool, has_library: impl FnOnce() -> bool) -> String {
-    if is_bin && has_library() {
-        format!("{name} (bin)")
-    } else {
-        name.to_owned()
     }
 }
 
@@ -289,6 +280,10 @@ pub fn render_workspace_summary(report: &WorkspaceReport, ignore_cold: bool) -> 
 pub struct Hotspot<'a> {
     /// The name of the crate whose report holds the function.
     pub crate_name: &'a str,
+    /// The package of the crate.
+    pub package: &'a str,
+    /// The kind of the target of the crate.
+    pub target_kind: TargetKind,
     /// The crate is a binary crate.
     pub is_bin: bool,
     /// The function, as the diagnostics name it.
@@ -309,15 +304,14 @@ pub struct Hotspot<'a> {
 /// to the one with more allocations in itself (`direct + cond`), then by crate and function name.
 #[must_use]
 pub fn hotspots(report: &WorkspaceReport, top_n: usize) -> Vec<Hotspot<'_>> {
-    let mut by_function: FxHashMap<(&str, bool, &str), (DiagnosticCounts, usize)> =
-        FxHashMap::default();
-    for c in &report.crates {
+    // By the index of the crate in the report, whose identity is unique.
+    let mut by_function: FxHashMap<(usize, &str), (DiagnosticCounts, usize)> = FxHashMap::default();
+    for (index, c) in report.crates.iter().enumerate() {
         for d in &c.diagnostics {
             let diagnostic = &d.diagnostic;
             if diagnostic.category.is_allocation() {
-                let (counts, max_call_edges) = by_function
-                    .entry((c.crate_name.as_str(), c.is_bin, d.function.as_str()))
-                    .or_default();
+                let (counts, max_call_edges) =
+                    by_function.entry((index, d.function.as_str())).or_default();
                 counts.add(diagnostic.category);
                 *max_call_edges = (*max_call_edges).max(diagnostic.call_edges);
             }
@@ -326,30 +320,42 @@ pub fn hotspots(report: &WorkspaceReport, top_n: usize) -> Vec<Hotspot<'_>> {
 
     let mut ranked: Vec<_> = by_function
         .into_iter()
-        .map(
-            |((crate_name, is_bin, function), (counts, max_call_edges))| Hotspot {
-                crate_name,
-                is_bin,
+        .map(|((index, function), (counts, max_call_edges))| {
+            let krate = &report.crates[index];
+            Hotspot {
+                crate_name: &krate.crate_name,
+                package: &krate.package,
+                target_kind: krate.target_kind,
+                is_bin: krate.is_bin,
                 function,
                 sites: counts.allocations(),
                 direct: counts.direct,
                 cond: counts.cond,
                 trans: counts.trans,
                 max_call_edges,
-            },
-        )
+            }
+        })
         .collect();
     // The key of a function is unique, so the order is total.
     ranked.sort_unstable_by(|a, b| {
         b.sites
             .cmp(&a.sites)
             .then_with(|| (b.direct + b.cond).cmp(&(a.direct + a.cond)))
-            .then_with(|| {
-                (a.crate_name, a.is_bin, a.function).cmp(&(b.crate_name, b.is_bin, b.function))
-            })
+            .then_with(|| (a.crate_id(), a.function).cmp(&(b.crate_id(), b.function)))
     });
     ranked.truncate(top_n);
     ranked
+}
+
+impl Hotspot<'_> {
+    /// The crate of the function.
+    fn crate_id(&self) -> CrateId<'_> {
+        CrateId {
+            crate_name: self.crate_name,
+            package: self.package,
+            target_kind: self.target_kind,
+        }
+    }
 }
 
 /// Render the top allocating functions across a workspace ranked by allocation site count
@@ -372,7 +378,7 @@ pub fn render_hotspots(report: &WorkspaceReport, top_n: usize) -> String {
         "--------------------------------------------------------------------------------"
     );
     for h in hotspots(report, top_n) {
-        let label = report.crate_name_label(h.crate_name, h.is_bin);
+        let label = report.label_of(h.crate_id());
         let _ = writeln!(
             out,
             "{:>5}  {:>6}  {:>6}  {:>6}  {:>5}  {label}::{}",

@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
   "crate_name": "codec",
+  "package": "codec",
+  "target_kind": "lib",
   "is_bin": false,
   "functions": [
     {

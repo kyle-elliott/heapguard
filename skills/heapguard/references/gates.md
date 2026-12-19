@@ -18,7 +18,8 @@ only when the user asks.
 
 - The whole path as `display_name` shows it, without the crate name: `ring::Ring::push`,
   `<dataflow::worklist::Worklist as dataflow::worklist::Queue>::push`.
-- A crate name in front limits it to that crate: `x86_decoder::<...>::flow`.
+- A crate name in front limits it to the crates of that name: `x86_decoder::<...>::flow`. Two
+  workspace members with one `[lib] name` are both checked.
 - Generic arguments are optional: `Disassembler::decode_at` names
   `Disassembler::<A, D>::decode_at::<S>`.
 - Names match whole paths, not substrings: `Instruction::operand` does not name

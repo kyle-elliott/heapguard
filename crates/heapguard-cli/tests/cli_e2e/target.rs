@@ -90,7 +90,7 @@ pub fn same(input: TokenStream) -> TokenStream {
         fs::write(path, content).unwrap();
     }
 
-    let host_report = root.join("target/heapguard/reports/app.report.json");
+    let host_report = root.join("target/heapguard/reports/app.app.lib.report.json");
     // The first run prints the diagnostics, those of `pm` included; the others are quiet.
     for (name, target, format, analyzed, absent) in [
         (

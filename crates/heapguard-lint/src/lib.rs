@@ -16,9 +16,12 @@ extern crate rustc_lint;
 extern crate rustc_session;
 extern crate rustc_span;
 
+mod crate_id;
+
+use crate_id::{local_package, local_target_kind};
 use heapguard_analysis::{IncompleteReason, NodeId};
 use heapguard_report::{
-    CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
+    CrateId, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
     ProjectedDiagnostic, ReportNodes, WorkspaceChaIndex, checks_through_instances,
     holds_through_instances, project_site, select_diagnostic_sites,
 };
@@ -218,8 +221,15 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
 
         let filter = self.config.filter();
         let is_bin = tcx.entry_fn(()).is_some();
-        let report_path = self.config.report_destination(crate_name, is_bin);
-        let cache_path = self.config.cache_destination(crate_name, is_bin);
+        let package = local_package(crate_name);
+        let crate_id = CrateId {
+            crate_name,
+            package: &package,
+            target_kind: local_target_kind(tcx.sess, is_bin, &self.config.target_kinds),
+        };
+        let stable_crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
+        let report_path = self.config.report_destination(crate_id);
+        let cache_path = self.config.cache_destination(crate_id, stable_crate_id);
         let report_wanted = report_path.is_some();
 
         let skip_nodes: FxHashSet<NodeId> = if self.config.skip_derive_macros {
@@ -315,7 +325,7 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
 
         if let Some(path) = report_path {
             let report = CrateReport::build(
-                crate_name,
+                crate_id,
                 is_bin,
                 &analysis.graph,
                 &analysis.result,
@@ -331,8 +341,8 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
         }
         if let Some(path) = cache_path {
             let mut cache = CrateSummaryCache::from_analysis(
-                crate_name,
-                tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64(),
+                crate_id,
+                stable_crate_id,
                 &analysis.graph,
                 &analysis.result,
             );
@@ -393,8 +403,8 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 error_chain(&err)
             ));
         }
-        // A binary crate writes its own cache file, so it exports its trait impls for
-        // `--closed-world` without overwriting the cache of a library of the same name.
+        // Each compilation of a crate writes a cache file of its own, so it exports its trait impls
+        // for `--closed-world` without overwriting the cache of another crate of its name.
         if let Some((path, cache)) = &self.summary_cache
             && let Err(err) = cache.save_json(path)
         {

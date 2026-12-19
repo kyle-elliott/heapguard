@@ -141,9 +141,12 @@ fn cli_end_to_end_cached_must_may_sarif_assertions_and_custom_allocator() {
         serde_json::from_str(&fs::read_to_string(&hotspots_path).expect("read hotspots"))
             .expect("parse hotspots");
     let row = |crate_name: &str, function: &str, direct: u64, trans: u64, max_call_edges: u64| {
+        let is_bin = crate_name == "app_bin";
         serde_json::json!({
             "crate_name": crate_name,
-            "is_bin": crate_name == "app_bin",
+            "package": crate_name,
+            "target_kind": if is_bin { "bin" } else { "lib" },
+            "is_bin": is_bin,
             "function": function,
             "sites": direct + trans,
             "direct": direct,

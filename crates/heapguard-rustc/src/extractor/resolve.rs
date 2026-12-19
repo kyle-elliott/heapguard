@@ -29,6 +29,7 @@ use rustc_middle::ty::{
     self, GenericArgs, Instance, InstanceKind, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
 };
 use rustc_span::{Span, Spanned, sym};
+use std::fmt::Write;
 
 /// One call terminator of a body that the walk resolves.
 pub(super) struct CallSite<'a, 'tcx> {
@@ -553,14 +554,16 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             Ok(resolved) => resolved,
             Err(unknown) => return Some(unknown),
         };
+        // The node of an impl names its crate: two crates of one name (two workspace members with
+        // one `[lib] name`) give their impls the same cache key.
         let mut cha_key = String::new();
-        for entry in cha_entries
-            .iter()
-            .filter(|entry| !visible_crates.contains(&entry.impl_crate))
-        {
+        for entry in cha_entries.filter(|entry| !visible_crates.contains(&entry.impl_crate)) {
             cha_key.clear();
-            cha_key.push_str("cha::");
-            cha_key.push_str(&entry.impl_cache_key);
+            let _ = write!(
+                cha_key,
+                "cha::{:x}::{}",
+                entry.impl_crate, entry.impl_cache_key
+            );
             extended |= entry.summary.extended_effects;
             let nid = if let Some(existing) = self.graph.get_node_by_key(&cha_key) {
                 existing

@@ -1,7 +1,8 @@
 //! The comparison of two workspace reports: regressions and improvements by function.
 
+use crate::crate_id::{CrateId, TargetKind};
 use crate::report::{CrateReport, FunctionReportEntry, WorkspaceReport};
-use crate::summary::{CrateCounts, crate_label};
+use crate::summary::CrateCounts;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -166,13 +167,19 @@ impl ReportDiff {
     }
 }
 
-fn crate_counts(cr: Option<&CrateReport>) -> CrateCounts {
-    cr.map_or_else(CrateCounts::default, |c| CrateCounts::of(c, false))
+/// The counts of the crates that pair under one identity.
+fn crate_counts(crates: &[&CrateReport]) -> CrateCounts {
+    let mut counts = CrateCounts::default();
+    for c in crates {
+        counts += CrateCounts::of(c, false);
+    }
+    counts
 }
 
-fn diag_counts_by_fn<'a>(cr: &'a CrateReport) -> FxHashMap<&'a str, usize> {
+/// The allocation diagnostics of each function of `crates`, by its name.
+fn diag_counts_by_fn<'a>(crates: &[&'a CrateReport]) -> FxHashMap<&'a str, usize> {
     let mut map: FxHashMap<&'a str, usize> = FxHashMap::default();
-    for d in &cr.diagnostics {
+    for d in crates.iter().flat_map(|c| &c.diagnostics) {
         if d.diagnostic.category.is_allocation() {
             *map.entry(d.function.as_str()).or_insert(0) += 1;
         }
@@ -188,21 +195,53 @@ fn fn_lookup_key(f: &FunctionReportEntry) -> &str {
     }
 }
 
-/// Compare two `WorkspaceReport`s (`before` baseline vs. `after` candidate).
+/// The identity under which [`diff_reports`] pairs the crate `c` with its counterpart: its own,
+/// or, when one of the two reports comes from HeapGuard 0.1.3 or earlier (`legacy`), its crate
+/// name and whether it is a binary, which is all that such a report holds.
+fn diff_id(c: &CrateReport, legacy: bool) -> CrateId<'_> {
+    if legacy {
+        CrateId {
+            crate_name: &c.crate_name,
+            package: "",
+            target_kind: if c.is_bin {
+                TargetKind::Bin
+            } else {
+                TargetKind::Lib
+            },
+        }
+    } else {
+        c.id()
+    }
+}
+
+/// The crates of `report` by the identity under which [`diff_reports`] pairs them ([`diff_id`]):
+/// one each, except that against a report of 0.1.3 or earlier the crates of one name in several
+/// packages (two members with one `[lib] name`) pair together.
+fn crates_by_id(
+    report: &WorkspaceReport,
+    legacy: bool,
+) -> FxHashMap<CrateId<'_>, Vec<&CrateReport>> {
+    let mut map: FxHashMap<CrateId<'_>, Vec<&CrateReport>> = FxHashMap::default();
+    for c in &report.crates {
+        map.entry(diff_id(c, legacy)).or_default().push(c);
+    }
+    map
+}
+
+/// Compare two `WorkspaceReport`s (`before` baseline vs. `after` candidate), crate by crate. When
+/// one of them comes from HeapGuard 0.1.3 or earlier, whose reports name no package, the crates
+/// pair by crate name and whether they are binaries.
 #[must_use]
 pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> ReportDiff {
-    let before_map: FxHashMap<(&str, bool), &CrateReport> = before
+    let legacy = before
         .crates
         .iter()
-        .map(|c| ((c.crate_name.as_str(), c.is_bin), c))
-        .collect();
-    let after_map: FxHashMap<(&str, bool), &CrateReport> = after
-        .crates
-        .iter()
-        .map(|c| ((c.crate_name.as_str(), c.is_bin), c))
-        .collect();
+        .chain(&after.crates)
+        .any(|c| c.package.is_empty());
+    let before_map = crates_by_id(before, legacy);
+    let after_map = crates_by_id(after, legacy);
 
-    let mut all_keys: BTreeSet<(&str, bool)> = BTreeSet::new();
+    let mut all_keys: BTreeSet<CrateId<'_>> = BTreeSet::new();
     all_keys.extend(before_map.keys().copied());
     all_keys.extend(after_map.keys().copied());
 
@@ -212,23 +251,26 @@ pub fn diff_reports(before: &WorkspaceReport, after: &WorkspaceReport) -> Report
     let mut regressions = Vec::new();
     let mut improvements = Vec::new();
 
-    for &key @ (name, is_bin) in &all_keys {
-        let b_cr = before_map.get(&key).copied();
-        let a_cr = after_map.get(&key).copied();
-        let cb = crate_counts(b_cr);
-        let ca = crate_counts(a_cr);
+    for &key in &all_keys {
+        let b_crs = before_map.get(&key).map_or(&[][..], Vec::as_slice);
+        let a_crs = after_map.get(&key).map_or(&[][..], Vec::as_slice);
+        let cb = crate_counts(b_crs);
+        let ca = crate_counts(a_crs);
         total_before += cb;
         total_after += ca;
-        let label = crate_label(name, is_bin, || all_keys.contains(&(name, false)));
+        let label = key.label(all_keys.iter().copied());
         crates.push(CrateDiff::new(label.clone(), cb, ca));
 
-        if let (Some(bc), Some(ac)) = (b_cr, a_cr) {
-            let b_fns: FxHashMap<&str, &FunctionReportEntry> =
-                bc.functions.iter().map(|f| (fn_lookup_key(f), f)).collect();
-            let b_sites = diag_counts_by_fn(bc);
-            let a_sites = diag_counts_by_fn(ac);
+        if !b_crs.is_empty() && !a_crs.is_empty() {
+            let b_fns: FxHashMap<&str, &FunctionReportEntry> = b_crs
+                .iter()
+                .flat_map(|c| &c.functions)
+                .map(|f| (fn_lookup_key(f), f))
+                .collect();
+            let b_sites = diag_counts_by_fn(b_crs);
+            let a_sites = diag_counts_by_fn(a_crs);
 
-            for af in &ac.functions {
+            for af in a_crs.iter().flat_map(|c| &c.functions) {
                 let Some(bf) = b_fns.get(fn_lookup_key(af)).copied() else {
                     continue;
                 };

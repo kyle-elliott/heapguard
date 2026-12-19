@@ -2,6 +2,7 @@
 //! reporting, terminal summary tables, and cross-crate summary caching for HeapGuard.
 
 mod config;
+mod crate_id;
 mod diagnostic;
 mod diff;
 mod json;
@@ -14,6 +15,8 @@ pub use config::{
     CONFIG_PATH_ENV, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_FN_TARGETS, DiagnosticFilter,
     LEGACY_ENV_VARS, LintRunConfig, SCHEMA_VERSION,
 };
+#[doc(inline)]
+pub use crate_id::{CrateId, TargetKind};
 #[doc(inline)]
 pub use diagnostic::{
     COLD_PATH_NOTE, LintCategory, ProjectedDiagnostic, project_site, render_witness_tree,
@@ -155,6 +158,8 @@ decode_instruction()
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
             schema_version: SCHEMA_VERSION,
             crate_name: "decoder".into(),
+            package: "decoder".into(),
+            target_kind: TargetKind::Lib,
             is_bin: false,
             functions: vec![func],
             instances: Vec::new(),
@@ -209,6 +214,8 @@ decode_instruction()
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
             schema_version: SCHEMA_VERSION,
             crate_name: "decoder".into(),
+            package: "decoder".into(),
+            target_kind: TargetKind::Lib,
             is_bin: false,
             functions: Vec::new(),
             instances: Vec::new(),
@@ -257,11 +264,14 @@ decode_instruction()
     fn workspace_cha_index_merge_open_and_blanket_guards() {
         // The stable crate ids: `core_lib` defines the traits and `plat_a` implements them, both in
         // the workspace; `ext_lib` is a dependency outside it, and so is another version of
-        // `core_lib`, whose traits have the same paths.
+        // `core_lib`, whose traits have the same paths. `PLAT_B` and `CORE_LIB_TWIN` are workspace
+        // members whose `[lib] name` is that of `plat_a` and `core_lib`.
         const CORE_LIB: u64 = 1;
         const PLAT_A: u64 = 2;
         const EXT_LIB: u64 = 3;
         const OTHER_CORE_LIB: u64 = 4;
+        const PLAT_B: u64 = 5;
+        const CORE_LIB_TWIN: u64 = 6;
         let core_lib = CrateSummaryCache {
             schema_version: 1,
             crate_name: "core_lib".into(),
@@ -341,7 +351,7 @@ decode_instruction()
                 "core_lib::Codec::encode",
                 "core_lib::Codec::encode"
             )
-            .map(<[TraitImplSummary]>::len),
+            .map(Iterator::count),
             Some(1)
         );
         // The trait at the same path of the other `core_lib` is not the workspace's: its impls
@@ -373,6 +383,52 @@ decode_instruction()
             idx.closes(CORE_LIB, "core_lib::Wide::run", "core_lib::Wide::run")
                 .is_none()
         );
+        // Two workspace members with one `[lib] name`: `plat_b` implements `Codec` as `plat_a`
+        // does, at the same path, and another `core_lib` implements its own `Codec`, at the same
+        // path as that of `core_lib`. A call closes over both impls of its own trait.
+        let mut plat_b = CrateSummaryCache {
+            schema_version: 1,
+            crate_name: "plat_a".into(),
+            stable_crate_id: PLAT_B,
+            ..Default::default()
+        };
+        plat_b.trait_impls.insert(
+            "core_lib::Codec::encode".into(),
+            vec![TraitImplSummary {
+                impl_crate: PLAT_B,
+                ..c1.trait_impls["core_lib::Codec::encode"][0].clone()
+            }],
+        );
+        let mut core_lib_twin = CrateSummaryCache {
+            schema_version: 1,
+            crate_name: "core_lib".into(),
+            stable_crate_id: CORE_LIB_TWIN,
+            ..Default::default()
+        };
+        core_lib_twin.trait_impls.insert(
+            "core_lib::Codec::encode".into(),
+            vec![TraitImplSummary {
+                trait_crate: CORE_LIB_TWIN,
+                impl_crate: CORE_LIB_TWIN,
+                ..c1.trait_impls["core_lib::Codec::encode"][0].clone()
+            }],
+        );
+        let idx_twins = WorkspaceChaIndex::merge_from_caches(
+            &[core_lib.clone(), c1.clone(), plat_b, core_lib_twin],
+            vec![],
+        );
+        let impl_crates = |trait_crate| {
+            idx_twins
+                .closes(
+                    trait_crate,
+                    "core_lib::Codec::encode",
+                    "core_lib::Codec::encode",
+                )
+                .map(|impls| impls.map(|e| e.impl_crate).collect::<Vec<_>>())
+        };
+        assert_eq!(impl_crates(CORE_LIB), Some(vec![PLAT_A, PLAT_B]));
+        assert_eq!(impl_crates(CORE_LIB_TWIN), Some(vec![CORE_LIB_TWIN]));
+
         // Without the cache of its defining crate, a workspace trait counts as one of another crate.
         let idx_partial = WorkspaceChaIndex::merge_from_caches(&[c1.clone()], vec![]);
         assert!(
@@ -466,6 +522,8 @@ decode_instruction()
         let before = WorkspaceReport::from_crates(vec![CrateReport {
             schema_version: SCHEMA_VERSION,
             crate_name: "demo".into(),
+            package: "demo".into(),
+            target_kind: TargetKind::Lib,
             is_bin: false,
             functions: vec![
                 mk_fn("hot_path", true, false),
@@ -477,6 +535,8 @@ decode_instruction()
         let after = WorkspaceReport::from_crates(vec![CrateReport {
             schema_version: SCHEMA_VERSION,
             crate_name: "demo".into(),
+            package: "demo".into(),
+            target_kind: TargetKind::Lib,
             is_bin: false,
             functions: vec![
                 mk_fn("hot_path", false, true),
@@ -532,6 +592,8 @@ decode_instruction()
             WorkspaceReport::from_crates(vec![CrateReport {
                 schema_version: SCHEMA_VERSION,
                 crate_name: "demo".into(),
+                package: "demo".into(),
+                target_kind: TargetKind::Lib,
                 is_bin: false,
                 functions: vec![FunctionReportEntry {
                     key: "f".into(),
@@ -634,6 +696,8 @@ decode_instruction()
         let ws = WorkspaceReport::from_crates(vec![CrateReport {
             schema_version: SCHEMA_VERSION,
             crate_name: "x86_decoder".into(),
+            package: "x86_decoder".into(),
+            target_kind: TargetKind::Lib,
             is_bin: false,
             functions: vec![
                 mk_fn("generated::instruction::Instruction::operand"),
@@ -766,7 +830,9 @@ decode_instruction()
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].1.kind, AllocationKind::Direct);
 
-        // 2. diff_reports keeps lib + bin targets distinct and does not classify pure dealloc as Unknown.
+        // 2. diff_reports keeps lib + bin targets distinct and does not classify pure dealloc as
+        // Unknown, also against a baseline of HeapGuard 0.1.3, whose reports name no package and
+        // no kind of target.
         let mk_entry = |name: &str, effects: EffectSummary| FunctionReportEntry {
             key: name.into(),
             display_name: name.into(),
@@ -783,54 +849,90 @@ decode_instruction()
             incomplete_reason: None,
             generic_def: None,
         };
-        let before = WorkspaceReport::from_crates(vec![
-            CrateReport {
-                schema_version: SCHEMA_VERSION,
-                crate_name: "demo".into(),
-                is_bin: false,
-                functions: vec![mk_entry("drop_only", EffectSummary::bottom())],
-                instances: Vec::new(),
-                diagnostics: Vec::new(),
-            },
-            CrateReport {
-                schema_version: SCHEMA_VERSION,
-                crate_name: "demo".into(),
-                is_bin: true,
-                functions: vec![mk_entry("main", EffectSummary::bottom())],
-                instances: Vec::new(),
-                diagnostics: Vec::new(),
-            },
-        ]);
+        let mk_crate = |package: &str, target_kind, is_bin, function| CrateReport {
+            schema_version: SCHEMA_VERSION,
+            crate_name: "demo".into(),
+            package: package.into(),
+            target_kind,
+            is_bin,
+            functions: vec![function],
+            instances: Vec::new(),
+            diagnostics: Vec::new(),
+        };
         let after = WorkspaceReport::from_crates(vec![
-            CrateReport {
-                schema_version: SCHEMA_VERSION,
-                crate_name: "demo".into(),
-                is_bin: false,
-                functions: vec![mk_entry(
+            mk_crate(
+                "demo",
+                TargetKind::Lib,
+                false,
+                mk_entry(
                     "drop_only",
                     EffectSummary::definite(HeapEffects::DEALLOCATE),
-                )],
-                instances: Vec::new(),
-                diagnostics: Vec::new(),
-            },
-            CrateReport {
-                schema_version: SCHEMA_VERSION,
-                crate_name: "demo".into(),
-                is_bin: true,
-                functions: vec![mk_entry(
-                    "main",
-                    EffectSummary::definite(HeapEffects::ALLOCATE),
-                )],
-                instances: Vec::new(),
-                diagnostics: Vec::new(),
-            },
+                ),
+            ),
+            mk_crate(
+                "demo",
+                TargetKind::Bin,
+                true,
+                mk_entry("main", EffectSummary::definite(HeapEffects::ALLOCATE)),
+            ),
+        ]);
+        for (name, package, bin_kind) in [
+            ("current", "demo", TargetKind::Bin),
+            ("0.1.3 baseline", "", TargetKind::Lib),
+        ] {
+            let before = WorkspaceReport::from_crates(vec![
+                mk_crate(
+                    package,
+                    TargetKind::Lib,
+                    false,
+                    mk_entry("drop_only", EffectSummary::bottom()),
+                ),
+                mk_crate(
+                    package,
+                    bin_kind,
+                    true,
+                    mk_entry("main", EffectSummary::bottom()),
+                ),
+            ]);
+            let diff = diff_reports(&before, &after);
+            let crates: Vec<&str> = diff.crates.iter().map(|c| c.crate_name.as_str()).collect();
+            assert_eq!(crates, ["demo", "demo (bin)"], "{name}");
+            let regressions: Vec<(&str, &str)> = diff
+                .regressions
+                .iter()
+                .map(|r| (r.crate_name.as_str(), r.function.as_str()))
+                .collect();
+            assert_eq!(regressions, [("demo (bin)", "main")], "{name}");
+        }
+
+        // Against a baseline of 0.1.3, which held one of two members with the library `demo`,
+        // the functions of both members pair with it.
+        let before = WorkspaceReport::from_crates(vec![mk_crate(
+            "",
+            TargetKind::Lib,
+            false,
+            mk_entry("second", EffectSummary::bottom()),
+        )]);
+        let after = WorkspaceReport::from_crates(vec![
+            mk_crate(
+                "a2",
+                TargetKind::Lib,
+                false,
+                mk_entry("second", EffectSummary::definite(HeapEffects::ALLOCATE)),
+            ),
+            mk_crate(
+                "a1",
+                TargetKind::Lib,
+                false,
+                mk_entry("first", EffectSummary::bottom()),
+            ),
         ]);
         let diff = diff_reports(&before, &after);
-        assert_eq!(diff.crates.len(), 2);
-        assert_eq!(diff.crates[0].crate_name, "demo");
-        assert_eq!(diff.crates[1].crate_name, "demo (bin)");
-        assert_eq!(diff.regressions.len(), 1);
-        assert_eq!(diff.regressions[0].crate_name, "demo (bin)");
-        assert_eq!(diff.regressions[0].function, "main");
+        let regressions: Vec<(&str, &str)> = diff
+            .regressions
+            .iter()
+            .map(|r| (r.crate_name.as_str(), r.function.as_str()))
+            .collect();
+        assert_eq!(regressions, [("demo", "second")]);
     }
 }
