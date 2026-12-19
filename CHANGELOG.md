@@ -119,6 +119,10 @@ Changes:
   the crates that call it do: `hashbrown`'s `HashTable::shrink_to_fit` reallocates through the
   model of its resize in `--mode cached` as in `--mode deep`, and a function of `parking_lot`
   blocks through the functions that it calls.
+- A generic function of a dependency that drops a `T` through `drop_in_place::<T>` drops the value
+  of an instance through its drop glue in `--mode cached`, as the walk of the instance does in
+  `--mode deep`: the `Vec` that a future of `tokio` holds is freed when `MaybeDone::take_output`
+  drops it.
 
 ## 0.2.1 (2026-12-19)
 

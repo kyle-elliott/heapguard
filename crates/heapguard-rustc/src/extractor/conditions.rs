@@ -18,6 +18,7 @@ use heapguard_analysis::{
 };
 use heapguard_models::{ExtendedEffects, UnresolvedReason};
 use heapguard_report::{CachedCondition, CachedConditionSite, CachedFunctionSummary};
+use rustc_attr_ir::LangItem;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{
     GenericArg, GenericArgs, Instance, Ty, TyKind, TypeVisitableExt, Unnormalized,
@@ -162,6 +163,14 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     let resolved = self.resolve_fn_def(&site, method, args);
                     self.record_bodyless_call(node, &site, resolved, &at, true, false);
                 }
+                // The drop glue in full, as the walk of an instance runs `drop_in_place`.
+                Some(Instantiated::Drop(ty))
+                    if cached.drop_glue
+                        && let Some(drop_glue) = tcx.lang_items().get(LangItem::DropGlue) =>
+                {
+                    let resolved = self.resolve_fn_def(&site, drop_glue, tcx.mk_args(&[ty.into()]));
+                    self.record_bodyless_call(node, &site, resolved, &at, true, false);
+                }
                 Some(Instantiated::Drop(ty)) => {
                     for target in self.drop_targets(&site, ty) {
                         self.record_bodyless_call(
@@ -239,6 +248,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 unknowns_only: false,
                 extended: resolved.extended,
                 generic_target: resolved.generic_target,
+                drop_glue: resolved.drop_glue,
             },
         );
         // Without abstract interpretation the buffer operation of the call is not proven free:
@@ -252,6 +262,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 unknowns_only: companion.join != CompanionJoin::Full,
                 extended: ExtendedEffects::empty(),
                 generic_target: false,
+                drop_glue: false,
             };
             let companion_resolved = match companion.callee {
                 CompanionCallee::Item(def_id, args) => self.resolve_fn_def(site, def_id, args),
@@ -307,6 +318,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 is_cold,
                 extended: resolved.extended,
                 generic_target: resolved.generic_target,
+                drop_glue: resolved.drop_glue,
                 ..flags
             },
         );
@@ -341,6 +353,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         edge.unknowns_only = flags.unknowns_only;
         edge.extended_effects |= flags.extended;
         edge.generic_target = flags.generic_target;
+        edge.drop_glue = flags.drop_glue;
         edge.summary_frames.clone_from(&at.frames);
     }
 
@@ -373,4 +386,5 @@ struct BodylessEdge {
     unknowns_only: bool,
     extended: ExtendedEffects,
     generic_target: bool,
+    drop_glue: bool,
 }

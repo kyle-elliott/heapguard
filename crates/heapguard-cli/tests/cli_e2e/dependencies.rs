@@ -332,7 +332,6 @@ impl std::fmt::Display for Dyn {
     );
 }
 
-
 /// A dependency that builds with `opt-level = 3` would inline `LazyLock::force` into its own
 /// functions, which would hide the call that the model of the lazy initializer describes: `fast`
 /// and `deep` build the dependencies whose MIR they read without MIR inlining, as the driver
@@ -408,4 +407,101 @@ pub fn count(x86: bool) -> usize {
             "{mode}: `count` runs the initializer of `X86`: {count}"
         );
     }
+}
+
+/// `--mode cached` gives a call into a dependency the effects that `--mode deep` finds when it
+/// walks the dependency: the specs of a crate that the models describe (`parking_lot`, whose
+/// functions block unless their name starts with `try_`) hold in its own summaries, so
+/// `parking_lot::try_wait` blocks through the function that it calls; a `drop_in_place::<T>` of a
+/// generic function drops an instance's value through its drop glue in full, here the `Vec` of
+/// `Holder`; and the clone of an `Arc` is an atomic operation, in the crate and in a dependency.
+#[test]
+fn cli_cached_mode_has_the_effects_of_deep_mode() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    for (dir, manifest, lib) in [
+        (
+            "ws/a",
+            package("a")
+                + "[dependencies]\ngdep = { path = \"../../gdep\" }\n\
+                   parking_lot = { path = \"../../parking_lot\" }\n",
+            r"use std::mem::ManuallyDrop;
+use std::sync::Arc;
+
+pub struct Holder {
+    pub bytes: Vec<u8>,
+}
+
+pub fn try_wait() -> bool { parking_lot::try_wait() }
+pub fn drop_holder(h: &mut ManuallyDrop<Holder>) { unsafe { gdep::drop_at::<Holder>(&mut **h) } }
+pub fn share_here(a: &Arc<str>) -> Arc<str> { a.clone() }
+pub fn share_there(a: &Arc<str>) -> Arc<str> { gdep::share(a) }
+",
+        ),
+        (
+            "gdep",
+            package("gdep"),
+            r"use std::sync::Arc;
+
+/// # Safety
+/// `p` points to a value that nothing uses again.
+pub unsafe fn drop_at<T>(p: *mut T) { unsafe { std::ptr::drop_in_place(p) } }
+pub fn share(a: &Arc<str>) -> Arc<str> { a.clone() }
+",
+        ),
+        (
+            "parking_lot",
+            package("parking_lot"),
+            "fn wait() -> bool { true }\npub fn try_wait() -> bool { wait() }\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        fs::write(root.join(dir).join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join(dir).join("src/lib.rs"), lib).unwrap();
+    }
+    let ws = root.join("ws");
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n").unwrap();
+    let mut effects = Vec::new();
+    for mode in ["cached", "deep"] {
+        let out = Command::new(cli_bin())
+            .args(["check", "--mode", mode, "--workspace", "--format", "json"])
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .output()
+            .expect("run cargo-heapguard check");
+        assert!(
+            out.status.success(),
+            "`check --mode {mode}` runs:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let functions = report["crates"][0]["functions"].as_array().unwrap();
+        let entry = |key: &str| {
+            functions
+                .iter()
+                .find(|f| f["key"] == key)
+                .unwrap_or_else(|| panic!("{mode}: no `{key}` in {functions:?}"))
+        };
+        for (key, effect) in [
+            ("try_wait", "BLOCKING"),
+            ("drop_holder", "HEAP_DEALLOCATE"),
+            ("share_here", "ATOMIC"),
+            ("share_there", "ATOMIC"),
+        ] {
+            let f = entry(key);
+            assert!(
+                f["effects"]["incomplete"] == false
+                    && f["extended_effects"]
+                        .as_str()
+                        .is_some_and(|effects| effects.split(" | ").any(|e| e == effect)),
+                "{mode}: `{key}` is complete with {effect}: {f}"
+            );
+            effects.push((key, f["effects"].clone(), f["extended_effects"].clone()));
+        }
+    }
+    let (cached, deep) = effects.split_at(effects.len() / 2);
+    assert_eq!(cached, deep, "cached and deep find the same effects");
 }

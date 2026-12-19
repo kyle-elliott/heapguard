@@ -58,6 +58,7 @@ struct EdgeFlags {
     is_cold: bool,
     unknowns_only: bool,
     generic_target: bool,
+    drop_glue: bool,
     extended: ExtendedEffects,
 }
 
@@ -72,6 +73,7 @@ impl EdgeFlags {
             is_cold,
             unknowns_only: false,
             generic_target: false,
+            drop_glue: false,
             extended: ExtendedEffects::empty(),
         }
     }
@@ -274,6 +276,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         edge.is_cold = flags.is_cold;
         edge.unknowns_only = flags.unknowns_only;
         edge.generic_target = flags.generic_target;
+        edge.drop_glue = flags.drop_glue;
         if let Some(owner) = walk.local_owner {
             self.edge_spans
                 .insert(edge_id, project_to_user_span(raw_span));
@@ -345,6 +348,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             extended,
             mut companions,
             generic_target,
+            drop_glue,
         } = resolved;
         let companion_span =
             (assumed_by.is_none() && !companions.is_empty()).then(|| source_span.clone());
@@ -372,6 +376,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             name,
             EdgeFlags {
                 generic_target,
+                drop_glue,
                 extended,
                 ..EdgeFlags::call(
                     is_unwind,
