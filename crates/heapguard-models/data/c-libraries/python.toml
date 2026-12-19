@@ -1,5 +1,7 @@
-# The functions of Python's C API, as `pyo3-ffi` declares them, in CPython (which `pyo3-ffi` links
-# by these names; it links PyPy's functions by other symbols, `PyPyTuple_New`, which stay unknown).
+# The functions of Python's C API, as `pyo3-ffi` declares them, reviewed in CPython only. Other
+# implementations export some of these names: `pyo3-ffi` links PyPy's functions by other symbols
+# (`PyPyTuple_New`) for PyPy before 3.12, which stay unknown, but by these for a later PyPy, and
+# GraalPy exports these names; the entries were not reviewed against either.
 #
 # Python allocates its objects from its own allocator: `PyObject_Malloc` and `PyMem_Malloc`
 # (`Objects/obmalloc.c`), which serve small blocks from arenas of their own and larger ones from
@@ -8,9 +10,10 @@
 # and carries the `FOREIGN_ALLOC` effect. That effect includes what the allocator itself runs: in
 # CPython 3.11 and earlier, the allocation of an object that the garbage collector tracks (a
 # tuple, a dict, a capsule from 3.13) may run a collection of cycles at once
-# (`Modules/gcmodule.c` `_PyObject_GC_Alloc`: `collect_generations`), which runs the finalizers of
-# unreachable objects; from 3.12 the allocation only schedules it (`Python/gc.c`
-# `_PyObject_GC_Link`: `_Py_ScheduleGC`). The functions that raise a built-in exception on a bad
+# (`Modules/gcmodule.c` `_PyObject_GC_Alloc` in 3.9, `_PyObject_GC_Link` in 3.10 and 3.11:
+# `gc_collect_generations`), which runs the finalizers of unreachable objects; from 3.12 the
+# allocation only schedules it (`_PyObject_GC_Link` in `Modules/gcmodule.c`, from 3.13 in
+# `Python/gc.c`: `_Py_ScheduleGC`). The functions that raise a built-in exception on a bad
 # argument (`PyErr_BadInternalCall`, `PyErr_SetString` of `PyExc_IndexError`) allocate it from
 # Python's allocator. They follow the contract of the C API that no exception is set at the call,
 # else setting one releases the pending one.
@@ -30,15 +33,16 @@
 name = "Python"
 crates = ["pyo3_ffi"]
 targets = "any"
-source = "CPython 3.9.21, 3.13.11 and 3.14.0 (`pyo3-ffi` 0.30 supports CPython 3.9 and later)"
+source = "CPython 3.9.21, 3.10.16, 3.11.11, 3.12.8, 3.13.11 and 3.14.0 (`pyo3-ffi` 0.30 supports CPython 3.9 and later)"
 
 [[functions]]
 effect = "heap-free"
 reviewed = """
-Reads of objects and of the thread state, the same in the three versions: `Objects/object.c` \
+Reads of objects and of the thread state, in each version: `Objects/object.c` \
 `Py_IncRef` (`Py_XINCREF`); `Objects/typeobject.c` `PyType_GetFlags` (`tp_flags`), \
 `PyType_IsSubtype` (`is_subtype_with_mro`: the `tp_mro` tuple, else \
-`type_is_subtype_base_chain`); `Objects/abstract.c` `PySequence_Check` (the slots of the type); \
+`type_is_subtype_base_chain`; 3.12 reads `tp_mro` through `lookup_tp_mro`); \
+`Objects/abstract.c` `PySequence_Check` (the slots of the type); \
 `Objects/bytearrayobject.c` `PyByteArray_AsString`; `Objects/dictobject.c` `PyDict_Next` \
 (`_PyDict_Next`: the entries of the table); `Objects/exceptions.c` `PyException_GetTraceback`, \
 `PyException_GetCause` (a new reference; from 3.14 under the lock of the object); \
@@ -55,8 +59,9 @@ symbols = [
 [[functions]]
 effect = "heap-free"
 reviewed = """
-Releases the lock of the interpreter: 3.9 `Python/ceval.c` `PyEval_SaveThread` \
-(`_PyThreadState_Swap`, `drop_gil` of `Python/ceval_gil.h`); 3.13 and 3.14 \
+Releases the lock of the interpreter: 3.9 to 3.11 `Python/ceval.c` `PyEval_SaveThread` \
+(`_PyThreadState_Swap`, `drop_gil` of `Python/ceval_gil.h`); 3.12 `Python/ceval_gil.c` \
+`PyEval_SaveThread` (`_PyThreadState_SwapNoGIL`, `drop_gil`); 3.13 and 3.14 \
 `Python/ceval_gil.c` `PyEval_SaveThread` (`Python/pystate.c` `_PyThreadState_Detach`: \
 `detach_thread` suspends the critical sections and releases the lock, `drop_gil`): mutexes and \
 condition variables, no allocation.
@@ -76,7 +81,7 @@ Allocate a new object from Python's allocator, or return a cached one: `Objects/
 `PyObject_Malloc`), `Objects/bytesobject.c` `PyBytes_FromStringAndSize` (`_PyBytes_FromSize`; \
 `SystemError` for a negative size), `Objects/capsule.c` `PyCapsule_New` (`PyObject_New`, from \
 3.13 `PyObject_GC_New`; `ValueError` for a null pointer), `Objects/listobject.c` \
-`PyList_Append` (`app1`, from 3.13 `_PyList_AppendTakeRef`: `list_resize` with \
+`PyList_Append` (`app1`, from 3.11 `_PyList_AppendTakeRef`: `list_resize` with \
 `PyMem_Realloc`; `SystemError` for a bad argument).
 """
 symbols = [

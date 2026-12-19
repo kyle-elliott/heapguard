@@ -120,7 +120,9 @@ checking it.
   and panic/unwind cleanup (`--include-unwind`).
 - **The functions of C libraries** (above) are reviewed data, not analyzed: each entry cites the
   file and function of the library's source it was checked against (glibc and musl, zstd,
-  CPython, OpenSSL). Their calls keep the `FFI` extended effect. The handler of a signal that
+  CPython 3.9 to 3.14, OpenSSL). GraalPy and PyPy 3.12 and later export Python's names and match
+  the CPython entries without a review of their own; LibreSSL does the same for OpenSSL's. Their
+  calls keep the `FFI` extended effect. The handler of a signal that
   `raise` or `kill` sends is outside the analysis, and so is what Python's allocator runs itself
   (a collection of cycles in CPython 3.11 and earlier), which `FOREIGN_ALLOC` stands for.
 - **Spawn hooks.** `thread::spawn` runs the hooks that the unstable `thread::add_spawn_hook`
