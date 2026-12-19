@@ -29,8 +29,8 @@ pub use diagnostic::{
 };
 #[doc(inline)]
 pub use diff::{
-    CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, UnsupportedSchema, diff_reports,
-    render_diff,
+    CrateDiff, FunctionDiff, FunctionDiffKind, FunctionVerdict, ReportDiff, UnsupportedSchema,
+    diff_reports, render_diff,
 };
 #[doc(inline)]
 pub use json::JsonFileError;

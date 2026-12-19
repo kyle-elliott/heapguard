@@ -44,6 +44,17 @@
   defined as `tracing_core::subscriber::Subscriber`), so the summaries of a dependency follow it.
   A summary names the contracts that it rests on by their key and effect, so a summary cache read
   under other contracts names them right.
+- `diff --format json` gives each function that changed what both reports say of it
+  (`verdict_before`, `verdict_after`: `allocation_free`, `allocation_free_if_conditions`,
+  `allocating` or `incomplete`) and the frames of the witness of the change (`change_witness`): of
+  the newer report for a regression, of the older one for an improvement; the `unknown_witness`
+  for a change of completeness and the witness of the first gained or lost condition for a change
+  of conditions. The repository compares a build of HeapGuard with another on 497 of the 500 most
+  downloaded crates of crates.io, with pinned versions and features: `mise run corpus-run`
+  analyzes them and `mise run corpus-compare` lists, for two runs, the outcome and the counts of
+  each crate and each function that changed, by verdict and by the end of the witness of its
+  change. `mise run release-prep <version>` bumps the version in every file that names it and
+  turns `## Unreleased` into the section of the release (#93).
 
 ## 0.3.0 (2026-12-19)
 

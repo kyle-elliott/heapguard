@@ -471,7 +471,9 @@ allocation-free, lost their unknown effects (became complete), lost conditions o
 (`improvements`). Conditions compare by their text, and the table lists the gained ones with `+`
 and the lost ones with `-`. A function appears once, with the first kind of
 [`diff --format json`](../skills/heapguard/references/report-json.md#diff---format-json) that
-applies: a regression wins over an improvement. `--format json` writes them;
+applies: a regression wins over an improvement. `--format json` writes them, each with what both
+reports say of it (allocation-free, allocation-free under its conditions, allocating or
+incomplete) and the witness of its change;
 `--fail-on-regression` exits with 1 when there is a regression. A crate pairs with the crate of the
 same package, name and kind. It pairs the functions of two paired crates by their `key`, which
 depends only on the code: a function keeps its key under another version of HeapGuard and another

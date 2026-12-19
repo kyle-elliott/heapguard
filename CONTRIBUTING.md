@@ -64,6 +64,7 @@ independent of the compiler's private API:
 | [`heapguard_lint`](crates/heapguard-lint) | No (`rustc_private`) | The Dylint `LateLintPass`: the six lints, deduplicated macro expansions, the JSON reports and caches |
 | [`heapguard-cli`](crates/heapguard-cli) | Yes | `cargo-heapguard`: the modes, the order of crates and the caches between them, gates, outputs, `doctor` |
 | [`heapguard-driver`](crates/heapguard-driver) | No (`rustc_private`) | The Dylint driver (`dylint-driver`) that `cargo-heapguard` loads the lint into |
+| [`xtask`](xtask) | Yes | The tasks of the repository, not published: the corpus regression check and the release preparation |
 
 Only the three compiler crates declare `#![feature(rustc_private)]` and an `extern crate` for each
 compiler crate they use.
@@ -98,6 +99,59 @@ analysis:
    compare a JSON report of a large workspace before and after with `cargo heapguard diff`.
 3. For a change that can cost time, time the old and the new build on a large workspace with the
    same command, alternating the runs.
+4. Compare the old and the new build on the corpus of crates.io (below). A change of a model or of
+   the solver, and every release, gets this check.
+
+### The corpus of crates.io
+
+`mise run corpus-run` analyzes the crates of [`xtask/corpus.toml`](xtask/corpus.toml), 497 of the
+500 most downloaded crates of crates.io at pinned versions and features, with one build of
+HeapGuard, and `mise run corpus-compare` compares two such runs. It downloads crates and takes
+minutes, so it is not part of `mise run ci`.
+
+```bash
+mise run corpus-run -- --dir ../heapguard-corpus before    # the installed cargo-heapguard
+mise run corpus-run -- --dir ../heapguard-corpus after --heapguard /path/to/cargo-heapguard
+mise run corpus-compare -- --dir ../heapguard-corpus before after
+```
+
+- `--dir` is a directory outside the repository. `corpus-run` fetches the crates that it lacks
+  into `<dir>/src` with Cargo (`cargo metadata` of a generated package that depends on the crate
+  downloads it), each a workspace of its own with the lock file that the crate ships or one
+  generated once, so that every run builds the same dependencies. It then runs
+  `cargo heapguard check --mode deep` (`--mode`) on each crate, with `--all-features` where the list
+  says so, in the directory of the crate (the Cargo configuration of the repository does not
+  apply) and in a target directory of its own that it removes afterwards. `--heapguard` names the
+  `cargo-heapguard` to run, which finds its lint library and driver beside it; the options after a
+  second `--` go to `check`, with absolute paths (`-- --lint-lib /path/to/lib`). `--crate <name>`
+  analyzes only some crates.
+- `--jobs` crates at a time (4), each with at most `--cargo-jobs` compilers (`CARGO_BUILD_JOBS`,
+  4), bound the memory: the largest crate takes about 4.4 GB, nine of ten take under 0.5 GB.
+  `--timeout` (2400 seconds) stops a hung analysis with its compilers.
+- `<dir>/runs/<label>` holds the `report.json`, `log.txt` and `outcome.json` (exit code, time) of
+  each crate and `run.json`, the build and the options of the run. Another `corpus-run` of the
+  label goes on with the crates that it has not analyzed, and refuses another build or other
+  options.
+- `corpus-compare` prints the crates whose outcome or counts changed, the functions whose verdict
+  (allocation-free, allocating, incomplete) or allocation sites changed by their verdicts and
+  their kind of change, and the same functions by the end of the witness of their change: the
+  allocation (`RawVec::grow_one > allocator::allocate`) or the unknown call, which gathers what
+  one model or one call changed. It pairs and classifies functions as `cargo heapguard diff`
+  does, and writes all of it, each changed function with its witness, to
+  `<dir>/compare-<before>-<after>.json` (`-o`).
+
+## Prepare a release
+
+`mise run release-prep <version>` bumps the version of the workspace in every file that names it:
+`Cargo.toml`, `Cargo.lock` (`cargo update --workspace`), `.claude-plugin/plugin.json`, the
+`--version` example of `skills/heapguard/SKILL.md` and the `doctor` example of
+`docs/reference.md`. It turns `## Unreleased` of the CHANGELOG into `## <version> (<date>)`, with
+today's date in UTC or that of `--date YYYY-MM-DD`. Before it writes anything, it fails when the
+CHANGELOG has no `## Unreleased` section or an empty one, when a file lacks its version line or
+names another version than `Cargo.toml`, and when the workspace is at that version already or the
+CHANGELOG has a section for it, so a second run changes nothing; afterwards it checks that each
+package of the workspace has the new version in `Cargo.lock`. Then write the summary of the
+release section and review the changes.
 
 ## The agent skill
 
