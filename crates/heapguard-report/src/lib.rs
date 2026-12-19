@@ -21,8 +21,8 @@ pub use config::{
 pub use crate_id::{CrateId, TargetKind};
 #[doc(inline)]
 pub use diagnostic::{
-    COLD_PATH_NOTE, LintCategory, ProjectedDiagnostic, project_site, render_witness_tree,
-    select_diagnostic_sites,
+    COLD_PATH_NOTE, LintCategory, ProjectedDiagnostic, project_site, project_unknown_site,
+    render_witness_tree, select_diagnostic_sites,
 };
 #[doc(inline)]
 pub use diff::{CrateDiff, FunctionDiff, FunctionDiffKind, ReportDiff, diff_reports, render_diff};

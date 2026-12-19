@@ -39,7 +39,7 @@
 | `allocation_free` | Neither allocates nor reallocates on any path, cold ones included, and nothing unknown. A deallocation does not count |
 | `hot_allocation_free` | The same, leaving out cold paths (what `--ignore-cold` gates check) |
 | `asserted_alloc_free` | An in-source marker asserts it; `--assert-alloc-free` does not set it |
-| `primary_witness`, `primary_witness_locations` | Frames from the function to its most important allocation, and the `file:line:col` where each frame calls the next (`null` inside models) |
+| `primary_witness`, `primary_witness_locations` | Frames from the function to its most important allocation (hot before cold, any allocation before an unknown call), and the `file:line:col` where each frame calls the next (`null` inside models) |
 | `unknown_witness` | When incomplete: `frames`, `locations` and `condition` of the shortest path to an unknown call, hot before cold; a `drop of a type parameter` after every other unknown as hot |
 | `incomplete_reason` | `type_parameter` (a generic body whose instances resolve it) or `unresolved` |
 | `generic_item` | The id of the generic function of an instance or of a polymorphic body in the run that wrote the report, which links them; compare it only within one report |
@@ -55,8 +55,8 @@
 | `condition` | `condition: capacity exhausted (16/16)`, `condition: iterator-dependent`, `condition: input-dependent`, `condition: unresolved dynamic dispatch`, `condition: drop of a type parameter`, ... or `null` |
 | `size` | `allocation size: 8 bytes` when known |
 | `call_edges` | Calls between the expression and the allocation |
-| `cold` | Allocates, reallocates or reaches an unknown effect only on the way to a panic or an `Err` return, or in a `#[cold]` function (a deallocation: runs only there). Every allocation and unknown diagnostic of a `hot_allocation_free` function is cold |
-| `witness`, `witness_locations` | Frames and locations from the function to the allocation: a frame for each call, a recursive one too (`index` at the recursive call, then `index` at the clone), and no call twice |
+| `cold` | Allocates or reallocates (an unknown: reaches its unknown effect; a deallocation: runs) only on the way to a panic or an `Err` return, or in a `#[cold]` function. Every allocation and unknown diagnostic of a `hot_allocation_free` function is cold. A call that allocates only on cold paths and reaches an unknown on a hot one is a cold allocation, and a `heap_unknown_effect` under `--ignore-cold` |
+| `witness`, `witness_locations` | Frames and locations from the function to the allocation (an allocation diagnostic) or to the unknown call (`heap_unknown_effect`): a frame for each call, a recursive one too (`index` at the recursive call, then `index` at the clone), and no call twice |
 
 ## `hotspots --format json`
 

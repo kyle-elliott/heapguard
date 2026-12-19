@@ -23,7 +23,7 @@ use heapguard_analysis::{IncompleteReason, NodeId};
 use heapguard_report::{
     CrateId, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
     ProjectedDiagnostic, ReportNodes, SELF_CHECK_ENV, WorkspaceChaIndex, checks_through_instances,
-    holds_through_instances, project_site, select_diagnostic_sites,
+    holds_through_instances, project_site, project_unknown_site, select_diagnostic_sites,
 };
 use heapguard_rustc::{CrateAnalysis, ExtractorConfig, project_to_user_span};
 use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic};
@@ -316,8 +316,22 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 if !holds {
                     let span = tcx.def_span(owner.to_def_id());
                     let name = names.name(analysis.graph.node(node_id).name);
-                    let projected = if let Some(site) = function.primary_site {
-                        let mut p = project_site(site, &analysis.result.witnesses, &names);
+                    // Where cold paths are left out, a cold allocation does not fail the check: a
+                    // hot unknown does.
+                    let hot_unknown = function.unknown_site.filter(|unknown| {
+                        filter.ignore_cold
+                            && !unknown.cold
+                            && function.primary_site.is_some_and(|site| site.cold)
+                    });
+                    let witnesses = &analysis.result.witnesses;
+                    let site = match (hot_unknown, function.primary_site) {
+                        (Some(unknown), _) => {
+                            Some(project_unknown_site(unknown, witnesses, &names))
+                        }
+                        (None, Some(site)) => Some(project_site(site, witnesses, &names)),
+                        (None, None) => None,
+                    };
+                    let projected = if let Some(mut p) = site {
                         p.headline =
                             format!("Allocation-free violation in `{name}` · {}", p.headline);
                         p

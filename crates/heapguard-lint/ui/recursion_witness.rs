@@ -39,8 +39,8 @@ pub struct Node {
     pub children: Vec<Node>,
 }
 
-/// The allocation runs only for the `Err` return, so the hot unknown call explains the recursive
-/// call: the witness of the recursive call is the one of the function, which runs through it.
+/// The allocation runs only for the `Err` return: the recursive call is a cold allocation whose
+/// witness runs through the recursive frame to it, not to the hot unknown call (#84).
 pub fn walk(node: &Node, visit: &dyn Fn(u32)) -> Result<(), String> {
     visit(node.value);
     if node.bad {

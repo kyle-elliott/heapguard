@@ -3,8 +3,8 @@
 
 use crate::config::DiagnosticFilter;
 use heapguard_analysis::{
-    AllocationSite, AnalysisResult, CallEdge, CallGraph, NameRenderer, NodeId, Witness,
-    WitnessStore, site_priority,
+    AllocationSite, AnalysisResult, CallEdge, CallGraph, NameRenderer, NodeId, UnknownSite,
+    Witness, WitnessStore, site_priority,
 };
 use heapguard_models::{AbstractPredicate, AbstractSize, AllocationKind};
 use rustc_hash::FxHashMap;
@@ -168,7 +168,9 @@ pub(crate) enum CategoryBucket {
 
 /// The allocation sites that become the expression diagnostics of a crate, in the terminal and in
 /// the reports alike: of the call edges that `in_scope` keeps, those whose site `filter` allows,
-/// one per calling function and source span, in the order of the first edge of each in `graph`.
+/// one per calling function and source span, in the order of the first edge of each in `graph`. A
+/// call whose cold allocation `filter` leaves out reports the unknown that it reaches on a hot
+/// path, if any ([`AnalysisResult::hot_unknown_sites`]).
 ///
 /// The edges of a macro expansion share the span of its invocation (`format!`, `vec![]`); in each
 /// function, the site that comes first by [`site_priority`] stands for the span, the first edge on
@@ -192,9 +194,20 @@ pub fn select_diagnostic_sites<'a>(
         let Some(site) = result.edge_sites.get(&edge.id) else {
             continue;
         };
-        if !filter.allows(LintCategory::from_allocation_kind(site.kind), site.cold) {
+        let allows = |site: &AllocationSite| {
+            filter.allows(LintCategory::from_allocation_kind(site.kind), site.cold)
+        };
+        let site = if allows(site) {
+            site
+        } else if let Some(unknown) = result
+            .hot_unknown_sites
+            .get(&edge.id)
+            .filter(|unknown| allows(unknown))
+        {
+            unknown
+        } else {
             continue;
-        }
+        };
         if site.span.is_dummy() {
             selected.push((edge, site));
             continue;
@@ -393,5 +406,25 @@ pub fn project_site(
         size: size_note,
         call_edges: site.call_edges,
         cold: site.cold,
+    }
+}
+
+/// Project the shortest path of a function to an unknown call into a `heap_unknown_effect`
+/// diagnostic, as [`project_site`] projects an unknown site, whose names `names` renders.
+#[must_use]
+pub fn project_unknown_site(
+    unknown: &UnknownSite,
+    witnesses: &WitnessStore,
+    names: &NameRenderer<'_>,
+) -> ProjectedDiagnostic {
+    let condition = unknown.condition.short_label();
+    ProjectedDiagnostic {
+        category: LintCategory::HeapUnknownEffect,
+        headline: format!("Unknown · {condition}"),
+        witness_tree: render_witness_tree(witnesses.get(unknown.witness), names),
+        condition: Some(format!("condition: {condition}")),
+        size: None,
+        call_edges: unknown.call_edges,
+        cold: unknown.cold,
     }
 }
