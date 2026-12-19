@@ -74,6 +74,11 @@ impl<'tcx> Callee<'tcx> {
 }
 
 /// The rule that gives the effects of a callee without a walk of its body.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "`bodyless` returns it and `apply_bodyless` consumes it at once; no collection holds \
+              one, and a box would allocate for each modeled callee"
+)]
 pub(super) enum Bodyless<'cfg> {
     /// It does not allocate: the user trusts it, or it is a constructor, an allocation-free
     /// function of the standard library, or a pure foreign function.

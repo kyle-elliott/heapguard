@@ -43,7 +43,7 @@ use heapguard_analysis::{
 };
 use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, CallTypeContext, CollectionOp, CompanionKind,
-    EffectSummary, ModelLookup,
+    EffectSummary, MAX_COMPANIONS, ModelLookup,
 };
 use heapguard_report::{
     CachedCondition, CachedFunctionSummary, DEFAULT_MAX_FN_TARGETS, ReportKeys, RuleMatches,
@@ -344,7 +344,7 @@ struct WorkItem<'tcx> {
 pub(super) struct ModeledCallMeta {
     pub(super) op: CollectionOp,
     pub(super) elem_size: AbstractSize,
-    pub(super) companion: CompanionKind,
+    pub(super) companions: [CompanionKind; MAX_COMPANIONS],
 }
 
 /// The state of the walk of one crate.
@@ -712,7 +712,7 @@ impl<'cfg, 'tcx> MirExtractor<'cfg, 'tcx> {
                     ModeledCallMeta {
                         op,
                         elem_size,
-                        companion: sem.companion,
+                        companions: sem.companions,
                     },
                 );
             }

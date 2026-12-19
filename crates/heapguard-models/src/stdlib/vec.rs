@@ -21,9 +21,11 @@ pub enum VecModel {
     Push,
     /// `Vec::reserve` and `reserve_exact`: grow when the spare capacity is short.
     Reserve,
-    /// The `clear` of a `Vec`, `String`, `VecDeque` or hash table: keeps the buffer.
+    /// The `clear` of a `Vec`, `String`, `VecDeque` or `HashSet`: keeps the buffer and drops the
+    /// elements.
     Clear,
-    /// The `truncate` of a `Vec`, `String` or `VecDeque`: keeps the buffer.
+    /// The `truncate` of a `Vec`, `String` or `VecDeque`: keeps the buffer and drops the elements
+    /// past the new length.
     Truncate,
     /// `Vec::pop`, `swap_remove`, `remove` and the pops of a `VecDeque`: never allocate.
     Pop,
@@ -33,9 +35,11 @@ pub enum VecModel {
     Extend,
     /// `Vec::append`: grows by the other vector.
     Append,
-    /// `Vec::resize`: grows to the new length with clones of the value.
+    /// `Vec::resize`: grows to the new length with clones of the value, or drops the elements
+    /// past it and the value.
     Resize,
-    /// `Vec::resize_with`: grows to the new length with the values of the closure.
+    /// `Vec::resize_with`: grows to the new length with the values of the closure, or drops the
+    /// elements past it.
     ResizeWith,
     /// `shrink_to_fit` and `shrink_to` of a `Vec` or `VecDeque`: may reallocate to a smaller
     /// buffer.
@@ -44,7 +48,8 @@ pub enum VecModel {
     Clone,
     /// `<[T]>::into_vec`: moves the buffer of the box into the vector.
     BoxedSliceIntoVec,
-    /// `vec![elem; n]` (`alloc::vec::from_elem`): allocates `n` elements.
+    /// `vec![elem; n]` (`alloc::vec::from_elem`): allocates `n` elements, and drops `elem` when
+    /// `n` is zero.
     FromElem,
     /// The growth of a `RawVec<T>`, when the walk enters it.
     RawVecGrow,
@@ -77,8 +82,10 @@ impl VecModel {
                 CollectionOp::VecReserve,
                 &["RawVec::reserve", "allocator::allocate"],
             ),
-            Self::Clear => SemanticModelSummary::free(CollectionOp::VecClear),
-            Self::Truncate => SemanticModelSummary::free(CollectionOp::VecTruncate),
+            Self::Clear => SemanticModelSummary::free(CollectionOp::VecClear)
+                .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
+            Self::Truncate => SemanticModelSummary::free(CollectionOp::VecTruncate)
+                .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             Self::Pop => SemanticModelSummary::free(CollectionOp::VecPop),
             Self::ExtendFromSlice => call
                 .grow(
@@ -107,7 +114,8 @@ impl VecModel {
                 .with_companion(CompanionKind::ElemClone {
                     source: ElemCloneSource::InputParam(2),
                     timing: CompanionTiming::IfProvenFree,
-                }),
+                })
+                .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             Self::ResizeWith => call
                 .grow(
                     CollectionOp::VecResize,
@@ -116,7 +124,8 @@ impl VecModel {
                 .with_companion(CompanionKind::FnMutArg {
                     arg_idx: 2,
                     timing: CompanionTiming::IfProvenFree,
-                }),
+                })
+                .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             Self::Shrink => call.shrink(CollectionOp::VecShrink),
             Self::Clone => clone_of_first_type_arg(
                 call,
@@ -135,9 +144,11 @@ impl VecModel {
                     source: ElemCloneSource::InputParam(0),
                     timing: CompanionTiming::IfModelFree,
                 };
+                let drop = CompanionKind::ElemDrop { type_args: 1 };
                 if call.zst {
                     return SemanticModelSummary::free(CollectionOp::VecFromElem)
-                        .with_companion(companion);
+                        .with_companion(companion)
+                        .with_companion(drop);
                 }
                 // The walk refines a constant count at the call.
                 SemanticModelSummary::new(
@@ -148,6 +159,7 @@ impl VecModel {
                 )
                 .via(&["allocator::allocate"])
                 .with_companion(companion)
+                .with_companion(drop)
             }
             Self::RawVecGrow | Self::RawVecInnerGrow => {
                 call.grow(CollectionOp::RawVecGrow, &["allocator::allocate"])

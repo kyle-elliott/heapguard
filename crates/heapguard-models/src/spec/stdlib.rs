@@ -327,7 +327,10 @@ pub(super) const SEMANTIC_SPECS: &[ModelSpec] = &[
         "std::collections::HashMap::insert",
         collection(C::HashMapInsert),
     ),
-    item("std::collections::HashMap::clear", vec(V::Clear)),
+    item(
+        "std::collections::HashMap::clear",
+        collection(C::HashMapClear),
+    ),
     item("std::collections::HashSet::new", collection(C::HashMapNew)),
     impl_of(
         "std::default::Default",

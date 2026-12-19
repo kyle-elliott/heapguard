@@ -232,13 +232,18 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 generic_target: resolved.generic_target,
             },
         );
-        if resolved.companions.is_empty() {
-            return;
-        }
         // Without abstract interpretation the buffer operation of the call is not proven free:
         // its allocation stands for that of its companions unless they join in full.
-        let unknowns_only = resolved.companion_join != CompanionJoin::Full;
         for companion in &resolved.companions {
+            let flags = BodylessEdge {
+                always_executed: false,
+                is_cold,
+                is_drop: false,
+                is_unwind: companion.unwind_only,
+                unknowns_only: companion.join != CompanionJoin::Full,
+                extended: ExtendedEffects::empty(),
+                generic_target: false,
+            };
             let companion_resolved = match companion.callee {
                 CompanionCallee::Item(def_id, args) => self.resolve_fn_def(site, def_id, args),
                 CompanionCallee::LazyStaticInit(init_ty) => {
@@ -251,28 +256,51 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     self.graph.names.intern_static("fn_ptr"),
                     ExtendedEffects::empty(),
                 ),
+                CompanionCallee::Drop(ty) => {
+                    for target in self.drop_targets(site, ty) {
+                        self.record_bodyless_companion(
+                            node,
+                            target.resolved,
+                            at,
+                            BodylessEdge {
+                                is_drop: target.glue,
+                                ..flags
+                            },
+                        );
+                    }
+                    continue;
+                }
             };
-            let Some(companion_name) = companion_resolved.name else {
-                self.merge_omitted_extended(node, companion_resolved.extended);
-                continue;
-            };
-            let is_cold = is_cold || self.target_is_cold(&companion_resolved.target);
-            self.add_bodyless_edge(
-                node,
-                companion_resolved.target,
-                companion_name,
-                at,
-                BodylessEdge {
-                    always_executed: false,
-                    is_cold,
-                    is_drop: false,
-                    is_unwind: companion.unwind_only,
-                    unknowns_only,
-                    extended: companion_resolved.extended,
-                    generic_target: companion_resolved.generic_target,
-                },
-            );
+            self.record_bodyless_companion(node, companion_resolved, at, flags);
         }
+    }
+
+    /// Adds the edge of the companion call `resolved` of `node`, a node without MIR, at `at` with
+    /// `flags`; a call that the graph leaves out adds only its auxiliary effects.
+    fn record_bodyless_companion(
+        &mut self,
+        node: NodeId,
+        resolved: Resolved<'tcx>,
+        at: &BodylessSite,
+        flags: BodylessEdge,
+    ) {
+        let Some(name) = resolved.name else {
+            self.merge_omitted_extended(node, resolved.extended);
+            return;
+        };
+        let is_cold = flags.is_cold || self.target_is_cold(&resolved.target);
+        self.add_bodyless_edge(
+            node,
+            resolved.target,
+            name,
+            at,
+            BodylessEdge {
+                is_cold,
+                extended: resolved.extended,
+                generic_target: resolved.generic_target,
+                ..flags
+            },
+        );
     }
 
     /// Adds the edge of a call of `node`, a node without MIR, to `target`, named `name`, at `at`.

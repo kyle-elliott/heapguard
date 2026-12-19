@@ -21,7 +21,8 @@ pub enum CollectionModel {
     DequeReserve,
     /// `new` and `default` of `BTreeMap`, `BTreeSet` and `BinaryHeap`: never allocate.
     BTreeNew,
-    /// `BTreeMap::insert` and `BTreeSet::insert`: may allocate a node.
+    /// `BTreeMap::insert` and `BTreeSet::insert`: may allocate a node, and drop the key that they
+    /// get for a key of the tree.
     BTreeInsert,
     /// `new`, `default` and `with_hasher` of `HashMap` and `HashSet`: never allocate.
     HashMapNew,
@@ -30,8 +31,11 @@ pub enum CollectionModel {
     HashMapWithCapacity,
     /// `HashMap::reserve` and `HashSet::reserve`: grow when the spare capacity is short.
     HashMapReserve,
-    /// `HashMap::insert` and `HashSet::insert`: grow when the table is full.
+    /// `HashMap::insert` and `HashSet::insert`: grow when the table is full, and drop the key that
+    /// they get for a key of the table.
     HashMapInsert,
+    /// `HashMap::clear`: keeps the table and drops the entries.
+    HashMapClear,
     /// The probe loops of every lookup and insertion of hashbrown's table, `(&self, hash, eq:
     /// &mut dyn FnMut(usize) -> bool)`: they read the control bytes and call `eq` for each
     /// candidate bucket. A model calls `eq` at the call site, where the closure that compares the
@@ -116,7 +120,8 @@ impl CollectionModel {
                 AbstractSize::Unknown,
                 AbstractPredicate::CapacityExhausted,
             )
-            .via(&["allocator::allocate"]),
+            .via(&["allocator::allocate"])
+            .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
             Self::HashMapNew => SemanticModelSummary::free(CollectionOp::HashMapNew),
             Self::HashMapWithCapacity => call.with_capacity(
                 CollectionOp::HashMapWithCapacity,
@@ -131,7 +136,11 @@ impl CollectionModel {
                 call.ctx.op_elem_size(CollectionOp::HashMapInsert),
                 AbstractPredicate::CapacityExhausted,
             )
-            .via(&["hashbrown::RawTable::reserve_rehash", "allocator::allocate"]),
+            .via(&["hashbrown::RawTable::reserve_rehash", "allocator::allocate"])
+            .with_companion(CompanionKind::ElemDrop { type_args: 1 }),
+            // The entries `(K, V)` of a `HashMap<K, V, S>`.
+            Self::HashMapClear => SemanticModelSummary::free(CollectionOp::VecClear)
+                .with_companion(CompanionKind::ElemDrop { type_args: 2 }),
             Self::HashTableProbe => SemanticModelSummary::free(CollectionOp::HashTableProbe)
                 .with_companion(CompanionKind::FnMutArg {
                     arg_idx: 2,
@@ -182,9 +191,10 @@ impl CollectionModel {
     /// The facts of the call that [`CollectionModel::evaluate`] and the walk read.
     pub(super) const fn context_needs(self) -> ContextNeeds {
         match self {
-            // Functions of `hashbrown`, outside the sysroot, whose walk builds no facts; and the
+            // Functions of `hashbrown`, outside the sysroot, whose walk builds no facts; the
             // operations of a hash table, which fix the size of an element
-            // ([`CollectionOp::fixed_elem_size`]).
+            // ([`CollectionOp::fixed_elem_size`]); and its clear, which allocates nothing and
+            // whose entries `(K, V)` are no type argument of the call.
             Self::HashTableProbe
             | Self::HashTableError
             | Self::HashTableReserveRehash
@@ -193,7 +203,8 @@ impl CollectionModel {
             | Self::HashMapNew
             | Self::HashMapWithCapacity
             | Self::HashMapReserve
-            | Self::HashMapInsert => ContextNeeds::empty(),
+            | Self::HashMapInsert
+            | Self::HashMapClear => ContextNeeds::empty(),
             Self::IterCollect => ContextNeeds::ELEM_LAYOUT
                 .union(ContextNeeds::COLLECT_TARGET)
                 .union(ContextNeeds::IN_PLACE),

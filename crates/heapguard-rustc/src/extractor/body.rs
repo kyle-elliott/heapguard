@@ -343,8 +343,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             op,
             elem_size,
             extended,
-            companions,
-            companion_join,
+            mut companions,
             generic_target,
         } = resolved;
         let companion_span =
@@ -353,12 +352,12 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         // Companions that join in full go first: of two sites of one span with the same priority,
         // the first is reported, and the companion shows the work that the allocation of the
         // model stands for (the clone of the payload of `Arc::make_mut`).
-        if let Some(comp_span) = &companion_span
-            && companion_join == CompanionJoin::Full
-        {
+        if let Some(comp_span) = &companion_span {
             self.emit_companions(
                 walk,
-                &companions,
+                companions
+                    .iter()
+                    .filter(|comp| comp.join == CompanionJoin::Full),
                 args,
                 raw_span,
                 comp_span,
@@ -385,30 +384,30 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             walk.assumed.push((edge_id, rule));
         }
         if let Some(comp_span) = companion_span {
-            match companion_join {
-                CompanionJoin::Full => {}
-                CompanionJoin::UnknownsOnly => self.emit_companions(
-                    walk,
-                    &companions,
+            self.emit_companions(
+                walk,
+                companions
+                    .iter()
+                    .filter(|comp| comp.join == CompanionJoin::UnknownsOnly),
+                args,
+                raw_span,
+                &comp_span,
+                EdgeFlags {
+                    unknowns_only: true,
+                    ..companion_flags
+                },
+            );
+            companions.retain(|comp| comp.join == CompanionJoin::FullIfProvenFree);
+            if !companions.is_empty() {
+                walk.deferred_companions.push(DeferredCompanion {
+                    edge_id,
+                    companions,
                     args,
                     raw_span,
-                    &comp_span,
-                    EdgeFlags {
-                        unknowns_only: true,
-                        ..companion_flags
-                    },
-                ),
-                CompanionJoin::FullIfProvenFree => {
-                    walk.deferred_companions.push(DeferredCompanion {
-                        edge_id,
-                        companions,
-                        args,
-                        raw_span,
-                        source_span: comp_span,
-                        is_cold,
-                        is_unwind,
-                    });
-                }
+                    source_span: comp_span,
+                    is_cold,
+                    is_unwind,
+                });
             }
         }
 
@@ -478,19 +477,25 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         );
     }
 
-    /// Resolves and attaches companion callback/iterator/clone edges for a modeled call, with
-    /// the cold/unwind flags of the outer call and how they join it (`flags`).
-    fn emit_companions(
+    /// Resolves and attaches companion callback/iterator/clone/drop edges for a modeled call,
+    /// with the cold/unwind flags of the outer call and how they join it (`flags`).
+    fn emit_companions<'c>(
         &mut self,
         walk: &BodyWalk<'_, 'tcx>,
-        companions: &[CompanionCall<'tcx>],
+        companions: impl IntoIterator<Item = &'c CompanionCall<'tcx>>,
         outer_args: &[Spanned<Operand<'tcx>>],
         raw_span: Span,
         source_span: &SourceSpan,
         flags: EdgeFlags,
-    ) {
+    ) where
+        'tcx: 'c,
+    {
         let item = walk.item;
         for comp in companions {
+            let flags = EdgeFlags {
+                is_unwind: flags.is_unwind || comp.unwind_only,
+                ..flags
+            };
             let comp_args = comp
                 .receiver_arg
                 .and_then(|idx| outer_args.get(idx))
@@ -521,27 +526,56 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     };
                     self.resolve_fn_pointer(&ptr_site, &fn_ptr.node, fn_ty)
                 }
+                // The calls of the drop of the removed elements, as for the drop of a local; the
+                // drop glue that frees their heap memory is a drop edge.
+                CompanionCallee::Drop(ty) => {
+                    for target in self.drop_targets(&comp_site, ty) {
+                        self.record_companion(
+                            walk,
+                            target.resolved,
+                            raw_span,
+                            source_span,
+                            EdgeFlags {
+                                is_drop: target.glue,
+                                ..flags
+                            },
+                        );
+                    }
+                    continue;
+                }
             };
-            let Some(name) = resolved.name else {
-                self.merge_omitted_extended(item.node_id, resolved.extended);
-                continue;
-            };
-            let is_cold = flags.is_cold || self.target_is_cold(&resolved.target);
-            self.record_edge(
-                walk,
-                resolved.target,
-                source_span.clone(),
-                raw_span,
-                name,
-                EdgeFlags {
-                    is_unwind: flags.is_unwind || comp.unwind_only,
-                    is_cold,
-                    generic_target: resolved.generic_target,
-                    extended: resolved.extended,
-                    ..flags
-                },
-            );
+            self.record_companion(walk, resolved, raw_span, source_span, flags);
         }
+    }
+
+    /// Records the edge of the companion call `resolved` with `flags`; a call that the graph
+    /// leaves out adds only its auxiliary effects.
+    fn record_companion(
+        &mut self,
+        walk: &BodyWalk<'_, 'tcx>,
+        resolved: Resolved<'tcx>,
+        raw_span: Span,
+        source_span: &SourceSpan,
+        flags: EdgeFlags,
+    ) {
+        let Some(name) = resolved.name else {
+            self.merge_omitted_extended(walk.item.node_id, resolved.extended);
+            return;
+        };
+        let is_cold = flags.is_cold || self.target_is_cold(&resolved.target);
+        self.record_edge(
+            walk,
+            resolved.target,
+            source_span.clone(),
+            raw_span,
+            name,
+            EdgeFlags {
+                is_cold,
+                generic_target: resolved.generic_target,
+                extended: resolved.extended,
+                ..flags
+            },
+        );
     }
 
     /// The site rule of `--assume-alloc-free` that trusts the call of `resolved`.
