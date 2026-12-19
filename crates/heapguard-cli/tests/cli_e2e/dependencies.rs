@@ -823,6 +823,12 @@ pub fn step_then_run<S: Step>(mut s: S) -> usize {
         ("run_runner_even", true, true),
         ("step_swapper", false, false),
     ];
+    assert_cached_as_deep(&ws, &expected);
+}
+
+/// Each function `key` of the first crate of the workspace `ws` is complete when `complete` and
+/// allocation-free when `free`, in `--mode cached` and in `--mode deep`.
+fn assert_cached_as_deep(ws: &std::path::Path, expected: &[(&str, bool, bool)]) {
     for mode in ["cached", "deep"] {
         let out = Command::new(cli_bin())
             .args(["check", "--mode", mode, "--workspace", "--format", "json"])
@@ -836,7 +842,7 @@ pub fn step_then_run<S: Step>(mut s: S) -> usize {
             String::from_utf8_lossy(&out.stderr)
         );
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        for (key, complete, free) in expected {
+        for &(key, complete, free) in expected {
             let f = report["crates"][0]["functions"]
                 .as_array()
                 .unwrap()
@@ -849,6 +855,60 @@ pub fn step_then_run<S: Step>(mut s: S) -> usize {
             );
         }
     }
+}
+
+/// The generic functions of a dependency that read a `thread_local!` key, of their own crate
+/// (`DATA.with(f)`, as `parking_lot_core`'s `with_thread_data` does) or one that the caller
+/// passes (`key: &'static LocalKey<T>`), call its accessor in `--mode cached` as in
+/// `--mode deep`: complete, and allocating when the lazy initializer of the key allocates.
+#[test]
+fn cli_cached_mode_reads_the_thread_locals_of_a_dependency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    for (dir, manifest, lib) in [
+        (
+            "ws/a",
+            package("a") + "[dependencies]\ntls = { path = \"../../tls\" }\n",
+            r"use std::cell::{Cell, RefCell};
+thread_local!(static MINE: Cell<u32> = const { Cell::new(1) });
+thread_local!(static MINE_ALLOC: RefCell<Vec<u8>> = RefCell::new(vec![1]));
+pub fn read_data() -> u32 { tls::with_data(|c| c.get()) }
+pub fn try_read_data() -> Option<u32> { tls::try_data(|c| c.get()) }
+pub fn read_key() -> u32 { tls::with_key(&MINE, |c| c.get()) }
+pub fn read_key_alloc() -> usize { tls::with_key(&MINE_ALLOC, |v| v.borrow().len()) }
+",
+        ),
+        (
+            "tls",
+            package("tls"),
+            r"use std::{cell::Cell, thread::LocalKey};
+thread_local!(static DATA: Cell<u32> = const { Cell::new(0) });
+pub fn with_data<T>(f: impl FnOnce(&Cell<u32>) -> T) -> T { DATA.with(f) }
+pub fn try_data<T>(f: impl FnOnce(&Cell<u32>) -> T) -> Option<T> { DATA.try_with(f).ok() }
+pub fn with_key<T: 'static, R>(key: &'static LocalKey<T>, f: impl FnOnce(&T) -> R) -> R {
+    key.with(f)
+}
+",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        fs::write(root.join(dir).join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join(dir).join("src/lib.rs"), lib).unwrap();
+    }
+    let ws = root.join("ws");
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n").unwrap();
+    assert_cached_as_deep(
+        &ws,
+        &[
+            ("read_data", true, true),
+            ("try_read_data", true, true),
+            ("read_key", true, true),
+            ("read_key_alloc", true, false),
+        ],
+    );
 }
 
 /// A trait of a dependency that a public supertrait in a private module seals (`pub trait

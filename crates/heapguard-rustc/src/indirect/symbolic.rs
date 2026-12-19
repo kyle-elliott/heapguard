@@ -125,7 +125,7 @@ pub(crate) fn has_symbolic_values(spec: &[(usize, ParamSpec<'_>)]) -> bool {
 
 /// The placeholders of the arguments of `owner` (a function under its own declaration) in the
 /// walk that makes the summary that other crates read: for an argument that holds a function
-/// pointer that its caller chooses ([`holds_open_fn_ptr`]), and for a value of a type parameter
+/// pointer that its caller chooses ([`opens_fn_ptr`]), and for a value of a type parameter
 /// (`iter: I`, `&mut F`), which an instance may make one or a value that holds one, when a call
 /// of the body gets it: a marker (`token: T` that only names a type) gives no condition a value.
 pub(crate) fn argument_placeholders<'tcx>(
@@ -135,20 +135,22 @@ pub(crate) fn argument_placeholders<'tcx>(
     index: &CrateIndirectIndex<'tcx>,
 ) -> SpecContext<'tcx> {
     let inputs = instantiated_fn_sig(tcx, owner).inputs();
-    let mut opens = 0;
+    let mut opens = FxHashSet::default();
     let mut spec: SpecContext<'tcx> = Vec::new();
     for (arg, &ty) in inputs.iter().enumerate() {
-        let open = holds_open_fn_ptr(tcx, typing_env, ty, index);
+        let param = arg + 1;
+        let open = opens_fn_ptr(tcx, typing_env, ty, index);
         if open || matches!(ty.peel_refs().kind(), TyKind::Param(_)) {
-            opens += usize::from(open);
-            let param = arg + 1;
+            if open {
+                opens.insert(param);
+            }
             spec.push((
                 param,
                 ParamSpec::ConstFns(vec![argument_placeholder(owner, param)]),
             ));
         }
     }
-    if opens == spec.len() || !tcx.is_mir_available(owner.def_id()) {
+    if opens.len() == spec.len() || !tcx.is_mir_available(owner.def_id()) {
         return spec;
     }
     let body = tcx.optimized_mir(owner.def_id());
@@ -168,23 +170,42 @@ pub(crate) fn argument_placeholders<'tcx>(
             }));
         }
     }
-    spec.retain(|&(param, _)| {
-        passed.contains(&param) || holds_open_fn_ptr(tcx, typing_env, inputs[param - 1], index)
-    });
+    spec.retain(|(param, _)| passed.contains(param) || opens.contains(param));
     spec
+}
+
+/// Whether an argument of type `ty` holds a function pointer that its caller chooses: one by its
+/// type alone ([`holds_open_fn_ptr`]), or one in the memory of a shared `'static` reference
+/// (`key: &'static LocalKey<T>`), a static or a constant of the caller, whose functions the
+/// caller sees, private fields of another crate's type included (the `inner` accessor that
+/// `thread_local!` puts in a `LocalKey`).
+fn opens_fn_ptr<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+    index: &CrateIndirectIndex<'tcx>,
+) -> bool {
+    match *ty.kind() {
+        TyKind::Ref(region, pointee, Mutability::Not) if region.is_static() => {
+            holds_open_fn_ptr(tcx, typing_env, pointee, index, true)
+        }
+        _ => holds_open_fn_ptr(tcx, typing_env, ty, index, false),
+    }
 }
 
 /// Whether a value of `ty`, or the memory that it points to, holds a function pointer by its type
 /// alone that its holder chooses: unlike [`may_hold_fn_ptr`](super::spec::may_hold_fn_ptr), a
 /// type parameter, a type that this cannot tell or a `dyn` value does not, nor a field of a local
 /// struct that holds only the functions that the crate writes into it
-/// ([`CrateIndirectIndex::closes_local_field`]), nor a private field of a type of another crate,
-/// which only that crate's functions write and read (the vtable of a `Waker`).
+/// ([`CrateIndirectIndex::closes_local_field`]), nor, unless `foreign_private`, a private field
+/// of a type of another crate, which only that crate's functions write and read (the vtable of a
+/// `Waker`).
 fn holds_open_fn_ptr<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
     index: &CrateIndirectIndex<'tcx>,
+    foreign_private: bool,
 ) -> bool {
     let mut seen = FxHashSet::default();
     let mut pending = vec![ty];
@@ -203,7 +224,7 @@ fn holds_open_fn_ptr<'tcx>(
             TyKind::Adt(adt, args) => {
                 for (field_idx, field) in adt.all_fields().enumerate() {
                     if (adt.is_struct() && index.closes_local_field(adt.did(), field_idx))
-                        || (!adt.did().is_local() && !field.vis.is_public())
+                        || (!foreign_private && !adt.did().is_local() && !field.vis.is_public())
                     {
                         continue;
                     }
