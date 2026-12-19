@@ -14,6 +14,14 @@
   the order of the source. Each function now keeps its own effects, witnesses still name it by its
   path, and the summary of a workspace member and the `--closed-world` index of its traits no
   longer stand for another crate of the same name (#66).
+- An item of the standard library that a dependency re-exports (`pub use std::sync::Condvar;`, as
+  `wasm_sync` does) keeps its model, also where the code names it by its path in `std`:
+  `Condvar::notify_one` is allocation-free instead of an opaque `wasm_sync::Condvar::notify_one`.
+  Witnesses name such items by their path in `std` (`std::sync::Condvar::notify_one`). So does a
+  `no_std` crate that reaches `std` only through a dependency, where the compiler prints them by
+  the modules that define them (`std::sync::poison::condvar::Condvar::notify_one`); the models
+  now apply to all of them, not only to `std::io::_eprint`. A rule of `--assume-alloc-free` names
+  such an item by that path too: `wasm_sync::Condvar::notify_one` no longer matches it (#67).
 
 ## 0.1.2 (2026-12-18)
 

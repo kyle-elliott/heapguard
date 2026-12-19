@@ -597,8 +597,9 @@ fn cli_cached_mode_unifies_the_features_of_the_workspace() {
 /// models: splitting `PATH`, spawning a thread and `set_var` on its hot path (its panic message
 /// formats an `io::Error`) allocate, cloning a descriptor does not. A `no_std` crate reaches `std`
 /// only through a dependency, so the compiler prints the `std` items of the dependency's MIR by
-/// the module that defines them (`std::io::stdio::_eprint`, not the re-export
-/// `std::io::_eprint`): the models still apply, and the `eprintln!` of the dependency allocates.
+/// the modules that define them (`std::io::stdio::_eprint`, `std::sync::poison::condvar::Condvar`):
+/// the models still apply to their paths in `std` (kyle-elliott/heapguard#67), so the `eprintln!`
+/// of the dependency allocates and its `Condvar::notify_one` does not.
 #[test]
 fn cli_std_calls_without_mir_resolve_to_complete_models() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -626,12 +627,32 @@ fn cli_std_calls_without_mir_resolve_to_complete_models() {
     .unwrap();
     fs::write(
         root.join("warnlib/src/lib.rs"),
-        "pub fn warn(x: u32) {\n    eprintln!(\"warn {x}\");\n}\n",
+        r#"pub fn warn(x: u32) {
+    eprintln!("warn {x}");
+}
+
+pub struct Waker(std::sync::Condvar);
+
+impl Waker {
+    pub fn wake(&self) {
+        self.0.notify_one();
+    }
+}
+"#,
     )
     .unwrap();
     fs::write(
         root.join("bare/src/lib.rs"),
-        "#![no_std]\n\npub fn warn_once(x: u32) {\n    warnlib::warn(x);\n}\n",
+        r"#![no_std]
+
+pub fn warn_once(x: u32) {
+    warnlib::warn(x);
+}
+
+pub fn wake_once(waker: &warnlib::Waker) {
+    waker.wake();
+}
+",
     )
     .unwrap();
     fs::write(
@@ -682,6 +703,7 @@ pub fn spawn_and_join() {
     let linux = cfg!(target_os = "linux");
     for (name, effects, allocates, checked) in [
         ("warn_once", "effects", true, true),
+        ("wake_once", "effects", false, true),
         ("count_paths", "effects", true, true),
         ("set", "hot_effects", true, true),
         ("spawn_and_join", "effects", true, linux),

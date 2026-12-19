@@ -89,9 +89,13 @@ owner) has `"unresolved"`: no instance resolves the call.
 Witnesses in the JSON report (`witness_locations`, `primary_witness_locations`) and in the effect
 cards of failed assertions give the source location (`file:line:col`) of each frame: where it calls
 the next one, also in the frames of another workspace crate that a summary cache brings in. Frames
-name the items of the standard library that `std` does not re-export by their crate
+name each item of the standard library by its path in `std` (`std::sync::Condvar::notify_one`),
+also where a dependency re-exports it (`pub use std::sync::Condvar;`) and where a `no_std` crate
+reaches `std` only through a dependency; a crate that does not load `std` names them by `core` and
+`alloc`. The items that `std` does not re-export have the path of their crate
 (`alloc::collections::btree::node::NodeRef::new_leaf`), also when a module of the crate declares
-`extern crate alloc;` or a dependency re-exports the crate (`pub extern crate alloc;`).
+`extern crate alloc;` or a dependency re-exports the crate (`pub extern crate alloc;`). The models
+of the standard library read the same paths, so they apply wherever the crate sees the item.
 
 Each call has a frame, a recursive one too: the witness of `return index(&next);` in `index`
 starts with two `index` frames, the recursive call and then the call in `index` that allocates
@@ -147,6 +151,8 @@ cargo heapguard check --assume-alloc-free 'Iterator::collect@decode::processor_d
 cargo heapguard check --assume-alloc-free 'collect@src/decode.rs:212'
 ```
 
+A rule names an item of the standard library by its path in `std`, as witnesses do, also where a
+dependency re-exports it (`std::sync::Condvar::notify_one`, not `wasm_sync::Condvar::notify_one`).
 A rule after `@` trusts only those calls of the callee: the callee keeps its effects everywhere
 else. A rule without `@` also replaces the effects of the function itself, so `inspect` of a
 trusted function shows none; analyze with a configuration without the rule to see them. A path

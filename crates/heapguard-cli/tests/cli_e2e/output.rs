@@ -311,6 +311,99 @@ fn cli_report_names_std_items_by_their_crate() {
     }
 }
 
+/// kyle-elliott/heapguard#67: the dependency `reexp` re-exports items of `std`
+/// (`pub use std::sync::Condvar;`), through which the compiler prints them in every crate that sees
+/// `reexp`, also where the code names them by their path in `std`. The models still apply to
+/// them: `Condvar::notify_one` is allocation-free both ways, and the witnesses name the items by
+/// their path in `std`.
+#[test]
+fn cli_std_items_that_a_dependency_reexports_keep_their_models_and_names() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    for dir in ["app/src", "reexp/src"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"reexp\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("reexp/Cargo.toml"),
+        "[package]\nname = \"reexp\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("reexp/src/lib.rs"),
+        "pub use std::collections::HashMap;\npub use std::sync::Condvar;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nreexp = { path = \"../reexp\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/src/lib.rs"),
+        r"pub fn wake_reexported(c: &reexp::Condvar) {
+    c.notify_one();
+}
+
+pub fn wake_std(c: &std::sync::Condvar) {
+    c.notify_one();
+}
+
+pub fn count(m: &mut reexp::HashMap<u32, u32>) {
+    *m.entry(1).or_default() += 1;
+}
+",
+    )
+    .unwrap();
+    let out = Command::new(cli_bin())
+        .args(["check", "--mode", "deep", "--workspace", "--format", "json"])
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .output()
+        .expect("run cargo-heapguard check");
+    assert!(
+        out.status.success(),
+        "check failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON report");
+    let functions: Vec<&serde_json::Value> = report["crates"]
+        .as_array()
+        .expect("crates")
+        .iter()
+        .flat_map(|c| c["functions"].as_array().expect("functions"))
+        .collect();
+    let function = |name: &str| {
+        functions
+            .iter()
+            .find(|f| f["display_name"] == name)
+            .unwrap_or_else(|| panic!("no `{name}` in {report}"))
+    };
+    for name in ["wake_reexported", "wake_std"] {
+        let entry = function(name);
+        assert!(
+            entry["allocation_free"] == true && entry["effects"]["incomplete"] == false,
+            "`{name}` is allocation-free and complete: {entry}"
+        );
+    }
+    let count = function("count");
+    assert_eq!(
+        count["primary_witness"][1], "std::collections::HashMap::<u32, u32>::entry",
+        "`count` allocates in the `entry` of `std`: {count}"
+    );
+    for entry in functions {
+        assert!(
+            !entry.to_string().contains("reexp::"),
+            "an entry names an item of `std` through `reexp`: {entry}"
+        );
+    }
+}
+
 /// Runs `check --mode deep --format json` with `args` on a package `name` whose `src/lib.rs` is
 /// `source`: the JSON report on stdout, and the terminal output.
 pub(super) fn check_package(

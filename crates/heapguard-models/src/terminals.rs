@@ -173,20 +173,9 @@ fn canonicalize_std_prefix_in_place(mut path: String) -> String {
         .find(|(reexport, _)| path.starts_with(reexport))
     {
         path.replace_range(..reexport.len(), defining);
-    } else if let Some(&(private, public)) = STD_PRIVATE_MODULES
-        .iter()
-        .find(|(private, _)| path.starts_with(private))
-    {
-        path.replace_range(..private.len(), public);
     }
     path
 }
-
-/// The private modules of `std` whose public items `std` re-exports from the parent module, each
-/// with that module, which the models name. A crate that reaches `std` only through a dependency
-/// (a `no_std` crate whose dependency calls `eprintln!`) sees no path to `std`, so the compiler
-/// prints an item there by the module that defines it (`std::io::stdio::_eprint`).
-const STD_PRIVATE_MODULES: [(&str, &str); 1] = [("std::io::stdio::", "std::io::")];
 
 /// The re-exports of the `std` facade that a `std` crate prints for items of `alloc`, `core` and
 /// private modules of `std`, each with the defining path that the models name.

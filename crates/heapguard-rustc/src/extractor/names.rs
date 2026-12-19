@@ -6,7 +6,12 @@
 //! `alloc::vec::Vec::push` (kyle-elliott/heapguard#6). A dependency that re-exports a crate of the
 //! sysroot (`pub extern crate alloc;`) makes it visible through that dependency, so the compiler
 //! prints `dep::alloc::collections::btree::node::NodeRef`; [`Names`] prints
-//! `alloc::collections::btree::node::NodeRef` (kyle-elliott/heapguard#40).
+//! `alloc::collections::btree::node::NodeRef` (kyle-elliott/heapguard#40). A dependency that
+//! re-exports an item of the sysroot (`pub use std::sync::Condvar;`) makes the compiler print it
+//! through that dependency (`dep::Condvar::notify_one`); [`Names`] prints each item of the sysroot
+//! crates by its path in those crates ([`sysroot_aliases`]), `std::sync::Condvar::notify_one`
+//! (kyle-elliott/heapguard#67). The models read these paths, so they apply wherever the analyzed
+//! crate sees the item.
 //!
 //! The compiler prints a local closure by its span, which does not tell apart its instances in
 //! the instances of a generic function; [`Names::instance_key`] names such a closure by its path
@@ -16,10 +21,14 @@
 //! paths; [`Names::instance_key`] adds the identity of their crates to the key, not to the name
 //! (kyle-elliott/heapguard#66).
 
+mod sysroot;
+
 use crate::rustc_util::{SharedCrates, SysrootCrate, push_identity_hash, unprinted_identity};
+use rustc_hash::FxHashMap;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
 use rustc_middle::ty::{GenericArgs, Instance, List, Ty, TyCtxt, TyKind};
+use sysroot::sysroot_aliases;
 
 /// The key of an instance in the call graph and its name.
 #[derive(Debug)]
@@ -63,11 +72,15 @@ impl InstanceKey {
 /// The printer of the names of one crate.
 pub(crate) struct Names<'tcx> {
     tcx: TyCtxt<'tcx>,
-    /// Each `extern crate` of a module other than the crate root, and each crate of the sysroot
-    /// that the compiler prints by another path than its name: the path that the compiler prints
-    /// for it with a trailing `::` (`block::alloc::`, `dep::alloc::`), and the name of the crate
-    /// with a trailing `::` (`alloc::`). The longest paths come first.
-    aliases: Vec<(String, String)>,
+    /// Each path that the compiler prints where [`Names`] prints another, with that other path:
+    /// an `extern crate` of a module other than the crate root and a crate of the sysroot that the
+    /// compiler prints by another path than its name (`block::alloc`, `dep::alloc`) with the name
+    /// of the crate (`alloc`), and an item of a sysroot crate that the compiler prints by another
+    /// path than its path in the sysroot crates with that path ([`sysroot_aliases`]). A path that
+    /// the compiler prints for two of them is none of them.
+    aliases: FxHashMap<String, String>,
+    /// The first segment of each path of `aliases`: a path that starts with another has none.
+    alias_heads: Vec<String>,
     /// The crates whose items print like those of another crate of the same name.
     shared: SharedCrates,
 }
@@ -85,26 +98,41 @@ impl<'tcx> Names<'tcx> {
             .filter_map(|def_id| {
                 let krate = tcx.extern_mod_stmt_cnum(def_id)?;
                 Some((
-                    format!("{}::", tcx.def_path_str(def_id.to_def_id())),
-                    format!("{}::", tcx.crate_name(krate)),
+                    tcx.def_path_str(def_id.to_def_id()),
+                    tcx.crate_name(krate).to_string(),
                 ))
             });
         // The items of a sysroot crate that `std` does not re-export print through the path of
         // its crate root, which is a dependency's `pub extern crate` when one re-exports it.
-        let sysroot = tcx.crates(()).iter().filter_map(|&krate| {
+        let roots = tcx.crates(()).iter().filter_map(|&krate| {
             let name = SysrootCrate::of(tcx, krate)?.name();
-            let mut printed = tcx.def_path_str(krate.as_def_id());
-            (printed != name.as_str()).then(|| {
-                printed.push_str("::");
-                (printed, format!("{name}::"))
-            })
+            let printed = tcx.def_path_str(krate.as_def_id());
+            (printed != name.as_str()).then(|| (printed, name.to_string()))
         });
-        let mut aliases: Vec<(String, String)> = local.chain(sysroot).collect();
-        aliases.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        aliases.dedup();
+        let mut pairs: Vec<(String, String)> =
+            local.chain(roots).chain(sysroot_aliases(tcx)).collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        let mut aliases = FxHashMap::default();
+        let mut alias_heads: Vec<String> = Vec::new();
+        let mut pairs = pairs.into_iter().peekable();
+        while let Some((path, replacement)) = pairs.next() {
+            // The compiler prints this path for two crates or items (`_` for two
+            // `extern crate .. as _;`): it names neither.
+            if pairs.next_if(|(next, _)| *next == path).is_some() {
+                while pairs.next_if(|(next, _)| *next == path).is_some() {}
+                continue;
+            }
+            let head = path.split("::").next().unwrap_or(&path);
+            if !alias_heads.iter().any(|known| known == head) {
+                alias_heads.push(head.to_owned());
+            }
+            aliases.insert(path, replacement);
+        }
         Self {
             tcx,
             aliases,
+            alias_heads,
             shared: SharedCrates::new(tcx),
         }
     }
@@ -114,7 +142,8 @@ impl<'tcx> Names<'tcx> {
         &self.shared
     }
 
-    /// The path of `def_id`.
+    /// The path of `def_id`, which the models read: an item of a sysroot crate by its path in
+    /// those crates, whatever re-exports the crate sees.
     pub(crate) fn def_path(&self, def_id: DefId) -> String {
         self.unalias(self.tcx.def_path_str(def_id))
     }
@@ -203,93 +232,79 @@ impl<'tcx> Names<'tcx> {
         strip_global_alloc_suffix(self.unalias(ty.to_string()))
     }
 
-    /// The path of `def_id` as the models name it: a re-export of the standard library
-    /// (`schemars::_private::alloc::..`) by the crate that defines it.
-    pub(crate) fn model_path(&self, def_id: DefId) -> String {
-        canonicalize_stdlib_reexport(self.tcx, def_id, self.def_path(def_id))
-    }
-
-    /// Replaces each module path of a local `extern crate` by the name of its crate.
-    fn unalias(&self, mut name: String) -> String {
-        for (alias, krate) in &self.aliases {
-            if name.contains(alias.as_str()) {
-                name = replace_path_prefix(&name, alias, krate);
-            }
-        }
-        name
+    /// `name` with each path of `aliases` that starts a path in it replaced, the longest first.
+    fn unalias(&self, name: String) -> String {
+        replace_path_prefixes(name, &self.aliases, &self.alias_heads)
     }
 }
 
-/// `text` with `prefix` replaced by `replacement` wherever `prefix` starts a path: not after an
-/// identifier character or `:`.
-fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    let mut previous = None;
-    while let Some(at) = rest.find(prefix) {
-        let before = rest[..at].chars().next_back().or(previous);
-        out.push_str(&rest[..at]);
-        if before.is_some_and(|c: char| c.is_alphanumeric() || c == '_' || c == ':') {
-            out.push_str(prefix);
-        } else {
-            out.push_str(replacement);
-        }
-        previous = prefix.chars().next_back();
-        rest = &rest[at + prefix.len()..];
+/// `text` with each path of `aliases` replaced where it starts a path of `text` (not after an
+/// identifier character, `:`, `'` or `#`) of more than one segment and ends at the end of a
+/// segment, the longest first: a path of one segment (`_`, a type parameter) names a crate only
+/// before `::`. `heads` holds the first segment of each path of `aliases`. Allocates only for a
+/// replacement.
+fn replace_path_prefixes(
+    text: String,
+    aliases: &FxHashMap<String, String>,
+    heads: &[String],
+) -> String {
+    if !heads.iter().any(|head| text.contains(head.as_str())) {
+        return text;
     }
-    out.push_str(rest);
-    out
-}
-
-/// `def_path` of a standard library or `proc_macro` item by its own crate (`alloc::..`), not by
-/// a re-export.
-fn canonicalize_stdlib_reexport(tcx: TyCtxt<'_>, def_id: DefId, def_path: String) -> String {
-    match SysrootCrate::of(tcx, def_id.krate) {
-        Some(krate) => canonicalize_stdlib_reexport_path(krate, def_path),
-        None => def_path,
-    }
-}
-
-/// `def_path` of an item of `krate` rooted at `krate`, or at the `std` facade that prints it.
-fn canonicalize_stdlib_reexport_path(krate: SysrootCrate, def_path: String) -> String {
-    let name = krate.name();
-    let k = name.as_str();
-    let (prefix_angle, rest) = match def_path.strip_prefix('<') {
-        Some(inner) => (true, inner),
-        None => (false, def_path.as_str()),
+    let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii();
+    let segment_end = |from: usize| {
+        from + text.as_bytes()[from..]
+            .iter()
+            .take_while(|&&byte| is_ident(byte))
+            .count()
     };
-    // Already rooted at its own crate (`alloc::...` or `<alloc::...`), or at the `std` facade
-    // (`std::alloc::alloc` of `alloc::alloc::alloc`), whose paths the models name: its `alloc`
-    // segment is a module of `std`, not a re-export of the crate.
-    if rest
-        .split_once("::")
-        .is_some_and(|(root, _)| root == k || SysrootCrate::is_stdlib_name(root))
-    {
-        return def_path;
-    }
-    // Anonymous re-exports (`extern crate alloc as _;`) print `_::...` or `<_::...`.
-    if let Some(after) = rest.strip_prefix("_::") {
-        return if prefix_angle {
-            format!("<{k}::{after}")
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let starts_path = is_ident(bytes[at])
+            && (at == 0
+                || !(is_ident(bytes[at - 1]) || matches!(bytes[at - 1], b':' | b'\'' | b'#')));
+        if !starts_path {
+            at += 1;
+            continue;
+        }
+        let head_end = segment_end(at);
+        if !heads
+            .iter()
+            .any(|head| head.as_bytes() == &bytes[at..head_end])
+        {
+            at = head_end;
+            continue;
+        }
+        let mut end = head_end;
+        while bytes[end..].starts_with(b"::") && bytes.get(end + 2).is_some_and(|&b| is_ident(b)) {
+            end = segment_end(end + 2);
+        }
+        if end == head_end {
+            at = end;
+            continue;
+        }
+        // The longest alias that starts the path: the prefixes end at the ends of its segments.
+        let longest = std::iter::successors(Some(end), |&prefix_end| {
+            text[at..prefix_end].rfind("::").map(|sep| at + sep)
+        })
+        .find_map(|prefix_end| Some((prefix_end, aliases.get(&text[at..prefix_end])?)));
+        if let Some((prefix_end, replacement)) = longest {
+            out.push_str(&text[copied..at]);
+            out.push_str(replacement);
+            copied = prefix_end;
+            at = prefix_end;
         } else {
-            format!("{k}::{after}")
-        };
+            at = end;
+        }
     }
-    // Strip a re-export prefix only within the leading path head (before any `<`, `>`, or ` `),
-    // so `::alloc::` inside generic arguments or `as ...` trait clauses is never truncated.
-    let head = &rest[..rest.find(['<', '>', ' ']).unwrap_or(rest.len())];
-    if let Some((pos, _)) = head
-        .match_indices(k)
-        .find(|&(pos, _)| head[..pos].ends_with("::") && head[pos + k.len()..].starts_with("::"))
-    {
-        let stripped = &rest[pos..];
-        return if prefix_angle {
-            format!("<{stripped}")
-        } else {
-            stripped.to_owned()
-        };
+    if copied == 0 {
+        return text;
     }
-    def_path
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// `s` without the `Global` allocator argument of `Vec`, `Box` and the other collections.
@@ -304,93 +319,69 @@ pub(super) fn strip_global_alloc_suffix(s: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonicalize_stdlib_reexport_path, replace_path_prefix};
-    use crate::rustc_util::SysrootCrate;
+    use super::replace_path_prefixes;
+    use rustc_hash::FxHashMap;
 
     #[test]
-    fn a_module_path_of_an_extern_crate_becomes_the_crate_name() {
-        assert_eq!(
-            replace_path_prefix(
+    fn an_alias_replaces_the_start_of_a_path() {
+        for (name, aliases, input, expected) in [
+            (
+                "the module path of an extern crate becomes the crate name",
+                &[("block::alloc", "alloc")][..],
                 "<block::alloc::vec::Vec<block::alloc::string::String>>::push",
-                "block::alloc::",
-                "alloc::"
-            ),
-            "<alloc::vec::Vec<alloc::string::String>>::push"
-        );
-    }
-
-    #[test]
-    fn a_longer_path_that_ends_with_the_alias_keeps_its_name() {
-        assert_eq!(
-            replace_path_prefix("superblock::alloc::f", "block::alloc::", "alloc::"),
-            "superblock::alloc::f"
-        );
-        assert_eq!(
-            replace_path_prefix("outer::block::alloc::f", "block::alloc::", "alloc::"),
-            "outer::block::alloc::f"
-        );
-    }
-
-    #[test]
-    fn canonicalize_stdlib_reexport_preserves_qualified_and_generic_paths() {
-        for (name, krate, input, expected) in [
-            (
-                "already rooted qualified alloc::alloc::Global",
-                SysrootCrate::Alloc,
-                "<alloc::alloc::Global as core::alloc::Allocator>::allocate",
-                "<alloc::alloc::Global as core::alloc::Allocator>::allocate",
+                "<alloc::vec::Vec<alloc::string::String>>::push",
             ),
             (
-                "generic arg containing ::alloc::",
-                SysrootCrate::Alloc,
-                "<alloc::boxed::Box<T, alloc::alloc::Global> as core::clone::Clone>::clone",
-                "<alloc::boxed::Box<T, alloc::alloc::Global> as core::clone::Clone>::clone",
+                "a longer path that ends with the alias keeps its name",
+                &[("block::alloc", "alloc")],
+                "superblock::alloc::f(outer::block::alloc::f)",
+                "superblock::alloc::f(outer::block::alloc::f)",
             ),
             (
-                "re-exported qualified Vec",
-                SysrootCrate::Alloc,
-                "<schemars::_private::alloc::vec::Vec<T>>::push",
-                "<alloc::vec::Vec<T>>::push",
+                "an item re-exported by a dependency, also in a qualified path and an argument",
+                &[("reexp::Condvar", "std::sync::Condvar")],
+                "<std::sync::Mutex<reexp::Condvar> as core::fmt::Debug>::fmt(reexp::Condvar::notify_one)",
+                "<std::sync::Mutex<std::sync::Condvar> as core::fmt::Debug>::fmt(std::sync::Condvar::notify_one)",
             ),
             (
-                "anonymous re-export qualified Vec",
-                SysrootCrate::Alloc,
-                "<_::vec::Vec<T>>::push",
-                "<alloc::vec::Vec<T>>::push",
+                "an item alias ends at the end of a segment",
+                &[("reexp::Condvar", "std::sync::Condvar")],
+                "reexp::CondvarExt::wake",
+                "reexp::CondvarExt::wake",
             ),
             (
-                "anonymous proc_macro re-export",
-                SysrootCrate::ProcMacro,
-                "_::TokenStream::new",
-                "proc_macro::TokenStream::new",
+                "the longest alias first",
+                &[("dep::alloc", "alloc"), ("dep::alloc::sync", "std::sync")],
+                "dep::alloc::sync::Arc::<dep::alloc::vec::Vec<u8>>::new",
+                "std::sync::Arc::<alloc::vec::Vec<u8>>::new",
             ),
             (
-                "crate name sharing std prefix",
-                SysrootCrate::Std,
-                "std_foo::std::io::stdout",
-                "std::io::stdout",
+                "a crate printed as one segment only before `::`",
+                &[("_", "alloc")],
+                "_::vec::Vec::<_>::push",
+                "alloc::vec::Vec::<_>::push",
             ),
             (
-                "alloc function through the std facade",
-                SysrootCrate::Alloc,
-                "std::alloc::alloc",
-                "std::alloc::alloc",
-            ),
-            (
-                "alloc trait method through the std facade",
-                SysrootCrate::Alloc,
-                "<std::alloc::Global as std::alloc::Allocator>::allocate_zeroed",
-                "<std::alloc::Global as std::alloc::Allocator>::allocate_zeroed",
+                "a lifetime is not a path",
+                &[("a", "alloc")],
+                "&'a a::vec::Vec<u8>",
+                "&'a alloc::vec::Vec<u8>",
             ),
         ] {
-            // The names of the sysroot crates are symbols of the compiler's interner.
-            rustc_span::create_default_session_globals_then(|| {
-                assert_eq!(
-                    canonicalize_stdlib_reexport_path(krate, input.to_owned()),
-                    expected,
-                    "case `{name}`"
-                );
-            });
+            let aliases: FxHashMap<String, String> = aliases
+                .iter()
+                .map(|&(path, replacement)| (path.to_owned(), replacement.to_owned()))
+                .collect();
+            let mut heads: Vec<String> = aliases
+                .keys()
+                .map(|path| path.split("::").next().unwrap_or(path).to_owned())
+                .collect();
+            heads.dedup();
+            assert_eq!(
+                replace_path_prefixes(input.to_owned(), &aliases, &heads),
+                expected,
+                "case `{name}`"
+            );
         }
     }
 }

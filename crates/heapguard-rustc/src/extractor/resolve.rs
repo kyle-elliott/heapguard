@@ -349,7 +349,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         callee_args: GenericArgs<'tcx>,
     ) -> Resolved<'tcx> {
         // `Any::type_id` and `Error::type_id` return a compile-time `TypeId`.
-        let virt_path = self.names.model_path(callee_def_id);
+        let virt_path = self.names.def_path(callee_def_id);
         if matches!(
             virt_path.as_str(),
             "core::any::Any::type_id"
@@ -605,7 +605,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 let try_site = CallSite { args: &[], ..*site };
                 return self.resolve_fn_pointer(&try_site, &try_fn.node, try_fn_ty);
             }
-            let def_path = self.names.model_path(callee_inst.def_id());
+            let def_path = self.names.def_path(callee_inst.def_id());
             let ext = classify_extended_effects(
                 &def_path,
                 self.tcx.is_foreign_item(callee_inst.def_id()),

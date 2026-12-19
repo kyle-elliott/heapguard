@@ -12,6 +12,7 @@ use heapguard_models::{
     is_pure_stdlib_path, is_stdlib_panic_path,
 };
 use rustc_hir::def_id::DefId;
+use rustc_middle::ty::print::with_no_visible_paths;
 use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TyCtxt, TyKind, TypingEnv};
 use rustc_span::sym;
 use rustc_target::spec::{Env, Os};
@@ -598,7 +599,9 @@ fn is_pure_eager_storage<'tcx>(
 /// `io::Write::write_fmt` into the panic output of `std` on unix (`sys::stdio::panic_output`, the
 /// private `std::sys::stdio::unix::Stderr`, whose `write` is a `write(2)`): `rtabort!` and
 /// `rtprintpanic!` format a runtime message there on the way to an abort, which the walk treats
-/// like the panic entry points.
+/// like the panic entry points. `def_path` is the path in `std` ([`Names::def_path`]), also where
+/// the crate prints the trait of `core` (`core::io::Write`); the writer is named by the module
+/// that defines it, which no re-export changes.
 fn is_panic_output_write<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_path: &str,
@@ -609,7 +612,8 @@ fn is_panic_output_write<'tcx>(
             .and_then(|generic_args| generic_args.types().next())
             .is_some_and(|writer| {
                 matches!(writer.kind(), TyKind::Adt(adt, _)
-                    if tcx.def_path_str(adt.did()) == "std::sys::stdio::unix::Stderr")
+                    if with_no_visible_paths!(tcx.def_path_str(adt.did()))
+                        == "std::sys::stdio::unix::Stderr")
             })
 }
 
@@ -625,7 +629,8 @@ fn is_pure_dir_entry_query(tcx: TyCtxt<'_>, def_path: &str) -> bool {
 }
 
 /// Whether `ty` is built solely from primitive types and pure `core` containers, so any `core`
-/// trait implementation on it must live in `core` and cannot allocate.
+/// trait implementation on it must live in `core` and cannot allocate. A type of `core` is named
+/// by the module that defines it, which a re-export by a dependency does not hide.
 fn is_pure_core_primitive_ty(tcx: TyCtxt<'_>, ty: Ty<'_>, depth: usize) -> bool {
     if depth > 6 {
         return false;
@@ -649,7 +654,7 @@ fn is_pure_core_primitive_ty(tcx: TyCtxt<'_>, ty: Ty<'_>, depth: usize) -> bool 
             if SysrootCrate::of(tcx, adt.did().krate) != Some(SysrootCrate::Core) {
                 return false;
             }
-            let path = tcx.def_path_str(adt.did());
+            let path = with_no_visible_paths!(tcx.def_path_str(adt.did()));
             if path.contains("::alloc::") || path.contains("::fmt::") || path.contains("::task::") {
                 return false;
             }

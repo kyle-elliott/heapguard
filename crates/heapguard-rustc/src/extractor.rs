@@ -153,7 +153,7 @@ impl<'tcx> CrateAnalysis<'tcx> {
             .iter()
             .map(|&def_id| UnresolvedTraitMethod {
                 cache_key: canonical_def_key(tcx, def_id),
-                def_path: extractor.names.model_path(def_id),
+                def_path: extractor.names.def_path(def_id),
                 trait_crate: tcx.stable_crate_id(def_id.krate).as_u64(),
             })
             .collect();
