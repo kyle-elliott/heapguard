@@ -1,14 +1,22 @@
 //! The destructors that the drop of a value runs: the `Drop` impls of the types that the value
-//! owns, without the values that a guard, a borrow or a weak reference only points to. And the
-//! type parameters that a caller knows to need no drop, which a walk of a polymorphic body under
-//! the caller's typing environment relies on.
+//! owns, without the values that a guard, a borrow or a weak reference only points to, the
+//! destructors of its type parameters, which are conditions of the caller, and the deallocation of
+//! its heap memory ([`MirExtractor::drop_targets`]).
 
+use super::MirExtractor;
+use super::facts::is_heap_owning_drop_ty;
+use super::resolve::{CallSite, Resolved};
+use crate::identity::NameSource;
+use crate::identity::ids;
 use crate::rustc_util::assoc_named;
+use heapguard_analysis::{CallTarget, FrameName, LocalEffectFact, WitnessFrame};
+use heapguard_models::{
+    AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects, HeapEffects,
+};
 use rustc_hash::FxHashSet;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{
-    self, GenericArg, GenericArgs, Instance, List, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv,
-};
+use rustc_middle::ty::{self, GenericArgs, Ty, TyCtxt, TyKind, TypeVisitableExt, TypingEnv};
+use smallvec::SmallVec;
 
 /// The types of `core`, `alloc` and `std` whose drop never drops a value of their type
 /// parameters: the lock guards, which release the lock (`std::sync` and `std::sync::nonpoison`),
@@ -31,62 +39,6 @@ const NON_OWNING_STD_ADTS: [&str; 12] = [
     "MaybeUninit",
 ];
 
-/// The type parameters and projections in the arguments of `instance` that `typing_env` proves
-/// need no drop (`T: Copy`) while the declaration of `instance` does not. A walk of the
-/// polymorphic body of `instance` under `typing_env` drops a value of them as nothing, so its
-/// node must not stand for the call of a caller that lacks these facts.
-///
-/// The declaration knows such a type to need no drop only as the argument of a type parameter of
-/// its own whose bounds rule the drop out, which its own environment decides: its bounds
-/// instantiated with the caller's arguments need not normalize without the caller's bounds (the
-/// trait solver overflows on `<impl Override as Override>::Behavior` under
-/// `<impl Override as Override>::Behavior: Behavior` beside `impl<B: Behavior> Override for B`).
-/// A type nested in an argument (`T` in `Vec<T>`) is not known to need no drop.
-pub(super) fn caller_drop_free_params<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    instance: Instance<'tcx>,
-    typing_env: TypingEnv<'tcx>,
-) -> &'tcx List<Ty<'tcx>> {
-    if !instance.args.has_non_region_param() {
-        return List::empty();
-    }
-    let def_id = instance.def_id();
-    let declared_params = GenericArgs::identity_for_item(tcx, def_id);
-    let mut drop_free = Vec::new();
-    let mut declared_env = None;
-    for leaf in instance
-        .args
-        .iter()
-        .flat_map(GenericArg::walk)
-        .filter_map(GenericArg::as_type)
-    {
-        if !matches!(leaf.kind(), TyKind::Param(_) | TyKind::Alias(..))
-            || !leaf.has_param()
-            || leaf.has_escaping_bound_vars()
-            || drop_free.contains(&leaf)
-            || leaf.needs_drop(tcx, typing_env)
-        {
-            continue;
-        }
-        let declared = *declared_env
-            .get_or_insert_with(|| TypingEnv::new(tcx.param_env(def_id), typing_env.typing_mode()));
-        let declared_drop_free = instance
-            .args
-            .iter()
-            .zip(declared_params)
-            .any(|(arg, param)| {
-                arg.as_type() == Some(leaf)
-                    && param
-                        .as_type()
-                        .is_some_and(|param| !param.needs_drop(tcx, declared))
-            });
-        if !declared_drop_free {
-            drop_free.push(leaf);
-        }
-    }
-    tcx.mk_type_list(&drop_free)
-}
-
 /// The destructors that the drop of a value runs.
 #[derive(Default)]
 pub(super) struct DropDestructors<'tcx> {
@@ -94,10 +46,94 @@ pub(super) struct DropDestructors<'tcx> {
     /// where `definite` is true when the destructor is guaranteed to run whenever the value is
     /// dropped (not behind an enum, collection, or shared pointer).
     pub(super) custom: Vec<(DefId, GenericArgs<'tcx>, bool)>,
-    /// The first type parameter (or projection of one) that needs a drop among the values that
-    /// the value owns, with whether some of them is dropped whenever the value is: its destructor
+    /// Each type parameter (or projection of one) that needs a drop among the values that the
+    /// value owns, with whether some value of it is dropped whenever the value is: its destructor
     /// is known only in an instance.
-    pub(super) type_param: Option<(Ty<'tcx>, bool)>,
+    pub(super) type_params: SmallVec<[(Ty<'tcx>, bool); 1]>,
+}
+
+/// A call that the drop of a value makes.
+pub(super) struct DropTarget<'tcx> {
+    /// The callee.
+    pub(super) resolved: Resolved<'tcx>,
+    /// The call runs whenever the value is dropped.
+    pub(super) definite: bool,
+    /// The call is the drop glue that frees the heap memory of the value (a drop edge, which
+    /// `--include-drops` decides on).
+    pub(super) glue: bool,
+}
+
+impl<'tcx> MirExtractor<'_, 'tcx> {
+    /// The calls that the drop of a value of `ty` at `site` makes, in this order: the `Drop`
+    /// impls of the types that it owns outside the standard library, the destructor of each type
+    /// parameter that it owns (a condition of the caller), and with `include_drops` the drop
+    /// glue that frees its heap memory. A call that the graph leaves out has no name.
+    pub(super) fn drop_targets(
+        &mut self,
+        site: &CallSite<'_, 'tcx>,
+        ty: Ty<'tcx>,
+    ) -> SmallVec<[DropTarget<'tcx>; 2]> {
+        let mut targets = SmallVec::new();
+        let DropDestructors {
+            custom,
+            type_params,
+        } = collect_custom_destructors(self.tcx, site.typing_env, ty);
+        for (dtor_def_id, dtor_args, definite) in custom {
+            targets.push(DropTarget {
+                resolved: self.resolve_fn_def(site, dtor_def_id, dtor_args),
+                definite,
+                glue: false,
+            });
+        }
+        for (param_ty, definite) in type_params {
+            targets.push(DropTarget {
+                resolved: self.condition_of_drop(param_ty),
+                definite,
+                glue: false,
+            });
+        }
+        if self.include_drops
+            && ty.needs_drop(self.tcx, site.typing_env)
+            && is_heap_owning_drop_ty(self.tcx, site.typing_env, ty)
+        {
+            targets.push(DropTarget {
+                resolved: self.drop_glue_call(ty),
+                definite: true,
+                glue: true,
+            });
+        }
+        targets
+    }
+
+    /// The call of the drop glue of `ty`, which owns heap memory: a node that deallocates.
+    fn drop_glue_call(&mut self, ty: Ty<'tcx>) -> Resolved<'tcx> {
+        let id = ids::drop_glue(self.tcx, ty);
+        let drop_node = if let Some(node) = self.graph.node_of(id) {
+            node
+        } else {
+            let name = self.intern(NameSource::DropInPlace(ty));
+            self.graph.get_or_insert_node(id, name, None, false)
+        };
+        let drop_name = self.intern(NameSource::DropOf(ty));
+        if !self.graph.node(drop_node).is_model_derived {
+            let deallocate = FrameName::Fn(self.graph.names.intern_static("allocator::deallocate"));
+            let node = self.graph.node_mut(drop_node);
+            node.is_model_derived = true;
+            node.local_effects = EffectSummary::definite(HeapEffects::DEALLOCATE);
+            node.local_fact = Some(LocalEffectFact {
+                kind: AllocationKind::Deallocation,
+                size: AbstractSize::Unknown,
+                predicate: AbstractPredicate::Always,
+                head_span: None,
+                witness_tail: vec![WitnessFrame::named(deallocate)],
+            });
+        }
+        Resolved::new(
+            CallTarget::Direct(drop_node),
+            Some(drop_name),
+            ExtendedEffects::empty(),
+        )
+    }
 }
 
 /// Collects the destructors reachable when a value of `ty` is dropped: the non-stdlib
@@ -253,8 +289,10 @@ fn collect_custom_destructors_rec<'tcx>(
         // A type parameter that may need a drop: the drop glue of an instance runs its
         // destructor.
         TyKind::Param(_) | TyKind::Alias(..) if ty.has_non_region_param() => {
-            let leaf = out.type_param.get_or_insert((ty, definite));
-            leaf.1 |= definite;
+            match out.type_params.iter_mut().find(|(param, _)| *param == ty) {
+                Some(leaf) => leaf.1 |= definite,
+                None => out.type_params.push((ty, definite)),
+            }
         }
         _ => {}
     }

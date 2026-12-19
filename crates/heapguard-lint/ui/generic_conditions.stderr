@@ -1,0 +1,425 @@
+warning: Heap allocation · 2 * (sizeof(T))
+  --> $DIR/generic_conditions.rs:15:21
+   |
+LL |     let mut items = Vec::with_capacity(2);
+   |                     ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           nested::<T>()
+             └─ std::vec::Vec::<T>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: symbolic (2 * (sizeof(T)))
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Conditional allocation · capacity exhausted
+  --> $DIR/generic_conditions.rs:52:5
+   |
+LL |     items.extend_from_slice(more);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           extend_all::<T>()
+             └─ std::vec::Vec::<T>::extend_from_slice()
+                  └─ RawVec::reserve()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: symbolic (sizeof(T))
+   = note: `#[warn(heap_conditional_allocation)]` on by default
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/generic_conditions.rs:59:17
+   |
+LL |         let _ = vec![1u8; 4];
+   |                 ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           <Noisy as std::ops::Drop>::drop()
+             └─ std::vec::from_elem_global::<u8>()
+                  └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                       └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+warning: Unknown · unresolved dynamic dispatch
+  --> $DIR/generic_conditions.rs:72:5
+   |
+LL |     f(x)
+   |     ^^^^
+   |
+   = note: allocation witness:
+           call_dyn::<T>()
+             └─ std::ops::Fn::call (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+   = note: `#[warn(heap_unknown_effect)]` on by default
+
+warning: Unknown · unresolved function pointer
+  --> $DIR/generic_conditions.rs:78:5
+   |
+LL |     f(x)
+   |     ^^^^
+   |
+   = note: allocation witness:
+           call_pointer::<T>()
+             └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+warning: Unknown · polymorphic recursion limit reached
+  --> $DIR/generic_conditions.rs:91:9
+   |
+LL |         nest(&W(x.clone()), depth - 1)
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           nest::<T>()
+             └─ nest::<W<T>>()
+                  └─ nest::<W<W<T>>>()
+                       └─ nest::<W<W<W<T>>>>()
+                            └─ nest::<W<W<W<W<T>>>>>()
+                                 └─ nest::<W<W<W<W<W<T>>>>>>()
+                                      └─ nest::<W<W<W<W<W<W<T>>>>>>>()
+                                           └─ nest::<W<W<W<W<W<W<W<T>>>>>>>>()
+                                                └─ nest::<W<W<W<W<W<W<W<W<T>>>>>>>>>()
+                                                     └─ nest::<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>()
+                                                          └─ nest::<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>()
+                                                               └─ nest::<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>()
+                                                                    └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>()
+                                                                         └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>()
+                                                                              └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>()
+                                                                                   └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>()
+                                                                                        └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>()
+                                                                                             └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>()
+                                                                                                  └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>()
+                                                                                                       └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>()
+                                                                                                            └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                 └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                      └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                           └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                     └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                          └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                               └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                    └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                         └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                              └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                                   └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                                        └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+   = note: condition: polymorphic recursion limit reached
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/generic_conditions.rs:124:13
+   |
+LL |     let _ = nested(&1u8);
+   |             ^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ nested::<u8>()
+                  └─ std::vec::Vec::<u8>::with_capacity()
+                       └─ RawVec::with_capacity_in()
+                            └─ allocator::allocate()
+   = note: allocation size: 2 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/generic_conditions.rs:125:13
+   |
+LL |     let _ = clone_pair(&String::new());
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ clone_pair::<std::string::String>()
+                  └─ <std::string::String as std::clone::Clone>::clone()
+                       └─ Vec::clone()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/generic_conditions.rs:128:13
+   |
+LL |     let _ = apply(|x| u32::try_from(vec![x].len()).unwrap_or(0));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ apply::<{closure@main::{closure#1}}>()
+                  └─ main::{closure#1}()
+                       └─ std::boxed::Box::<[u32; 1]>::new_uninit()
+                            └─ alloc::alloc::exchange_malloc()
+                                 └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/generic_conditions.rs:130:5
+   |
+LL |     extend_all(&mut Vec::new(), &[1u8]);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ extend_all::<u8>()
+                  └─ std::vec::Vec::<u8>::extend_from_slice()
+                       └─ RawVec::reserve()
+                            └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: 1 byte
+
+warning: Transitive allocation · 4 call edges
+  --> $DIR/generic_conditions.rs:131:5
+   |
+LL |     drop_pair((1u8, Noisy));
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ drop_pair::<u8, Noisy>()
+                  └─ <Noisy as std::ops::Drop>::drop()
+                       └─ std::vec::from_elem_global::<u8>()
+                            └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                                 └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                      └─ allocator::allocate()
+   = note: condition: capacity exhausted
+
+warning: Unknown · polymorphic recursion limit reached
+  --> $DIR/generic_conditions.rs:134:13
+   |
+LL |     let _ = nest(&1u8, 3);
+   |             ^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ nest::<u8>()
+                  └─ nest::<W<u8>>()
+                       └─ nest::<W<W<u8>>>()
+                            └─ nest::<W<W<W<u8>>>>()
+                                 └─ nest::<W<W<W<W<u8>>>>>()
+                                      └─ nest::<W<W<W<W<W<u8>>>>>>()
+                                           └─ nest::<W<W<W<W<W<W<u8>>>>>>>()
+                                                └─ nest::<W<W<W<W<W<W<W<u8>>>>>>>>()
+                                                     └─ nest::<W<W<W<W<W<W<W<W<u8>>>>>>>>>()
+                                                          └─ nest::<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>()
+                                                               └─ nest::<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>()
+                                                                    └─ nest::<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>()
+                                                                         └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>()
+                                                                              └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>()
+                                                                                   └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>()
+                                                                                        └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>()
+                                                                                             └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>()
+                                                                                                  └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>()
+                                                                                                       └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>()
+                                                                                                            └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                 └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                      └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                           └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                     └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                          └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                               └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                    └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                         └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                              └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                                   └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                                        └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+   = note: condition: polymorphic recursion limit reached
+
+warning: Transitive allocation · 2 call edges
+  --> $DIR/generic_conditions.rs:136:13
+   |
+LL |     let _ = first_pair(vec![String::new()].into_iter());
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ first_pair::<std::vec::IntoIter<std::string::String>>()
+                  └─ dup_first::<std::vec::IntoIter<std::string::String>>()
+                       └─ <std::string::String as std::clone::Clone>::clone()
+                            └─ Vec::clone()
+                                 └─ allocator::allocate()
+   = note: condition: input-dependent
+
+warning: Heap allocation · 24 bytes
+  --> $DIR/generic_conditions.rs:136:24
+   |
+LL |     let _ = first_pair(vec![String::new()].into_iter());
+   |                        ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           main()
+             └─ std::boxed::Box::<[std::string::String; 1]>::new_uninit()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 24 bytes
+
+warning: Heap allocation · 4 bytes
+  --> $DIR/generic_conditions.rs:128:37
+   |
+LL |     let _ = apply(|x| u32::try_from(vec![x].len()).unwrap_or(0));
+   |                                     ^^^^^^^
+   |
+   = note: allocation witness:
+           main::{closure#1}()
+             └─ std::boxed::Box::<[u32; 1]>::new_uninit()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+
+error: Allocation-free violation in `apply::<F>` · instance `apply::<{closure@main::{closure#1}}>` · Transitive allocation · 1 call edge
+  --> $DIR/generic_conditions.rs:36:1
+   |
+LL | fn apply<F: Fn(u32) -> u32>(f: F) -> u32 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           apply::<{closure@main::{closure#1}}>()
+             └─ main::{closure#1}()
+                  └─ std::boxed::Box::<[u32; 1]>::new_uninit()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 4 bytes
+   = note: `apply::<F>` is allocation-free if `<F as std::ops::Fn<(u32,)>>::call` and `drop(F)` are
+   = note: `#[deny(heap_alloc_free_violation)]` on by default
+
+error: Allocation-free violation in `clone_pair::<T>` · instance `clone_pair::<std::string::String>` · Potential allocation · input-dependent
+  --> $DIR/generic_conditions.rs:24:1
+   |
+LL | fn clone_pair<T: Clone>(x: &T) -> (T, T) {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           clone_pair::<std::string::String>()
+             └─ <std::string::String as std::clone::Clone>::clone()
+                  └─ Vec::clone()
+                       └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `clone_pair::<T>` is allocation-free if `<T as std::clone::Clone>::clone` is
+
+error: Allocation-free violation in `drop_pair::<T, U>` · instance `drop_pair::<u8, Noisy>` · Transitive allocation · 3 call edges
+  --> $DIR/generic_conditions.rs:65:1
+   |
+LL | fn drop_pair<T, U>(pair: (T, U)) {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           drop_pair::<u8, Noisy>()
+             └─ <Noisy as std::ops::Drop>::drop()
+                  └─ std::vec::from_elem_global::<u8>()
+                       └─ <u8 as alloc::vec::spec_from_elem::SpecFromElem>::from_elem::<std::alloc::Global>()
+                            └─ alloc::raw_vec::RawVecInner::with_capacity_in()
+                                 └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: `drop_pair::<T, U>` is allocation-free if `drop(T)` and `drop(U)` are
+
+error: Allocation-free violation in `call_dyn::<T>` · Unknown · unresolved dynamic dispatch
+  --> $DIR/generic_conditions.rs:71:1
+   |
+LL | fn call_dyn<T>(x: T, f: &dyn Fn(T) -> u32) -> u32 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           call_dyn::<T>()
+             └─ std::ops::Fn::call (unresolved dynamic dispatch)
+   = note: condition: unresolved dynamic dispatch
+
+error: Allocation-free violation in `nest::<T>` · Unknown · polymorphic recursion limit reached
+  --> $DIR/generic_conditions.rs:86:1
+   |
+LL | fn nest<T: Clone>(x: &T, depth: u32) -> u32 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           nest::<T>()
+             └─ nest::<W<T>>()
+                  └─ nest::<W<W<T>>>()
+                       └─ nest::<W<W<W<T>>>>()
+                            └─ nest::<W<W<W<W<T>>>>>()
+                                 └─ nest::<W<W<W<W<W<T>>>>>>()
+                                      └─ nest::<W<W<W<W<W<W<T>>>>>>>()
+                                           └─ nest::<W<W<W<W<W<W<W<T>>>>>>>>()
+                                                └─ nest::<W<W<W<W<W<W<W<W<T>>>>>>>>>()
+                                                     └─ nest::<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>()
+                                                          └─ nest::<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>()
+                                                               └─ nest::<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>()
+                                                                    └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>()
+                                                                         └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>()
+                                                                              └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>()
+                                                                                   └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>()
+                                                                                        └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>()
+                                                                                             └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>()
+                                                                                                  └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>()
+                                                                                                       └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>()
+                                                                                                            └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                 └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                      └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                           └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                     └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                          └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                               └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                    └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                         └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                              └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                                   └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+                                                                                                                                                                        └─ nest::<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<W<T>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>()
+   = note: condition: polymorphic recursion limit reached
+   = note: conditions of `nest::<T>`: `<T as std::clone::Clone>::clone` and `drop(T)`
+
+error: Allocation-free violation in `first_pair::<J>` · instance `first_pair::<std::vec::IntoIter<std::string::String>>` · Transitive allocation · 1 call edge
+  --> $DIR/generic_conditions.rs:111:1
+   |
+LL | / fn first_pair<J: Iterator>(items: J) -> Option<(J::Item, J::Item)>
+LL | | where
+LL | |     J::Item: Clone,
+   | |___________________^
+   |
+   = note: allocation witness:
+           first_pair::<std::vec::IntoIter<std::string::String>>()
+             └─ dup_first::<std::vec::IntoIter<std::string::String>>()
+                  └─ <std::string::String as std::clone::Clone>::clone()
+                       └─ Vec::clone()
+                            └─ allocator::allocate()
+   = note: condition: input-dependent
+   = note: `first_pair::<J>` is allocation-free if `<<J as std::iter::Iterator>::Item as std::clone::Clone>::clone`, `<J as std::iter::Iterator>::next` and `drop(J)` are
+
+error: Allocation-free violation in `nested::<T>` · Heap allocation · 2 * (sizeof(T))
+  --> $DIR/generic_conditions.rs:14:1
+   |
+LL | fn nested<T: Clone + Default>(x: &T) -> Vec<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           nested::<T>()
+             └─ std::vec::Vec::<T>::with_capacity()
+                  └─ RawVec::with_capacity_in()
+                       └─ allocator::allocate()
+   = note: allocation size: symbolic (2 * (sizeof(T)))
+   = note: conditions of `nested::<T>`: `<T as std::clone::Clone>::clone` and `<T as std::default::Default>::default`
+
+error: Allocation-free violation in `extend_all::<T>` · Conditional allocation · capacity exhausted
+  --> $DIR/generic_conditions.rs:51:1
+   |
+LL | fn extend_all<T: Clone>(items: &mut Vec<T>, more: &[T]) {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           extend_all::<T>()
+             └─ std::vec::Vec::<T>::extend_from_slice()
+                  └─ RawVec::reserve()
+                       └─ allocator::allocate()
+   = note: condition: capacity exhausted
+   = note: allocation size: symbolic (sizeof(T))
+   = note: conditions of `extend_all::<T>`: `<T as std::clone::Clone>::clone`
+
+error: Allocation-free violation in `call_pointer::<T>` · Unknown · unresolved function pointer
+  --> $DIR/generic_conditions.rs:77:1
+   |
+LL | fn call_pointer<T>(x: T, f: fn(T) -> u32) -> u32 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           call_pointer::<T>()
+             └─ fn_ptr (unresolved function pointer)
+   = note: condition: unresolved function pointer
+
+error: aborting due to 9 previous errors; 15 warnings emitted
+

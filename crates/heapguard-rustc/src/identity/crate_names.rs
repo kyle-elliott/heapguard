@@ -108,6 +108,12 @@ impl CrateNames {
     pub(crate) fn named(&self, name: Symbol) -> &[CrateNum] {
         self.by_name.get(&name).map_or(&[], |crates| &crates[..])
     }
+
+    /// The loaded crate, the local one included, with the stable crate id `id`; none for a
+    /// crate that this crate does not load.
+    pub(crate) fn by_stable_id(&self, id: u64) -> Option<CrateNum> {
+        self.by_stable_id.get(&id).copied()
+    }
 }
 
 /// Inserts into `labels` the label of each crate of `crates`, which share their name with another

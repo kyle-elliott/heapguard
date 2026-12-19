@@ -1,7 +1,7 @@
 //! The run-local identities of items and of the nodes of the call graph
 //! ([`heapguard_analysis::ItemId`], [`heapguard_analysis::InstanceId`]): the definition path hash of
 //! an item, and a stable hash of what tells a node apart (the item and its erased arguments, the
-//! type parameters that a caller knows to need no drop, the 1-CFA specialization, the dropped
+//! environment of the caller of a polymorphic instance, the 1-CFA specialization, the dropped
 //! type, the impl of the closed-world index). The hash is that of `TyCtxt::type_id_hash`, so it is
 //! the same in every crate of a run.
 
@@ -11,14 +11,14 @@ use heapguard_analysis::{InstanceId, ItemId};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hashes::Hash128;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{Instance, List, Ty, TyCtxt};
+use rustc_middle::ty::{Instance, ParamEnv, Ty, TyCtxt, TypeVisitableExt};
 use std::hash::Hasher;
 
 /// The family of the id of an instance with its arguments ([`instance_id`]).
 const TAG_INSTANCE: u8 = 0;
-/// The family of the id of a node under the type parameters that need no drop
-/// ([`with_drop_free`]).
-const TAG_DROP_FREE: u8 = 1;
+/// The family of the id of a polymorphic instance under the environment of its caller
+/// ([`with_env`]).
+const TAG_ENV: u8 = 1;
 /// The family of the id of a 1-CFA specialization ([`specialized`]).
 const TAG_SPECIALIZED: u8 = 2;
 /// The family of the id of the drop glue of a type ([`drop_glue`]).
@@ -57,27 +57,33 @@ pub(crate) fn instance_id<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> 
     finish(hasher)
 }
 
-/// `id` under the type parameters `drop_free` that its caller knows to need no drop; `id` when
-/// there are none.
-pub(crate) fn with_drop_free<'tcx>(
+/// The id of the node of `instance` under the environment `param_env` of its caller: that of the
+/// instance itself ([`instance_id`]) when it is monomorphic, or a definition under its own
+/// declared environment; else that id with a stable hash of the caller bounds. The walk of a
+/// polymorphic body resolves what the bounds tell (`Item = u32` makes `<I::Item as Clone>::clone`
+/// that of `u32`), so a caller that knows other bounds needs a node of its own.
+pub(crate) fn with_env<'tcx>(
     tcx: TyCtxt<'tcx>,
-    id: InstanceId,
-    drop_free: &'tcx List<Ty<'tcx>>,
+    instance: Instance<'tcx>,
+    param_env: ParamEnv<'tcx>,
 ) -> InstanceId {
-    if drop_free.is_empty() {
+    let id = instance_id(tcx, instance);
+    if !instance.args.has_non_region_param()
+        || (id == InstanceId::of_item(item_id(tcx, instance.def_id()))
+            && param_env == tcx.param_env(instance.def_id()))
+    {
         return id;
     }
-    let drop_free = tcx.erase_and_anonymize_regions(drop_free);
     let mut hasher = StableHasher::new();
-    hasher.write_u8(TAG_DROP_FREE);
+    hasher.write_u8(TAG_ENV);
     write_halves(&mut hasher, id.0);
     tcx.with_stable_hashing_context(|mut hcx| {
-        hcx.while_hashing_spans(false, |hcx| drop_free.stable_hash(hcx, &mut hasher));
+        hcx.while_hashing_spans(false, |hcx| param_env.stable_hash(hcx, &mut hasher));
     });
     finish(hasher)
 }
 
-/// The 1-CFA specialization of `base` (after [`with_drop_free`]) by `spec`: for each parameter its
+/// The 1-CFA specialization of `base` (after [`with_env`]) by `spec`: for each parameter its
 /// index and, for a `dyn Trait` of a known type, that type, for a closed set of functions, their
 /// ids in one order, so one set reached in two orders keeps one node.
 pub(crate) fn specialized<'tcx>(

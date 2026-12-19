@@ -2,12 +2,14 @@
 //! crate ([`CrateNames`]), the public path of an item in its own crate ([`PublicPaths`]), the
 //! `std::` spelling of `core` and `alloc` ([`StdSpelling`]), the resolution of a written path to
 //! the items it names ([`PathResolver`]), the run-local ids of items and nodes ([`ids`]), the
-//! canonical paths of items, instances and types ([`CanonicalPrinter`]), and the names that the
-//! compiler side prints on demand ([`NameTable`]).
+//! canonical paths of items, instances and types ([`CanonicalPrinter`]), the names that the
+//! compiler side prints on demand ([`NameTable`]), and the conditions as summaries carry them to
+//! other crates ([`expr`]).
 //!
 //! [`StdSpelling`]: std_spelling::StdSpelling
 
 mod crate_names;
+pub(crate) mod expr;
 pub(crate) mod ids;
 mod names;
 mod printer;

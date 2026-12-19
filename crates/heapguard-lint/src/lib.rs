@@ -21,7 +21,7 @@ mod dependency;
 
 use crate_id::{local_package, local_target_kind};
 use dependency::DependencyPass;
-use heapguard_analysis::{NameRenderer, NodeId};
+use heapguard_analysis::{ConditionKind, NameRenderer, NodeId};
 use heapguard_report::{
     CrateId, CrateReport, CrateSummaryCache, FunctionEffects, LintCategory, LintRunConfig,
     ProjectedDiagnostic, ReportNodes, SELF_CHECK_ENV, SUMMARY_OPTIONS_ENV, WorkspaceChaIndex,
@@ -174,8 +174,9 @@ struct HeapGuardPass {
     /// per function and span, so a macro expansion (`format!()`, `vec![]`) reports once at its
     /// invocation in each function that it expands into.
     pending_at: FxHashMap<AnchorKey, usize>,
-    /// Violations of in-source `alloc_free` markers to emit in `check_crate_post`.
-    alloc_free_violations: Vec<(LocalDefId, Span, ProjectedDiagnostic)>,
+    /// Violations of in-source `alloc_free` markers to emit in `check_crate_post`, each with the
+    /// note of the conditions of a generic function ([`conditions_note`]).
+    alloc_free_violations: Vec<(LocalDefId, Span, ProjectedDiagnostic, Option<String>)>,
     /// Structured JSON report prepared in `check_crate` and written to its file in
     /// `check_crate_post`.
     report: Option<(PathBuf, CrateReport)>,
@@ -333,6 +334,14 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 if !free && (!free_if_conditions || failing_instance.is_some()) {
                     let span = tcx.def_span(owner.to_def_id());
                     let mut name = names.name(analysis.graph.node(node_id).name).to_string();
+                    let note = conditions_note(
+                        &analysis,
+                        &names,
+                        &name,
+                        &function,
+                        filter.ignore_cold,
+                        free_if_conditions,
+                    );
                     let function = match failing_instance {
                         Some((instance_node, instance)) => {
                             name = format!(
@@ -344,7 +353,8 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                         None => function,
                     };
                     // Where cold paths are left out, a cold allocation does not fail the check: a
-                    // hot unknown does.
+                    // hot unknown does. A function without a site (more conditions than it keeps)
+                    // fails through its unknown.
                     let hot_unknown = function.unknown_site.filter(|unknown| {
                         filter.ignore_cold
                             && !unknown.cold
@@ -356,7 +366,9 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                             Some(project_unknown_site(unknown, witnesses, &names))
                         }
                         (None, Some(site)) => Some(project_site(site, witnesses, &names)),
-                        (None, None) => None,
+                        (None, None) => function
+                            .unknown_site
+                            .map(|unknown| project_unknown_site(unknown, witnesses, &names)),
                     };
                     let projected = if let Some(mut p) = site {
                         p.headline =
@@ -375,7 +387,8 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                             cold: false,
                         }
                     };
-                    self.alloc_free_violations.push((owner, span, projected));
+                    self.alloc_free_violations
+                        .push((owner, span, projected, note));
                 }
             }
         }
@@ -451,13 +464,13 @@ impl<'tcx> LateLintPass<'tcx> for HeapGuardPass {
                 emit_diagnostic(cx, owner_hir_id, span, &entry.projected);
             }
 
-            for (owner, span, projected) in &self.alloc_free_violations {
+            for (owner, span, projected, note) in &self.alloc_free_violations {
                 let owner_hir_id = cx.tcx.local_def_id_to_hir_id(*owner);
                 cx.tcx.emit_node_span_lint(
                     HEAP_ALLOC_FREE_VIOLATION,
                     owner_hir_id,
                     *span,
-                    HeapGuardDiag(projected),
+                    HeapGuardDiag(projected, note.as_deref()),
                 );
             }
         }
@@ -494,13 +507,17 @@ fn lint_for_category(category: LintCategory) -> &'static Lint {
     }
 }
 
-struct HeapGuardDiag<'b>(&'b ProjectedDiagnostic);
+/// A diagnostic with the notes of its site, then an extra note.
+struct HeapGuardDiag<'b>(&'b ProjectedDiagnostic, Option<&'b str>);
 
 impl<'a> Diagnostic<'a> for HeapGuardDiag<'_> {
     fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: rustc_errors::Level) -> Diag<'a> {
         let mut diag = Diag::new(dcx, level, self.0.headline.clone());
         for note in self.0.notes() {
             diag.note(note.into_owned());
+        }
+        if let Some(note) = self.1 {
+            diag.note(note.to_owned());
         }
         diag
     }
@@ -514,7 +531,59 @@ fn emit_diagnostic(
 ) {
     let lint = lint_for_category(projected.category);
     cx.tcx
-        .emit_node_span_lint(lint, hir_id, span, HeapGuardDiag(projected));
+        .emit_node_span_lint(lint, hir_id, span, HeapGuardDiag(projected, None));
+}
+
+/// The note of the violation of the marker of the generic function `name`, whose effects are
+/// `function`, that has conditions (those outside cold paths under `ignore_cold`), in the order of
+/// the report: hot first, trait methods before drops, fewer call edges, text. When it is
+/// allocation-free under them (`free_if_conditions`, so an instance fails), what it is
+/// allocation-free if; else the conditions. None without conditions.
+fn conditions_note(
+    analysis: &CrateAnalysis<'_>,
+    names: &NameRenderer<'_>,
+    name: &str,
+    function: &FunctionEffects<'_>,
+    ignore_cold: bool,
+    free_if_conditions: bool,
+) -> Option<String> {
+    let mut conditions: Vec<_> = function
+        .conditions
+        .iter()
+        .filter(|(_, site)| !(ignore_cold && site.cold))
+        .map(|(_, site)| {
+            let condition = analysis.graph.conditions.get(site.condition);
+            (
+                site.cold,
+                condition.kind == ConditionKind::Drop,
+                site.call_edges,
+                names.name(condition.name),
+            )
+        })
+        .collect();
+    if conditions.is_empty() {
+        return None;
+    }
+    conditions.sort();
+    let mut list = String::new();
+    for (index, (.., text)) in conditions.iter().enumerate() {
+        if index > 0 {
+            list.push_str(if index + 1 == conditions.len() {
+                " and "
+            } else {
+                ", "
+            });
+        }
+        list.push('`');
+        list.push_str(text);
+        list.push('`');
+    }
+    Some(if free_if_conditions {
+        let verb = if conditions.len() == 1 { "is" } else { "are" };
+        format!("`{name}` is allocation-free if {list} {verb}")
+    } else {
+        format!("conditions of `{name}`: {list}")
+    })
 }
 
 /// `err` and each of its sources, joined by `: `.
@@ -531,7 +600,7 @@ fn error_chain(err: &dyn std::error::Error) -> String {
 
 /// The analyzed monomorphic instances in this crate of the generic local function of `body`,
 /// with their nodes, as `WorkspaceReport::instances_of` lists them across the workspace: the
-/// local nodes of its definition without conditions of their own.
+/// local monomorphic nodes of its definition without conditions of their own.
 fn crate_instances<'a>(
     analysis: &'a CrateAnalysis<'_>,
     body: NodeId,
@@ -541,7 +610,9 @@ fn crate_instances<'a>(
         .graph
         .nodes()
         .iter()
-        .filter(move |node| node.is_local && node.is_generic && node.item == definition)
+        .filter(move |node| {
+            node.is_local && node.is_generic && !node.is_polymorphic && node.item == definition
+        })
         .filter_map(|node| {
             let instance = FunctionEffects::of(&analysis.result, node.id, &analysis.async_bodies)?;
             instance
@@ -553,6 +624,7 @@ fn crate_instances<'a>(
 
 #[cfg(test)]
 mod tests {
+    use heapguard_analysis::{ArgExpr, ConditionKind, TyExpr};
     use heapguard_report::{CrateReport, CrateSummaryCache, LintCategory};
     use std::fs;
     use std::path::Path;
@@ -822,6 +894,16 @@ warning: 3 warnings emitted
             cache.conditions[0].text.ends_with("::clone::Clone>::clone"),
             "{:?}",
             cache.conditions[0]
+        );
+        // Over the parameter `T` of `dup`, which a caller in another crate instantiates.
+        let expr = cache.conditions[0]
+            .expr
+            .as_ref()
+            .expect("the condition has an expression");
+        assert!(
+            matches!(expr.kind, ConditionKind::TraitMethod(_))
+                && expr.args == [ArgExpr::Type(TyExpr::Param(0))],
+            "{expr:?}"
         );
     }
 }

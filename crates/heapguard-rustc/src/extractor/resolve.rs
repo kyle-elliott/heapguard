@@ -5,7 +5,6 @@
 use super::MirExtractor;
 use super::callee::{Bodyless, Callee, Summaries};
 use super::chain::CallChain;
-use super::drops::caller_drop_free_params;
 use super::facts::{CompanionCall, modeled_companion_callees};
 use crate::cha::{VisibleChaTargets, resolve_local_cha_targets, resolve_visible_cha_targets};
 use crate::identity::NameSource;
@@ -16,8 +15,8 @@ use crate::indirect::{
     lazy_static_init_fns,
 };
 use crate::rustc_util::{
-    apply_cached_summary, identity_instance_env, instantiate_ty, instantiated_fn_sig,
-    is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
+    apply_cached_summary, fold_cached_conditions, identity_instance_env, instantiate_ty,
+    instantiated_fn_sig, is_concrete_monomorphic, is_intrinsic, operand_plain_local, resolve_env,
 };
 use heapguard_analysis::{CallTarget, ConditionId, InstanceId, NameId, NodeId};
 use heapguard_models::{
@@ -82,12 +81,16 @@ pub(super) struct Resolved<'tcx> {
     pub(super) companions: Vec<CompanionCall<'tcx>>,
     /// How `companions` join the call.
     pub(super) companion_join: CompanionJoin,
+    /// A target is a generic function under its own declaration, which the call reaches
+    /// without its type arguments (a function pointer, class hierarchy analysis): its conditions
+    /// are unknowns of the call ([`heapguard_analysis::CallEdge::generic_target`]).
+    pub(super) generic_target: bool,
 }
 
 impl Resolved<'_> {
     /// A call of `target`, named `name`, without a modeled collection operation or companion
     /// calls.
-    fn new(target: CallTarget, name: Option<NameId>, extended: ExtendedEffects) -> Self {
+    pub(super) fn new(target: CallTarget, name: Option<NameId>, extended: ExtendedEffects) -> Self {
         Self {
             target,
             name,
@@ -96,6 +99,7 @@ impl Resolved<'_> {
             extended,
             companions: Vec::new(),
             companion_join: CompanionJoin::Full,
+            generic_target: false,
         }
     }
 
@@ -126,16 +130,27 @@ impl Resolved<'_> {
         )
     }
 
-    /// A call of the nodes `targets`, named `name`: one is a direct call, more are an indirect
-    /// one.
-    fn of_targets(targets: Vec<NodeId>, name: NameId, extended: ExtendedEffects) -> Option<Self> {
-        let target = match targets.as_slice() {
+    /// A call of the nodes `each`, named `name`: one is a direct call, more are an indirect one.
+    fn of_targets(each: EachTarget, name: NameId) -> Option<Self> {
+        let target = match each.targets.as_slice() {
             [] => return None,
             [one] => CallTarget::Direct(*one),
-            _ => CallTarget::Indirect(targets),
+            _ => CallTarget::Indirect(each.targets),
         };
-        Some(Self::new(target, Some(name), extended))
+        let mut resolved = Self::new(target, Some(name), each.extended);
+        resolved.generic_target = each.generic_target;
+        Some(resolved)
     }
+}
+
+/// The nodes that a call of several instances reaches ([`MirExtractor::resolve_each`]).
+struct EachTarget {
+    /// The distinct nodes.
+    targets: Vec<NodeId>,
+    /// The joined auxiliary effects of the calls.
+    extended: ExtendedEffects,
+    /// Some instance is a generic function under its own declaration.
+    generic_target: bool,
 }
 
 /// The typing environment of an instance that a function pointer reaches: that of its declaration
@@ -247,24 +262,32 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         match candidates.as_deref() {
             Some([inst]) => {
                 let env = instance_env(self.tcx, *inst, site.typing_env);
-                return self.finalize_resolved_instance(site, *inst, env);
+                let mut resolved = self.finalize_resolved_instance(site, *inst, env);
+                resolved.generic_target = identity_instance_env(self.tcx, *inst).is_some();
+                return resolved;
             }
             Some(matched @ [_, _, ..]) => {
                 let tcx = self.tcx;
                 let name = self.graph.names.intern_static("fn_ptr_table");
-                let (targets, extended) = match self.resolve_each(
+                let each = match self.resolve_each(
                     site,
                     matched
                         .iter()
                         .map(|&inst| (inst, instance_env(tcx, inst, site.typing_env))),
                     name,
                 ) {
-                    Ok(resolved) => resolved,
+                    Ok(each) => each,
                     Err(unknown) => return unknown,
                 };
                 // A table of more than one entry stays indirect even when they share a node.
-                if !targets.is_empty() {
-                    return Resolved::new(CallTarget::Indirect(targets), Some(name), extended);
+                if !each.targets.is_empty() {
+                    let mut resolved = Resolved::new(
+                        CallTarget::Indirect(each.targets),
+                        Some(name),
+                        each.extended,
+                    );
+                    resolved.generic_target = each.generic_target;
+                    return resolved;
                 }
             }
             _ => {}
@@ -311,8 +334,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                     && self.tcx.is_lang_item(callee_def_id, LangItem::DropGlue)
                     && let Some(dropped) = callee_args.types().next() =>
             {
-                let (condition, name) = self.drop_condition(dropped);
-                Resolved::condition(condition, name, ExtendedEffects::empty())
+                self.condition_of_drop(dropped)
             }
             // `<fn(..) as FnOnce>::call_once(f, args)`: a call through the pointer `f`.
             // Clear `args` and `op` because `site.args` holds `[f, args_tuple]`, not the
@@ -429,7 +451,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             return Some(self.finalize_resolved_instance(site, *devirt_inst, *devirt_env));
         }
         match self.resolve_each(site, resolved_insts, name) {
-            Ok((targets, extended)) => Resolved::of_targets(targets, name, extended),
+            Ok(each) => Resolved::of_targets(each, name),
             Err(unknown) => Some(unknown),
         }
     }
@@ -483,37 +505,41 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if is_dyn {
             Resolved::unresolved(UnresolvedReason::DynamicDispatch, item_name, ext)
         } else {
-            let condition = self.trait_method_condition(callee_def_id, callee_args, name_with_args);
-            Resolved::condition(condition, name_with_args, ext)
+            self.condition_of_trait_method(callee_def_id, callee_args, name_with_args, ext)
         }
     }
 
-    /// Resolves each instance at `site`: the distinct nodes and the joined auxiliary effects. An
-    /// instance that stays unresolved (one past the recursion limit, which the walk does not
-    /// enter) leaves the whole call, named `name`, unknown: `Err` holds that call. An instance
-    /// that the graph leaves out cannot allocate and gives no node.
+    /// Resolves each instance at `site`: the distinct nodes, the joined auxiliary effects, and
+    /// whether an instance is a generic function under its own declaration. An instance that
+    /// stays unresolved (one past the recursion limit, which the walk does not enter) leaves the
+    /// whole call, named `name`, unknown: `Err` holds that call. An instance that the graph leaves
+    /// out cannot allocate and gives no node.
     fn resolve_each(
         &mut self,
         site: &CallSite<'_, 'tcx>,
         instances: impl IntoIterator<Item = (Instance<'tcx>, TypingEnv<'tcx>)>,
         name: NameId,
-    ) -> Result<(Vec<NodeId>, ExtendedEffects), Resolved<'tcx>> {
-        let mut targets = Vec::new();
-        let mut extended = ExtendedEffects::empty();
+    ) -> Result<EachTarget, Resolved<'tcx>> {
+        let mut each = EachTarget {
+            targets: Vec::new(),
+            extended: ExtendedEffects::empty(),
+            generic_target: false,
+        };
         for (inst, env) in instances {
+            each.generic_target |= identity_instance_env(self.tcx, inst).is_some();
             let resolved = self.finalize_resolved_instance(site, inst, env);
-            extended |= resolved.extended;
+            each.extended |= resolved.extended;
             let nodes = resolved.target.targets();
             if nodes.is_empty() && resolved.name.is_some() {
-                return Err(Resolved::new(resolved.target, Some(name), extended));
+                return Err(Resolved::new(resolved.target, Some(name), each.extended));
             }
             for node in nodes {
-                if !targets.contains(node) {
-                    targets.push(*node);
+                if !each.targets.contains(node) {
+                    each.targets.push(*node);
                 }
             }
         }
-        Ok((targets, extended))
+        Ok(each)
     }
 
     /// A `dyn Trait` or type-parameter call that class hierarchy analysis closes: automatically
@@ -532,8 +558,8 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             resolve_local_cha_targets(self.tcx, callee_def_id, callee_args, site.typing_env)
         {
             match self.resolve_each(site, cha_targets, name) {
-                Ok((targets, extended)) => {
-                    if let Some(resolved) = Resolved::of_targets(targets, name, extended) {
+                Ok(each) => {
+                    if let Some(resolved) = Resolved::of_targets(each, name) {
                         return Some(resolved);
                     }
                 }
@@ -559,28 +585,36 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
             // The cached summaries of all impls.
             VisibleChaTargets::Unresolved => (Vec::new(), Vec::new()),
         };
-        let (mut targets, mut extended) = match self.resolve_each(site, live, name) {
-            Ok(resolved) => resolved,
+        let mut each = match self.resolve_each(site, live, name) {
+            Ok(each) => each,
             Err(unknown) => return Some(unknown),
         };
         for entry in
             cha_entries.filter(|entry| !visible_crates.contains(&entry.impl_block.crate_id()))
         {
-            extended |= entry.summary.extended_effects;
+            each.extended |= entry.summary.extended_effects;
             let id = ids::cha(entry.method);
             let nid = if let Some(existing) = self.graph.node_of(id) {
                 existing
             } else {
                 let impl_name = self.graph.names.intern_owned(&entry.name);
                 let nid = self.graph.get_or_insert_node(id, impl_name, None, false);
-                apply_cached_summary(&mut self.graph, nid, &entry.summary, &[]);
+                // The impl has no instance arguments here: its conditions are unknowns.
+                apply_cached_summary(&mut self.graph, nid, &entry.summary);
+                fold_cached_conditions(
+                    &mut self.graph,
+                    nid,
+                    &entry.summary,
+                    &[],
+                    UnresolvedReason::GenericIndirectTarget,
+                );
                 nid
             };
-            if !targets.contains(&nid) {
-                targets.push(nid);
+            if !each.targets.contains(&nid) {
+                each.targets.push(nid);
             }
         }
-        Resolved::of_targets(targets, name, extended)
+        Resolved::of_targets(each, name)
     }
 
     /// The node of `callee_inst`, with a bounded 1-CFA specialization for `&dyn Trait`,
@@ -625,7 +659,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         );
         let spec_ctx = spec.map_or_else(SpecContext::new, |(ctx, _)| ctx);
         let node = self.graph.node(callee_node);
-        if node.is_model_derived {
+        // The summary of another crate with conditions waits, like a body, for the walk to
+        // settle them with the arguments of the instance.
+        if node.is_model_derived && !self.pending_settles.contains_key(&callee_node) {
             return self.described_call(callee_node, callee_inst, callee_env);
         }
         let name = node.name;
@@ -733,11 +769,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         if candidate_spec.is_empty() {
             return none;
         }
-        let base = ids::with_drop_free(
-            self.tcx,
-            ids::instance_id(self.tcx, callee_inst),
-            caller_drop_free_params(self.tcx, callee_inst, callee_env),
-        );
+        let base = ids::with_env(self.tcx, callee_inst, callee_env.param_env);
         let id = ids::specialized(self.tcx, base, &candidate_spec);
         if self.graph.node_of(id).is_none() {
             let count = self.spec_counts.entry(base).or_default();
