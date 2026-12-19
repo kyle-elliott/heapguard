@@ -1,0 +1,46 @@
+warning: Heap allocation · 8 bytes
+  --> $DIR/items_at_one_path.rs:26:10
+   |
+LL |         *Box::new(1usize) + 1
+   |          ^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           _::helper()
+             └─ std::boxed::Box::<usize>::new()
+                  └─ alloc::alloc::exchange_malloc()
+                       └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_allocation)]` on by default
+
+warning: Transitive allocation · 1 call edge
+  --> $DIR/items_at_one_path.rs:32:13
+   |
+LL |             helper()
+   |             ^^^^^^^^
+   |
+   = note: allocation witness:
+           _::<impl Loud>::run()
+             └─ _::helper()
+                  └─ std::boxed::Box::<usize>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[warn(heap_transitive_allocation)]` on by default
+
+error: Allocation-free violation in `_::<impl Loud>::run` · Transitive allocation · 1 call edge
+  --> $DIR/items_at_one_path.rs:31:9
+   |
+LL |         pub fn run(&self) -> usize {
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: allocation witness:
+           _::<impl Loud>::run()
+             └─ _::helper()
+                  └─ std::boxed::Box::<usize>::new()
+                       └─ alloc::alloc::exchange_malloc()
+                            └─ allocator::allocate()
+   = note: allocation size: 8 bytes
+   = note: `#[deny(heap_alloc_free_violation)]` on by default
+
+error: aborting due to 1 previous error; 2 warnings emitted
+
