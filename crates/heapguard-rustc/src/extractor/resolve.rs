@@ -12,7 +12,7 @@ use crate::identity::ids::{self, item_id};
 use crate::indirect::{
     LocalIndirectFacts, MAX_SPEC_DEPTH, ParamSpec, SpecCall, SpecContext, SymbolicValue,
     build_call_spec_context, extract_const_provenance_facts, filter_compatible_fn_targets,
-    is_type_parameter_method, lazy_static_init_fns, symbolic_value,
+    has_symbolic_values, is_type_parameter_method, lazy_static_init_fns, symbolic_value,
 };
 use crate::rustc_util::{
     apply_cached_summary, fold_cached_conditions, identity_instance_env, instantiate_ty,
@@ -901,24 +901,33 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         } else {
             self.summary_argument_spec(site, callee_inst)
         };
+        // Values that hold the caller's type parameters (the method of a type parameter that it
+        // reified) mean what the caller's environment tells about them: the callee is a
+        // polymorphic body under that environment. A callee under its own declaration in another
+        // generic context (the impl that CHA closes a trait with) has parameters of its own,
+        // which that environment does not tell: such values do not specialize it.
+        let holds_params = |value: &ParamSpec<'tcx>| match value {
+            ParamSpec::ConstFns(fns) => fns
+                .iter()
+                .any(|&inst| inst.args.has_param() && symbolic_value(inst).is_none()),
+            ParamSpec::UnsizeConcrete(ty) => ty.has_param(),
+        };
+        let mut candidate_spec = candidate_spec;
+        if callee_inst.args.has_param() && callee_env != site.typing_env {
+            candidate_spec.retain(|(_, value)| !holds_params(value));
+        }
         if candidate_spec.is_empty() {
             return none;
         }
-        // Values that hold the caller's type parameters (the method of a type parameter that it
-        // reified) mean what the caller's environment tells about them: the callee is a
-        // polymorphic body under that environment. The calls of the callee through the argument
-        // placeholders of the caller are the caller's conditions.
-        let polymorphic = candidate_spec.iter().any(|(_, value)| match value {
-            ParamSpec::ConstFns(fns) => fns
-                .iter()
-                .any(|&inst| inst.args.has_param() || symbolic_value(inst).is_some()),
-            ParamSpec::UnsizeConcrete(ty) => ty.has_param(),
-        });
-        let env = if polymorphic {
+        let caller_params = candidate_spec.iter().any(|(_, value)| holds_params(value));
+        let env = if caller_params {
             site.typing_env
         } else {
             callee_env
         };
+        // The calls of the callee through those values, or through the argument placeholders of
+        // the caller, are the caller's conditions.
+        let polymorphic = caller_params || has_symbolic_values(&candidate_spec);
         let base = ids::with_env(self.tcx, callee_inst, env.param_env);
         let id = ids::specialized(self.tcx, base, &candidate_spec);
         if self.graph.node_of(id).is_none() {
