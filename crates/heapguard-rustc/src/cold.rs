@@ -40,6 +40,11 @@ use rustc_middle::mir::{
 use rustc_middle::ty::{self, TyCtxt, TyKind};
 use rustc_span::{Spanned, Symbol, sym};
 
+/// Maximum explicit switch target count scanned linearly when looking up a variant discriminant
+/// in [`Paths::cold_arm`]; larger switches index their targets in an [`FxHashMap`] so large enums
+/// stay linear in variant count rather than quadratic.
+const LINEAR_SWITCH_TARGETS_LIMIT: usize = 8;
+
 /// How many calls reach a local closure, and how many of them are not cold.
 #[derive(Clone, Copy, Default)]
 struct ClosureCalls {
@@ -346,15 +351,53 @@ impl<'tcx> Paths<'_, 'tcx> {
     /// The state before a switch on the variant of `local` whose arms are not all cold: cold if
     /// `local` holds the one variant whose arm is cold, else hot.
     fn cold_arm(&self, local: mir::Local, targets: &SwitchTargets, entry: &[Exit]) -> Exit {
+        if self.exposed[local.as_usize()] {
+            return Exit::Hot;
+        }
         let TyKind::Adt(adt, _) = self.body.local_decls[local].ty.kind() else {
             return Exit::Hot;
         };
         if !adt.is_enum() {
             return Exit::Hot;
         }
+
+        let otherwise = targets.otherwise();
+        match entry[otherwise.as_usize()] {
+            Exit::Cold => self.cold_arm_with_cold_otherwise(*adt, local, targets, entry),
+            Exit::ColdIf {
+                local: l,
+                variant: otherwise_variant,
+            } if l == local => {
+                self.cold_arm_explicit(*adt, local, targets, entry, Some(otherwise_variant))
+            }
+            _ => self.cold_arm_explicit(*adt, local, targets, entry, None),
+        }
+    }
+
+    /// [`Self::cold_arm`] when the switch's `otherwise` arm is `Exit::Cold`.
+    fn cold_arm_with_cold_otherwise(
+        &self,
+        adt: ty::AdtDef<'tcx>,
+        local: mir::Local,
+        targets: &SwitchTargets,
+        entry: &[Exit],
+    ) -> Exit {
+        let explicit_len = targets.iter().len();
+        // Each explicit switch target matches at most one variant; if at least two variants fall
+        // into the cold `otherwise` arm, the switch has more than one cold variant.
+        if adt.variants().len() >= explicit_len.saturating_add(2) {
+            return Exit::Hot;
+        }
+        let otherwise = targets.otherwise();
+        let target_map: Option<FxHashMap<u128, BasicBlock>> =
+            (explicit_len > LINEAR_SWITCH_TARGETS_LIMIT).then(|| targets.iter().collect());
         let mut cold = None;
         for (variant, discr) in adt.discriminants(self.tcx) {
-            let arm = entry[targets.target_for_value(discr.val).as_usize()];
+            let target = match &target_map {
+                Some(map) => map.get(&discr.val).copied().unwrap_or(otherwise),
+                None => targets.target_for_value(discr.val),
+            };
+            let arm = entry[target.as_usize()];
             if arm == Exit::Cold || arm == (Exit::ColdIf { local, variant }) {
                 if cold.is_some() {
                     return Exit::Hot;
@@ -362,6 +405,55 @@ impl<'tcx> Paths<'_, 'tcx> {
                 cold = Some(variant);
             }
         }
+        cold.map_or(Exit::Hot, |variant| self.cold_if(local, variant))
+    }
+
+    /// [`Self::cold_arm`] when `otherwise` is either hot (no `otherwise_variant`) or cold only
+    /// for one `otherwise_variant`: scans only the explicit arms whose target is cold or
+    /// `ColdIf` on `local`, avoiding discriminant evaluation on switches with no cold arm.
+    fn cold_arm_explicit(
+        &self,
+        adt: ty::AdtDef<'tcx>,
+        local: mir::Local,
+        targets: &SwitchTargets,
+        entry: &[Exit],
+        otherwise_variant: Option<VariantIdx>,
+    ) -> Exit {
+        let otherwise_discr =
+            otherwise_variant.map(|v| adt.discriminant_for_variant(self.tcx, v).val);
+        let mut otherwise_overridden = false;
+        let mut cold: Option<VariantIdx> = None;
+
+        for (val, target) in targets.iter() {
+            if otherwise_discr == Some(val) {
+                otherwise_overridden = true;
+            }
+            let matched = match entry[target.as_usize()] {
+                Exit::Cold => variant_for_discriminant(self.tcx, adt, val),
+                Exit::ColdIf { local: l, variant }
+                    if l == local && adt.discriminant_for_variant(self.tcx, variant).val == val =>
+                {
+                    Some(variant)
+                }
+                _ => None,
+            };
+            if let Some(variant) = matched {
+                if cold.is_some() {
+                    return Exit::Hot;
+                }
+                cold = Some(variant);
+            }
+        }
+
+        if let Some(variant) = otherwise_variant
+            && !otherwise_overridden
+        {
+            if cold.is_some() {
+                return Exit::Hot;
+            }
+            cold = Some(variant);
+        }
+
         cold.map_or(Exit::Hot, |variant| self.cold_if(local, variant))
     }
 
@@ -590,4 +682,24 @@ fn is_local_place(place: &Place<'_>, local: mir::Local) -> bool {
 
 fn is_result_err(tcx: TyCtxt<'_>, adt: DefId, variant: Symbol) -> bool {
     variant == sym::Err && tcx.is_diagnostic_item(sym::Result, adt)
+}
+
+/// The variant of enum `adt` whose discriminant equals `val`, checking the sequential index first
+/// so enums without explicit discriminants resolve in O(1).
+fn variant_for_discriminant<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    val: u128,
+) -> Option<VariantIdx> {
+    if let Ok(idx) = usize::try_from(val)
+        && idx < adt.variants().len()
+    {
+        let candidate = VariantIdx::from_usize(idx);
+        if adt.discriminant_for_variant(tcx, candidate).val == val {
+            return Some(candidate);
+        }
+    }
+    adt.discriminants(tcx)
+        .find(|(_, discr)| discr.val == val)
+        .map(|(variant, _)| variant)
 }
