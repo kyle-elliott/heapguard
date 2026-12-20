@@ -9,6 +9,13 @@
   `Condvar`/`Command` `Debug`, `NulError` `Display`, and `libc::fchmod`.
 - Exercise `--mode cached` alongside `--mode deep` in the cross-platform install smoke test on
   Linux, macOS, and Windows.
+- Performance and allocation pass: memoize nested ADTs in `may_hold_fn_ptr` /
+  `may_hold_const_provenance` with a zero-allocation primitive fast path and canonical
+  environments for concrete types, skip `UseCounts` walks on bodies without reference/pointer call
+  arguments and ignore non-local MIR visitors, skip pass 2 of `LocalIndirectFacts` when pass 1
+  produces no known facts and skip `unsize_types` entries for scalars, use `Cow<'static, str>` for
+  static symbolic sizes, custom predicates and proven-free reasons, avoid `FxHashMap` in dense
+  `MiniCfg` graphs, and pre-size solver maps and witness frame vectors.
 
 ## 0.3.1 (2026-12-20)
 

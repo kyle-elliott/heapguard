@@ -326,7 +326,7 @@ fn collect_buffer(call: &Call<'_>, into_vec: bool) -> SemanticModelSummary {
                     CollectionOp::IterCollect,
                     EffectSummary::conditional(shrink),
                     AbstractSize::Unknown,
-                    AbstractPredicate::Custom("capacity shrink".to_owned()),
+                    AbstractPredicate::Custom(std::borrow::Cow::Borrowed("capacity shrink")),
                 )
                 .via(&[
                     "from_iter_in_place",

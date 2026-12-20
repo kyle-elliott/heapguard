@@ -12,6 +12,7 @@ use heapguard_models::{
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Unique identifier for a monomorphized function instance node in the call graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -64,7 +65,7 @@ pub enum RefinedCallEffect {
     /// Abstract interpretation proved this call cannot allocate (e.g. `Vec::push` within capacity).
     ProvenAllocationFree {
         /// Why the call cannot allocate.
-        reason: String,
+        reason: Cow<'static, str>,
     },
     /// Abstract interpretation refined the allocation to a definite allocation with known size.
     DefiniteAllocation {

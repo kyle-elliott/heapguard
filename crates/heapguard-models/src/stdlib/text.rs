@@ -140,7 +140,7 @@ impl TextModel {
             Self::StdioBuffer => SemanticModelSummary::conditional_alloc(
                 CollectionOp::IoAlloc,
                 AbstractSize::Unknown,
-                AbstractPredicate::Custom(FIRST_CALL_BUFFER.to_owned()),
+                AbstractPredicate::Custom(std::borrow::Cow::Borrowed(FIRST_CALL_BUFFER)),
             )
             .via(&["std::sync::OnceLock::get_or_init", "allocator::allocate"]),
             Self::EmptyOwned | Self::ProcMacroValue => {

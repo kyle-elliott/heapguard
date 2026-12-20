@@ -4,6 +4,7 @@
 use super::{Interval, LenCapRelation, LocalId, SpareCapacity};
 use heapguard_models::AbstractSize;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Abstract state of a growable heap collection (`Vec<T>`, `String`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +29,7 @@ pub enum CollectionEffectOutcome {
     /// Provably allocation-free (either ZST or `len < capacity` guaranteed).
     AllocationFree {
         /// Why the call cannot allocate.
-        reason: String,
+        reason: Cow<'static, str>,
     },
     /// Provably triggers growth (`len == capacity` and non-ZST).
     CapacityExhausted {
@@ -226,9 +227,11 @@ impl AbstractVec {
         let outcome = if RECORD {
             Some(if within {
                 let detail = match (by_interval, self.len.max, self.capacity.min) {
-                    (true, Some(l), c) => format!("len ({l}) < capacity ({c})"),
-                    (true, None, _) => "len < capacity".into(),
-                    (false, ..) => "the spare capacity covers the items left in the loop".into(),
+                    (true, Some(l), c) => Cow::Owned(format!("len ({l}) < capacity ({c})")),
+                    (true, None, _) => Cow::Borrowed("len < capacity"),
+                    (false, ..) => {
+                        Cow::Borrowed("the spare capacity covers the items left in the loop")
+                    }
                 };
                 CollectionEffectOutcome::AllocationFree { reason: detail }
             } else if self.relation == LenCapRelation::Equal || self.is_exact_len_eq_cap() {
@@ -310,9 +313,9 @@ impl AbstractVec {
             self.spare = None;
             self.refresh_relation();
             return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
-                reason: format!(
+                reason: Cow::Owned(format!(
                     "loop pushes ({start_min}..{end_max}) stay within capacity ({cap_min})"
-                ),
+                )),
             });
         }
 
@@ -458,7 +461,7 @@ impl AbstractVec {
             self.len = new_len;
             self.refresh_relation();
             return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
-                reason: format!("new len ({max_len}) <= capacity ({cap_min})"),
+                reason: Cow::Owned(format!("new len ({max_len}) <= capacity ({cap_min})")),
             });
         }
         let outcome = if RECORD {
@@ -539,7 +542,9 @@ impl AbstractVec {
             self.len = end_len;
             self.refresh_relation();
             return RECORD.then(|| CollectionEffectOutcome::AllocationFree {
-                reason: format!("bulk push ({end_max}) stays within capacity ({cap_min})"),
+                reason: Cow::Owned(format!(
+                    "bulk push ({end_max}) stays within capacity ({cap_min})"
+                )),
             });
         }
 

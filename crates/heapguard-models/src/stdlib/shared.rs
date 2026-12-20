@@ -86,7 +86,7 @@ fn make_mut(call: &Call<'_>) -> SemanticModelSummary {
 fn shared_block(call: &Call<'_>, op: CollectionOp) -> SemanticModelSummary {
     let size = match call.ctx.elem_size {
         Some(bytes) => AbstractSize::Exact(bytes.saturating_add(16)),
-        None => AbstractSize::Symbolic("2 * sizeof(usize) + sizeof(T)".into()),
+        None => AbstractSize::Symbolic(std::borrow::Cow::Borrowed("2 * sizeof(usize) + sizeof(T)")),
     };
     SemanticModelSummary::definite_alloc(op, size)
         .via(&["alloc::boxed::Box::new", "allocator::allocate"])

@@ -9,9 +9,32 @@ use super::{
 use crate::graph::{EdgeId, RefinedCallEffect};
 use heapguard_models::{AbstractPredicate, AbstractSize, CollectionOp};
 use rustc_hash::{FxBuildHasher, FxHashMap};
+use std::borrow::Cow;
 
 /// The graph of the blocks of `cfg` by their index, or `None` when its entry is no block.
 fn block_graph(cfg: &MiniCfg) -> Option<DenseCfg> {
+    let dense = cfg
+        .blocks
+        .iter()
+        .enumerate()
+        .all(|(idx, b)| b.id.0 as usize == idx);
+    if dense {
+        let entry = cfg.entry.0 as usize;
+        if entry >= cfg.blocks.len() {
+            return None;
+        }
+        let mut graph = DenseCfg::new(cfg.blocks.len(), entry);
+        for (idx, b) in cfg.blocks.iter().enumerate() {
+            for succ_id in &b.successors {
+                let succ_idx = succ_id.0 as usize;
+                if succ_idx < cfg.blocks.len() {
+                    graph.add_edge(idx, succ_idx);
+                }
+            }
+        }
+        return Some(graph);
+    }
+
     let mut block_index: FxHashMap<MiniBlockId, usize> =
         FxHashMap::with_capacity_and_hasher(cfg.blocks.len(), FxBuildHasher);
     for (idx, b) in cfg.blocks.iter().enumerate() {
@@ -372,13 +395,13 @@ struct CollectionCall<'a> {
 fn prove_free(
     refinements: Option<&mut FxHashMap<EdgeId, RefinedCallEffect>>,
     edge_id: EdgeId,
-    reason: &str,
+    reason: impl Into<Cow<'static, str>>,
 ) {
     if let Some(map) = refinements {
         map.insert(
             edge_id,
             RefinedCallEffect::ProvenAllocationFree {
-                reason: reason.to_owned(),
+                reason: reason.into(),
             },
         );
     }
@@ -476,7 +499,7 @@ fn handle_collection_call(
                     if let CollectionEffectOutcome::AllocationFree { reason } =
                         vec_state.shrink_to_fit()
                     {
-                        prove_free(refinements, edge_id, &reason);
+                        prove_free(refinements, edge_id, reason);
                     }
                 } else {
                     vec_state.step_shrink_to_fit();
@@ -660,7 +683,7 @@ pub fn capacity_refinement(
 ) -> Option<RefinedCallEffect> {
     if capacity == Some(0) || *elem_size == AbstractSize::Zero {
         return Some(RefinedCallEffect::ProvenAllocationFree {
-            reason: "zero capacity or ZST".to_owned(),
+            reason: Cow::Borrowed("zero capacity or ZST"),
         });
     }
     capacity.map(|capacity| RefinedCallEffect::DefiniteAllocation {

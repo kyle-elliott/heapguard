@@ -132,7 +132,10 @@ impl WitnessStore {
         max_depth: usize,
     ) -> WitnessId {
         let existing = &self.witnesses[callee_witness.0 as usize];
-        let mut frames: Vec<WitnessFrame> = call_frames.into_iter().collect();
+        let iter = call_frames.into_iter();
+        let tail = existing.frames.len().min(max_depth);
+        let mut frames = Vec::with_capacity(iter.size_hint().0 + tail);
+        frames.extend(iter);
         frames.extend(existing.frames.iter().take(max_depth).cloned());
         let call_edges = existing.call_edges + usize::from(increment_edge);
         self.push(frames, call_edges, Some(callee_witness))

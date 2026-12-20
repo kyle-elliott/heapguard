@@ -120,9 +120,10 @@ impl<'tcx> LocalIndirectFacts<'tcx> {
         builder.keep_borrows(spec_ctx);
         builder.seed_params(spec_ctx);
 
-        // Two passes in reverse-postorder propagate through loop-carried iterators
-        // (e.g., `for descriptor in &DESCRIPTORS`).
-        for _pass in 0..2 {
+        // `reverse_postorder` borrows `body`'s cached RPO slice; run a second pass only when
+        // pass 1 produced a known function pointer, unsized concrete type, or static reference
+        // that a loop or sibling branch could propagate or invalidate.
+        for pass in 0..2 {
             for (_, bb_data) in mir::traversal::reverse_postorder(body) {
                 if bb_data.is_cleanup {
                     continue;
@@ -142,6 +143,9 @@ impl<'tcx> LocalIndirectFacts<'tcx> {
                 {
                     builder.call(func, args, destination, bb_data.terminator.source_info.span);
                 }
+            }
+            if pass == 0 && !builder.has_known_facts() {
+                break;
             }
         }
         builder.facts
@@ -224,12 +228,44 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         }
     }
 
+    /// Whether pass 1 recorded any known function pointer, concrete unsized type, or static
+    /// reference that a second pass could propagate or refine.
+    fn has_known_facts(&self) -> bool {
+        self.facts.fn_targets.values().any(|v| v.known().is_some())
+            || self
+                .facts
+                .unsize_types
+                .values()
+                .any(|v| v.known().is_some())
+            || self.facts.static_refs.values().any(|r| !r.may().is_empty())
+    }
+
     /// Nothing is known of the function pointers and `dyn` values of `local`.
     pub(super) fn forget(&mut self, local: mir::Local) {
         self.forget_fns(local);
-        self.facts
-            .unsize_types
-            .insert(local, UnsizeLattice::Unknown);
+        self.forget_unsize(local);
+    }
+
+    /// Marks `local`'s unsized type unknown, skipping scalar primitives and function items/pointers
+    /// that can never carry a `dyn` fat-pointer vtable.
+    fn forget_unsize(&mut self, local: mir::Local) {
+        if !matches!(
+            self.body.local_decls[local].ty.kind(),
+            TyKind::Bool
+                | TyKind::Char
+                | TyKind::Int(_)
+                | TyKind::Uint(_)
+                | TyKind::Float(_)
+                | TyKind::Str
+                | TyKind::Never
+                | TyKind::FnDef(..)
+                | TyKind::FnPtr(..)
+        ) && !matches!(self.body.local_decls[local].ty.kind(), TyKind::Tuple(tys) if tys.is_empty())
+        {
+            self.facts
+                .unsize_types
+                .insert(local, UnsizeLattice::Unknown);
+        }
     }
 
     pub(super) fn forget_fns(&mut self, local: mir::Local) {
@@ -387,11 +423,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
                     Some(vtable_ty) => {
                         join_unsize_known(&mut self.facts.unsize_types, local, vtable_ty);
                     }
-                    None => {
-                        self.facts
-                            .unsize_types
-                            .insert(local, UnsizeLattice::Unknown);
-                    }
+                    None => self.forget_unsize(local),
                 }
             }
             Rvalue::Ref(_, kind, src) => self.borrow(local, kind.mutability(), src),
@@ -401,9 +433,7 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
             }
             Rvalue::Repeat(op, _) => {
                 self.aggregate_fns(local, std::slice::from_ref(op), span);
-                self.facts
-                    .unsize_types
-                    .insert(local, UnsizeLattice::Unknown);
+                self.forget_unsize(local);
             }
             Rvalue::Aggregate(kind, fields) => self.aggregate(local, kind, &fields.raw, span),
             _ => self.forget(local),

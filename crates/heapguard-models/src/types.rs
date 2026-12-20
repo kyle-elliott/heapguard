@@ -2,6 +2,7 @@
 //! unresolved.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 
 /// Classification of an allocation site or expression effect.
@@ -53,7 +54,7 @@ pub enum AbstractSize {
         max: Option<u64>,
     },
     /// Symbolic size expression (e.g., `n * 8`, `capacity * sizeof(Operand)`).
-    Symbolic(String),
+    Symbolic(Cow<'static, str>),
     /// Unknown byte size.
     #[default]
     Unknown,
@@ -83,7 +84,7 @@ impl AbstractSize {
                 min: min.saturating_mul(count),
                 max: max.and_then(|m| m.checked_mul(count)),
             },
-            Self::Symbolic(expr) => Self::Symbolic(format!("{count} * ({expr})")),
+            Self::Symbolic(expr) => Self::Symbolic(Cow::Owned(format!("{count} * ({expr})"))),
             Self::Unknown => Self::Unknown,
         }
     }
@@ -181,7 +182,7 @@ pub enum AbstractPredicate {
     /// allocate.
     TraitContract,
     /// Generic or custom predicate text.
-    Custom(String),
+    Custom(Cow<'static, str>),
     /// Unknown condition.
     #[default]
     Unknown,
@@ -210,7 +211,7 @@ impl AbstractPredicate {
             Self::RecursionLimit => UnresolvedReason::RecursionLimit.label(),
             Self::InlineAsm => UnresolvedReason::InlineAsm.label(),
             Self::TraitContract => "trait contract",
-            Self::Custom(s) => s.as_str(),
+            Self::Custom(s) => s.as_ref(),
             Self::Unknown => "unknown condition",
         }
     }

@@ -537,7 +537,9 @@ impl CallTypeContext {
     pub fn elem_type_size(&self) -> AbstractSize {
         match (self.elem_size, &self.elem_type_name) {
             (Some(bytes), _) => AbstractSize::from_bytes(bytes),
-            (None, Some(ty)) => AbstractSize::Symbolic(format!("sizeof({ty})")),
+            (None, Some(ty)) => {
+                AbstractSize::Symbolic(std::borrow::Cow::Owned(format!("sizeof({ty})")))
+            }
             (None, None) => AbstractSize::Unknown,
         }
     }

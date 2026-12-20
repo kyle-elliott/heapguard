@@ -218,7 +218,7 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         for (edge_id, rule) in walk.assumed {
             self.graph.edge_mut(edge_id).refined_effect =
                 Some(RefinedCallEffect::ProvenAllocationFree {
-                    reason: format!("assumed allocation-free (`{rule}`)"),
+                    reason: std::borrow::Cow::Owned(format!("assumed allocation-free (`{rule}`)")),
                 });
         }
     }
@@ -711,12 +711,18 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
         let param_local = operand_plain_local(arg)?;
         let param_name = local_debug_name(walk.body, param_local)?;
         let size = match elem_size {
-            AbstractSize::Exact(1) => AbstractSize::Symbolic(format!("{param_name} bytes")),
-            AbstractSize::Exact(b) => AbstractSize::Symbolic(format!("{param_name} * {b} bytes")),
-            AbstractSize::Symbolic(s) => AbstractSize::Symbolic(format!("{param_name} * {s}")),
+            AbstractSize::Exact(1) => {
+                AbstractSize::Symbolic(std::borrow::Cow::Owned(format!("{param_name} bytes")))
+            }
+            AbstractSize::Exact(b) => {
+                AbstractSize::Symbolic(std::borrow::Cow::Owned(format!("{param_name} * {b} bytes")))
+            }
+            AbstractSize::Symbolic(s) => {
+                AbstractSize::Symbolic(std::borrow::Cow::Owned(format!("{param_name} * {s}")))
+            }
             AbstractSize::Unknown => AbstractSize::Unknown,
             AbstractSize::Zero | AbstractSize::Interval { .. } => {
-                AbstractSize::Symbolic(param_name)
+                AbstractSize::Symbolic(std::borrow::Cow::Owned(param_name))
             }
         };
         Some(RefinedCallEffect::ConditionalAllocation {

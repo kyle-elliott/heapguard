@@ -147,11 +147,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
         typing_env: TypingEnv<'tcx>,
         ty: Ty<'tcx>,
     ) -> bool {
-        *self
-            .fn_holding
-            .borrow_mut()
-            .entry((typing_env, ty))
-            .or_insert_with(|| spec::may_hold_fn_ptr(tcx, typing_env, ty))
+        spec::may_hold_fn_ptr_cached(tcx, typing_env, ty, &self.fn_holding)
     }
 
     /// Whether a constant of `ty` may hold function-pointer or vtable provenance.
@@ -161,11 +157,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
         typing_env: TypingEnv<'tcx>,
         ty: Ty<'tcx>,
     ) -> bool {
-        *self
-            .const_provenance
-            .borrow_mut()
-            .entry((typing_env, ty))
-            .or_insert_with(|| spec::may_hold_const_provenance(tcx, typing_env, ty))
+        spec::may_hold_const_provenance_cached(tcx, typing_env, ty, &self.const_provenance)
     }
 
     /// Whether `callee` writes no other function behind its argument `arg`

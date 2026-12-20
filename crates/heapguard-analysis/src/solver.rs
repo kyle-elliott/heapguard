@@ -31,7 +31,7 @@ use heapguard_models::{
     AbstractPredicate, AbstractSize, AllocationKind, EffectSummary, ExtendedEffects, HeapEffects,
     UnresolvedReason,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 
 /// Concrete or transitive allocation site recorded in a function summary or call edge.
@@ -166,7 +166,8 @@ pub struct AnalysisResult {
 #[must_use]
 pub fn solve(graph: &CallGraph, config: &SolverConfig) -> AnalysisResult {
     let mut witnesses = WitnessStore::new();
-    let mut summaries: FxHashMap<NodeId, FunctionSummary> = FxHashMap::default();
+    let mut summaries: FxHashMap<NodeId, FunctionSummary> =
+        FxHashMap::with_capacity_and_hasher(graph.nodes().len(), FxBuildHasher);
     let mut edge_sites: FxHashMap<EdgeId, AllocationSite> = FxHashMap::default();
     let mut hot_unknown_sites: FxHashMap<EdgeId, AllocationSite> = FxHashMap::default();
     // The condition sites of one function in one round, before their merge.
@@ -546,15 +547,12 @@ fn local_witness(
 /// at the call, then the frames of a summary between the caller and the callee
 /// ([`CallEdge::summary_frames`]).
 fn call_frames(caller_name: NameId, edge: &CallEdge) -> impl Iterator<Item = WitnessFrame> + '_ {
+    let summary = edge.summary_frames.as_deref().unwrap_or(&[]);
     std::iter::once(WitnessFrame::with_span(
         FrameName::Fn(caller_name),
         edge.span.clone(),
     ))
-    .chain(
-        edge.summary_frames
-            .iter()
-            .flat_map(|frames| frames.iter().cloned()),
-    )
+    .chain(summary.iter().cloned())
 }
 
 /// The witness of the call `edge` of the caller named `caller_name` through `callee`, the witness

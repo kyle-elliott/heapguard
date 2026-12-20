@@ -56,15 +56,24 @@ impl<'tcx> LocalIndirectFacts<'tcx> {
     }
 }
 
-/// The number of uses of each local, its assignments included.
+/// The number of uses of each local, its assignments included. Walks only basic blocks and skips
+/// types, constants, regions and source info, which never contain `mir::Local` uses.
 struct UseCounts(Vec<u32>);
 
-impl Visitor<'_> for UseCounts {
+impl<'tcx> Visitor<'tcx> for UseCounts {
     fn visit_local(&mut self, local: mir::Local, context: PlaceContext, _location: Location) {
         if context.is_use() {
             self.0[local.as_usize()] += 1;
         }
     }
+
+    fn visit_ty(&mut self, _ty: ty::Ty<'tcx>, _context: rustc_middle::mir::visit::TyContext) {}
+
+    fn visit_const_operand(&mut self, _constant: &mir::ConstOperand<'tcx>, _location: Location) {}
+
+    fn visit_region(&mut self, _region: ty::Region<'tcx>, _location: Location) {}
+
+    fn visit_source_info(&mut self, _source_info: &mir::SourceInfo) {}
 }
 
 impl<'tcx> FactsBuilder<'_, 'tcx> {
@@ -76,8 +85,28 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
     /// instance which it settles it with writes no function behind it, and leaves the value
     /// unknown otherwise.
     pub(super) fn keep_borrows(&mut self, spec_ctx: &[(usize, ParamSpec<'tcx>)]) {
+        // Only bodies with at least one call passing a plain reference/pointer local can have a
+        // receiver or condition borrow; skip counting uses on leaf and scalar-only bodies.
+        let has_ref_call_arg = self.body.basic_blocks.iter().any(|bb_data| {
+            let TerminatorKind::Call { args, .. } = &bb_data.terminator.kind else {
+                return false;
+            };
+            args.iter().any(|arg| {
+                operand_plain_local(&arg.node).is_some_and(|local| {
+                    matches!(
+                        self.body.local_decls[local].ty.kind(),
+                        TyKind::Ref(..) | TyKind::RawPtr(..)
+                    )
+                })
+            })
+        });
+        if !has_ref_call_arg {
+            return;
+        }
         let mut uses = UseCounts(vec![0; self.body.local_decls.len()]);
-        uses.visit_body(self.body);
+        for (bb, bb_data) in self.body.basic_blocks.iter_enumerated() {
+            uses.visit_basic_block_data(bb, bb_data);
+        }
         self.receivers = self.borrows_of_calls(&uses, Self::keeps_argument_fns);
         if has_symbolic_values(spec_ctx) {
             self.condition_borrows =

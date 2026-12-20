@@ -7,10 +7,11 @@ use super::{
 };
 use crate::identity::CanonicalPrinter;
 use crate::rustc_util::{
-    instantiate_ty, instantiated_fn_sig, is_formatter_adt, operand_plain_local,
+    instantiate_ty, instantiated_fn_sig, is_concrete_monomorphic, is_formatter_adt,
+    operand_plain_local,
 };
 use rustc_attr_ir::LangItem;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{self, Body, Operand};
@@ -19,8 +20,14 @@ use rustc_middle::ty::{
     TypeVisitableExt, TypeVisitor, TypingEnv, Unnormalized,
 };
 use rustc_span::{Span, Spanned};
+use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ops::ControlFlow;
+
+/// Stack capacity for the worklist in [`may_hold_cached`]; covers typical ADT field expansion
+/// without heap-allocating the pending queue.
+const PENDING_STACK_CAP: usize = 32;
 
 /// One call whose callee the walk may specialize.
 #[derive(Clone, Copy)]
@@ -382,90 +389,34 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for MentionsParams<'_> {
 }
 
 /// Whether a value of `ty`, or the memory that it points to, may hold a function pointer: a
-/// type that this cannot tell (a type parameter, an opaque type) may.
-pub(super) fn may_hold_fn_ptr<'tcx>(
+/// type that this cannot tell (a type parameter, an opaque type) may. Uses and populates `cache`
+/// for nested ADTs, running the primitive fast path before touching the map.
+pub(super) fn may_hold_fn_ptr_cached<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
+    cache: &RefCell<FxHashMap<(TypingEnv<'tcx>, Ty<'tcx>), bool>>,
 ) -> bool {
-    // Fast path for primitives and single-level wrappers (avoids allocating `Vec` + `FxHashSet`
-    // for the vast majority of MIR locals).
-    let mut cur = ty;
-    loop {
-        match cur.kind() {
-            TyKind::Bool
-            | TyKind::Char
-            | TyKind::Int(_)
-            | TyKind::Uint(_)
-            | TyKind::Float(_)
-            | TyKind::Str
-            | TyKind::Never
-            | TyKind::FnDef(..)
-            | TyKind::Dynamic(..) => return false,
-            TyKind::FnPtr(..) => return true,
-            TyKind::Ref(_, inner, _)
-            | TyKind::RawPtr(inner, _)
-            | TyKind::Slice(inner)
-            | TyKind::Array(inner, _)
-            | TyKind::Pat(inner, _) => cur = *inner,
-            TyKind::Tuple(tys) if tys.is_empty() => return false,
-            _ => break,
-        }
-    }
-
-    let mut seen = FxHashSet::default();
-    let mut pending = vec![cur];
-    while let Some(ty) = pending.pop() {
-        if !seen.insert(ty) {
-            continue;
-        }
-        match ty.kind() {
-            TyKind::Bool
-            | TyKind::Char
-            | TyKind::Int(_)
-            | TyKind::Uint(_)
-            | TyKind::Float(_)
-            | TyKind::Str
-            | TyKind::Never
-            | TyKind::FnDef(..)
-            // A `dyn` value reaches its functions through its vtable (`UnsizeLattice`).
-            | TyKind::Dynamic(..) => {}
-            TyKind::Ref(_, inner, _)
-            | TyKind::RawPtr(inner, _)
-            | TyKind::Slice(inner)
-            | TyKind::Array(inner, _)
-            | TyKind::Pat(inner, _) => pending.push(*inner),
-            TyKind::Tuple(tys) => pending.extend(tys.iter()),
-            TyKind::Closure(_, args) => pending.push(args.as_closure().tupled_upvars_ty()),
-            TyKind::Adt(adt, args) => {
-                // `PhantomData<T>` stands for the `T`s that an untyped pointer reaches (`Vec`).
-                pending.extend(args.types());
-                for field in adt.all_fields() {
-                    let field_ty = field.ty(tcx, *args);
-                    match tcx.try_normalize_erasing_regions(typing_env, field_ty) {
-                        Ok(normalized) => pending.push(normalized),
-                        Err(_) => return true,
-                    }
-                }
-            }
-            TyKind::Alias(..) => match tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new(ty)) {
-                Ok(normalized) if normalized != ty => pending.push(normalized),
-                _ => return true,
-            },
-            _ => return true,
-        }
-    }
-    false
+    may_hold_cached::<false>(tcx, typing_env, ty, cache)
 }
 
 /// Whether a constant of `ty`, or any memory reachable from it, may carry function-pointer or
 /// vtable provenance. Plain scalar, slice, array and `Freeze`-like data constants (such as large
 /// lookup tables of integers or enums) hold neither and need not be evaluated by CTFE.
-pub(super) fn may_hold_const_provenance<'tcx>(
+pub(super) fn may_hold_const_provenance_cached<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
+    cache: &RefCell<FxHashMap<(TypingEnv<'tcx>, Ty<'tcx>), bool>>,
 ) -> bool {
+    may_hold_cached::<true>(tcx, typing_env, ty, cache)
+}
+
+/// Peels trivial reference/slice/array/pattern wrappers off `ty` and settles primitives, unit,
+/// `FnDef`, `FnPtr`, and (depending on `CONST_PROVENANCE`) `Dynamic` and `RawPtr` without touching
+/// the cache. Returns `Ok(answer)` when settled or `Err(inner)` with the peeled composite type.
+#[inline]
+fn peel_may_hold_fast<const CONST_PROVENANCE: bool>(ty: Ty<'_>) -> Result<bool, Ty<'_>> {
     let mut cur = ty;
     loop {
         match cur.kind() {
@@ -476,60 +427,153 @@ pub(super) fn may_hold_const_provenance<'tcx>(
             | TyKind::Float(_)
             | TyKind::Str
             | TyKind::Never
-            | TyKind::FnDef(..) => return false,
-            TyKind::FnPtr(..) | TyKind::Dynamic(..) | TyKind::RawPtr(..) => return true,
+            | TyKind::FnDef(..) => return Ok(false),
+            TyKind::Dynamic(..) => return Ok(CONST_PROVENANCE),
+            TyKind::FnPtr(..) => return Ok(true),
+            TyKind::RawPtr(inner, _) => {
+                if CONST_PROVENANCE {
+                    return Ok(true);
+                }
+                cur = *inner;
+            }
             TyKind::Ref(_, inner, _)
             | TyKind::Slice(inner)
             | TyKind::Array(inner, _)
             | TyKind::Pat(inner, _) => cur = *inner,
-            TyKind::Tuple(tys) if tys.is_empty() => return false,
-            _ => break,
+            TyKind::Tuple(tys) if tys.is_empty() => return Ok(false),
+            _ => return Err(cur),
         }
     }
+}
 
-    let mut seen = FxHashSet::default();
-    let mut pending = vec![cur];
-    while let Some(ty) = pending.pop() {
-        if !seen.insert(ty) {
+/// Memoized traversal shared by [`may_hold_fn_ptr_cached`] (`CONST_PROVENANCE = false`) and
+/// [`may_hold_const_provenance_cached`] (`CONST_PROVENANCE = true`).
+///
+/// Runs an O(V + E) worklist that stops early on any cached entry. When the reachable subgraph
+/// contains no matching type (returns `false`), the visited set is closed under outgoing edges,
+/// so every visited type in that subgraph—including mutually recursive ones—is cached as `false`.
+fn may_hold_cached<'tcx, const CONST_PROVENANCE: bool>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+    cache: &RefCell<FxHashMap<(TypingEnv<'tcx>, Ty<'tcx>), bool>>,
+) -> bool {
+    let root = match peel_may_hold_fast::<CONST_PROVENANCE>(ty) {
+        Ok(answer) => return answer,
+        Err(inner) => inner,
+    };
+    let root = if root.has_free_regions() {
+        tcx.erase_and_anonymize_regions(root)
+    } else {
+        root
+    };
+    let root_env = cache_env_for(typing_env, root);
+
+    let mut cache = cache.borrow_mut();
+    if let Some(&cached) = cache.get(&(root_env, root)) {
+        return cached;
+    }
+
+    let mut seen: FxHashSet<(TypingEnv<'tcx>, Ty<'tcx>)> = FxHashSet::default();
+    let mut pending: SmallVec<[(TypingEnv<'tcx>, Ty<'tcx>); PENDING_STACK_CAP]> = SmallVec::new();
+    pending.push((root_env, root));
+
+    while let Some((env, next_ty)) = pending.pop() {
+        let cur = match peel_may_hold_fast::<CONST_PROVENANCE>(next_ty) {
+            Ok(true) => {
+                cache.insert((root_env, root), true);
+                return true;
+            }
+            Ok(false) => continue,
+            Err(inner) => inner,
+        };
+        let cur = if cur.has_free_regions() {
+            tcx.erase_and_anonymize_regions(cur)
+        } else {
+            cur
+        };
+        let key_env = cache_env_for(env, cur);
+        if let Some(&cached) = cache.get(&(key_env, cur)) {
+            if cached {
+                cache.insert((root_env, root), true);
+                return true;
+            }
             continue;
         }
-        match ty.kind() {
-            TyKind::Bool
-            | TyKind::Char
-            | TyKind::Int(_)
-            | TyKind::Uint(_)
-            | TyKind::Float(_)
-            | TyKind::Str
-            | TyKind::Never
-            | TyKind::FnDef(..) => {}
-            TyKind::Ref(_, inner, _)
-            | TyKind::Slice(inner)
-            | TyKind::Array(inner, _)
-            | TyKind::Pat(inner, _) => pending.push(*inner),
-            TyKind::Tuple(tys) => pending.extend(tys.iter()),
-            TyKind::Closure(_, args) => pending.push(args.as_closure().tupled_upvars_ty()),
+        if !seen.insert((key_env, cur)) {
+            continue;
+        }
+
+        match cur.kind() {
+            TyKind::Tuple(tys) => {
+                for elem in *tys {
+                    pending.push((key_env, elem));
+                }
+            }
+            TyKind::Closure(_, args) => {
+                pending.push((key_env, args.as_closure().tupled_upvars_ty()));
+            }
             TyKind::Adt(adt, args) => {
-                if adt.is_union() {
+                if CONST_PROVENANCE && adt.is_union() {
+                    cache.insert((root_env, root), true);
                     return true;
                 }
-                for field in adt.all_fields() {
-                    let field_ty = field.ty(tcx, *args);
-                    match tcx.try_normalize_erasing_regions(typing_env, field_ty) {
-                        Ok(normalized) => pending.push(normalized),
-                        Err(_) => return true,
+                if !CONST_PROVENANCE {
+                    // `PhantomData<T>` stands for the `T`s that an untyped pointer reaches (`Vec`).
+                    for arg_ty in args.types() {
+                        pending.push((key_env, arg_ty));
                     }
+                }
+                for field in adt.all_fields() {
+                    let raw_field_ty = field.ty(tcx, *args);
+                    let unnorm = raw_field_ty.skip_normalization();
+                    let field_ty = if unnorm.has_aliases() {
+                        if let Ok(normalized) =
+                            tcx.try_normalize_erasing_regions(key_env, raw_field_ty)
+                        {
+                            normalized
+                        } else {
+                            cache.insert((root_env, root), true);
+                            return true;
+                        }
+                    } else {
+                        unnorm
+                    };
+                    pending.push((key_env, field_ty));
                 }
             }
             TyKind::Alias(..) => {
-                match tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new(ty)) {
-                    Ok(normalized) if normalized != ty => pending.push(normalized),
-                    _ => return true,
+                match tcx.try_normalize_erasing_regions(env, Unnormalized::new(cur)) {
+                    Ok(normalized) if normalized != cur => pending.push((env, normalized)),
+                    _ => {
+                        cache.insert((root_env, root), true);
+                        return true;
+                    }
                 }
             }
-            _ => return true,
+            _ => {
+                cache.insert((root_env, root), true);
+                return true;
+            }
         }
     }
+
+    // Reachable subgraph is closed and contains no matching type: cache every visited node.
+    for key in seen {
+        cache.insert(key, false);
+    }
     false
+}
+
+/// Canonicalizes `typing_env` for a concrete, alias-free type so shared ADTs hit one cache entry
+/// across all generic callers.
+#[inline]
+fn cache_env_for<'tcx>(typing_env: TypingEnv<'tcx>, ty: Ty<'tcx>) -> TypingEnv<'tcx> {
+    if is_concrete_monomorphic(ty) && !ty.has_aliases() {
+        TypingEnv::fully_monomorphized()
+    } else {
+        typing_env
+    }
 }
 
 /// Whether an unevaluated constant of `ty` (other than a direct `static` item) could evaluate to
