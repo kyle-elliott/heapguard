@@ -61,8 +61,13 @@ jobs:
           cd "$RUNNER_TEMP/renamed"
           cargo heapguard check --mode deep --assert-alloc-free 'ring::Ring::record'
           test -s target/heapguard/reports/ring.ring.lib.report.json
+          cargo heapguard check --mode cached --assert-alloc-free 'ring::Ring::record'
           cd "$RUNNER_TEMP/gate"
           if cargo heapguard check --mode deep --assert-alloc-free 'ring::Ring::push'; then
             echo "the gate on the allocating Ring::push passed" >&2
+            exit 1
+          fi
+          if cargo heapguard check --mode cached --assert-alloc-free 'ring::Ring::push'; then
+            echo "the cached gate on the allocating Ring::push passed" >&2
             exit 1
           fi
