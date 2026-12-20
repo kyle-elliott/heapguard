@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-20)
+
+Trait contracts settle `dyn` calls (#90), function-pointer propagation resolves function values
+across locals, call arguments, constant vtables, `thread_local!` keys and sealed dependency traits
+(#91), C library models move to reviewed data files with a `FOREIGN_ALLOC` effect (#92), and the
+corpus regression check and release preparation live as `mise` tasks (#93). This release also fixes
+`--ignore-cold` trusting dependency `#[cold]` hints (#99), duplicate keys for macro-generated impls
+(#100), multi-static lazy initializers (#101), mutable function-pointer fields (#102), and missing
+effects on models (#103).
 
 - `--ignore-cold` no longer trusts the `#[cold]` functions and `core::hint::cold_path()` hints of
   the dependencies and of the standard library: they weigh branches for the optimizer, they mark
