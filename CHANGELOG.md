@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 (2026-12-20)
+
+This release cuts analysis overhead substantially through memoized type-holding checks, leaner
+indirect-call MIR scans, and zero-copy static strings across the analysis and model crates, adds
+polymorphic `Clone` shim support for function items and pointers along with missing stdlib and
+`libc` models, and adds `--mode cached` coverage to the cross-platform install smoke tests.
 
 - Handle compiler-generated polymorphic `Clone` shims for function items and function pointers as
   pure copies instead of opaque external calls.
