@@ -51,7 +51,7 @@ symbols = [
     "chown", "chroot", "clock_getcpuclockid", "clock_getres", "clock_gettime", "clock_nanosleep",
     "clock_settime", "close", "closelog", "connect", "dup", "dup2", "dup3", "epoll_create",
     "epoll_create1", "epoll_ctl", "epoll_wait", "eventfd", "execv", "execve", "fallocate",
-    "fallocate64", "fanotify_init", "fchdir", "fchmodat", "fchown", "fchownat", "fcntl",
+    "fallocate64", "fanotify_init", "fchdir", "fchmod", "fchmodat", "fchown", "fchownat", "fcntl",
     "fdatasync", "fgetxattr", "flistxattr", "flock", "fremovexattr", "fsetxattr", "fstat",
     "fstat64", "fstatat", "fstatat64", "fstatfs", "fstatfs64", "fsync", "ftruncate", "ftruncate64",
     "futimens", "getegid", "geteuid", "getgid", "getgroups", "gethostname", "getpeername",

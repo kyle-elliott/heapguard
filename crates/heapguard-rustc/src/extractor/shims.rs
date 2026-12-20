@@ -62,6 +62,9 @@ impl<'tcx> MirExtractor<'_, 'tcx> {
                 }
             }
             ShimKind::Clone(clone, self_ty) => {
+                if matches!(self_ty.kind(), TyKind::FnDef(..) | TyKind::FnPtr(..)) {
+                    return true;
+                }
                 let fields = match *self_ty.kind() {
                     TyKind::Tuple(fields) => fields,
                     TyKind::Closure(_, args) => args.as_closure().upvar_tys(),

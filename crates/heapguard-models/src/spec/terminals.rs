@@ -144,6 +144,7 @@ pub(super) const TERMINAL_SPECS: &[ModelSpec] = &[
     item("std::sys::alloc::unix::alloc_zeroed", ALLOC_ZEROED).on(Platform::Unix),
     item("std::sys::alloc::windows::alloc_zeroed", ALLOC_ZEROED).on(Platform::Windows),
     item("std::alloc::realloc", REALLOC),
+    item("std::sys::alloc::realloc_fallback", REALLOC),
     item("std::sys::alloc::unix::realloc", REALLOC).on(Platform::Unix),
     item("std::sys::alloc::windows::realloc", REALLOC).on(Platform::Windows),
     item("std::alloc::dealloc", DEALLOC),

@@ -123,6 +123,7 @@ pub(super) const EXTENDED_SPECS: &[ModelSpec] = &[
     item("std::thread::sleep", BLOCKING),
     item("std::thread::sleep_ms", BLOCKING),
     item("std::thread::sleep_until", BLOCKING),
+    item("std::thread::Thread::park", BLOCKING),
     item("std::thread::park", BLOCKING),
     item("std::thread::park_timeout", BLOCKING),
     item("std::thread::park_timeout_ms", BLOCKING),

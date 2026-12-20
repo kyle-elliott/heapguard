@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Handle compiler-generated polymorphic `Clone` shims for function items and function pointers as
+  pure copies instead of opaque external calls.
+- Model `std::thread::Thread::park` (`BLOCKING`), `std::thread::current::current_or_unnamed`,
+  `std::sys::alloc::realloc_fallback`, `<Cow<str> as AddAssign<&str>>` / `AddAssign<Cow<str>>`,
+  `Condvar`/`Command` `Debug`, `NulError` `Display`, and `libc::fchmod`.
+- Exercise `--mode cached` alongside `--mode deep` in the cross-platform install smoke test on
+  Linux, macOS, and Windows.
+
 ## 0.3.1 (2026-12-20)
 
 Trait contracts settle `dyn` calls (#90), function-pointer propagation resolves function values

@@ -129,6 +129,7 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         PURE,
     ),
     impl_of("std::fmt::Debug", "fmt", Adt("std::ffi::CString"), PURE),
+    impl_of("std::fmt::Display", "fmt", Adt("std::ffi::NulError"), PURE),
     item("std::ffi::CString::into_bytes", PURE),
     item("std::ffi::CString::into_bytes_with_nul", PURE),
     item("alloc::raw_vec::handle_error", PURE),
@@ -578,6 +579,7 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
     item("std::process::exit", PURE),
     item("std::process::id", PURE),
     item("std::sync::Barrier::wait", PURE),
+    impl_of("std::fmt::Debug", "fmt", Adt("std::sync::Condvar"), PURE),
     item("std::sync::Condvar::notify_all", PURE),
     item("std::sync::Condvar::notify_one", PURE),
     impl_of(
@@ -656,12 +658,15 @@ pub(super) const PURE_SPECS: &[ModelSpec] = &[
         PURE,
     )
     .on(Platform::Unix),
+    impl_of("std::fmt::Debug", "fmt", Adt("std::process::Command"), PURE),
     item("std::sys::thread::unix::Thread::join", PURE).on(Platform::Unix),
     item("std::sys::thread::windows::Thread::join", PURE).on(Platform::Windows),
     item("std::thread::Thread::name", PURE),
+    item("std::thread::Thread::park", PURE),
     item("std::thread::Thread::unpark", PURE),
     item("std::thread::ThreadId::new", PURE),
     item("std::thread::current", PURE),
+    item("std::thread::current::current_or_unnamed", PURE),
     item("std::thread::park", PURE),
     item("std::thread::park_timeout", PURE),
     item(

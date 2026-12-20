@@ -260,3 +260,102 @@ pub fn var() -> bool {
         ],
     );
 }
+
+/// Polymorphic `Clone` shims of function items and pointers are pure copies, and the modeled
+/// `Cow<str>` `AddAssign`, `Condvar`/`Command`/`NulError` formatting, and `thread::park` calls
+/// stay complete with their real effects.
+#[test]
+fn cli_polymorphic_fn_clone_and_stdlib_models() {
+    let (report, _) = check_package(
+        "stdlib_easy_wins",
+        r#"use std::borrow::Cow;
+use std::ffi::NulError;
+use std::fmt::{self, Write};
+use std::process::Command;
+use std::sync::Condvar;
+
+struct Sink;
+impl Write for Sink {
+    fn write_str(&mut self, _: &str) -> fmt::Result {
+        Ok(())
+    }
+}
+
+fn clone_any<F: Clone>(f: F) -> F {
+    f.clone()
+}
+
+pub fn clone_generic_fn_item<T>() -> usize {
+    let f = clone_any(std::mem::size_of::<T>);
+    f()
+}
+
+pub fn cow_add_str(c: &mut Cow<'static, str>, s: &'static str) {
+    *c += s;
+}
+
+pub fn cow_add_cow(c: &mut Cow<'static, str>, other: Cow<'static, str>) {
+    *c += other;
+}
+
+pub fn fmt_condvar(c: &Condvar) -> fmt::Result {
+    write!(Sink, "{c:?}")
+}
+
+pub fn fmt_command(c: &Command) -> fmt::Result {
+    write!(Sink, "{c:?}")
+}
+
+pub fn fmt_nul_error(e: &NulError) -> fmt::Result {
+    write!(Sink, "{e}")
+}
+
+pub fn park_thread() {
+    std::thread::park();
+}
+"#,
+        &[],
+    );
+    let funcs = functions(&report);
+    let find = |key: &str| {
+        funcs
+            .iter()
+            .find(|f| f["key"] == key)
+            .unwrap_or_else(|| panic!("missing function `{key}`"))
+    };
+    for key in [
+        "clone_generic_fn_item::<T>",
+        "fmt_condvar",
+        "fmt_command",
+        "fmt_nul_error",
+        "park_thread",
+    ] {
+        let f = find(key);
+        assert_eq!(
+            f["allocation_free"], true,
+            "{key} should be alloc-free: {f}"
+        );
+        assert_eq!(
+            f["effects"]["incomplete"], false,
+            "{key} should be complete: {f}"
+        );
+    }
+    assert_flags(
+        &report,
+        &[
+            ("cow_add_str", "may", "ALLOCATE", true),
+            ("cow_add_str", "may", "REALLOCATE", true),
+            ("cow_add_str", "may", "DEALLOCATE", false),
+            ("cow_add_cow", "may", "ALLOCATE", true),
+            ("cow_add_cow", "may", "DEALLOCATE", true),
+            ("park_thread", "ext", "BLOCKING", true),
+        ],
+    );
+    for key in ["cow_add_str", "cow_add_cow"] {
+        let f = find(key);
+        assert_eq!(
+            f["effects"]["incomplete"], false,
+            "{key} should be complete: {f}"
+        );
+    }
+}
