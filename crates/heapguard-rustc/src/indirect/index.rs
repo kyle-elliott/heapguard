@@ -57,6 +57,8 @@ pub(crate) struct CrateIndirectIndex<'tcx> {
     returns: RefCell<FxHashMap<(Instance<'tcx>, SpecContext<'tcx>), FnPtrLattice<'tcx>>>,
     /// Whether a value of each type may hold a function pointer.
     fn_holding: RefCell<FxHashMap<(TypingEnv<'tcx>, Ty<'tcx>), bool>>,
+    /// Whether a constant of each type may carry function-pointer or vtable provenance.
+    const_provenance: RefCell<FxHashMap<(TypingEnv<'tcx>, Ty<'tcx>), bool>>,
     /// Whether each callee writes no other function behind each of its arguments
     /// ([`spec::keeps_parametric_argument`]).
     kept_args: RefCell<FxHashMap<(TypingEnv<'tcx>, Instance<'tcx>, usize), bool>>,
@@ -92,6 +94,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
             max_fn_targets,
             returns: RefCell::default(),
             fn_holding: RefCell::default(),
+            const_provenance: RefCell::default(),
             kept_args: RefCell::default(),
             symbolic_returns: SymbolicReturns::default(),
         }
@@ -118,6 +121,7 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
             max_fn_targets,
             returns: RefCell::default(),
             fn_holding: RefCell::default(),
+            const_provenance: RefCell::default(),
             kept_args: RefCell::default(),
             symbolic_returns: SymbolicReturns::default(),
         }
@@ -143,12 +147,25 @@ impl<'tcx> CrateIndirectIndex<'tcx> {
         typing_env: TypingEnv<'tcx>,
         ty: Ty<'tcx>,
     ) -> bool {
-        if let Some(&holds) = self.fn_holding.borrow().get(&(typing_env, ty)) {
-            return holds;
-        }
-        let holds = spec::may_hold_fn_ptr(tcx, typing_env, ty);
-        self.fn_holding.borrow_mut().insert((typing_env, ty), holds);
-        holds
+        *self
+            .fn_holding
+            .borrow_mut()
+            .entry((typing_env, ty))
+            .or_insert_with(|| spec::may_hold_fn_ptr(tcx, typing_env, ty))
+    }
+
+    /// Whether a constant of `ty` may hold function-pointer or vtable provenance.
+    pub(crate) fn may_hold_const_provenance(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        typing_env: TypingEnv<'tcx>,
+        ty: Ty<'tcx>,
+    ) -> bool {
+        *self
+            .const_provenance
+            .borrow_mut()
+            .entry((typing_env, ty))
+            .or_insert_with(|| spec::may_hold_const_provenance(tcx, typing_env, ty))
     }
 
     /// Whether `callee` writes no other function behind its argument `arg`
@@ -780,6 +797,10 @@ impl<'tcx> IndexBuilder<'tcx> {
         let Some(target_arg) = args.first() else {
             return;
         };
+        let Some(op) = StaticCellOp::of(tcx, callee_did, || target_arg.node.ty(scanned.body, tcx))
+        else {
+            return;
+        };
         let span = bb_data.terminator.source_info.span;
         // A write through a local that may point to several statics may write any of them.
         let Some(statics) = operand_statics(
@@ -790,10 +811,6 @@ impl<'tcx> IndexBuilder<'tcx> {
             span,
             Refers::May,
         ) else {
-            return;
-        };
-        let Some(op) = StaticCellOp::of(tcx, callee_did, || target_arg.node.ty(scanned.body, tcx))
-        else {
             return;
         };
         // The functions that the call writes, none when they are unknown.

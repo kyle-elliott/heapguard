@@ -9,9 +9,10 @@
 
 use super::{
     CrateIndirectIndex, FnPtrLattice, MAX_UNSIZE_TARGETS, ParamSpec, StaticRefs, UnsizeLattice,
-    extract_const_provenance_facts, extract_static_def_id, join_fn_known, join_fn_lattice,
-    join_map_from_key, join_unsize_coercion, join_unsize_known, join_unsize_known_slice,
-    place_field_target, reified_fns, symbolic_value,
+    const_static_def_id, extract_const_provenance_facts, extract_static_def_id, join_fn_known,
+    join_fn_lattice, join_map_from_key, join_unsize_coercion, join_unsize_known,
+    join_unsize_known_slice, place_field_target, reified_fns, spec::may_refer_tracked_static,
+    symbolic_value,
 };
 use crate::rustc_util::{instantiate_ty, is_formatter_adt, is_plain_or_deref_place, resolve_env};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -252,6 +253,13 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
         c: mir::Const<'tcx>,
         span: Span,
     ) -> super::ConstProvenanceFacts<'tcx> {
+        let ty = self.instantiate(c.ty());
+        if !self
+            .crate_index
+            .may_hold_const_provenance(self.tcx, self.typing_env, ty)
+        {
+            return super::ConstProvenanceFacts::new();
+        }
         extract_const_provenance_facts(
             self.tcx,
             self.caller_instance,
@@ -420,6 +428,19 @@ impl<'tcx> FactsBuilder<'_, 'tcx> {
 
     /// `local` may refer to the static that the constant `c` points to, or to other memory.
     fn refer_const(&mut self, local: mir::Local, c: mir::Const<'tcx>, span: Span) {
+        if let Some(sdid) = const_static_def_id(self.tcx, c) {
+            StaticRefs::refer_static(&mut self.facts.static_refs, local, sdid);
+            return;
+        }
+        if matches!(c, mir::Const::Val(..)) {
+            StaticRefs::refer_other(&mut self.facts.static_refs, local);
+            return;
+        }
+        let ty = self.instantiate(c.ty());
+        if !may_refer_tracked_static(self.tcx, self.crate_index, self.typing_env, ty) {
+            StaticRefs::refer_other(&mut self.facts.static_refs, local);
+            return;
+        }
         match extract_static_def_id(self.tcx, self.caller_instance, self.typing_env, c, span) {
             Some(sdid) => StaticRefs::refer_static(&mut self.facts.static_refs, local, sdid),
             None => StaticRefs::refer_other(&mut self.facts.static_refs, local),

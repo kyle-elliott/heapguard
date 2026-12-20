@@ -458,6 +458,117 @@ pub(super) fn may_hold_fn_ptr<'tcx>(
     false
 }
 
+/// Whether a constant of `ty`, or any memory reachable from it, may carry function-pointer or
+/// vtable provenance. Plain scalar, slice, array and `Freeze`-like data constants (such as large
+/// lookup tables of integers or enums) hold neither and need not be evaluated by CTFE.
+pub(super) fn may_hold_const_provenance<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    let mut cur = ty;
+    loop {
+        match cur.kind() {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::FnDef(..) => return false,
+            TyKind::FnPtr(..) | TyKind::Dynamic(..) | TyKind::RawPtr(..) => return true,
+            TyKind::Ref(_, inner, _)
+            | TyKind::Slice(inner)
+            | TyKind::Array(inner, _)
+            | TyKind::Pat(inner, _) => cur = *inner,
+            TyKind::Tuple(tys) if tys.is_empty() => return false,
+            _ => break,
+        }
+    }
+
+    let mut seen = FxHashSet::default();
+    let mut pending = vec![cur];
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match ty.kind() {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::FnDef(..) => {}
+            TyKind::Ref(_, inner, _)
+            | TyKind::Slice(inner)
+            | TyKind::Array(inner, _)
+            | TyKind::Pat(inner, _) => pending.push(*inner),
+            TyKind::Tuple(tys) => pending.extend(tys.iter()),
+            TyKind::Closure(_, args) => pending.push(args.as_closure().tupled_upvars_ty()),
+            TyKind::Adt(adt, args) => {
+                if adt.is_union() {
+                    return true;
+                }
+                for field in adt.all_fields() {
+                    let field_ty = field.ty(tcx, *args);
+                    match tcx.try_normalize_erasing_regions(typing_env, field_ty) {
+                        Ok(normalized) => pending.push(normalized),
+                        Err(_) => return true,
+                    }
+                }
+            }
+            TyKind::Alias(..) => {
+                match tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new(ty)) {
+                    Ok(normalized) if normalized != ty => pending.push(normalized),
+                    _ => return true,
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Whether an unevaluated constant of `ty` (other than a direct `static` item) could evaluate to
+/// a thin pointer (`ConstValue::Scalar(Scalar::Ptr(..))`) referencing a static that the indirect
+/// analysis tracks (interior-mutable statics such as `LazyLock`/`OnceLock`/`AtomicPtr`, or
+/// statics that may hold function-pointer or vtable provenance).
+pub(super) fn may_refer_tracked_static<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    index: &CrateIndirectIndex<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    match ty.kind() {
+        TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Str
+        | TyKind::Never
+        | TyKind::FnDef(..)
+        | TyKind::FnPtr(..)
+        | TyKind::Array(..)
+        | TyKind::Slice(..) => false,
+        TyKind::Tuple(tys) if tys.is_empty() => false,
+        TyKind::Ref(_, pointee, mir::Mutability::Not) => {
+            if matches!(
+                pointee.kind(),
+                TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
+            ) {
+                return false;
+            }
+            !pointee.is_freeze(tcx, typing_env)
+                || index.may_hold_const_provenance(tcx, typing_env, *pointee)
+        }
+        _ => true,
+    }
+}
+
 /// The function pointers of the argument `arg` of a call with the facts `facts` of the caller,
 /// when they are known: the values of the [`ConditionKind::Argument`] conditions of the summary
 /// of the callee.
